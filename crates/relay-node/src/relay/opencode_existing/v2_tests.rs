@@ -207,9 +207,9 @@ fn a_prompt_goes_out_under_its_deterministic_id_and_reads_as_accepted() {
 }
 
 #[test]
-fn a_requested_model_is_set_on_the_session_before_the_prompt() {
+fn a_session_is_created_with_its_model_and_prompts_carry_none() {
     let server = Server::with(vec![
-        ("POST", "/api/session/ses_exact/model", 204, Value::Null),
+        ("POST", "/api/session", 200, json!({"data": session_v2()})),
         (
             "POST",
             "/api/session/ses_exact/prompt",
@@ -217,6 +217,16 @@ fn a_requested_model_is_set_on_the_session_before_the_prompt() {
             json!({"data": {"id": "msg_relay_abc", "sessionID": "ses_exact"}}),
         ),
     ]);
+    ask(
+        &server,
+        "POST",
+        "/session",
+        Some(json!({
+            "title": "@agent",
+            "permission": [],
+            "model": {"providerID": "opencode", "modelID": "big-pickle", "variant": "high"},
+        })),
+    );
     let accepted = ask(
         &server,
         "POST",
@@ -230,22 +240,21 @@ fn a_requested_model_is_set_on_the_session_before_the_prompt() {
     );
     assert_eq!(accepted.status, 204);
     let sent = server.sent();
-    assert_eq!(sent[0].1, "/api/session/ses_exact/model");
+    assert_eq!(sent.len(), 2);
     assert_eq!(
-        sent[0].2.as_ref().unwrap(),
-        &json!({"model": {"id": "big-pickle", "providerID": "opencode", "variant": "high"}})
+        sent[0].2.as_ref().unwrap()["model"],
+        json!({"id": "big-pickle", "providerID": "opencode", "variant": "high"})
     );
     assert_eq!(sent[1].1, "/api/session/ses_exact/prompt");
+    assert_eq!(
+        sent[1].2.as_ref().unwrap(),
+        &json!({"id": "msg_relay_abc", "text": "hello", "delivery": "queue"})
+    );
 }
 
 #[test]
-fn a_refused_model_prompts_nothing() {
-    let server = Server::with(vec![(
-        "POST",
-        "/api/session/ses_exact/model",
-        400,
-        json!({}),
-    )]);
+fn an_effort_without_a_model_is_refused_before_anything_is_sent() {
+    let server = Server::default();
     let refused = ask(
         &server,
         "POST",
@@ -253,11 +262,116 @@ fn a_refused_model_prompts_nothing() {
         Some(json!({
             "messageID": "msg_relay_abc",
             "parts": [{"type": "text", "text": "hello"}],
-            "model": {"providerID": "nope", "modelID": "nope"},
+            "variant": "high",
         })),
     );
     assert_eq!(refused.status, 400);
-    assert_eq!(server.sent().len(), 1);
+    assert!(server.sent().is_empty());
+}
+
+#[test]
+fn a_tool_the_provider_ran_does_not_hold_back_the_answer() {
+    let messages = vec![
+        json!({"id": "msg_final", "type": "assistant", "time": {"created": 3, "completed": 4},
+        "finish": "stop", "content": [
+            {"type": "tool", "executed": true, "state": {"status": "completed"}},
+            {"type": "text", "text": "found it"},
+        ]}),
+        json!({"id": "msg_u", "type": "user", "text": "search", "time": {"created": 2}}),
+    ];
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/ses_exact/message?order=desc&limit=200",
+        200,
+        json!({"data": messages}),
+    )]);
+    let body = ask(&server, "GET", "/session/ses_exact/message", None).body;
+    assert_eq!(
+        super::super::completion(&body, "ses_exact", "msg_u"),
+        Some(Ok("opencode:msg_final".into()))
+    );
+    let messages: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        OpenCodeInjector::answer_for_user(&messages, "ses_exact", "msg_u").as_deref(),
+        Some("found it")
+    );
+}
+
+/// Pages of OpenCode 2's transcript, newest first, chained by `cursor.next`.
+struct Pages {
+    pages: Vec<Vec<Value>>,
+    sent: Mutex<Vec<String>>,
+}
+
+impl HttpTransport for Pages {
+    fn request(
+        &self,
+        _: &str,
+        url: &str,
+        _: &str,
+        _: &Path,
+        _: Option<&[u8]>,
+        _: Duration,
+    ) -> Option<HttpResponse> {
+        let parsed = Url::parse(url).unwrap();
+        self.sent
+            .lock()
+            .unwrap()
+            .push(parsed.query().unwrap_or_default().into());
+        let index = parsed
+            .query_pairs()
+            .find(|(key, _)| key == "cursor")
+            .map_or(0, |(_, value)| {
+                value.trim_start_matches('p').parse().unwrap()
+            });
+        let body = json!({
+            "data": self.pages[index],
+            "cursor": {"next": format!("p{}", index + 1)},
+        });
+        Some(HttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&body).unwrap(),
+        })
+    }
+}
+
+#[test]
+fn a_long_turn_is_read_back_to_its_prompt() {
+    let step = |n: usize| {
+        json!({"id": format!("msg_step{n:03}"), "type": "assistant", "finish": "tool-calls",
+               "time": {"created": n, "completed": n},
+               "content": [{"type": "tool", "state": {"status": "completed"}}]})
+    };
+    let final_answer = json!({"id": "msg_final", "type": "assistant", "finish": "stop",
+        "time": {"created": 999, "completed": 999}, "content": [{"type": "text", "text": "done"}]});
+    let mut first = vec![final_answer];
+    first.extend((0..199).rev().map(|n| step(n + 100)));
+    let mut second: Vec<Value> = (0..100).rev().map(step).collect();
+    second.push(json!({"id": "msg_u", "type": "user", "text": "go", "time": {"created": 0}}));
+    let server = Pages {
+        pages: vec![first, second],
+        sent: Mutex::default(),
+    };
+    let body = V2Http { inner: &server }
+        .request(
+            "GET",
+            &format!("{BASE}/session/ses_exact/message"),
+            "Basic x",
+            Path::new("/work/project"),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .body;
+    assert_eq!(
+        *server.sent.lock().unwrap(),
+        ["order=desc&limit=200", "cursor=p1&limit=200"],
+        "a short page ends the read"
+    );
+    assert_eq!(
+        super::super::completion(&body, "ses_exact", "msg_u"),
+        Some(Ok("opencode:msg_final".into()))
+    );
 }
 
 #[test]

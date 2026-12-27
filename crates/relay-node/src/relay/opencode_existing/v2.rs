@@ -15,11 +15,18 @@
 //! - `GET /session/{id}` is `GET /api/session/{id}`.
 //! - `POST /session/{id}/prompt_async` is `POST /api/session/{id}/prompt`
 //!   under the same deterministic message id (OpenCode 2 returns the original
-//!   item for a repeated id), queued behind any running work; a requested
-//!   model is set on the session first (`POST /api/session/{id}/model`).
-//! - `GET /session/{id}/message[/{mid}]` reads `/api/session/{id}/message`;
-//!   each assistant message's `parentID` is the user message before it, and
-//!   a completed one carries the `step-finish` part OpenCode 1 writes.
+//!   item for a repeated id), queued behind any running work. OpenCode 2's
+//!   prompt takes no model: a spawn's model and reasoning effort are set once,
+//!   on the session it creates (`POST /session`'s `model`), and a binding's
+//!   model options never change, so a prompt's are already the session's. A
+//!   reasoning effort with no model cannot be set that way and is refused
+//!   before anything is sent.
+//! - `GET /session/{id}/message[/{mid}]` reads `/api/session/{id}/message`,
+//!   newest first and page by page (at most [`PAGES`] of them); each
+//!   assistant message's `parentID` is the user message before it, a
+//!   completed one carries the `step-finish` part OpenCode 1 writes, and a
+//!   tool the provider ran itself (`executed`) is marked `providerExecuted`
+//!   as OpenCode 1 marks it.
 //! - `GET /global/health` is `GET /api/info`.
 //! - OpenCode 2 asks questions through forms, which this route does not
 //!   answer: `GET /question` lists none and a reply finds nothing pending.
@@ -56,6 +63,10 @@ impl Api {
 /// The most messages one `GET /api/session/{id}/message` returns.
 const PAGE: usize = 200;
 
+/// The most pages a transcript read follows (`cursor.next`): 10,000
+/// messages, where OpenCode 1's read has no bound.
+pub const PAGES: usize = 50;
+
 /// OpenCode 1 requests, sent to an OpenCode 2 server.
 pub struct V2Http<'a> {
     pub inner: &'a dyn HttpTransport,
@@ -85,6 +96,17 @@ pub fn v2_rule(rule: &Value) -> Value {
 
 pub fn v1_rule(rule: &Value) -> Value {
     json!({"permission": rule["action"], "pattern": rule["resource"], "action": rule["effect"]})
+}
+
+/// OpenCode 1's `{providerID, modelID}` and a `variant` as OpenCode 2's
+/// `Model.Ref`.
+fn v2_model(model: &Value) -> Option<Value> {
+    let mut chosen =
+        json!({"id": model["modelID"].as_str()?, "providerID": model["providerID"].as_str()?});
+    if let Some(variant) = model.get("variant") {
+        chosen["variant"] = variant.clone();
+    }
+    Some(chosen)
 }
 
 /// An OpenCode 2 `Session.Info` in OpenCode 1's session shape.
@@ -130,7 +152,13 @@ pub fn v1_message(message: &Value, session_id: &str, parent: Option<&str>) -> Op
                 .flatten()
                 .filter_map(|item| match item["type"].as_str()? {
                     "text" => Some(json!({"type": "text", "text": item["text"]})),
-                    "tool" => Some(json!({"type": "tool", "state": item["state"]})),
+                    "tool" => {
+                        let mut tool = json!({"type": "tool", "state": item["state"]});
+                        if item["executed"] == true {
+                            tool["metadata"] = json!({"providerExecuted": true});
+                        }
+                        Some(tool)
+                    }
                     _ => None,
                 })
                 .collect();
@@ -278,6 +306,9 @@ impl HttpTransport for V2Http<'_> {
                 if let Some(rules) = request["permission"].as_array() {
                     create["permissions"] = Value::Array(rules.iter().map(v2_rule).collect());
                 }
+                if let Some(model) = request.get("model") {
+                    create["model"] = v2_model(model)?;
+                }
                 let answer = self.send(
                     "POST",
                     &api("/session"),
@@ -311,24 +342,10 @@ impl HttpTransport for V2Http<'_> {
                     .filter_map(|part| part["text"].as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                if let Some(model) = request.get("model") {
-                    let mut chosen =
-                        json!({"id": model["modelID"], "providerID": model["providerID"]});
-                    if let Some(variant) = request.get("variant") {
-                        chosen["variant"] = variant.clone();
-                    }
-                    let set = self.send(
-                        "POST",
-                        &api(&format!("/session/{id}/model")),
-                        authorization,
-                        directory,
-                        Some(&json!({"model": chosen})),
-                        timeout,
-                    )?;
-                    if !matches!(set.status, 200 | 204) {
-                        // Nothing was prompted: refused as a whole.
-                        return response(if set.status == 404 { 404 } else { 400 }, set.body);
-                    }
+                // The session was created with the binding's model and effort
+                // (see the module's notes); an effort alone was never set.
+                if request.get("variant").is_some() && request.get("model").is_none() {
+                    return response(400, Vec::new());
                 }
                 let prompt = json!({"id": message_id, "text": text, "delivery": "queue"});
                 let answer = self.send(
@@ -364,18 +381,30 @@ impl HttpTransport for V2Http<'_> {
                 )
             }
             ("GET", ["session", id, "message"]) => {
-                let session_id = id.to_string();
-                self.read(
-                    &api(&format!("/session/{id}/message?order=desc&limit={PAGE}")),
-                    authorization,
-                    directory,
-                    timeout,
-                    &|messages| {
-                        let mut messages = messages.as_array()?.clone();
-                        messages.reverse();
-                        Some(Value::Array(v1_messages(&messages, &session_id)))
-                    },
-                )
+                let mut newest_first: Vec<Value> = Vec::new();
+                let mut url = api(&format!("/session/{id}/message?order=desc&limit={PAGE}"));
+                for _ in 0..PAGES {
+                    let answer = self.send("GET", &url, authorization, directory, None, timeout)?;
+                    if answer.status != 200 {
+                        return Some(answer);
+                    }
+                    let Ok(mut page) = serde_json::from_slice::<Value>(&answer.body) else {
+                        return response(502, Vec::new());
+                    };
+                    let Some(messages) = page["data"].as_array_mut().map(std::mem::take) else {
+                        return response(502, Vec::new());
+                    };
+                    let full = messages.len() >= PAGE;
+                    newest_first.extend(messages);
+                    match page.pointer("/cursor/next").and_then(Value::as_str) {
+                        Some(next) if full => {
+                            url = api(&format!("/session/{id}/message?cursor={next}&limit={PAGE}"));
+                        }
+                        _ => break,
+                    }
+                }
+                newest_first.reverse();
+                json_response(200, &Value::Array(v1_messages(&newest_first, id)))
             }
             ("GET", ["global", "health"]) => {
                 let answer = self.send(

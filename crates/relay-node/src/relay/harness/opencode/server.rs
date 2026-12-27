@@ -52,6 +52,11 @@ pub struct ServerStart {
     pub rules: Value,
     /// The server `executable` runs: OpenCode 1's, or OpenCode 2's.
     pub api: Api,
+    /// OpenCode 2's model and reasoning effort for the session, as
+    /// `{providerID, modelID, variant?}`: OpenCode 2 takes them on the
+    /// session, not on each prompt (`opencode_existing::V2Http`). `None` on
+    /// OpenCode 1, whose prompts carry them, and when no model was asked for.
+    pub model: Option<Value>,
 }
 
 /// What OpenCode's server does for a spawn.
@@ -240,7 +245,11 @@ impl SystemServer {
         authorization: &str,
         start: &ServerStart,
     ) -> Result<String, String> {
-        let body = json!({"title": start.title, "permission": start.rules}).to_string();
+        let mut body = json!({"title": start.title, "permission": start.rules});
+        if let Some(model) = &start.model {
+            body["model"] = model.clone();
+        }
+        let body = body.to_string();
         let url = format!("{}/session", server.endpoint);
         let response = self
             .request(

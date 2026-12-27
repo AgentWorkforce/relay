@@ -543,6 +543,7 @@ fn provable_server(table: &FakeProcesses, folder: &Path, start: u64) -> (Served,
         title: "@o1".into(),
         rules: permission_rules(true),
         api: Api::V1,
+        model: None,
     };
     (served, start)
 }
@@ -1216,26 +1217,85 @@ fn opencode_2_is_offered_and_its_sessions_never_ask_through_forms() {
     f.adapter.version = Arc::new(|_: &Path| Some("2.5.1".to_string()));
     assert_eq!(f.adapter.detect(), Installed::Yes);
     f.adapter
-        .launch(&launch(f.home.path(), false), &|_, _| {})
+        .launch(&launch(f.home.path(), true), &|_, _| {})
         .unwrap();
     let starts = f.server.starts.lock().unwrap();
     assert_eq!(starts[0].api, Api::V2);
-    assert_eq!(starts[0].rules, permission_rules_for(false, Api::V2));
-    let rules = starts[0].rules.as_array().unwrap();
+    assert_eq!(starts[0].model, None);
+    assert_eq!(starts[0].rules, permission_rules_for(true, Api::V2));
     assert_eq!(
-        rules.last().unwrap(),
-        &json!({"permission": "question", "pattern": "*", "action": "deny"})
-    );
-    // Everything else is OpenCode 1's rules, unchanged.
-    let v1 = permission_rules(false);
-    assert_eq!(
-        &rules[..rules.len() - 1],
-        &v1.as_array().unwrap()[..rules.len() - 1]
+        starts[0].rules,
+        json!([
+            {"permission": "*", "pattern": "*", "action": "allow"},
+            {"permission": "question", "pattern": "*", "action": "deny"},
+        ])
     );
     assert_eq!(permission_rules_for(true, Api::V1), permission_rules(true));
+    assert_eq!(
+        permission_rules_for(false, Api::V1),
+        permission_rules(false)
+    );
     assert_eq!(api(Some("2.5.1")), Api::V2);
     assert_eq!(api(Some("1.18.30")), Api::V1);
     assert_eq!(api(None), Api::V1);
+}
+
+#[test]
+fn a_confined_opencode_2_agent_is_refused_before_anything_starts() {
+    let mut f = fixture(|_| {});
+    f.adapter.version = Arc::new(|_: &Path| Some("2.5.1".to_string()));
+    let refused = f.adapter.launch(&launch(f.home.path(), false), &|_, _| {
+        panic!("nothing starts")
+    });
+    assert_eq!(
+        refused,
+        Err(LaunchError::Unavailable(OPENCODE2_CONFINED.into()))
+    );
+    assert!(f.server.starts.lock().unwrap().is_empty());
+    // OpenCode 1 still spawns confined agents.
+    f.adapter.version = Arc::new(|_: &Path| Some("1.18.30".to_string()));
+    f.adapter.versions = VersionCache::default();
+    f.adapter
+        .launch(&launch(f.home.path(), false), &|_, _| {})
+        .unwrap();
+    assert_eq!(
+        f.server.starts.lock().unwrap()[0].rules,
+        permission_rules(false)
+    );
+}
+
+#[test]
+fn an_opencode_2_session_is_created_with_its_model_and_effort() {
+    let mut f = fixture(|server| {
+        server.binding.model_options.model = Some("opencode/big-pickle".into());
+        server.binding.model_options.reasoning_effort = Some("high".into());
+    });
+    f.adapter.version = Arc::new(|_: &Path| Some("2.5.1".to_string()));
+    let mut chosen = launch(f.home.path(), true);
+    chosen.model_options.model = Some("opencode/big-pickle".into());
+    chosen.model_options.reasoning_effort = Some("high".into());
+    f.adapter.launch(&chosen, &|_, _| {}).unwrap();
+    assert_eq!(
+        f.server.starts.lock().unwrap()[0].model,
+        Some(json!({"providerID": "opencode", "modelID": "big-pickle", "variant": "high"}))
+    );
+    let mut effort_only = launch(f.home.path(), true);
+    effort_only.model_options.reasoning_effort = Some("high".into());
+    assert_eq!(
+        f.adapter
+            .launch(&effort_only, &|_, _| panic!("nothing starts")),
+        Err(LaunchError::Unavailable(
+            OPENCODE2_EFFORT_WITHOUT_MODEL.into()
+        ))
+    );
+    assert_eq!(f.server.starts.lock().unwrap().len(), 1);
+    // OpenCode 1 keeps sending them with each prompt, as before.
+    let v1 = fixture(|server| {
+        server.binding.model_options = chosen.model_options.clone();
+    });
+    chosen.directory = v1.home.path().to_path_buf();
+    v1.adapter.launch(&chosen, &|_, _| {}).unwrap();
+    assert_eq!(v1.server.starts.lock().unwrap()[0].model, None);
 }
 
 #[test]
@@ -1373,6 +1433,8 @@ fn opencode_2_live_smoke() {
         title: "@smoke".into(),
         rules: permission_rules_for(true, Api::V2),
         api: Api::V2,
+        // OpenCode's own free model, set on the session as a spawn sets one.
+        model: Some(json!({"providerID": "opencode", "modelID": "big-pickle"})),
     };
     let binding = server.start(&start).expect("OpenCode 2 starts and creates");
     let pid = binding.server_pid;
