@@ -535,85 +535,63 @@ fn question_forms_are_listed_as_opencode_1_questions() {
 }
 
 #[test]
-fn a_question_reply_answers_its_form() {
-    let server = Server::with(vec![
-        (
-            "GET",
-            FORMS,
-            200,
-            json!({"location": {"directory": "/work/project"}, "data": [question_form()]}),
-        ),
-        (
-            "POST",
-            "/api/session/ses_exact/form/frm_1/reply",
-            204,
-            Value::Null,
-        ),
-    ]);
+fn a_question_reply_answers_its_form_in_one_request() {
+    let server = Server::with(vec![(
+        "POST",
+        "/api/session/ses_exact/form/frm_1/reply",
+        204,
+        Value::Null,
+    )]);
+    let hints = reply_hints(&v1_question(&question_form()).unwrap()).unwrap();
+    assert_eq!(
+        hints,
+        json!({"sessionID": "ses_exact", "multiple": [false, true]})
+    );
     let reply = ask(
         &server,
         "POST",
         "/question/frm_1/reply",
-        Some(json!({"answers": [["Yes"], ["Lint", "Test"]]})),
+        Some(json!({"answers": [["Yes"], ["Lint", "Test"]], "opencode2": hints})),
     );
     assert_eq!(reply.status, 200);
-    let sent = server.sent();
+    // Nothing is read first: the reply is the only request.
     assert_eq!(
-        sent.last().unwrap(),
-        &(
+        server.sent(),
+        vec![(
             "POST".to_string(),
             "/api/session/ses_exact/form/frm_1/reply".to_string(),
             Some(json!({"answer": {"q0": "Yes", "q1": ["Lint", "Test"]}}))
-        )
+        )]
     );
 
-    // A form no longer pending, or one that settled meanwhile, is not.
-    assert_eq!(
-        ask(
-            &server,
-            "POST",
-            "/question/frm_9/reply",
-            Some(json!({"answers": [["Yes"]]}))
-        )
-        .status,
-        404
-    );
-    // Answers that do not match its questions are refused, not sent.
-    let before = server.sent().len();
-    assert_eq!(
-        ask(
-            &server,
-            "POST",
-            "/question/frm_1/reply",
-            Some(json!({"answers": [["Yes"]]}))
-        )
-        .status,
-        400
-    );
-    assert_eq!(server.sent().len(), before + 1, "only the listing was sent");
+    // Without what the form needs, or with answers that do not match its
+    // questions, nothing is sent.
+    for body in [
+        json!({"answers": [["Yes"], []]}),
+        json!({"answers": [["Yes"]], "opencode2": hints}),
+    ] {
+        assert_eq!(
+            ask(&server, "POST", "/question/frm_1/reply", Some(body)).status,
+            400
+        );
+    }
+    assert_eq!(server.sent().len(), 1);
 }
 
 #[test]
 fn a_settled_form_is_no_longer_pending() {
-    let server = Server::with(vec![
-        (
-            "GET",
-            FORMS,
-            200,
-            json!({"location": {"directory": "/work/project"}, "data": [question_form()]}),
-        ),
-        (
-            "POST",
-            "/api/session/ses_exact/form/frm_1/reply",
-            409,
-            json!({"_tag": "FormAlreadySettledError", "id": "frm_1", "message": "settled"}),
-        ),
-    ]);
+    let server = Server::with(vec![(
+        "POST",
+        "/api/session/ses_exact/form/frm_1/reply",
+        409,
+        json!({"_tag": "FormAlreadySettledError", "id": "frm_1", "message": "settled"}),
+    )]);
+    let hints = reply_hints(&v1_question(&question_form()).unwrap()).unwrap();
     let reply = ask(
         &server,
         "POST",
         "/question/frm_1/reply",
-        Some(json!({"answers": [["No"], []]})),
+        Some(json!({"answers": [["No"], []], "opencode2": hints})),
     );
     assert_eq!(reply.status, 404);
     assert_eq!(
@@ -713,10 +691,11 @@ fn live_opencode_2_question_round_trip() {
     let questions = crate::relay::question::text::opencode_questions(request).unwrap();
     let label = questions[0].options[0].label.clone();
     let id = request["id"].as_str().unwrap();
+    let hints = reply_hints(request).unwrap();
     let reply = send(
         "POST",
         &format!("/question/{id}/reply"),
-        Some(json!({"answers": [[label]]})),
+        Some(json!({"answers": [[label]], "opencode2": hints})),
     );
     assert_eq!(reply.status, 200);
     assert_eq!(json_of(&send("GET", "/question", None)), json!([]));

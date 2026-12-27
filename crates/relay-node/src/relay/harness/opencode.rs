@@ -134,11 +134,14 @@ pub fn permission_rules(full_access: bool) -> Value {
 /// What a confined OpenCode 2 agent may not edit, though `edit` is allowed
 /// in its folder. OpenCode 2 hot-reloads a project's `.opencode/` (plugins,
 /// config) and `opencode.json[c]` in the running server, so writing them
-/// would run code outside every rule. And its `opencode_worktree_remove`
-/// checks `edit` on the worktree but not `external_directory`, so edits are
-/// refused everywhere outside the folder: there resources are absolute
-/// paths, inside it relative ones.
-const V2_CONFINED_EDIT_DENIED: [&str; 3] = [".opencode/*", "opencode.json*", "/*"];
+/// would run code outside every rule; it also loads them from the folders
+/// above, up to the repository root. And its `opencode_worktree_remove`
+/// checks `edit` on the worktree but not `external_directory`. So edits are
+/// refused everywhere outside the folder: outside the repository resources
+/// are absolute paths (`/*`), inside it but above the folder they are
+/// relative ones that climb (`../*`), and inside the folder plain relative
+/// ones.
+const V2_CONFINED_EDIT_DENIED: [&str; 4] = [".opencode/*", "opencode.json*", "/*", "../*"];
 
 /// A spawned session's permission rules for the server `api`: OpenCode 1's
 /// exactly as [`permission_rules`]; a confined OpenCode 2 agent's also

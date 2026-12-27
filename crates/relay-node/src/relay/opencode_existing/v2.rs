@@ -35,7 +35,10 @@
 //!   OpenCode 1's question-request shape (other forms are not questions and
 //!   are left alone), and `POST /question/{id}/reply` is
 //!   `POST /api/session/{session}/form/{id}/reply`, each question's labels
-//!   as its field's answer: one string, or the list for a multiselect.
+//!   as its field's answer: one string, or the list for a multiselect. The
+//!   reply carries the form's session and field kinds (`reply_hints`, which
+//!   `OpenCodeInjector::reply_question` adds from the request it just
+//!   read), so it is one request, sent right after the caller's last check.
 //!
 //! OpenCode 2 accepts Basic auth only as user `opencode`, whatever
 //! `OPENCODE_SERVER_USERNAME` says (`route_authorization`).
@@ -285,17 +288,29 @@ pub fn v1_question(form: &Value) -> Option<Value> {
     Some(request)
 }
 
+/// What a reply to the question form `request` (as [`v1_question`] lists
+/// it) needs besides the answers: `{sessionID, multiple: [bool per
+/// question]}`. `None` for a request not in that shape.
+pub fn reply_hints(request: &Value) -> Option<Value> {
+    let multiple = request["questions"]
+        .as_array()?
+        .iter()
+        .map(|question| question["multiple"].as_bool())
+        .collect::<Option<Vec<bool>>>()?;
+    Some(json!({"sessionID": request["sessionID"].as_str()?, "multiple": multiple}))
+}
+
 /// OpenCode 1's answers (one list of labels per question) as the question
-/// form's `answer`: each field `q<i>` its labels, one string for a `string`
-/// field (several joined) and the list for a `multiselect`. `None` when the
-/// answers do not match the form's questions.
-pub fn v2_answer(form: &Value, answers: &[Value]) -> Option<Value> {
-    let fields = form["fields"].as_array()?;
-    if fields.len() != answers.len() {
+/// form's `answer`, by [`reply_hints`]: each field `q<i>` its labels, one
+/// string for a single-answer question (several joined) and the list for a
+/// multiple one. `None` when the answers do not match the questions.
+pub fn v2_answer(hints: &Value, answers: &[Value]) -> Option<Value> {
+    let multiple = hints["multiple"].as_array()?;
+    if multiple.len() != answers.len() {
         return None;
     }
     let mut answer = Map::new();
-    for (index, (field, labels)) in fields.iter().zip(answers).enumerate() {
+    for (index, (multiple, labels)) in multiple.iter().zip(answers).enumerate() {
         let labels = labels
             .as_array()?
             .iter()
@@ -304,9 +319,9 @@ pub fn v2_answer(form: &Value, answers: &[Value]) -> Option<Value> {
         if labels.is_empty() {
             continue;
         }
-        let value = match field["type"].as_str()? {
-            "multiselect" => json!(labels),
-            _ => json!(labels.join(", ")),
+        let value = match multiple.as_bool()? {
+            true => json!(labels),
+            false => json!(labels.join(", ")),
         };
         answer.insert(format!("q{index}"), value);
     }
@@ -545,21 +560,20 @@ impl HttpTransport for V2Http<'_> {
                 )
             }
             ("POST", ["question", id, "reply"]) => {
+                // One request: the form's session and field kinds come with
+                // the answers (`reply_hints`), so nothing is read between the
+                // caller's last check and the reply.
                 let request: Value = serde_json::from_slice(body?).ok()?;
-                let answers = request["answers"].as_array()?;
-                let forms = match self.question_forms(&base, authorization, directory, timeout)? {
-                    Ok(forms) => forms,
-                    Err(answer) => return Some(answer),
-                };
-                // Answered or dismissed in the meantime: no longer pending,
-                // as OpenCode 1 answers it.
-                let Some(form) = forms.iter().find(|form| form["id"].as_str() == Some(id)) else {
-                    return response(404, Vec::new());
-                };
-                let Some(answer) = v2_answer(form, answers) else {
+                let (Some(answers), Some(hints)) =
+                    (request["answers"].as_array(), request.get("opencode2"))
+                else {
                     return response(400, Vec::new());
                 };
-                let session = form["sessionID"].as_str()?;
+                let (Some(session), Some(answer)) =
+                    (hints["sessionID"].as_str(), v2_answer(hints, answers))
+                else {
+                    return response(400, Vec::new());
+                };
                 let answer = self.send(
                     "POST",
                     &api(&format!("/session/{session}/form/{id}/reply")),

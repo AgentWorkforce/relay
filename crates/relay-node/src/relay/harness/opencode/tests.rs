@@ -1269,6 +1269,7 @@ fn a_confined_opencode_2_agent_is_spawned_confined() {
         json!({"permission": "edit", "pattern": ".opencode/*", "action": "deny"}),
         json!({"permission": "edit", "pattern": "opencode.json*", "action": "deny"}),
         json!({"permission": "edit", "pattern": "/*", "action": "deny"}),
+        json!({"permission": "edit", "pattern": "../*", "action": "deny"}),
         question,
     ]);
     assert_eq!(starts[0].rules, Value::Array(expected));

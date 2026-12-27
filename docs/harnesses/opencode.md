@@ -76,10 +76,12 @@ How OpenCode 2 asks its owner:
   `get_owner_question` work under 2.x (`setup`'s `tool.transform`). With full
   access 2.x offers them as Code Mode tools inside `execute`; confined, they
   are ordinary tools. A 2.x spawn without full access is spawned confined
-  with 1.x's rules plus three edit denials (`permission_rules_for`):
+  with 1.x's rules plus four edit denials (`permission_rules_for`):
   `.opencode/*` and `opencode.json*`, which 2.x hot-reloads in the running
   server (a written plugin or MCP command would run outside every rule),
-  and `/*`, every path outside the folder, because 2.x's
+  and every path outside the folder: `/*` outside the repository and `../*`
+  above the folder inside it (2.x treats the whole repository as internal
+  and loads config from the folders above), because 2.x's
   `opencode_worktree_remove` checks `edit` but not `external_directory`.
 - **Questions.** The question tool keeps 1.x's name and input, and asks
   through a form (`metadata.kind: "question"`, field `q<i>` per question:
@@ -88,7 +90,9 @@ How OpenCode 2 asks its owner:
 /question` is `GET /api/form` in the folder with each question form in
   1.x's request shape, and `POST /question/{id}/reply` answers the form
   (`POST /api/session/{session}/form/{id}/reply`, a string per question, a
-  list for a multiselect), so `poll_opencode_questions` escalates and answers
+  list for a multiselect) in one request right after the caller's last
+  check, the form's session and field kinds sent along from the request it
+  just read, so `poll_opencode_questions` escalates and answers
   2.x questions as it does 1.x ones. A form that is not a question (an MCP
   login, say) is left alone. For a person's own 2.x session, the plugin's
   `setup` registers the `execute.before` tool hook and hands the question to
