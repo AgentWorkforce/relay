@@ -48,7 +48,7 @@ pub struct ServerStart {
     /// and the name of its log and pending-server record.
     pub spawn_id: String,
     pub title: String,
-    /// The session's permission rules (`harness::opencode::permission_rules`).
+    /// The session's permission rules (`harness::opencode::permission_rules_for`).
     pub rules: Value,
     /// The server `executable` runs: OpenCode 1's, or OpenCode 2's.
     pub api: Api,

@@ -75,8 +75,12 @@ How OpenCode 2 asks its owner:
 - **Confined agents.** The plugin's `ask_owner_question` and
   `get_owner_question` work under 2.x (`setup`'s `tool.transform`). With full
   access 2.x offers them as Code Mode tools inside `execute`; confined, they
-  are ordinary tools. A 2.x spawn without full access is spawned confined, as
-  on 1.x.
+  are ordinary tools. A 2.x spawn without full access is spawned confined
+  with 1.x's rules plus three edit denials (`permission_rules_for`):
+  `.opencode/*` and `opencode.json*`, which 2.x hot-reloads in the running
+  server (a written plugin or MCP command would run outside every rule),
+  and `/*`, every path outside the folder, because 2.x's
+  `opencode_worktree_remove` checks `edit` but not `external_directory`.
 - **Questions.** The question tool keeps 1.x's name and input, and asks
   through a form (`metadata.kind: "question"`, field `q<i>` per question:
   `title` the header, `description` the question, each option's `value` its

@@ -1260,7 +1260,25 @@ fn a_confined_opencode_2_agent_is_spawned_confined() {
         .unwrap();
     let starts = f.server.starts.lock().unwrap();
     assert_eq!(starts[0].api, Api::V2);
-    assert_eq!(starts[0].rules, permission_rules(false));
+    assert_eq!(starts[0].rules, permission_rules_for(false, Api::V2));
+    // OpenCode 1's confined rules, with the edits OpenCode 2 would turn into
+    // code or reach outside the folder with refused after every allow.
+    let mut expected = permission_rules(false).as_array().unwrap().clone();
+    let question = expected.pop().unwrap();
+    expected.extend([
+        json!({"permission": "edit", "pattern": ".opencode/*", "action": "deny"}),
+        json!({"permission": "edit", "pattern": "opencode.json*", "action": "deny"}),
+        json!({"permission": "edit", "pattern": "/*", "action": "deny"}),
+        question,
+    ]);
+    assert_eq!(starts[0].rules, Value::Array(expected));
+    // OpenCode 1 and full access are unchanged.
+    assert_eq!(
+        permission_rules_for(false, Api::V1),
+        permission_rules(false)
+    );
+    assert_eq!(permission_rules_for(true, Api::V1), permission_rules(true));
+    assert_eq!(permission_rules_for(true, Api::V2), permission_rules(true));
 }
 
 #[test]

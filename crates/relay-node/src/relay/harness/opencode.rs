@@ -131,6 +131,33 @@ pub fn permission_rules(full_access: bool) -> Value {
     Value::Array(rules)
 }
 
+/// What a confined OpenCode 2 agent may not edit, though `edit` is allowed
+/// in its folder. OpenCode 2 hot-reloads a project's `.opencode/` (plugins,
+/// config) and `opencode.json[c]` in the running server, so writing them
+/// would run code outside every rule. And its `opencode_worktree_remove`
+/// checks `edit` on the worktree but not `external_directory`, so edits are
+/// refused everywhere outside the folder: there resources are absolute
+/// paths, inside it relative ones.
+const V2_CONFINED_EDIT_DENIED: [&str; 3] = [".opencode/*", "opencode.json*", "/*"];
+
+/// A spawned session's permission rules for the server `api`: OpenCode 1's
+/// exactly as [`permission_rules`]; a confined OpenCode 2 agent's also
+/// refuse the edits [`V2_CONFINED_EDIT_DENIED`] names (before the question
+/// rule, so they come after every allow).
+pub fn permission_rules_for(full_access: bool, api: Api) -> Value {
+    let mut rules = permission_rules(full_access);
+    if api == Api::V2 && !full_access {
+        if let Some(rules) = rules.as_array_mut() {
+            let question = rules.pop();
+            rules.extend(V2_CONFINED_EDIT_DENIED.iter().map(
+                |pattern| json!({"permission": "edit", "pattern": pattern, "action": "deny"}),
+            ));
+            rules.extend(question);
+        }
+    }
+    rules
+}
+
 /// Why an OpenCode 2 agent cannot be spawned with a reasoning effort alone.
 pub const OPENCODE2_EFFORT_WITHOUT_MODEL: &str = "OpenCode 2 sets a reasoning effort only together with its model: name the model too (provider/model), or leave the effort out.";
 
@@ -371,7 +398,7 @@ impl SpawnFacet for OpenCodeAdapter {
                 directory,
                 spawn_id: launch.session_id.clone(),
                 title: format!("@{}", launch.name),
-                rules: permission_rules(launch.full_access),
+                rules: permission_rules_for(launch.full_access, api),
                 api,
                 model,
             })
