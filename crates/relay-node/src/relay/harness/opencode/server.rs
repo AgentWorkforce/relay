@@ -8,8 +8,8 @@
 use crate::relay::claude::AgentEnvironment;
 use crate::relay::opencode::{managed::spawned, OpenCodeConfig};
 use crate::relay::opencode_existing::{
-    inspect_session, route_authorization, Binding, Failure, HttpResponse, HttpTransport,
-    OpenCodeInjector, Outcome, Request, SystemClock,
+    inspect_session, route_authorization, transport, Api, Binding, Failure, HttpResponse,
+    HttpTransport, OpenCodeInjector, Outcome, Request, SystemClock,
 };
 use crate::relay::opencode_serve::{self, Serve, Served};
 use crate::relay::process::{ProcessInfo, ProcessTable};
@@ -48,8 +48,10 @@ pub struct ServerStart {
     /// and the name of its log and pending-server record.
     pub spawn_id: String,
     pub title: String,
-    /// The session's permission rules (`harness::opencode::permission_rules`).
+    /// The session's permission rules (`harness::opencode::permission_rules_for`).
     pub rules: Value,
+    /// The server `executable` runs: OpenCode 1's, or OpenCode 2's.
+    pub api: Api,
 }
 
 /// What OpenCode's server does for a spawn.
@@ -161,8 +163,10 @@ impl SystemServer {
         created: &mut Option<(ProcessInfo, String)>,
     ) -> Result<Result<Binding, String>, NotReady> {
         let authority = (SPAWN_AUTHORITY, start.spawn_id.as_str());
-        let candidate =
-            |id: &str| served.binding(authority, id, &start.executable, &start.directory);
+        let candidate = |id: &str| Binding {
+            api: start.api,
+            ..served.binding(authority, id, &start.executable, &start.directory)
+        };
         let on_this_server = created
             .as_ref()
             .filter(|(process, _)| *process == served.process)
@@ -175,7 +179,7 @@ impl SystemServer {
                     .map_err(|failure| NotReady::Unproved(self.unproved(&probe, failure)))?;
                 let status = format!("{}/session/status", probe.endpoint);
                 let serving = self
-                    .request("GET", &status, &authorization, start, None)
+                    .request(&probe, "GET", &status, &authorization, start, None)
                     .ok_or(NotReady::StatusUnanswered)?;
                 if serving.status != 200 {
                     return Err(NotReady::StatusRefused(serving.status));
@@ -239,7 +243,14 @@ impl SystemServer {
         let body = json!({"title": start.title, "permission": start.rules}).to_string();
         let url = format!("{}/session", server.endpoint);
         let response = self
-            .request("POST", &url, authorization, start, Some(body.as_bytes()))
+            .request(
+                server,
+                "POST",
+                &url,
+                authorization,
+                start,
+                Some(body.as_bytes()),
+            )
             .ok_or("OpenCode did not answer the request to create its session")?;
         if response.status != 200 {
             return Err(format!(
@@ -250,8 +261,10 @@ impl SystemServer {
         created_session(&response.body, &start.rules)
     }
 
+    /// A request to `server`'s process, in its server's own routes.
     fn request(
         &self,
+        server: &Binding,
         method: &str,
         url: &str,
         authorization: &str,
@@ -259,8 +272,42 @@ impl SystemServer {
         body: Option<&[u8]>,
     ) -> Option<HttpResponse> {
         let directory = &start.directory;
-        self.http
-            .request(method, url, authorization, directory, body, REQUEST_TIMEOUT)
+        transport(&*self.http, server).request(
+            method,
+            url,
+            authorization,
+            directory,
+            body,
+            REQUEST_TIMEOUT,
+        )
+    }
+
+    /// The first model response as OpenCode 2's server says it: OpenCode 2
+    /// keeps its transcript in tables of its own (`startup::read` reads
+    /// OpenCode 1's), so its first assistant message is read over HTTP.
+    fn startup_v2(&self, binding: &Binding) -> Result<bool, String> {
+        let Ok(authorization) = route_authorization(&*self.table, binding) else {
+            return Ok(false);
+        };
+        let url = format!(
+            "{}/session/{}/message",
+            binding.endpoint.trim_end_matches('/'),
+            binding.session_id
+        );
+        let Some(response) = transport(&*self.http, binding).request(
+            "GET",
+            &url,
+            &authorization,
+            &binding.directory,
+            None,
+            REQUEST_TIMEOUT,
+        ) else {
+            return Ok(false);
+        };
+        if response.status != 200 {
+            return Ok(false);
+        }
+        first_response(&response.body)
     }
 }
 
@@ -343,13 +390,16 @@ impl OpenCodeServer for SystemServer {
     }
 
     fn startup(&self, binding: &Binding) -> Result<bool, String> {
-        super::startup::read(&self.opencode, &binding.session_id)
+        match binding.api {
+            Api::V1 => super::startup::read(&self.opencode, &binding.session_id),
+            Api::V2 => self.startup_v2(binding),
+        }
     }
 
     fn status(&self, binding: &Binding) -> Option<String> {
         let authorization = route_authorization(&*self.table, binding).ok()?;
         let url = format!("{}/session/status", binding.endpoint.trim_end_matches('/'));
-        let response = self.http.request(
+        let response = transport(&*self.http, binding).request(
             "GET",
             &url,
             &authorization,
@@ -431,4 +481,31 @@ pub fn session_status(body: &[u8], session_id: &str) -> Option<String> {
         .get(session_id)
         .and_then(|status| status["type"].as_str());
     Some(status.unwrap_or("idle").to_string())
+}
+
+/// Whether a transcript in OpenCode 1's message shape shows the first model
+/// response completed (`true`), not yet (`false`), or failed: its error's
+/// message, redacted.
+pub fn first_response(body: &[u8]) -> Result<bool, String> {
+    let Ok(messages) = serde_json::from_slice::<Vec<Value>>(body) else {
+        return Ok(false);
+    };
+    let Some(info) = messages
+        .iter()
+        .map(|message| &message["info"])
+        .find(|info| info["role"] == "assistant")
+    else {
+        return Ok(false);
+    };
+    if let Some(error) = info.get("error").filter(|error| !error.is_null()) {
+        let reason = error
+            .pointer("/data/message")
+            .or_else(|| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("OpenCode's first model call failed");
+        return Err(super::super::diagnostics::redact(reason));
+    }
+    Ok(info
+        .pointer("/time/completed")
+        .is_some_and(Value::is_number))
 }

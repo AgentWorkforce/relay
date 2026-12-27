@@ -47,6 +47,7 @@ fn managed_reply_needs_exact_process_tag_attestation_and_sealed_session() {
         project_id: "project-test".into(),
         model_options: Default::default(),
         opencode_workspace_id: None,
+        api: Default::default(),
         credential_reference: String::new(),
     };
     binding.credential_reference = opencode_existing::credential_reference(&binding, marker);

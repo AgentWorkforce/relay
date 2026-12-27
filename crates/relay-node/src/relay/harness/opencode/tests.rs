@@ -1,7 +1,7 @@
 use super::server::{not_up, NotReady};
 use super::*;
 use crate::relay::managed_sessions::{ManagedLaunch, ManagedRuntime};
-use crate::relay::opencode_existing::{Binding, Failure, HttpResponse, HttpTransport};
+use crate::relay::opencode_existing::{Api, Binding, Failure, HttpResponse, HttpTransport};
 use crate::relay::opencode_serve::Served;
 use crate::relay::process::{FakeProcess, FakeProcesses};
 use std::collections::HashSet;
@@ -92,6 +92,7 @@ fn binding(pid: i32, start: u64, directory: &Path) -> Binding {
         project_id: "prj_1".into(),
         model_options: Default::default(),
         opencode_workspace_id: None,
+        api: Default::default(),
         credential_reference: format!("probe:opencode:{}", "0".repeat(64)),
     }
 }
@@ -191,7 +192,7 @@ fn opencode_is_offered_for_a_version_whose_server_agent_relay_drives() {
     assert_eq!(f.adapter.detect(), Installed::Yes);
     for (version, refusal) in [
         (Some("0.15.31"), "is too old to spawn"),
-        (Some("2.0.10"), "cannot be spawned yet"),
+        (Some("3.0.0"), "cannot be spawned yet"),
         (
             Some("unexpected wrapper output"),
             "did not report its version",
@@ -470,6 +471,7 @@ type Answer = dyn Fn(&str, &str) -> Option<HttpResponse> + Send + Sync;
 struct FakeHttp {
     answer: Box<Answer>,
     asked: Mutex<Vec<(String, String)>>,
+    authorizations: Mutex<Vec<String>>,
 }
 
 impl HttpTransport for FakeHttp {
@@ -477,12 +479,16 @@ impl HttpTransport for FakeHttp {
         &self,
         method: &str,
         url: &str,
-        _: &str,
+        authorization: &str,
         _: &Path,
         _: Option<&[u8]>,
         _: std::time::Duration,
     ) -> Option<HttpResponse> {
         self.asked.lock().unwrap().push((method.into(), url.into()));
+        self.authorizations
+            .lock()
+            .unwrap()
+            .push(authorization.into());
         (self.answer)(method, url)
     }
 }
@@ -536,6 +542,7 @@ fn provable_server(table: &FakeProcesses, folder: &Path, start: u64) -> (Served,
         spawn_id: SPAWN.into(),
         title: "@o1".into(),
         rules: permission_rules(true),
+        api: Api::V1,
     };
     (served, start)
 }
@@ -548,6 +555,7 @@ fn system_server(
     let http = Arc::new(FakeHttp {
         answer: Box::new(answer),
         asked: Mutex::default(),
+        authorizations: Mutex::default(),
     });
     let server = SystemServer {
         table,
@@ -1159,4 +1167,274 @@ fn an_unverified_model_start_is_reported_without_resending_the_prompt() {
         TaskHandoff::Unconfirmed("model_start_unconfirmed")
     );
     assert_eq!(f.server.prompts.lock().unwrap().len(), 1);
+}
+
+fn opencode2_answers(directory: String) -> impl Fn(&str, &str) -> Option<HttpResponse> {
+    let ok = |body: Value| {
+        Some(HttpResponse {
+            status: 200,
+            body: body.to_string().into_bytes(),
+        })
+    };
+    move |method, url| {
+        let path = url.strip_prefix("http://127.0.0.1:4096").unwrap_or(url);
+        match (method, path) {
+            ("GET", "/api/session/active") => ok(json!({"data": {}})),
+            ("POST", "/api/session") => ok(json!({"data": {
+                "id": SESSION,
+                "projectID": "prj_2",
+                "location": {"directory": directory},
+                "time": {"created": 1, "updated": 1},
+                "permissions": permission_rules_for(true, Api::V2)
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(crate::relay::opencode_existing::v2_rule)
+                    .collect::<Vec<_>>(),
+            }})),
+            ("GET", p) if p == format!("/api/session/{SESSION}") => ok(json!({"data": {
+                "id": SESSION,
+                "projectID": "prj_2",
+                "location": {"directory": directory},
+                "time": {"created": 1, "updated": 1},
+            }})),
+            ("GET", p) if p.starts_with(&format!("/api/session/{SESSION}/message")) => {
+                ok(json!({"data": [
+                    {"id": "msg_a", "type": "assistant", "finish": "stop",
+                     "time": {"created": 3, "completed": 4}, "content": [{"type": "text", "text": "ok"}]},
+                    {"id": "msg_u", "type": "user", "text": "hi", "time": {"created": 2}},
+                ]}))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn opencode_2_is_offered_and_its_sessions_never_ask_through_forms() {
+    let mut f = fixture(|_| {});
+    f.adapter.version = Arc::new(|_: &Path| Some("2.5.1".to_string()));
+    assert_eq!(f.adapter.detect(), Installed::Yes);
+    f.adapter
+        .launch(&launch(f.home.path(), false), &|_, _| {})
+        .unwrap();
+    let starts = f.server.starts.lock().unwrap();
+    assert_eq!(starts[0].api, Api::V2);
+    assert_eq!(starts[0].rules, permission_rules_for(false, Api::V2));
+    let rules = starts[0].rules.as_array().unwrap();
+    assert_eq!(
+        rules.last().unwrap(),
+        &json!({"permission": "question", "pattern": "*", "action": "deny"})
+    );
+    // Everything else is OpenCode 1's rules, unchanged.
+    let v1 = permission_rules(false);
+    assert_eq!(
+        &rules[..rules.len() - 1],
+        &v1.as_array().unwrap()[..rules.len() - 1]
+    );
+    assert_eq!(permission_rules_for(true, Api::V1), permission_rules(true));
+    assert_eq!(api(Some("2.5.1")), Api::V2);
+    assert_eq!(api(Some("1.18.30")), Api::V1);
+    assert_eq!(api(None), Api::V1);
+}
+
+#[test]
+fn an_opencode_2_server_creates_its_session_through_its_own_routes() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, mut start) = provable_server(&table, folder.path(), 5);
+    // OpenCode 2 refuses any Basic-auth user but `opencode`.
+    table.insert(4300, {
+        let mut process = table.process_record(4300).unwrap();
+        process.environment.insert(
+            "OPENCODE_SERVER_USERNAME".into(),
+            "relay-0123456789abcdef".into(),
+        );
+        process
+    });
+    start.api = Api::V2;
+    start.rules = permission_rules_for(true, Api::V2);
+    let directory = start.directory.display().to_string();
+    let (server, http) = system_server(table, folder.path(), opencode2_answers(directory));
+    let mut created = None;
+    let binding = server
+        .ready(&served, &start, &mut created)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.api, Api::V2);
+    assert_eq!(binding.session_id, SESSION);
+    assert_eq!(binding.project_id, "prj_2");
+    assert_eq!(binding.opencode_workspace_id, None);
+    let asked = http.asked.lock().unwrap().clone();
+    assert!(
+        asked.iter().all(|(_, url)| url.contains("/api/")),
+        "{asked:?}"
+    );
+    assert_eq!(http.posts(), 1);
+    let expected = format!(
+        "Basic {}",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("opencode:{}", "p".repeat(64))
+        )
+    );
+    assert!(http
+        .authorizations
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|authorization| authorization == &expected));
+    assert_eq!(server.status(&binding).as_deref(), Some("idle"));
+    assert_eq!(server.startup(&binding), Ok(true));
+}
+
+#[test]
+fn an_opencode_2_server_that_drops_the_rules_is_refused() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, mut start) = provable_server(&table, folder.path(), 5);
+    start.api = Api::V2;
+    start.rules = permission_rules_for(true, Api::V2);
+    let directory = start.directory.display().to_string();
+    let answers = opencode2_answers(directory);
+    let (server, _) = system_server(table, folder.path(), move |method, url| {
+        if method == "POST" {
+            return Some(HttpResponse {
+                status: 200,
+                body: json!({"data": {"id": SESSION, "permissions": []}})
+                    .to_string()
+                    .into_bytes(),
+            });
+        }
+        answers(method, url)
+    });
+    let mut created = None;
+    let refused = server.ready(&served, &start, &mut created);
+    assert!(
+        matches!(&refused, Ok(Err(reason)) if reason == RULES_REFUSED),
+        "{refused:?}"
+    );
+}
+
+/// The live OpenCode 2 smoke test: a real `opencode serve` of the version
+/// in `OPENCODE2_SMOKE_BIN`, with its config, data, state and cache folders
+/// in `OPENCODE2_SMOKE_DIR`, driven through `SystemServer` as a spawn is:
+/// start and create, prompt, read status and the first reply, stop.
+/// `cargo test -- --ignored opencode_2_live`; it needs a model that answers.
+#[test]
+#[ignore = "starts a real OpenCode 2 server"]
+fn opencode_2_live_smoke() {
+    let (Ok(executable), Ok(root)) = (
+        std::env::var("OPENCODE2_SMOKE_BIN"),
+        std::env::var("OPENCODE2_SMOKE_DIR"),
+    ) else {
+        panic!("set OPENCODE2_SMOKE_BIN and OPENCODE2_SMOKE_DIR");
+    };
+    let root = PathBuf::from(root);
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let logs = root.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let xdg = root.clone();
+    let environment: crate::relay::claude::AgentEnvironment = Arc::new(
+        move |_: &str, mut base: std::collections::BTreeMap<String, String>| {
+            for (key, dir) in [
+                ("XDG_CONFIG_HOME", "cfg"),
+                ("XDG_DATA_HOME", "data"),
+                ("XDG_STATE_HOME", "state"),
+                ("XDG_CACHE_HOME", "cache"),
+            ] {
+                base.insert(key.into(), xdg.join(dir).display().to_string());
+            }
+            base
+        },
+    );
+    let version = std::process::Command::new(&executable)
+        .arg("--version")
+        .envs((environment)("opencode", Default::default()))
+        .output()
+        .unwrap();
+    let version = String::from_utf8_lossy(&version.stdout).to_string();
+    assert_eq!(api(Some(&version)), Api::V2, "{version}");
+    let server = SystemServer {
+        table: Arc::new(crate::relay::process::SystemProcesses::default()),
+        http: Arc::new(crate::relay::opencode_existing::SystemHttp),
+        environment: Some(environment),
+        systemd_run: None,
+        logs: logs.clone(),
+        journal: root.join("journal"),
+        opencode: OpenCodeConfig::from_env(&|_| None, &root),
+        owner_socket: None,
+    };
+    let start = ServerStart {
+        executable: PathBuf::from(&executable),
+        directory: work.canonicalize().unwrap(),
+        spawn_id: SPAWN.into(),
+        title: "@smoke".into(),
+        rules: permission_rules_for(true, Api::V2),
+        api: Api::V2,
+    };
+    let binding = server.start(&start).expect("OpenCode 2 starts and creates");
+    let pid = binding.server_pid;
+    std::fs::write(root.join("pid"), pid.to_string()).unwrap();
+    let stop = || unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    };
+    eprintln!("started pid {pid}, session {}", binding.session_id);
+    // A delivery id of this run's own: the journal refuses one it already
+    // holds for another session.
+    let delivery = format!("smoke-{}", binding.session_id);
+    let outcome = server.prompt(&binding, &delivery, "reply with the word ok");
+    eprintln!("prompt: {outcome:?}");
+    let mut first = Ok(false);
+    let mut status = None;
+    for _ in 0..240 {
+        status = server.status(&binding);
+        first = server.startup(&binding);
+        if first != Ok(false) && status.as_deref() == Some("idle") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    eprintln!("status: {status:?}, first reply: {first:?}");
+    // The reply as the transcript holds it: the text of the assistant
+    // message answering the receipt's user message.
+    let user_id = match &outcome {
+        Outcome::Completed { receipt_id } => receipt_id.trim_start_matches("opencode:").to_string(),
+        _ => String::new(),
+    };
+    let authorization =
+        crate::relay::opencode_existing::route_authorization(&*server.table, &binding).unwrap();
+    let transcript = crate::relay::opencode_existing::transport(&*server.http, &binding)
+        .request(
+            "GET",
+            &format!(
+                "{}/session/{}/message",
+                binding.endpoint.trim_end_matches('/'),
+                binding.session_id
+            ),
+            &authorization,
+            &binding.directory,
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+    let messages: Vec<Value> = serde_json::from_slice(&transcript.body).unwrap();
+    let reply: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["info"]["parentID"] == user_id.as_str())
+        .flat_map(|message| message["parts"].as_array().cloned().unwrap_or_default())
+        .filter(|part| part["type"] == "text")
+        .map(|part| part["text"].as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>()
+        .leak()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    eprintln!("reply: {reply:?}");
+    stop();
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_eq!(first, Ok(true));
+    assert_eq!(status.as_deref(), Some("idle"));
+    assert!(reply.join(" ").to_lowercase().contains("ok"), "{reply:?}");
 }

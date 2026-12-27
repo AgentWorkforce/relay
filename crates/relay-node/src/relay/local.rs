@@ -3745,6 +3745,7 @@ mod tests {
             project_id: "prj_exact".into(),
             model_options: Default::default(),
             opencode_workspace_id: Some("wrk_exact".into()),
+            api: Default::default(),
             credential_reference: String::new(),
         };
         binding.credential_reference = opencode_existing::credential_reference(&binding, marker);
@@ -8636,6 +8637,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             directory: world._temp.path().to_path_buf(),
             project_id: "test-project".into(),
             model_options: Default::default(),
+            api: Default::default(),
             opencode_workspace_id: None,
             credential_reference: String::new(),
         };

@@ -1,0 +1,404 @@
+//! OpenCode 2's server behind the managed route's OpenCode 1 requests.
+//!
+//! OpenCode 2 removed every route the managed route speaks (`/session`,
+//! `/session/status`, `prompt_async`, `/question`, `/global/health`) and kept
+//! only `/api/*`. A binding whose `api` is [`Api::V2`] reaches its server
+//! through [`V2Http`], which sends each OpenCode 1 request the route makes as
+//! its OpenCode 2 equivalent and answers in OpenCode 1's shape, so delivery,
+//! readback, the journal and answer correlation stay one implementation:
+//!
+//! - `GET /session/status` is `GET /api/session/active` (running is `busy`).
+//! - `POST /session` is `POST /api/session` in the request's folder, with the
+//!   permission rules renamed (`permission`/`pattern`/`action` are
+//!   `action`/`resource`/`effect`) both ways, so a server that drops them is
+//!   still refused.
+//! - `GET /session/{id}` is `GET /api/session/{id}`.
+//! - `POST /session/{id}/prompt_async` is `POST /api/session/{id}/prompt`
+//!   under the same deterministic message id (OpenCode 2 returns the original
+//!   item for a repeated id), queued behind any running work; a requested
+//!   model is set on the session first (`POST /api/session/{id}/model`).
+//! - `GET /session/{id}/message[/{mid}]` reads `/api/session/{id}/message`;
+//!   each assistant message's `parentID` is the user message before it, and
+//!   a completed one carries the `step-finish` part OpenCode 1 writes.
+//! - `GET /global/health` is `GET /api/info`.
+//! - OpenCode 2 asks questions through forms, which this route does not
+//!   answer: `GET /question` lists none and a reply finds nothing pending.
+//!   A spawned OpenCode 2 session denies its question tool for that reason
+//!   (`harness::opencode::permission_rules_for`).
+//!
+//! OpenCode 2 accepts Basic auth only as user `opencode`, whatever
+//! `OPENCODE_SERVER_USERNAME` says (`route_authorization`).
+use super::{HttpResponse, HttpTransport};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+use std::time::Duration;
+use url::Url;
+
+/// Which OpenCode server a binding's process runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Api {
+    /// OpenCode 1: the routes the managed route speaks.
+    #[default]
+    V1,
+    /// OpenCode 2: `/api/*`, reached through [`V2Http`].
+    V2,
+}
+
+impl Api {
+    /// OpenCode 1, which a binding written before OpenCode 2 means.
+    pub fn is_v1(&self) -> bool {
+        *self == Api::V1
+    }
+}
+
+/// The most messages one `GET /api/session/{id}/message` returns.
+const PAGE: usize = 200;
+
+/// OpenCode 1 requests, sent to an OpenCode 2 server.
+pub struct V2Http<'a> {
+    pub inner: &'a dyn HttpTransport,
+}
+
+fn response(status: u16, body: impl Into<Vec<u8>>) -> Option<HttpResponse> {
+    Some(HttpResponse {
+        status,
+        body: body.into(),
+    })
+}
+
+fn json_response(status: u16, value: &Value) -> Option<HttpResponse> {
+    response(status, serde_json::to_vec(value).ok()?)
+}
+
+/// `{"data": X}`'s `X`.
+fn data(body: &[u8]) -> Option<Value> {
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    Some(value.get_mut("data")?.take())
+}
+
+/// An OpenCode 1 permission rule as OpenCode 2 writes it, and back.
+pub fn v2_rule(rule: &Value) -> Value {
+    json!({"action": rule["permission"], "resource": rule["pattern"], "effect": rule["action"]})
+}
+
+pub fn v1_rule(rule: &Value) -> Value {
+    json!({"permission": rule["action"], "pattern": rule["resource"], "action": rule["effect"]})
+}
+
+/// An OpenCode 2 `Session.Info` in OpenCode 1's session shape.
+pub fn v1_session(session: &Value) -> Value {
+    let mut out = Map::new();
+    for key in ["id", "projectID", "title", "time"] {
+        if let Some(value) = session.get(key) {
+            out.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(directory) = session.pointer("/location/directory") {
+        out.insert("directory".into(), directory.clone());
+    }
+    if let Some(rules) = session["permissions"].as_array() {
+        out.insert(
+            "permission".into(),
+            Value::Array(rules.iter().map(v1_rule).collect()),
+        );
+    }
+    Value::Object(out)
+}
+
+/// An OpenCode 2 message in OpenCode 1's `{info, parts}` shape, with
+/// `parent` as an assistant message's `parentID`; `None` for the kinds
+/// OpenCode 1 has no message for (idle, system, switches).
+pub fn v1_message(message: &Value, session_id: &str, parent: Option<&str>) -> Option<Value> {
+    let id = message["id"].as_str()?;
+    match message["type"].as_str()? {
+        "user" => {
+            let parts = match message["text"].as_str() {
+                Some(text) => vec![json!({"type": "text", "text": text})],
+                None => Vec::new(),
+            };
+            Some(json!({
+                "info": {"id": id, "sessionID": session_id, "role": "user", "time": message["time"]},
+                "parts": parts,
+            }))
+        }
+        "assistant" => {
+            let mut parts: Vec<Value> = message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| match item["type"].as_str()? {
+                    "text" => Some(json!({"type": "text", "text": item["text"]})),
+                    "tool" => Some(json!({"type": "tool", "state": item["state"]})),
+                    _ => None,
+                })
+                .collect();
+            let finish = message["finish"].as_str();
+            let completed = message
+                .pointer("/time/completed")
+                .is_some_and(Value::is_number);
+            if let (Some(finish), true) = (finish, completed) {
+                parts.push(json!({
+                    "type": "step-finish",
+                    "sessionID": session_id,
+                    "messageID": id,
+                    "reason": finish,
+                }));
+            }
+            let mut info = json!({
+                "id": id,
+                "sessionID": session_id,
+                "role": "assistant",
+                "time": message["time"],
+                "error": message.get("error").cloned().unwrap_or(Value::Null),
+            });
+            if let Some(parent) = parent {
+                info["parentID"] = json!(parent);
+            }
+            if let Some(finish) = finish {
+                info["finish"] = json!(finish);
+            }
+            Some(json!({"info": info, "parts": parts}))
+        }
+        _ => None,
+    }
+}
+
+/// OpenCode 2 messages, oldest first, in OpenCode 1's shape.
+pub fn v1_messages(messages: &[Value], session_id: &str) -> Vec<Value> {
+    let mut parent: Option<String> = None;
+    let mut out = Vec::new();
+    for message in messages {
+        if message["type"] == "user" {
+            parent = message["id"].as_str().map(str::to_owned);
+        }
+        if let Some(converted) = v1_message(message, session_id, parent.as_deref()) {
+            out.push(converted);
+        }
+    }
+    out
+}
+
+/// OpenCode 2's running sessions as OpenCode 1's status map.
+pub fn v1_status(active: &Value) -> Value {
+    let statuses = active
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(id, status)| {
+            let kind = if status["type"] == "running" {
+                "busy"
+            } else {
+                "idle"
+            };
+            (id.clone(), json!({"type": kind}))
+        })
+        .collect::<Map<_, _>>();
+    Value::Object(statuses)
+}
+
+impl V2Http<'_> {
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        authorization: &str,
+        directory: &Path,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Option<HttpResponse> {
+        let bytes = body.map(|body| serde_json::to_vec(body).unwrap_or_default());
+        self.inner.request(
+            method,
+            url,
+            authorization,
+            directory,
+            bytes.as_deref(),
+            timeout,
+        )
+    }
+
+    /// A read whose OpenCode 2 answer is `{"data": X}`: `convert(X)` with
+    /// the same status, other statuses as they are.
+    fn read(
+        &self,
+        url: &str,
+        authorization: &str,
+        directory: &Path,
+        timeout: Duration,
+        convert: &dyn Fn(Value) -> Option<Value>,
+    ) -> Option<HttpResponse> {
+        let answer = self.send("GET", url, authorization, directory, None, timeout)?;
+        if answer.status != 200 {
+            return Some(answer);
+        }
+        match data(&answer.body).and_then(convert) {
+            Some(value) => json_response(200, &value),
+            // Not OpenCode 2's shape: not the server the binding names.
+            None => response(502, Vec::new()),
+        }
+    }
+}
+
+impl HttpTransport for V2Http<'_> {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        authorization: &str,
+        directory: &Path,
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Option<HttpResponse> {
+        let parsed = Url::parse(url).ok()?;
+        if parsed.scheme() != "http" {
+            // OpenCode 2 has no plugin socket route.
+            return response(404, Vec::new());
+        }
+        let base = parsed.origin().ascii_serialization();
+        let segments: Vec<&str> = parsed.path().trim_matches('/').split('/').collect();
+        let api = |path: &str| format!("{base}/api{path}");
+        match (method, segments.as_slice()) {
+            ("GET", ["session", "status"]) => self.read(
+                &api("/session/active"),
+                authorization,
+                directory,
+                timeout,
+                &|active| Some(v1_status(&active)),
+            ),
+            ("POST", ["session"]) => {
+                let request: Value = serde_json::from_slice(body?).ok()?;
+                let mut create = json!({
+                    "location": {"directory": directory.to_str()?},
+                });
+                if let Some(title) = request.get("title") {
+                    create["title"] = title.clone();
+                }
+                if let Some(rules) = request["permission"].as_array() {
+                    create["permissions"] = Value::Array(rules.iter().map(v2_rule).collect());
+                }
+                let answer = self.send(
+                    "POST",
+                    &api("/session"),
+                    authorization,
+                    directory,
+                    Some(&create),
+                    timeout,
+                )?;
+                if answer.status != 200 {
+                    return Some(answer);
+                }
+                match data(&answer.body) {
+                    Some(session) => json_response(200, &v1_session(&session)),
+                    None => response(502, Vec::new()),
+                }
+            }
+            ("GET", ["session", id]) => self.read(
+                &api(&format!("/session/{id}")),
+                authorization,
+                directory,
+                timeout,
+                &|session| Some(v1_session(&session)),
+            ),
+            ("POST", ["session", id, "prompt_async"]) => {
+                let request: Value = serde_json::from_slice(body?).ok()?;
+                let message_id = request["messageID"].as_str()?;
+                let text = request["parts"]
+                    .as_array()?
+                    .iter()
+                    .filter(|part| part["type"] == "text")
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(model) = request.get("model") {
+                    let mut chosen =
+                        json!({"id": model["modelID"], "providerID": model["providerID"]});
+                    if let Some(variant) = request.get("variant") {
+                        chosen["variant"] = variant.clone();
+                    }
+                    let set = self.send(
+                        "POST",
+                        &api(&format!("/session/{id}/model")),
+                        authorization,
+                        directory,
+                        Some(&json!({"model": chosen})),
+                        timeout,
+                    )?;
+                    if !matches!(set.status, 200 | 204) {
+                        // Nothing was prompted: refused as a whole.
+                        return response(if set.status == 404 { 404 } else { 400 }, set.body);
+                    }
+                }
+                let prompt = json!({"id": message_id, "text": text, "delivery": "queue"});
+                let answer = self.send(
+                    "POST",
+                    &api(&format!("/session/{id}/prompt")),
+                    authorization,
+                    directory,
+                    Some(&prompt),
+                    timeout,
+                )?;
+                if answer.status != 200 {
+                    return Some(answer);
+                }
+                let taken = data(&answer.body).is_some_and(|item| {
+                    item["id"].as_str() == Some(message_id)
+                        && item["sessionID"].as_str() == Some(id)
+                });
+                // Accepted under the deterministic id, as `prompt_async`'s 204.
+                if taken {
+                    response(204, Vec::new())
+                } else {
+                    response(409, Vec::new())
+                }
+            }
+            ("GET", ["session", id, "message", message_id]) => {
+                let session_id = id.to_string();
+                self.read(
+                    &api(&format!("/session/{id}/message/{message_id}")),
+                    authorization,
+                    directory,
+                    timeout,
+                    &|message| v1_message(&message, &session_id, None),
+                )
+            }
+            ("GET", ["session", id, "message"]) => {
+                let session_id = id.to_string();
+                self.read(
+                    &api(&format!("/session/{id}/message?order=desc&limit={PAGE}")),
+                    authorization,
+                    directory,
+                    timeout,
+                    &|messages| {
+                        let mut messages = messages.as_array()?.clone();
+                        messages.reverse();
+                        Some(Value::Array(v1_messages(&messages, &session_id)))
+                    },
+                )
+            }
+            ("GET", ["global", "health"]) => {
+                let answer = self.send(
+                    "GET",
+                    &api("/info"),
+                    authorization,
+                    directory,
+                    None,
+                    timeout,
+                )?;
+                if answer.status != 200 {
+                    return Some(answer);
+                }
+                let info: Value = serde_json::from_slice(&answer.body).ok()?;
+                json_response(200, &json!({"healthy": true, "version": info["version"]}))
+            }
+            ("GET", ["question"]) => response(200, b"[]".to_vec()),
+            ("POST", ["question", _, "reply"]) => response(404, Vec::new()),
+            _ => response(404, Vec::new()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "v2_tests.rs"]
+mod tests;

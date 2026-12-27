@@ -73,6 +73,7 @@ impl Served {
             project_id: "pending-readback".into(),
             model_options: Default::default(),
             opencode_workspace_id: None,
+            api: Default::default(),
             credential_reference: String::new(),
         };
         binding.credential_reference = credential_reference(&binding, &self.marker);

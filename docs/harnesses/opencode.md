@@ -19,7 +19,7 @@ answer is one `POST /question/{id}/reply`, one list of labels (or the sender's
 own words) per question, which OpenCode returns to the model as the tool's
 result.
 
-- **Agents Agent Relay spawns** allow the question tool (their permission rules
+- **Agents Agent Relay spawns** on OpenCode 1 allow the question tool (their permission rules
   otherwise never ask). Nobody watches their dialog, so a question that cannot
   be sent, that arrives while escalation is off, or that expires is answered
   with `text::NO_ANSWER` ("No answer: no one could be asked. Go on with your best
@@ -31,6 +31,48 @@ result.
   the first answer wins. When it was answered there, the owner's inbox items
   are cancelled; a named inbox agent is not told at once, but is told the
   question is closed if it replies later.
+
+## OpenCode 2
+
+A spawn detects the installed OpenCode's version (`harness::opencode::detect`)
+and drives OpenCode 1.x or 2.x; 0.x and 3.x and later are refused, with the
+version in the reason. OpenCode 2 replaced every route above with `/api/*`, so
+a spawned 2.x server's binding carries `api: "v2"` and the managed route sends
+each of its requests through `opencode_existing::V2Http`, which translates them
+and their answers. The route's checks, journal, deterministic message ids and
+answer correlation are the same code for both. A 1.x binding is stored and
+handled byte for byte as before.
+
+| OpenCode 1 (what the route asks)      | OpenCode 2                                                                                                                                |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Basic auth `OPENCODE_SERVER_USERNAME` | always user `opencode` (2.x refuses any other)                                                                                            |
+| `GET /session/status`                 | `GET /api/session/active` (`running` is `busy`)                                                                                           |
+| `POST /session {title, permission}`   | `POST /api/session {title, location, permissions}` (rules renamed; a server that drops one is refused)                                    |
+| `GET /session/{id}`                   | `GET /api/session/{id}` (`location.directory`; no workspace)                                                                              |
+| `POST /session/{id}/prompt_async`     | `POST /api/session/{id}/model` when a model is set, then `POST /api/session/{id}/prompt {id, text, delivery: "queue"}`, idempotent per id |
+| `GET /session/{id}/message[/{m}]`     | `GET /api/session/{id}/message` (newest 200; `parentID` and `step-finish` derived)                                                        |
+| `GET /global/health`                  | `GET /api/info`                                                                                                                           |
+| first model reply (SQLite)            | the transcript over HTTP                                                                                                                  |
+
+Readiness is the authenticated JSON `GET /api/session/active`, never a bare
+200: a 2.x server answers unauthenticated non-API paths with its web UI.
+
+What OpenCode 2 does not have yet here:
+
+- **Questions.** OpenCode 2 asks through forms (`/api/session/{id}/form`),
+  which question escalation does not read. A spawned 2.x agent's question
+  tool is denied (`permission_rules_for`), so it never waits on a form
+  nobody sees, and asks through Agent Relay's `ask_owner_question` instead.
+  `GET /question` lists nothing for a 2.x binding, and a reply finds nothing.
+- **The relay plugin.** OpenCode 2 starts with the plugin entry in
+  `OPENCODE_CONFIG_CONTENT` but does not load it, so a 2.x agent replies over
+  MCP only, the fallback for a server that cannot load the plugin.
+- **Turn state after a stop.** `turn_unfinished` reads OpenCode 1's SQLite
+  tables; on 2.x it reports no unfinished turn.
+
+`cargo test -- --ignored opencode_2_live_smoke` (with `OPENCODE2_SMOKE_BIN`
+and `OPENCODE2_SMOKE_DIR`) starts a real 2.x server in isolated XDG folders
+through the spawn path, prompts it, reads its status and reply, and stops it.
 
 ## Questions in a terminal
 

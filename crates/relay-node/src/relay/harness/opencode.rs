@@ -30,12 +30,12 @@ mod server;
 mod startup;
 
 pub use detect::{
-    find_executable, parse_version, supported, system_version, VersionCache, VersionProbe,
+    api, find_executable, parse_version, supported, system_version, VersionCache, VersionProbe,
     OPENCODE_NO_VERSION, SYSTEM_OPENCODE,
 };
 pub use server::{
-    created_session, pending, pending_path, session_status, OpenCodeServer, ServerStart,
-    SystemServer, RULES_REFUSED, SPAWN_AUTHORITY,
+    created_session, first_response, pending, pending_path, session_status, OpenCodeServer,
+    ServerStart, SystemServer, RULES_REFUSED, SPAWN_AUTHORITY,
 };
 
 use super::{
@@ -45,7 +45,7 @@ use super::{
 use crate::relay::existing_session::platform;
 use crate::relay::managed_sessions::{ManagedBinding, ManagedSessions};
 use crate::relay::opencode::{open_database, OpenCodeConfig};
-use crate::relay::opencode_existing::{Binding, Outcome, SystemHttp};
+use crate::relay::opencode_existing::{Api, Binding, Outcome, SystemHttp};
 use crate::relay::process::ProcessTable;
 use crate::relay::spawn::intents::Intent;
 use crate::relay::spawn::launch::{
@@ -129,6 +129,21 @@ pub fn permission_rules(full_access: bool) -> Value {
     };
     rules.push(rule("question", "*", "allow"));
     Value::Array(rules)
+}
+
+/// A spawned session's permission rules for the server `api`. OpenCode 2
+/// asks its questions through forms, which Agent Relay does not answer yet,
+/// so its question tool is denied rather than left waiting on a form nobody
+/// sees; the agent asks through Agent Relay's `ask_owner_question` instead.
+pub fn permission_rules_for(full_access: bool, api: Api) -> Value {
+    let mut rules = permission_rules(full_access);
+    if api == Api::V2 {
+        if let Some(rules) = rules.as_array_mut() {
+            rules.pop();
+            rules.push(json!({"permission": "question", "pattern": "*", "action": "deny"}));
+        }
+    }
+    rules
 }
 
 /// What OpenCode's session status means for an agent.
@@ -234,6 +249,15 @@ impl OpenCodeAdapter {
         }
     }
 
+    /// The server the installed OpenCode runs (`detect::api`).
+    fn api(&self) -> Api {
+        let version = self
+            .executable
+            .as_ref()
+            .and_then(|executable| self.versions.get(executable, self.version.as_ref()));
+        api(version.as_deref())
+    }
+
     /// The executable, when OpenCode can be spawned.
     fn usable(&self) -> Result<PathBuf, LaunchError> {
         if let Some(reason) = platform::unsupported(DESCRIPTOR.label) {
@@ -321,6 +345,7 @@ impl SpawnFacet for OpenCodeAdapter {
 
     fn launch(&self, launch: &Launch, started: Started) -> Result<Launched, LaunchError> {
         let executable = self.usable()?;
+        let api = self.api();
         let directory = std::fs::canonicalize(&launch.directory).map_err(|error| {
             LaunchError::Failed(format!("{}: {error}", launch.directory.display()))
         })?;
@@ -331,7 +356,8 @@ impl SpawnFacet for OpenCodeAdapter {
                 directory,
                 spawn_id: launch.session_id.clone(),
                 title: format!("@{}", launch.name),
-                rules: permission_rules(launch.full_access),
+                rules: permission_rules_for(launch.full_access, api),
+                api,
             })
             .map_err(|error| LaunchError::Failed(format!("OpenCode could not start: {error}")))?;
         binding.model_options = launch.model_options.clone();
