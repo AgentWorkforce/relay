@@ -83,6 +83,9 @@ How OpenCode 2 asks its owner:
   above the folder inside it (2.x treats the whole repository as internal
   and loads config from the folders above), because 2.x's
   `opencode_worktree_remove` checks `edit` but not `external_directory`.
+  One case these do not cover: a repository whose own config already loads
+  a plugin from another path in the folder (`"plugins": ["./tools/x"]`);
+  2.x watches that path too, and a confined agent may edit it.
 - **Questions.** The question tool keeps 1.x's name and input, and asks
   through a form (`metadata.kind: "question"`, field `q<i>` per question:
   `title` the header, `description` the question, each option's `value` its

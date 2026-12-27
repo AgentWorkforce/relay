@@ -1282,6 +1282,76 @@ fn a_confined_opencode_2_agent_is_spawned_confined() {
     assert_eq!(permission_rules_for(true, Api::V2), permission_rules(true));
 }
 
+/// OpenCode 2's decision for `action` on `resource` under `rules`: the last
+/// matching rule wins, and `*` in a pattern matches anything, `/` included.
+fn opencode_2_effect(rules: &Value, action: &str, resource: &str) -> Option<String> {
+    fn matches(pattern: &str, text: &str) -> bool {
+        match pattern.split_once('*') {
+            None => pattern == text,
+            Some((head, rest)) => {
+                text.starts_with(head)
+                    && (0..=text.len() - head.len()).any(|skip| {
+                        text.is_char_boundary(head.len() + skip)
+                            && matches(rest, &text[head.len() + skip..])
+                    })
+            }
+        }
+    }
+    rules
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|rule| {
+            matches(rule["permission"].as_str().unwrap_or(""), action)
+                && matches(rule["pattern"].as_str().unwrap_or(""), resource)
+        })
+        .and_then(|rule| rule["action"].as_str().map(str::to_string))
+}
+
+/// What the confined OpenCode 2 rules decide for the edits review found
+/// unsafe, as OpenCode 2.5.1 sees them: `opencode_worktree_remove` asserts
+/// `edit` on the worktree's resource (absolute outside the repository,
+/// `../` above the folder inside it) and never `external_directory`;
+/// `.opencode/` and `opencode.json[c]` are hot-reloaded as code. Edits
+/// inside the folder stay allowed, and OpenCode 1's rules are unchanged.
+#[test]
+fn a_confined_opencode_2_agent_cannot_remove_worktrees_or_plant_code_outside_its_folder() {
+    let rules = permission_rules_for(false, Api::V2);
+    let effect = |resource: &str| opencode_2_effect(&rules, "edit", resource);
+    for refused in [
+        // `opencode_worktree_remove` on a sibling worktree, or one above.
+        "/Users/me/repo.worktrees/other-agent",
+        "/private/tmp/sibling",
+        "../other-worktree",
+        "../../repo/.worktrees/x",
+        // Code OpenCode 2 would load and run.
+        ".opencode/plugins/evil.js",
+        ".opencode/opencode.jsonc",
+        "opencode.json",
+        "opencode.jsonc",
+        "../opencode.json",
+        "../.opencode/plugins/evil.js",
+    ] {
+        assert_eq!(effect(refused).as_deref(), Some("deny"), "{refused}");
+    }
+    for allowed in ["src/ok.txt", "ok.txt", "docs/opencode.md"] {
+        assert_eq!(effect(allowed).as_deref(), Some("allow"), "{allowed}");
+    }
+    // The question and owner tools stay allowed.
+    for tool in ["question", "ask_owner_question", "get_owner_question"] {
+        assert_eq!(
+            opencode_2_effect(&rules, tool, "*").as_deref(),
+            Some("allow")
+        );
+    }
+    // OpenCode 1 confined: edits anywhere it may reach are as before.
+    let v1 = permission_rules_for(false, Api::V1);
+    assert_eq!(
+        opencode_2_effect(&v1, "edit", "../x").as_deref(),
+        Some("allow")
+    );
+}
+
 #[test]
 fn an_opencode_2_session_is_created_with_its_model_and_effort() {
     let mut f = fixture(|server| {
