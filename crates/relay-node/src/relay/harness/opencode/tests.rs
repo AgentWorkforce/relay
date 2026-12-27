@@ -733,6 +733,27 @@ fn a_server_running_another_binary_than_pinned_names_it() {
     assert_eq!(created, None);
 }
 
+/// A reused pid cannot explain a stale binding's binary or listener.
+#[test]
+fn a_reused_server_pid_does_not_name_the_replacement_binary() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, start) = provable_server(&table, folder.path(), 5);
+    let replacement = folder.path().join("replacement");
+    std::fs::write(&replacement, b"another process").unwrap();
+    let mut process = table.processes.lock().unwrap()[&4300].clone();
+    process.start = 6;
+    process.executable = Some(replacement);
+    process.tcp_listeners.clear();
+    table.insert(4300, process);
+    let (server, http) = system_server(table, folder.path(), |_, _| None);
+    assert_eq!(
+        server.ready(&served, &start, &mut None),
+        Err(NotReady::Unproved("StaleServer".into()))
+    );
+    assert!(http.asked.lock().unwrap().is_empty(), "nothing is asked");
+}
+
 #[test]
 fn a_server_without_its_listener_names_it() {
     let folder = tempfile::tempdir().unwrap();

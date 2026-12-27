@@ -214,27 +214,33 @@ impl SystemServer {
     /// then its listener, then the proof's own failure.
     fn unproved(&self, probe: &Binding, failure: Failure) -> String {
         let pid = probe.server_pid;
-        let canonical = |path: &Path| std::fs::canonicalize(path).ok();
-        let runs = self.table.executable(pid);
-        let pinned = canonical(&probe.executable);
-        if let Some(runs) = runs.filter(|runs| canonical(runs) != pinned) {
-            if failure == Failure::StaleServer {
-                return format!(
-                    "its process runs {} where {} was pinned",
-                    runs.display(),
-                    probe.executable.display()
-                );
+        let same_process = || {
+            self.table.process(pid).is_some_and(|process| {
+                process.start == probe.server_start && process.uid == probe.server_uid
+            })
+        };
+        if failure == Failure::StaleServer && same_process() {
+            let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+            let runs = self.table.executable(pid);
+            let pinned = canonical(&probe.executable);
+            if let Some(runs) = runs.filter(|runs| canonical(runs) != pinned) {
+                if same_process() {
+                    return format!(
+                        "its process runs {} where {} was pinned",
+                        runs.display(),
+                        probe.executable.display()
+                    );
+                }
+                return format!("{failure:?}");
             }
-        }
-        let port = probe
-            .endpoint
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.parse().ok());
-        if failure == Failure::StaleServer
-            && port.is_some_and(|port| !self.table.owns_tcp_listener(pid, "127.0.0.1", port))
-        {
-            return "its process does not hold its port's listener".into();
+            let port = url::Url::parse(&probe.endpoint)
+                .ok()
+                .and_then(|endpoint| endpoint.port());
+            if port.is_some_and(|port| !self.table.owns_tcp_listener(pid, "127.0.0.1", port))
+                && same_process()
+            {
+                return "its process does not hold its port's listener".into();
+            }
         }
         format!("{failure:?}")
     }
