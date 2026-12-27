@@ -61,20 +61,38 @@ A 2.x prompt takes no model, so a spawn's model and reasoning effort
 without a model cannot be set that way, and such a spawn is refused before
 anything starts.
 
+How OpenCode 2 asks its owner:
+
+- **The relay plugin.** OpenCode 2 reads plugins from `plugins` (1.x reads
+  `plugin`), loads an inline entry only as a package directory (a bare `.js`
+  file there is never loaded), and requires the default export to be an
+  object. A 2.x spawn therefore gets a private package,
+  `<runtime>/plugin/agent-relay-spawn/` (`index.js`, the plugin with its
+  object export, and `package.json`), under `plugins` in
+  `OPENCODE_CONFIG_CONTENT` (`spawned::load_plugin_for`); a current global
+  copy in `plugins/` loads in 2.x as well and is not loaded twice. A 1.x
+  spawn is configured exactly as before.
+- **Confined agents.** The plugin's `ask_owner_question` and
+  `get_owner_question` work under 2.x (`setup`'s `tool.transform`). With full
+  access 2.x offers them as Code Mode tools inside `execute`; confined, they
+  are ordinary tools. A 2.x spawn without full access is spawned confined, as
+  on 1.x.
+- **Questions.** The question tool keeps 1.x's name and input, and asks
+  through a form (`metadata.kind: "question"`, field `q<i>` per question:
+  `title` the header, `description` the question, each option's `value` its
+  label, `type` `string` or `multiselect`). For a spawned agent, `GET
+  /question` is `GET /api/form` in the folder with each question form in
+  1.x's request shape, and `POST /question/{id}/reply` answers the form
+  (`POST /api/session/{session}/form/{id}/reply`, a string per question, a
+  list for a multiselect), so `poll_opencode_questions` escalates and answers
+  2.x questions as it does 1.x ones. A form that is not a question (an MCP
+  login, say) is left alone. For a person's own 2.x session, the plugin's
+  `setup` registers the `execute.before` tool hook and hands the question to
+  the core as on 1.x (below); a throw there refuses the tool before the form
+  opens.
+
 What OpenCode 2 does not have yet here:
 
-- **Confined agents.** Without full access, an agent asks its owner through
-  the `ask_owner_question` tools Agent Relay's OpenCode plugin adds, and 2.x
-  does not load that plugin (below). A 2.x spawn without full access is
-  therefore refused (`OPENCODE2_CONFINED`) before anything starts; OpenCode 1
-  still spawns confined agents.
-- **Questions.** OpenCode 2 asks through forms (`/api/session/{id}/form`),
-  which question escalation does not read. A spawned 2.x agent's question tool
-  is denied (`permission_rules_for`), so it never waits on a form nobody sees.
-  `GET /question` lists nothing for a 2.x binding, and a reply finds nothing.
-- **The relay plugin.** OpenCode 2 starts with the plugin entry in
-  `OPENCODE_CONFIG_CONTENT` but does not load it, so a 2.x agent replies over
-  MCP only, the fallback for a server that cannot load the plugin.
 - **Native continuation.** `native_capability` requires a 1.x server, so it is
   always off for a 2.x binding, and an owner turn takes the peer route.
 - **Turn state after a stop.** `turn_unfinished` reads OpenCode 1's SQLite
@@ -83,10 +101,13 @@ What OpenCode 2 does not have yet here:
 `cargo test -- --ignored opencode_2_live_smoke` (with `OPENCODE2_SMOKE_BIN`
 and `OPENCODE2_SMOKE_DIR`) starts a real 2.x server in isolated XDG folders
 through the spawn path, prompts it, reads its status and reply, and stops it.
+`cargo test -- --ignored live_opencode_2_question_round_trip` (with
+`OPENCODE2_LIVE_URL`, `OPENCODE2_LIVE_DIR` and `OPENCODE2_LIVE_AUTH`) lists a
+real 2.x server's pending question form as a 1.x question and answers it.
 
 ## Questions in a terminal
 
-The plugin (`opencode/agent-relay.js`, OpenCode 1.x hook API) hands the
+The plugin (`opencode/agent-relay.js`; 1.x hook API, and 2.x `setup`) hands the
 `question` tool to the core from `tool.execute.before`, for sessions its own
 process holds. It finds the core's session socket from the build pointers
 beside its runtime (`~/.agentworkforce/desktop/relay-socket`, `.dev`, then any

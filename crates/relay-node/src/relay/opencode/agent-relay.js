@@ -778,6 +778,19 @@ async function setupV2(context) {
   const runtime = await serve({ api: v2Adapter(context, statuses, pendingPrompts), directory: context.location.directory, release });
   if (!runtime.dispose) return async () => { await shell.dispose(); release(); };
 
+  // As OpenCode 1's `tool.execute.before`: a question a core took is
+  // refused, so OpenCode 2 opens no form for it, and the refusal is the
+  // core's reason, which the model reads.
+  let questions;
+  try {
+    questions = await context.tool.hook("execute.before", async (call) => {
+      if (call?.tool !== QUESTION_TOOL || !runtime.sessions.has(call?.sessionID)) return;
+      let reason;
+      try { reason = await escalateQuestion(call.sessionID, context.location.directory, call.input); } catch {}
+      if (reason) throw new Error(reason);
+    });
+  } catch {}
+
   const controller = new AbortController();
   const events = (async () => {
     try {
@@ -823,6 +836,7 @@ async function setupV2(context) {
   return async () => {
     controller.abort();
     await events;
+    await questions?.dispose?.();
     await shell.dispose();
     await runtime.dispose();
   };

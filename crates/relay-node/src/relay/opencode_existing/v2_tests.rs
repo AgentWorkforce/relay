@@ -481,20 +481,155 @@ fn one_message_reads_back_for_acceptance() {
     assert_eq!(message["parts"][0]["text"], "hello");
 }
 
+const FORMS: &str = "/api/form?location%5Bdirectory%5D=%2Fwork%2Fproject";
+
+/// The form OpenCode 2.5.1's question tool asks with, as the server lists it.
+fn question_form() -> Value {
+    json!({
+        "id": "frm_1",
+        "sessionID": "ses_exact",
+        "title": "Questions",
+        "metadata": {"kind": "question", "tool": {"messageID": "msg_1", "id": "call_1"}},
+        "fields": [
+            {"key": "q0", "title": "Deploy", "description": "Ship it?", "type": "string",
+             "options": [{"value": "Yes", "label": "Yes", "description": "go"}, {"value": "No", "label": "No"}],
+             "custom": true},
+            {"key": "q1", "title": "Checks", "description": "Which checks?", "type": "multiselect",
+             "options": [{"value": "Lint", "label": "Lint"}, {"value": "Test", "label": "Test"}],
+             "custom": true},
+        ],
+    })
+}
+
 #[test]
-fn questions_list_none_and_health_reports_the_version() {
+fn question_forms_are_listed_as_opencode_1_questions() {
+    let other = json!({"id": "frm_2", "sessionID": "ses_exact", "title": "Login",
+        "metadata": {"kind": "mcp"}, "fields": [{"key": "token", "type": "string"}]});
+    let server = Server::with(vec![(
+        "GET",
+        FORMS,
+        200,
+        json!({"location": {"directory": "/work/project"}, "data": [question_form(), other]}),
+    )]);
+    let questions = ask(&server, "GET", "/question", None);
+    assert_eq!(questions.status, 200);
+    assert_eq!(
+        json_of(&questions),
+        json!([{
+            "id": "frm_1",
+            "sessionID": "ses_exact",
+            "questions": [
+                {"question": "Ship it?", "header": "Deploy", "multiple": false, "custom": true,
+                 "options": [{"label": "Yes", "description": "go"}, {"label": "No"}]},
+                {"question": "Which checks?", "header": "Checks", "multiple": true, "custom": true,
+                 "options": [{"label": "Lint"}, {"label": "Test"}]},
+            ],
+            "tool": {"messageID": "msg_1", "callID": "call_1"},
+        }])
+    );
+    // What it lists is read by the question inbox as any OpenCode 1 question.
+    let read = crate::relay::question::text::opencode_questions(&json_of(&questions)[0]).unwrap();
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0].options.len(), 2);
+    assert!(read[1].multi);
+}
+
+#[test]
+fn a_question_reply_answers_its_form() {
+    let server = Server::with(vec![
+        (
+            "GET",
+            FORMS,
+            200,
+            json!({"location": {"directory": "/work/project"}, "data": [question_form()]}),
+        ),
+        (
+            "POST",
+            "/api/session/ses_exact/form/frm_1/reply",
+            204,
+            Value::Null,
+        ),
+    ]);
+    let reply = ask(
+        &server,
+        "POST",
+        "/question/frm_1/reply",
+        Some(json!({"answers": [["Yes"], ["Lint", "Test"]]})),
+    );
+    assert_eq!(reply.status, 200);
+    let sent = server.sent();
+    assert_eq!(
+        sent.last().unwrap(),
+        &(
+            "POST".to_string(),
+            "/api/session/ses_exact/form/frm_1/reply".to_string(),
+            Some(json!({"answer": {"q0": "Yes", "q1": ["Lint", "Test"]}}))
+        )
+    );
+
+    // A form no longer pending, or one that settled meanwhile, is not.
+    assert_eq!(
+        ask(
+            &server,
+            "POST",
+            "/question/frm_9/reply",
+            Some(json!({"answers": [["Yes"]]}))
+        )
+        .status,
+        404
+    );
+    // Answers that do not match its questions are refused, not sent.
+    let before = server.sent().len();
+    assert_eq!(
+        ask(
+            &server,
+            "POST",
+            "/question/frm_1/reply",
+            Some(json!({"answers": [["Yes"]]}))
+        )
+        .status,
+        400
+    );
+    assert_eq!(server.sent().len(), before + 1, "only the listing was sent");
+}
+
+#[test]
+fn a_settled_form_is_no_longer_pending() {
+    let server = Server::with(vec![
+        (
+            "GET",
+            FORMS,
+            200,
+            json!({"location": {"directory": "/work/project"}, "data": [question_form()]}),
+        ),
+        (
+            "POST",
+            "/api/session/ses_exact/form/frm_1/reply",
+            409,
+            json!({"_tag": "FormAlreadySettledError", "id": "frm_1", "message": "settled"}),
+        ),
+    ]);
+    let reply = ask(
+        &server,
+        "POST",
+        "/question/frm_1/reply",
+        Some(json!({"answers": [["No"], []]})),
+    );
+    assert_eq!(reply.status, 404);
+    assert_eq!(
+        server.sent().last().unwrap().2,
+        Some(json!({"answer": {"q0": "No"}}))
+    );
+}
+
+#[test]
+fn health_reports_the_version() {
     let server = Server::with(vec![(
         "GET",
         "/api/info",
         200,
         json!({"version": "2.5.1", "pid": 1, "urls": [], "paths": {"tmp": "/tmp"}}),
     )]);
-    let questions = ask(&server, "GET", "/question", None);
-    assert_eq!((questions.status, json_of(&questions)), (200, json!([])));
-    assert_eq!(
-        ask(&server, "POST", "/question/que_1/reply", Some(json!({}))).status,
-        404
-    );
     let health = json_of(&ask(&server, "GET", "/global/health", None));
     assert_eq!(health["version"], "2.5.1");
 }
@@ -544,4 +679,45 @@ fn an_opencode_1_binding_reads_and_writes_exactly_as_before() {
     assert_eq!(value["api"], "v2");
     let back: super::super::Binding = serde_json::from_value(value).unwrap();
     assert_eq!(back.api, Api::V2);
+}
+
+/// Against a real OpenCode 2 server whose question tool is waiting on a
+/// form (see docs/harnesses/opencode.md): lists the form
+/// as OpenCode 1's question and answers its first option, through the real
+/// HTTP transport.
+#[test]
+#[ignore = "needs a live OpenCode 2 server"]
+fn live_opencode_2_question_round_trip() {
+    use crate::relay::opencode_existing::SystemHttp;
+    let base = std::env::var("OPENCODE2_LIVE_URL").unwrap();
+    let directory = std::path::PathBuf::from(std::env::var("OPENCODE2_LIVE_DIR").unwrap());
+    let authorization = std::env::var("OPENCODE2_LIVE_AUTH").unwrap();
+    let http = V2Http { inner: &SystemHttp };
+    let send = |method: &str, path: &str, body: Option<Value>| {
+        let bytes = body.map(|body| serde_json::to_vec(&body).unwrap());
+        http.request(
+            method,
+            &format!("{base}{path}"),
+            &authorization,
+            &directory,
+            bytes.as_deref(),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+    };
+    let listed = send("GET", "/question", None);
+    assert_eq!(listed.status, 200);
+    let listed = json_of(&listed);
+    eprintln!("listed: {listed}");
+    let request = &listed[0];
+    let questions = crate::relay::question::text::opencode_questions(request).unwrap();
+    let label = questions[0].options[0].label.clone();
+    let id = request["id"].as_str().unwrap();
+    let reply = send(
+        "POST",
+        &format!("/question/{id}/reply"),
+        Some(json!({"answers": [[label]]})),
+    );
+    assert_eq!(reply.status, 200);
+    assert_eq!(json_of(&send("GET", "/question", None)), json!([]));
 }
