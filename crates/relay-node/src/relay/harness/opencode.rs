@@ -56,7 +56,7 @@ use crate::relay::spawn::observe::Watched;
 use crate::relay::state::{ProcessLiveness, WorkState};
 use crate::relay::store::{SessionKind, Target};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -131,109 +131,24 @@ pub fn permission_rules(full_access: bool) -> Value {
     Value::Array(rules)
 }
 
-/// What a confined OpenCode 2 agent may not edit, though `edit` is allowed
-/// in its folder. OpenCode 2 hot-reloads a project's `.opencode/` (plugins,
-/// config) and `opencode.json[c]` in the running server, so writing them
-/// would run code outside every rule; it also loads them from the folders
-/// above, up to the repository root. And its `opencode_worktree_remove`
-/// checks `edit` on the worktree but not `external_directory`. So edits are
-/// refused everywhere outside the folder: outside the repository resources
-/// are absolute paths (`/*`), inside it but above the folder they are
-/// relative ones that climb (`../*`), and inside the folder plain relative
-/// ones.
-const V2_CONFINED_EDIT_DENIED: [&str; 4] = [".opencode/*", "opencode.json*", "/*", "../*"];
-
-/// A spawned session's permission rules for the server `api`: OpenCode 1's
-/// exactly as [`permission_rules`]; a confined OpenCode 2 agent's also
-/// refuse the edits [`V2_CONFINED_EDIT_DENIED`] names (before the question
-/// rule, so they come after every allow).
-pub fn permission_rules_for(full_access: bool, api: Api) -> Value {
-    let mut rules = permission_rules(full_access);
-    if api == Api::V2 && !full_access {
-        if let Some(rules) = rules.as_array_mut() {
-            let question = rules.pop();
-            rules.extend(V2_CONFINED_EDIT_DENIED.iter().map(
-                |pattern| json!({"permission": "edit", "pattern": pattern, "action": "deny"}),
-            ));
-            rules.extend(question);
-        }
-    }
-    rules
-}
-
-/// Why a confined OpenCode 2 agent cannot be spawned where a project config
-/// loads a plugin from a path (`{config}` names the file).
-pub const OPENCODE2_CONFINED_LOCAL_PLUGIN: &str = "OpenCode 2 agents cannot be spawned confined here: {config} loads a plugin from a path, which OpenCode 2 watches and runs in its server, and a confined agent may edit it. Turn on full access for this agent, or spawn it in another folder.";
-
-/// The project config files OpenCode 2 reads in each folder.
-const V2_PROJECT_CONFIGS: [&str; 4] = [
-    "opencode.json",
-    "opencode.jsonc",
-    ".opencode/opencode.json",
-    ".opencode/opencode.jsonc",
-];
-
-/// The first project config that OpenCode 2 would read for `directory`
-/// (it and the folders above, up to the repository root) and that loads a
-/// plugin from a path, or that cannot be read as JSONC (then nothing is
-/// known about it). Such a plugin is watched and run in the server, and
-/// the confined rules cannot tell its path from any other edit.
-fn v2_local_plugin_config(directory: &Path) -> Option<PathBuf> {
-    let local = |entry: &Value| {
-        let spec = entry
-            .as_str()
-            .or_else(|| entry["package"].as_str())
-            .unwrap_or("")
-            .trim();
-        [".", "/", "~", "file:"]
-            .iter()
-            .any(|prefix| spec.starts_with(prefix))
-    };
-    for folder in directory.ancestors() {
-        for name in V2_PROJECT_CONFIGS {
-            let file = folder.join(name);
-            let Ok(text) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            let Ok(config) = json5::from_str::<Value>(&text) else {
-                return Some(file);
-            };
-            let loads_local = ["plugins", "plugin"].iter().any(|key| {
-                config[*key]
-                    .as_array()
-                    .is_some_and(|entries| entries.iter().any(local))
-            });
-            if loads_local {
-                return Some(file);
-            }
-        }
-        if [".git", ".hg"]
-            .iter()
-            .any(|root| folder.join(root).exists())
-        {
-            break;
-        }
-    }
-    None
-}
+/// Why an OpenCode 2 agent cannot be spawned without full access. Its
+/// owner tools and question forms work (Agent Relay's plugin loads, and
+/// `opencode_existing::v2` answers the forms), but no permission rules can
+/// keep a confined agent's edits from running as code: OpenCode 2 loads
+/// plugins from project and global configs at any level above the folder,
+/// from `.opencode/plugins/` and from what those import, after substituting
+/// `{env:}` and `{file:}`, and reloads them in its server when they change.
+pub const OPENCODE2_CONFINED: &str = "OpenCode 2 agents can be spawned with full access only: OpenCode 2 runs project and global plugins, and the code they import, inside its server and reloads them when they change, so an agent allowed to edit its folder could run code outside its permission rules. Turn on full access for this agent, or install OpenCode 1 to spawn it confined.";
 
 /// Why an OpenCode 2 agent cannot be spawned with a reasoning effort alone.
 pub const OPENCODE2_EFFORT_WITHOUT_MODEL: &str = "OpenCode 2 sets a reasoning effort only together with its model: name the model too (provider/model), or leave the effort out.";
 
 /// An OpenCode 2 spawn's session model (`ServerStart::model`), or why it
-/// cannot be spawned: OpenCode 2 cannot set a reasoning effort without a
-/// model, nor keep a confined agent from a plugin a project config loads
-/// from a path (`v2_local_plugin_config`). A confined OpenCode 2 agent asks its owner as an OpenCode 1 one
-/// does: through the tools Agent Relay's plugin adds (loaded as a package,
-/// `opencode::managed::spawned::load_plugin_for`) and its question tool,
-/// whose form Agent Relay answers (`opencode_existing::v2`).
+/// cannot be spawned: OpenCode 2 cannot keep a confined agent inside its
+/// rules (`OPENCODE2_CONFINED`), nor set a reasoning effort without a model.
 fn v2_session_model(launch: &Launch) -> Result<Option<Value>, LaunchError> {
     if !launch.full_access {
-        if let Some(config) = v2_local_plugin_config(&launch.directory) {
-            return Err(LaunchError::Unavailable(
-                OPENCODE2_CONFINED_LOCAL_PLUGIN.replace("{config}", &config.display().to_string()),
-            ));
-        }
+        return Err(LaunchError::Unavailable(OPENCODE2_CONFINED.into()));
     }
     let options = &launch.model_options;
     let Some((provider, model)) = options.model.as_deref().and_then(|id| id.split_once('/')) else {
@@ -465,7 +380,7 @@ impl SpawnFacet for OpenCodeAdapter {
                 directory,
                 spawn_id: launch.session_id.clone(),
                 title: format!("@{}", launch.name),
-                rules: permission_rules_for(launch.full_access, api),
+                rules: permission_rules(launch.full_access),
                 api,
                 model,
             })

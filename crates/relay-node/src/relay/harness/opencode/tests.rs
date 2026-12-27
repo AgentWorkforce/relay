@@ -1273,169 +1273,27 @@ fn opencode_2_is_offered_and_its_question_tool_is_allowed() {
 }
 
 #[test]
-fn a_confined_opencode_2_agent_is_spawned_confined() {
+fn a_confined_opencode_2_agent_is_refused_before_anything_starts() {
     let mut f = fixture(|_| {});
     f.adapter.version = Arc::new(|_: &Path| Some("2.5.1".to_string()));
+    let refused = f.adapter.launch(&launch(f.home.path(), false), &|_, _| {
+        panic!("nothing starts")
+    });
+    assert_eq!(
+        refused,
+        Err(LaunchError::Unavailable(OPENCODE2_CONFINED.into()))
+    );
+    assert!(f.server.starts.lock().unwrap().is_empty());
+    // OpenCode 1 still spawns confined agents, with its rules unchanged.
+    f.adapter.version = Arc::new(|_: &Path| Some("1.18.30".to_string()));
+    f.adapter.versions = VersionCache::default();
     f.adapter
         .launch(&launch(f.home.path(), false), &|_, _| {})
         .unwrap();
-    let starts = f.server.starts.lock().unwrap();
-    assert_eq!(starts[0].api, Api::V2);
-    assert_eq!(starts[0].rules, permission_rules_for(false, Api::V2));
-    // OpenCode 1's confined rules, with the edits OpenCode 2 would turn into
-    // code or reach outside the folder with refused after every allow.
-    let mut expected = permission_rules(false).as_array().unwrap().clone();
-    let question = expected.pop().unwrap();
-    expected.extend([
-        json!({"permission": "edit", "pattern": ".opencode/*", "action": "deny"}),
-        json!({"permission": "edit", "pattern": "opencode.json*", "action": "deny"}),
-        json!({"permission": "edit", "pattern": "/*", "action": "deny"}),
-        json!({"permission": "edit", "pattern": "../*", "action": "deny"}),
-        question,
-    ]);
-    assert_eq!(starts[0].rules, Value::Array(expected));
-    // OpenCode 1 and full access are unchanged.
     assert_eq!(
-        permission_rules_for(false, Api::V1),
+        f.server.starts.lock().unwrap()[0].rules,
         permission_rules(false)
     );
-    assert_eq!(permission_rules_for(true, Api::V1), permission_rules(true));
-    assert_eq!(permission_rules_for(true, Api::V2), permission_rules(true));
-}
-
-/// OpenCode 2's decision for `action` on `resource` under `rules`: the last
-/// matching rule wins, and `*` in a pattern matches anything, `/` included.
-fn opencode_2_effect(rules: &Value, action: &str, resource: &str) -> Option<String> {
-    fn matches(pattern: &str, text: &str) -> bool {
-        match pattern.split_once('*') {
-            None => pattern == text,
-            Some((head, rest)) => {
-                text.starts_with(head)
-                    && (0..=text.len() - head.len()).any(|skip| {
-                        text.is_char_boundary(head.len() + skip)
-                            && matches(rest, &text[head.len() + skip..])
-                    })
-            }
-        }
-    }
-    rules
-        .as_array()?
-        .iter()
-        .rev()
-        .find(|rule| {
-            matches(rule["permission"].as_str().unwrap_or(""), action)
-                && matches(rule["pattern"].as_str().unwrap_or(""), resource)
-        })
-        .and_then(|rule| rule["action"].as_str().map(str::to_string))
-}
-
-/// What the confined OpenCode 2 rules decide for the edits review found
-/// unsafe, as OpenCode 2.5.1 sees them: `opencode_worktree_remove` asserts
-/// `edit` on the worktree's resource (absolute outside the repository,
-/// `../` above the folder inside it) and never `external_directory`;
-/// `.opencode/` and `opencode.json[c]` are hot-reloaded as code. Edits
-/// inside the folder stay allowed, and OpenCode 1's rules are unchanged.
-#[test]
-fn a_confined_opencode_2_agent_cannot_remove_worktrees_or_plant_code_outside_its_folder() {
-    let rules = permission_rules_for(false, Api::V2);
-    let effect = |resource: &str| opencode_2_effect(&rules, "edit", resource);
-    for refused in [
-        // `opencode_worktree_remove` on a sibling worktree, or one above.
-        "/Users/me/repo.worktrees/other-agent",
-        "/private/tmp/sibling",
-        "../other-worktree",
-        "../../repo/.worktrees/x",
-        // Code OpenCode 2 would load and run.
-        ".opencode/plugins/evil.js",
-        ".opencode/opencode.jsonc",
-        "opencode.json",
-        "opencode.jsonc",
-        "../opencode.json",
-        "../.opencode/plugins/evil.js",
-    ] {
-        assert_eq!(effect(refused).as_deref(), Some("deny"), "{refused}");
-    }
-    for allowed in ["src/ok.txt", "ok.txt", "docs/opencode.md"] {
-        assert_eq!(effect(allowed).as_deref(), Some("allow"), "{allowed}");
-    }
-    // The question and owner tools stay allowed.
-    for tool in ["question", "ask_owner_question", "get_owner_question"] {
-        assert_eq!(
-            opencode_2_effect(&rules, tool, "*").as_deref(),
-            Some("allow")
-        );
-    }
-    // OpenCode 1 confined: edits anywhere it may reach are as before.
-    let v1 = permission_rules_for(false, Api::V1);
-    assert_eq!(
-        opencode_2_effect(&v1, "edit", "../x").as_deref(),
-        Some("allow")
-    );
-}
-
-/// A project config that loads a plugin from a path, in the folder or above
-/// it up to the repository root, keeps a confined OpenCode 2 agent from
-/// being spawned: OpenCode 2 runs that plugin in its server and the agent
-/// could edit it. Package plugins, configs above the repository, full
-/// access and OpenCode 1 are unaffected.
-#[test]
-fn a_confined_opencode_2_agent_is_refused_where_a_config_loads_a_local_plugin() {
-    let repo = tempfile::tempdir().unwrap();
-    let folder = repo.path().join("pkg");
-    std::fs::create_dir_all(repo.path().join(".git")).unwrap();
-    std::fs::create_dir_all(folder.join(".opencode")).unwrap();
-    // Package plugins only, with JSONC comments: spawned confined.
-    std::fs::write(
-        folder.join("opencode.jsonc"),
-        "// theirs\n{\"plugins\": [\"some-plugin@1\", {\"package\": \"other\"}],}",
-    )
-    .unwrap();
-    assert_eq!(v2_local_plugin_config(&folder), None);
-    for (file, body) in [
-        (
-            folder.join(".opencode/opencode.json"),
-            r#"{"plugins": ["./tools/x"]}"#,
-        ),
-        (
-            repo.path().join("opencode.json"),
-            r#"{"plugin": [{"package": "file:///w/x"}]}"#,
-        ),
-        (folder.join("opencode.json"), "{ not json"),
-    ] {
-        std::fs::write(&file, body).unwrap();
-        assert_eq!(
-            v2_local_plugin_config(&folder),
-            Some(file.clone()),
-            "{body}"
-        );
-        let with = |version: &'static str| {
-            let mut f = fixture(|_| {});
-            f.adapter.version = Arc::new(move |_: &Path| Some(version.to_string()));
-            f
-        };
-        let f = with("2.5.1");
-        let refused = f
-            .adapter
-            .launch(&launch(&folder, false), &|_, _| panic!("nothing starts"));
-        assert_eq!(
-            refused,
-            Err(LaunchError::Unavailable(
-                OPENCODE2_CONFINED_LOCAL_PLUGIN.replace("{config}", &file.display().to_string())
-            ))
-        );
-        assert!(f.server.starts.lock().unwrap().is_empty());
-        // Full access, or OpenCode 1, still spawn.
-        with("2.5.1")
-            .adapter
-            .launch(&launch(&folder, true), &|_, _| {})
-            .unwrap();
-        with("1.18.30")
-            .adapter
-            .launch(&launch(&folder, false), &|_, _| {})
-            .unwrap();
-        std::fs::remove_file(&file).unwrap();
-    }
-    assert_eq!(v2_local_plugin_config(&folder), None);
 }
 
 #[test]

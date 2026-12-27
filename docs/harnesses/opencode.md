@@ -72,23 +72,9 @@ How OpenCode 2 asks its owner:
   `OPENCODE_CONFIG_CONTENT` (`spawned::load_plugin_for`); a current global
   copy in `plugins/` loads in 2.x as well and is not loaded twice. A 1.x
   spawn is configured exactly as before.
-- **Confined agents.** The plugin's `ask_owner_question` and
-  `get_owner_question` work under 2.x (`setup`'s `tool.transform`). With full
-  access 2.x offers them as Code Mode tools inside `execute`; confined, they
-  are ordinary tools. A 2.x spawn without full access is spawned confined
-  with 1.x's rules plus four edit denials (`permission_rules_for`):
-  `.opencode/*` and `opencode.json*`, which 2.x hot-reloads in the running
-  server (a written plugin or MCP command would run outside every rule),
-  and every path outside the folder: `/*` outside the repository and `../*`
-  above the folder inside it (2.x treats the whole repository as internal
-  and loads config from the folders above), because 2.x's
-  `opencode_worktree_remove` checks `edit` but not `external_directory`.
-  A project config that loads a plugin from a path (`"plugins":
-["./tools/x"]`, `file:` and the like) in the folder or above it, up to the
-  repository root, is watched and run too, and these rules cannot tell its
-  path from any other edit: there a confined 2.x spawn is refused
-  (`OPENCODE2_CONFINED_LOCAL_PLUGIN`), as it is when such a config cannot
-  be read.
+- **Owner tools.** The plugin's `ask_owner_question` and
+  `get_owner_question` work under 2.x (`setup`'s `tool.transform`); with
+  full access 2.x offers them as Code Mode tools inside `execute`.
 - **Questions.** The question tool keeps 1.x's name and input, and asks
   through a form (`metadata.kind: "question"`, field `q<i>` per question:
   `title` the header, `description` the question, each option's `value` its
@@ -107,6 +93,16 @@ How OpenCode 2 asks its owner:
 
 What OpenCode 2 does not have yet here:
 
+- **Confined agents.** A 2.x spawn without full access is refused
+  (`OPENCODE2_CONFINED`) before anything starts; OpenCode 1 still spawns
+  confined agents. Its owner tools and question forms would work, but no
+  permission rules keep a confined agent's edits from running as code:
+  2.x loads plugins from project configs in every folder above, from the
+  person's global config, from `.opencode/plugins/` and from whatever those
+  import, after substituting `{env:}` and `{file:}`, and reloads them in its
+  server when they change. Review reproduced each of these on 2.5.1 against
+  a deny-list approach, so confinement waits for 2.x to offer a way to turn
+  off plugin loading or reloading for a session.
 - **Native continuation.** `native_capability` requires a 1.x server, so it is
   always off for a 2.x binding, and an owner turn takes the peer route.
 - **Turn state after a stop.** `turn_unfinished` reads OpenCode 1's SQLite
