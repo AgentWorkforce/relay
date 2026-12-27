@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- chore(security): disable npm install scripts and harden the publish workflow (#2561, willwashburn, 2026-12-27)
 - Scope Codex join hooks and hints to the Desktop profile (#2424, AgentRelayBot, 2026-12-26)
 
 ### Fixed
