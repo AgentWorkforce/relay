@@ -218,11 +218,17 @@ pub fn codex_questions(params: &Value) -> Option<Vec<Question>> {
 /// question, options: [{label, description}]}]}`. Codex adds a free-text
 /// choice to every one itself, so each takes text. Codex 0.180's
 /// `request_user_input_async` arguments (`codex_async_questions`) are read
-/// too. `None` for anything else, so the question is shown as usual.
-pub fn codex_tool_questions(input: &Value) -> Option<Vec<Question>> {
-    let Some(questions) = codex_questions(input) else {
-        return codex_async_questions(input);
+/// by their own tool name, not by trying both shapes. `None` for anything
+/// else, so the question is shown as usual.
+pub fn codex_tool_questions(tool: &str, input: &Value) -> Option<Vec<Question>> {
+    let questions = match tool {
+        "request_user_input" => codex_questions(input)?,
+        "request_user_input_async" => return codex_async_questions(input),
+        _ => return None,
     };
+    if questions.iter().any(|question| question.text.is_empty()) {
+        return None;
+    }
     Some(
         questions
             .into_iter()
@@ -241,7 +247,10 @@ pub fn codex_tool_questions(input: &Value) -> Option<Vec<Question>> {
 /// `None`, and the tool runs as usual.
 fn codex_async_questions(input: &Value) -> Option<Vec<Question>> {
     let asked = input["questions"].as_array()?;
-    if asked.is_empty() || asked.len() > MAX_QUESTIONS {
+    if asked.is_empty()
+        || asked.len() > MAX_QUESTIONS
+        || asked.iter().any(|question| question["isSecret"] == true)
+    {
         return None;
     }
     asked

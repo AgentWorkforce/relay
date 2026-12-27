@@ -1700,7 +1700,7 @@ async fn a_codex_hook_question_goes_to_the_inbox() {
         .unwrap();
     let input = &fixture["input"]["tool_input"];
     let reason = core
-        .escalate_codex_hook_question(&asker, input, "/work/project")
+        .escalate_codex_hook_question(&asker, "request_user_input", input, "/work/project")
         .await
         .expect("sent");
     assert!(
@@ -1721,7 +1721,7 @@ async fn a_codex_hook_question_goes_to_the_inbox() {
     );
     // Asked again by the same turn: the open question, not a second DM.
     let again = core
-        .escalate_codex_hook_question(&asker, input, "/work/project")
+        .escalate_codex_hook_question(&asker, "request_user_input", input, "/work/project")
         .await;
     assert_eq!(again.as_deref(), Some(reason.as_str()));
     assert_eq!(dm_count(&hits), 1);
@@ -1733,7 +1733,7 @@ async fn a_codex_hook_question_goes_to_the_inbox() {
     assert_eq!(via, Via::Session, "the answer is typed into the session");
     assert!(reason.contains(&reference));
     // Codex lets the person type their own answer: free text is taken.
-    let questions = text::codex_tool_questions(input).unwrap();
+    let questions = text::codex_tool_questions("request_user_input", input).unwrap();
     assert!(questions.iter().all(|question| question.free));
 }
 
@@ -1758,7 +1758,13 @@ async fn a_codex_hook_question_that_cannot_be_sent_is_asked_once_as_usual() {
         let (core, _temp) = core(&base, &asker, true);
         let before = dm_count(&hits);
         let reason = core
-            .escalate_codex_hook_question_within(&asker, &input, "", Duration::from_millis(300))
+            .escalate_codex_hook_question_within(
+                &asker,
+                "request_user_input",
+                &input,
+                "",
+                Duration::from_millis(300),
+            )
             .await;
         assert_eq!(reason, None, "mode {failing}");
         let attempted = dm_count(&hits);
@@ -1785,7 +1791,8 @@ async fn a_codex_hook_question_that_cannot_be_sent_is_asked_once_as_usual() {
     let (core, _temp) = core(&base, &asker, false);
     let before = dm_count(&hits);
     assert_eq!(
-        core.escalate_codex_hook_question(&asker, &input, "").await,
+        core.escalate_codex_hook_question(&asker, "request_user_input", &input, "")
+            .await,
         None
     );
     assert_eq!(dm_count(&hits), before);
@@ -1810,7 +1817,8 @@ async fn a_codex_hook_input_that_does_not_parse_is_asked_as_usual() {
         json!({"command": "ls"}),
     ] {
         assert_eq!(
-            core.escalate_codex_hook_question(&asker, &bad, "").await,
+            core.escalate_codex_hook_question(&asker, "request_user_input", &bad, "")
+                .await,
             None,
             "{bad}"
         );
@@ -1823,7 +1831,7 @@ async fn a_codex_hook_input_that_does_not_parse_is_asked_as_usual() {
     );
     let input = codex_hook_fixture()["input"]["tool_input"].clone();
     assert_eq!(
-        core.escalate_codex_hook_question(&stranger, &input, "")
+        core.escalate_codex_hook_question(&stranger, "request_user_input", &input, "")
             .await,
         None
     );
@@ -1942,14 +1950,16 @@ async fn a_codex_hook_question_is_asked_as_usual_when_signed_out_or_unresolved()
     let (core, _temp) = core(&base, &asker, true);
     let workspace = core.workspace.lock().unwrap().take();
     assert_eq!(
-        core.escalate_codex_hook_question(&asker, &input, "").await,
+        core.escalate_codex_hook_question(&asker, "request_user_input", &input, "")
+            .await,
         None
     );
     core.store
         .remember(|store| store.extras.question_escalation_inbox = None)
         .unwrap();
     assert_eq!(
-        core.escalate_codex_hook_question(&asker, &input, "").await,
+        core.escalate_codex_hook_question(&asker, "request_user_input", &input, "")
+            .await,
         None
     );
     *core.workspace.lock().unwrap() = workspace;
@@ -1957,7 +1967,8 @@ async fn a_codex_hook_question_is_asked_as_usual_when_signed_out_or_unresolved()
         .remember(|store| store.extras.question_escalation_inbox = Some("nobody".into()))
         .unwrap();
     assert_eq!(
-        core.escalate_codex_hook_question(&asker, &input, "").await,
+        core.escalate_codex_hook_question(&asker, "request_user_input", &input, "")
+            .await,
         None
     );
     assert_eq!(dm_count(&hits), 0);
@@ -2266,7 +2277,10 @@ fn every_question_shape_keeps_the_caps() {
     assert!(text::codex_questions(&codex(text::MAX_QUESTIONS, text::MAX_OPTIONS)).is_some());
     assert!(text::codex_questions(&codex(text::MAX_QUESTIONS + 1, 2)).is_none());
     assert!(text::codex_questions(&codex(1, text::MAX_OPTIONS + 1)).is_none());
-    assert!(text::codex_tool_questions(&codex(text::MAX_QUESTIONS + 1, 2)).is_none());
+    assert!(
+        text::codex_tool_questions("request_user_input", &codex(text::MAX_QUESTIONS + 1, 2))
+            .is_none()
+    );
     let copilot = |choices: usize| json!({"question": "Which?", "choices": (0..choices).map(|j| format!("c{j}")).collect::<Vec<_>>()});
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS)).is_some());
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS + 1)).is_none());
@@ -2455,7 +2469,9 @@ fn codex_hook_payloads_keep_their_shape_across_versions() {
         assert_eq!(input["hook_event_name"], "PreToolUse", "{version}");
         assert_eq!(input["tool_name"], "request_user_input", "{version}");
         let asked = input["tool_input"]["questions"].as_array().unwrap();
-        let questions = text::codex_tool_questions(&input["tool_input"]).unwrap();
+        let questions =
+            text::codex_tool_questions(input["tool_name"].as_str().unwrap(), &input["tool_input"])
+                .unwrap();
         assert_eq!(questions.len(), asked.len(), "{version}");
         for (question, raw) in questions.iter().zip(asked) {
             assert_eq!(question.id, raw["id"].as_str().unwrap(), "{version}");
@@ -2482,7 +2498,9 @@ fn codex_0_180_async_questions_are_read() {
     assert_eq!(input["tool_name"], "request_user_input_async");
     let tool = input["tool_name"].as_str().unwrap();
     assert!(crate::relay::codex::stop_hook::QUESTION_TOOLS.contains(&tool));
-    let questions = text::codex_tool_questions(&input["tool_input"]).unwrap();
+    let questions =
+        text::codex_tool_questions(input["tool_name"].as_str().unwrap(), &input["tool_input"])
+            .unwrap();
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].text, "Pick a colour?");
     assert_eq!(
@@ -2495,7 +2513,8 @@ fn codex_0_180_async_questions_are_read() {
     );
     assert!(questions[0].free && !questions[0].multi);
     // No options: one open question.
-    let open = text::codex_tool_questions(&json!({"questions": [{"title": "Why?"}]})).unwrap();
+    let open =
+        text::codex_tool_questions(tool, &json!({"questions": [{"title": "Why?"}]})).unwrap();
     assert!(open[0].options.is_empty() && open[0].free);
     for bad in [
         json!({"questions": []}),
@@ -2503,9 +2522,34 @@ fn codex_0_180_async_questions_are_read() {
         json!({"questions": [{"title": "Pick?", "options": "Red"}]}),
         json!({"questions": [{"title": "Pick?", "options": [{"x": 1}]}]}),
         json!({"questions": [{"options": ["Red"]}]}),
+        json!({"questions": [{"title": "Secret?", "isSecret": true}]}),
+        json!({"questions": [{"title": "Normal?"}, {"title": "Secret?", "isSecret": true}]}),
     ] {
-        assert!(text::codex_tool_questions(&bad).is_none(), "{bad}");
+        assert!(text::codex_tool_questions(tool, &bad).is_none(), "{bad}");
     }
+}
+
+/// The async format may gain an id without becoming a synchronous question.
+#[test]
+fn codex_async_question_with_id_keeps_its_title_and_choices() {
+    let input =
+        json!({"questions": [{"id": "q1", "title": "Pick a colour?", "options": ["Red", "Blue"]}]});
+    let questions = text::codex_tool_questions("request_user_input_async", &input).unwrap();
+    assert_eq!(questions[0].text, "Pick a colour?");
+    assert_eq!(
+        questions[0]
+            .options
+            .iter()
+            .map(|choice| choice.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Red", "Blue"]
+    );
+    assert!(questions[0].free && !questions[0].multi);
+    assert!(text::codex_tool_questions("request_user_input", &input).is_none());
+    assert!(text::codex_tool_questions("another_tool", &input).is_none());
+    let sync =
+        json!({"questions": [{"id": "q1", "question": "Sync?", "options": [{"label": "Red"}]}]});
+    assert!(text::codex_tool_questions("request_user_input_async", &sync).is_none());
 }
 
 /// Codex 0.180's async question, with nobody named, is filed in the owner's
@@ -2514,9 +2558,10 @@ fn codex_0_180_async_questions_are_read() {
 #[tokio::test]
 async fn a_codex_0_180_async_question_is_filed_in_the_owners_inbox() {
     let (base, hits) = relaycast(false);
-    let input = question_fixture(include_str!(
+    let mut input = question_fixture(include_str!(
         "../fixtures/questions/codex-0.180-pre-tool-use-request-user-input-async.json"
     ));
+    input["tool_input"]["questions"][0]["id"] = json!("async-question-1");
     let thread = input["session_id"].as_str().unwrap();
     let asker = registration(
         "asker-codex-async",
@@ -2530,7 +2575,12 @@ async fn a_codex_0_180_async_question_is_filed_in_the_owners_inbox() {
     let injector = Scripted::new([]);
     let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
     let reason = core
-        .escalate_codex_hook_question(&asker, &input["tool_input"], "/work/project")
+        .escalate_codex_hook_question(
+            &asker,
+            "request_user_input_async",
+            &input["tool_input"],
+            "/work/project",
+        )
         .await
         .expect("filed");
     assert!(reason.contains("Needs your input"), "{reason}");
