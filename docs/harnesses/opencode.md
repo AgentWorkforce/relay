@@ -81,7 +81,7 @@ How OpenCode 2 asks its owner:
   through a form (`metadata.kind: "question"`, field `q<i>` per question:
   `title` the header, `description` the question, each option's `value` its
   label, `type` `string` or `multiselect`). For a spawned agent, `GET
-  /question` is `GET /api/form` in the folder with each question form in
+/question` is `GET /api/form` in the folder with each question form in
   1.x's request shape, and `POST /question/{id}/reply` answers the form
   (`POST /api/session/{session}/form/{id}/reply`, a string per question, a
   list for a multiselect), so `poll_opencode_questions` escalates and answers
