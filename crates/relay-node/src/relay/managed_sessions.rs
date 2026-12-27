@@ -1255,6 +1255,7 @@ mod tests {
             project_id: "project_exact".into(),
             model_options: Default::default(),
             opencode_workspace_id: Some("workspace_exact".into()),
+            api: Default::default(),
             credential_reference: format!("probe:opencode:{}", "a".repeat(64)),
         })
     }

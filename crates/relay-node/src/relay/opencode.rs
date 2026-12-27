@@ -713,6 +713,7 @@ pub fn binding(
         project_id: String::new(),
         model_options: Default::default(),
         opencode_workspace_id: None,
+        api: Default::default(),
         credential_reference: String::new(),
     };
     candidate.credential_reference =
