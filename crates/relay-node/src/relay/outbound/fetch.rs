@@ -119,17 +119,7 @@ impl Outbound {
         let kept = DeliveredTexts::under(&self.core.config.app_data_dir);
         let record = message_pointer::lookup(&kept, &session.target.key(), query, now_ms())
             .map_err(|(status, code, message)| OutboundError::new(status, code, message))?;
-        // A framing the seal cannot prove (kept before this core started) is
-        // checked again against Relaycast, as the session's own agent.
-        let rechecked = match message_pointer::needs_recheck(&record) {
-            true => {
-                self.core
-                    .recheck_kept_framing(&registration, &token, &record)
-                    .await
-            }
-            false => None,
-        };
-        let mut rendered = message_pointer::render(&record, rechecked.as_ref());
+        let mut rendered = self.core.kept_answer(&registration, &token, &record).await;
         if self.core.has_native_read_binding(&registration, &record) {
             if let Some(turn) = self
                 .native_read_turn(pid, &session.target, &record.message_ref)

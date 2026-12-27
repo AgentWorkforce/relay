@@ -152,13 +152,14 @@ impl SystemServer {
     /// Each server is asked to create it once, after it answers a read: a
     /// create whose answer is lost may still have made a session, so it is
     /// never sent again and the start fails instead. A server that replaced
-    /// one that ended gets a session of its own.
+    /// one that ended gets a session of its own. `Err` says which step has
+    /// not passed yet, so a server that never gets there names it.
     pub(super) fn ready(
         &self,
         served: &Served,
         start: &ServerStart,
         created: &mut Option<(ProcessInfo, String)>,
-    ) -> Option<Result<Binding, String>> {
+    ) -> Result<Result<Binding, String>, NotReady> {
         let authority = (SPAWN_AUTHORITY, start.spawn_id.as_str());
         let candidate =
             |id: &str| served.binding(authority, id, &start.executable, &start.directory);
@@ -170,13 +171,18 @@ impl SystemServer {
             Some(id) => id,
             None => {
                 let probe = candidate("ses_pending");
-                let authorization = route_authorization(&*self.table, &probe).ok()?;
+                let authorization = route_authorization(&*self.table, &probe)
+                    .map_err(|failure| NotReady::Unproved(self.unproved(&probe, failure)))?;
                 let status = format!("{}/session/status", probe.endpoint);
-                let serving = self.request("GET", &status, &authorization, start, None)?;
-                (serving.status == 200).then_some(())?;
+                let serving = self
+                    .request("GET", &status, &authorization, start, None)
+                    .ok_or(NotReady::StatusUnanswered)?;
+                if serving.status != 200 {
+                    return Err(NotReady::StatusRefused(serving.status));
+                }
                 let id = match self.create(&probe, &authorization, start) {
                     Ok(id) => id,
-                    Err(reason) => return Some(Err(reason)),
+                    Err(reason) => return Ok(Err(reason)),
                 };
                 *created = Some((served.process, id.clone()));
                 id
@@ -185,14 +191,44 @@ impl SystemServer {
         let candidate = candidate(&id);
         let timeout = Duration::from_secs(3);
         let (project_id, opencode_workspace_id) =
-            inspect_session(&*self.table, &*self.http, &candidate, timeout).ok()?;
-        Some(Ok(Binding {
+            inspect_session(&*self.table, &*self.http, &candidate, timeout)
+                .map_err(NotReady::Unread)?;
+        Ok(Ok(Binding {
             project_id,
             opencode_workspace_id,
             ..candidate
         }))
     }
 
+    /// Why the server's process could not be proved, as precisely as the
+    /// kernel can say without reading its credentials: the binary it runs,
+    /// then its listener, then the proof's own failure.
+    fn unproved(&self, probe: &Binding, failure: Failure) -> String {
+        let pid = probe.server_pid;
+        let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+        let runs = self.table.executable(pid);
+        let pinned = canonical(&probe.executable);
+        if let Some(runs) = runs.filter(|runs| canonical(runs) != pinned) {
+            if failure == Failure::StaleServer {
+                return format!(
+                    "its process runs {} where {} was pinned",
+                    runs.display(),
+                    probe.executable.display()
+                );
+            }
+        }
+        let port = probe
+            .endpoint
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok());
+        if failure == Failure::StaleServer
+            && port.is_some_and(|port| !self.table.owns_tcp_listener(pid, "127.0.0.1", port))
+        {
+            return "its process does not hold its port's listener".into();
+        }
+        format!("{failure:?}")
+    }
     /// `POST /session`, once, with the spawn's title and permission rules.
     fn create(
         &self,
@@ -254,9 +290,16 @@ impl OpenCodeServer for SystemServer {
         };
         let mut created = None;
         let mut last = None;
+        let mut waiting = None;
         let result = opencode_serve::serve(&serve, &mut |served| {
             last = Some(served.process);
-            self.ready(served, start, &mut created)
+            match self.ready(served, start, &mut created) {
+                Ok(ready) => Some(ready),
+                Err(reason) => {
+                    waiting = Some(reason);
+                    None
+                }
+            }
         });
         match result {
             Ok(Ok(binding)) => Ok(binding),
@@ -272,7 +315,7 @@ impl OpenCodeServer for SystemServer {
                 ))
             }
             Err(_) => Err(super::super::diagnostics::launch_failure(
-                "its server did not come up with a session",
+                &not_up(waiting.as_ref()),
                 &start.executable,
                 &argv.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
                 &log,
@@ -316,6 +359,45 @@ impl OpenCodeServer for SystemServer {
         )?;
         (response.status == 200).then_some(())?;
         session_status(&response.body, &binding.session_id)
+    }
+}
+
+/// The step of `SystemServer::ready` a server has not passed yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NotReady {
+    /// Its process, listener and credentials could not be proved
+    /// (`route_authorization`).
+    Unproved(String),
+    /// `GET /session/status` got no answer.
+    StatusUnanswered,
+    /// `GET /session/status` answered with another status than 200.
+    StatusRefused(u16),
+    /// The created session could not be read back (`inspect_session`).
+    Unread(Failure),
+}
+
+impl std::fmt::Display for NotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotReady::Unproved(why) => write!(f, "its server could not be proved: {why}"),
+            NotReady::StatusUnanswered => f.write_str("its server did not answer /session/status"),
+            NotReady::StatusRefused(status) => {
+                write!(f, "its server answered /session/status with HTTP {status}")
+            }
+            NotReady::Unread(failure) => {
+                write!(f, "its created session could not be read back: {failure:?}")
+            }
+        }
+    }
+}
+
+/// The launch failure of a server that never came up with a session,
+/// naming the last step it did not pass.
+pub(super) fn not_up(waiting: Option<&NotReady>) -> String {
+    match waiting {
+        Some(step) => format!("its server did not come up with a session; last step: {step}"),
+        None => "its server did not come up with a session; its process never started as this user"
+            .into(),
     }
 }
 

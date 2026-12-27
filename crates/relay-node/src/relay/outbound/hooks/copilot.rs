@@ -69,7 +69,7 @@ impl Outbound {
             .await
             .ok()
             .flatten()
-            .ok_or_else(OutboundError::not_a_session)?;
+            .ok_or_else(|| OutboundError::not_a_session())?;
         if self.core.workspace() != workspace
             || self.core.plugins.cloud.identity_sync_generation() != generation
         {

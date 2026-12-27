@@ -316,3 +316,61 @@ fn a_target_no_longer_trusted_is_cleared_not_launched() {
         vec![PathBuf::from("/usr/local/bin/codex")]
     );
 }
+
+#[test]
+fn managed_watcher_refusals_identify_the_exact_failed_check() {
+    let mut watch = subscribed(A);
+    assert_eq!(
+        watch.vouch_diagnostic(A, CALL, &shell(500)),
+        Err("codex_watch_call_not_announced")
+    );
+    watch.on_message(
+        &command("item/started", A, CALL, "inProgress"),
+        Instant::now(),
+    );
+    assert_eq!(
+        watch.vouch_diagnostic(B, CALL, &shell(500)),
+        Err("codex_watch_thread_mismatch")
+    );
+    let mut late = shell(500);
+    late.start_ms = STARTED + START_SKEW_MS + 1;
+    assert_eq!(
+        watch.vouch_diagnostic(A, CALL, &late),
+        Err("codex_watch_start_time_mismatch")
+    );
+    let mut other = shell(500);
+    other.argv[2] = "different command".into();
+    assert_eq!(
+        watch.vouch_diagnostic(A, CALL, &other),
+        Err("codex_watch_command_mismatch")
+    );
+    assert_eq!(watch.vouch_diagnostic(A, CALL, &shell(500)), Ok(()));
+    assert_eq!(
+        watch.vouch_diagnostic(A, CALL, &shell(501)),
+        Err("codex_watch_already_bound")
+    );
+    assert_eq!(watch.vouch_diagnostic(A, CALL, &shell(500)), Ok(()));
+}
+
+#[test]
+fn a_disconnected_watch_and_a_missing_announcement_have_distinct_diagnostics() {
+    let shared = Shared {
+        watch: Mutex::new(None),
+        changed: Condvar::new(),
+        target: Mutex::new(None),
+        answers: Mutex::new(answer::AnswerTap::default()),
+    };
+    assert_eq!(
+        vouch_from(&shared, A, CALL, &shell(500), Duration::ZERO),
+        Err("codex_watch_disconnected")
+    );
+    *shared.watch.lock().unwrap() = Some(Watch::new());
+    assert_eq!(
+        vouch_from(&shared, A, CALL, &shell(500), Duration::ZERO),
+        Err("codex_watch_call_not_announced")
+    );
+    assert_eq!(
+        vouch_diagnostic(A, "bad call", &shell(500), Duration::ZERO),
+        Err("codex_watch_call_id_invalid")
+    );
+}

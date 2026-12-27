@@ -3110,6 +3110,8 @@ impl Core {
                             Some(known) => known,
                             None => {
                                 let known = match session.target.kind {
+                                    // The Windows client always uses the named pipe.
+                                    SessionKind::Codex if cfg!(windows) => true,
                                     SessionKind::Codex => {
                                         let thread = session.target.id.clone();
                                         let processes = self.plugins.processes.clone();

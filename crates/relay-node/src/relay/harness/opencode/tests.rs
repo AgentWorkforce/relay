@@ -1,3 +1,4 @@
+use super::server::{not_up, NotReady};
 use super::*;
 use crate::relay::managed_sessions::{ManagedLaunch, ManagedRuntime};
 use crate::relay::opencode_existing::{Binding, Failure, HttpResponse, HttpTransport};
@@ -527,6 +528,7 @@ fn provable_server(table: &FakeProcesses, folder: &Path, start: u64) -> (Served,
         process: table.process(4300).unwrap(),
         endpoint: "http://127.0.0.1:4096".into(),
         marker,
+        executable: None,
     };
     let start = ServerStart {
         executable,
@@ -599,7 +601,7 @@ fn a_server_creates_its_session_once_and_it_is_read_back() {
     assert_eq!(binding.relay_workspace_id, SPAWN_AUTHORITY);
     assert_eq!(binding.owner_id, SPAWN);
     assert_eq!((binding.server_pid, binding.server_start), (4300, 5));
-    assert!(server.ready(&served, &start, &mut created).is_some());
+    assert!(server.ready(&served, &start, &mut created).is_ok());
     assert_eq!(http.posts(), 1, "created once");
 }
 
@@ -616,7 +618,10 @@ fn a_server_not_serving_yet_is_asked_nothing_that_creates() {
         _ => None,
     });
     let mut created = None;
-    assert_eq!(server.ready(&served, &start, &mut created), None);
+    assert_eq!(
+        server.ready(&served, &start, &mut created),
+        Err(NotReady::StatusRefused(503))
+    );
     assert_eq!(http.posts(), 0);
 }
 
@@ -634,7 +639,7 @@ fn a_create_whose_answer_is_lost_is_never_sent_again() {
     let mut created = None;
     let failed = server.ready(&served, &start, &mut created);
     assert!(
-        matches!(&failed, Some(Err(reason)) if reason.contains("did not answer")),
+        matches!(&failed, Ok(Err(reason)) if reason.contains("did not answer")),
         "{failed:?}"
     );
     assert_eq!(http.posts(), 1);
@@ -650,7 +655,7 @@ fn a_server_that_replaced_an_ended_one_gets_a_session_of_its_own() {
     let mut created = None;
     assert!(matches!(
         server.ready(&first, &start, &mut created),
-        Some(Ok(_))
+        Ok(Ok(_))
     ));
     let (second, _) = provable_server(&table, folder.path(), 6);
     let binding = server
@@ -660,6 +665,124 @@ fn a_server_that_replaced_an_ended_one_gets_a_session_of_its_own() {
     assert_eq!(binding.server_start, 6);
     assert_eq!(http.posts(), 2);
     assert_eq!(created.map(|(process, _)| process.start), Some(6));
+}
+
+/// Linux nodes start OpenCode through a shim (mise's `~/.local/bin/opencode`
+/// script runs `mise x opencode -- opencode`), whose process execs the real
+/// binary from another path. The server is proved against the binary it
+/// runs, so its session is created and read back (#2566).
+#[test]
+fn a_server_started_through_a_shim_is_proved_against_the_binary_it_runs() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (mut served, mut start) = provable_server(&table, folder.path(), 5);
+    let shim = folder.path().join("bin/opencode");
+    std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    std::fs::write(
+        &shim,
+        "#!/bin/bash\nexec mise x opencode -- opencode \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let real = start.executable.clone();
+    start.executable = shim;
+    served.executable = Some(real.clone());
+    let directory = start.directory.display().to_string();
+    let (server, http) = system_server(table, folder.path(), opencode_answers(directory));
+    let mut created = None;
+    let binding = server
+        .ready(&served, &start, &mut created)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.executable, real);
+    assert_eq!(binding.session_id, SESSION);
+    assert_eq!(http.posts(), 1);
+}
+
+/// Pinning the shim itself, as before #2566, is refused before anything is
+/// asked, and the refusal names the binary the process runs.
+#[test]
+fn a_server_running_another_binary_than_pinned_names_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, mut start) = provable_server(&table, folder.path(), 5);
+    let shim = folder.path().join("bin/opencode");
+    std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    std::fs::write(&shim, "#!/bin/bash\n").unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    start.executable = shim.clone();
+    let directory = start.directory.display().to_string();
+    let (server, http) = system_server(table, folder.path(), opencode_answers(directory));
+    let mut created = None;
+    let refused = server.ready(&served, &start, &mut created);
+    let Err(NotReady::Unproved(why)) = &refused else {
+        panic!("{refused:?}");
+    };
+    assert!(why.contains("its process runs"), "{why}");
+    assert!(why.contains(&shim.display().to_string()), "{why}");
+    assert!(http.asked.lock().unwrap().is_empty(), "nothing is asked");
+    assert_eq!(created, None);
+}
+
+#[test]
+fn a_server_without_its_listener_names_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, start) = provable_server(&table, folder.path(), 5);
+    let mut process = table.processes.lock().unwrap()[&4300].clone();
+    process.tcp_listeners.clear();
+    table.insert(4300, process);
+    let (server, _) = system_server(table, folder.path(), |_, _| None);
+    let refused = server.ready(&served, &start, &mut None);
+    assert_eq!(
+        refused,
+        Err(NotReady::Unproved(
+            "its process does not hold its port's listener".into()
+        ))
+    );
+}
+
+#[test]
+fn a_server_that_reads_nothing_back_names_the_step() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, start) = provable_server(&table, folder.path(), 5);
+    let (server, http) = system_server(table, folder.path(), |method, url| {
+        let ok = |body: Value| {
+            Some(HttpResponse {
+                status: 200,
+                body: body.to_string().into_bytes(),
+            })
+        };
+        match (method, url.rsplit('/').next().unwrap_or_default()) {
+            ("GET", "status") => ok(json!({})),
+            ("POST", "session") => ok(json!({"id": SESSION, "permission": permission_rules(true)})),
+            _ => None,
+        }
+    });
+    let mut created = None;
+    let refused = server.ready(&served, &start, &mut created);
+    assert!(matches!(refused, Err(NotReady::Unread(_))), "{refused:?}");
+    assert_eq!(http.posts(), 1);
+}
+
+#[test]
+fn a_server_that_never_comes_up_names_its_last_step() {
+    assert_eq!(
+        not_up(Some(&NotReady::StatusUnanswered)),
+        "its server did not come up with a session; last step: its server did not answer /session/status"
+    );
+    assert_eq!(
+        not_up(Some(&NotReady::StatusRefused(401))),
+        "its server did not come up with a session; last step: its server answered /session/status with HTTP 401"
+    );
+    assert_eq!(
+        not_up(Some(&NotReady::Unproved("its process runs /a where /b was pinned".into()))),
+        "its server did not come up with a session; last step: its server could not be proved: its process runs /a where /b was pinned"
+    );
+    assert!(not_up(Some(&NotReady::Unread(Failure::SessionMismatch)))
+        .ends_with("last step: its created session could not be read back: SessionMismatch"));
+    assert!(not_up(None).ends_with("its process never started as this user"));
 }
 
 #[test]

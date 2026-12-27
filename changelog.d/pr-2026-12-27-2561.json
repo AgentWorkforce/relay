@@ -1,0 +1,10 @@
+{
+  "number": 2561,
+  "title": "chore(security): disable npm install scripts and harden the publish workflow",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-27T00:34:07Z",
+  "mergeCommit": "a8156ddadb1ea4fd66612de10f99835c65c23de5",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

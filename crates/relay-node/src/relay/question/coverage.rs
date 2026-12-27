@@ -72,8 +72,8 @@ Code hook does not run.",
             Partial,
             "Questions Codex 0.135 or later asks with request_user_input (Plan mode), in a \
 terminal Codex and in sessions Agent Relay starts, through Agent Relay's Codex hook \
-(codex_stop_hook); its payload and refusal checked live in Codex 0.170 and 0.179. An older \
-Codex asks in its dialog. Not verified yet in the Codex app.",
+(codex_stop_hook); its payload and refusal checked live in Codex 0.170 and 0.179, and \
+0.180's request_user_input_async in an app-server thread. An older Codex asks in its dialog. Not verified yet in the Codex app.",
         ),
         SessionKind::CursorCli => row(
             "Cursor CLI",

@@ -33,6 +33,8 @@ pub struct FakeProcess {
 #[derive(Default)]
 pub struct FakeProcesses {
     pub processes: std::sync::Mutex<HashMap<i32, FakeProcess>>,
+    #[cfg(test)]
+    pub open_files_errors: std::sync::Mutex<HashMap<i32, super::OpenFilesError>>,
     pub trusted_codex: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_relay_helpers: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_hook_shells: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -48,6 +50,8 @@ pub struct FakeProcesses {
     pub trusted_copilot_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_antigravity: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_antigravity_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    /// How often an Antigravity bundle was verified.
+    pub antigravity_bundle_checks: std::sync::atomic::AtomicUsize,
     /// Executables that count as Google's `agy` CLI.
     pub trusted_antigravity_cli: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_cursor: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -170,6 +174,8 @@ impl ProcessTable for FakeProcesses {
             .contains(executable)
     }
     fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        self.antigravity_bundle_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.trusted_antigravity_bundles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -252,6 +258,20 @@ impl ProcessTable for FakeProcesses {
     }
     fn open_files(&self, pid: i32) -> Vec<PathBuf> {
         self.with(pid, |p| p.open_files.clone()).unwrap_or_default()
+    }
+    #[cfg(test)]
+    fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, super::OpenFilesError> {
+        match self.open_files_errors.lock().unwrap().get(&pid) {
+            Some(error) => Err(*error),
+            None => Ok(self.open_files(pid)),
+        }
+    }
+    #[cfg(test)]
+    fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, super::OpenFilesError> {
+        match self.open_files_errors.lock().unwrap().get(&pid) {
+            Some(error) => Err(*error),
+            None => Ok(self.opened_files(pid)),
+        }
     }
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
         if let Some(sequence) = self.opened_files_sequence.lock().unwrap().get_mut(&pid) {
