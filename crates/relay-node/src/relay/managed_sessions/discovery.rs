@@ -110,6 +110,7 @@ mod tests {
             project_id: "project".into(),
             model_options: Default::default(),
             opencode_workspace_id: None,
+            api: Default::default(),
             credential_reference: format!("probe:opencode:{}", "a".repeat(64)),
         });
         manager.prepare_root().unwrap();

@@ -311,7 +311,7 @@ impl OpenCodeInjector {
             "/global/health".into()
         };
         let response = self
-            .http
+            .http_for(binding)
             .request(
                 "GET",
                 &format!("{base}{route}"),

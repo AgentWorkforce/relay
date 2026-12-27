@@ -25,7 +25,9 @@
 mod answers;
 mod metadata;
 mod native;
+mod v2;
 pub use metadata::{inspect_session, inspect_session_metadata, SessionMetadata};
+pub use v2::{v2_rule, Api, V2Http};
 
 use crate::relay::existing_session;
 use crate::relay::existing_session::platform::{self, DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -66,6 +68,10 @@ pub struct Binding {
     pub opencode_workspace_id: Option<String>,
     /// An opaque probe-owned marker. The Basic-auth password is never stored.
     pub credential_reference: String,
+    /// The server the process runs: OpenCode 1 unless it says otherwise, so
+    /// a binding written before OpenCode 2 reads, and writes, as it did.
+    #[serde(default, skip_serializing_if = "Api::is_v1")]
+    pub api: Api,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,9 +314,14 @@ fn exact_process_credentials(
         .environment_var(binding.server_pid, "OPENCODE_SERVER_PASSWORD")
         .filter(|value| printable(value, 4096))
         .ok_or(Failure::AuthenticationUnavailable)?;
-    let username = table
-        .environment_var(binding.server_pid, "OPENCODE_SERVER_USERNAME")
-        .unwrap_or_else(|| "opencode".into());
+    // OpenCode 2 takes Basic auth as `opencode` only, whatever its
+    // environment names.
+    let username = match binding.api {
+        Api::V2 => "opencode".into(),
+        Api::V1 => table
+            .environment_var(binding.server_pid, "OPENCODE_SERVER_USERNAME")
+            .unwrap_or_else(|| "opencode".into()),
+    };
     if !printable(&username, 256) || username.contains(':') {
         return Err(Failure::AuthenticationUnavailable);
     }
@@ -332,6 +343,35 @@ pub fn route_authorization(table: &dyn ProcessTable, binding: &Binding) -> Resul
         return Ok(String::new());
     }
     exact_process_credentials(table, binding).map(|credentials| authorization(&credentials))
+}
+
+/// `http` as the binding's server needs it: unchanged for OpenCode 1, and
+/// translated to OpenCode 2's routes for OpenCode 2 (`V2Http`).
+pub fn transport<'a>(
+    http: &'a dyn HttpTransport,
+    binding: &Binding,
+) -> Box<dyn HttpTransport + 'a> {
+    match binding.api {
+        Api::V1 => Box::new(Direct(http)),
+        Api::V2 => Box::new(V2Http { inner: http }),
+    }
+}
+
+struct Direct<'a>(&'a dyn HttpTransport);
+
+impl HttpTransport for Direct<'_> {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        authorization: &str,
+        directory: &Path,
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Option<HttpResponse> {
+        self.0
+            .request(method, url, authorization, directory, body, timeout)
+    }
 }
 
 /// Proves a plugin route: the same kernel process, this user's, running
@@ -882,6 +922,11 @@ impl OpenCodeInjector {
         )
     }
 
+    /// The transport for the binding's server (`transport`).
+    fn http_for(&self, binding: &Binding) -> Box<dyn HttpTransport + '_> {
+        transport(&*self.http, binding)
+    }
+
     pub fn message_id(request: &Request<'_>) -> String {
         format!(
             "msg_relay_{}",
@@ -979,7 +1024,7 @@ impl OpenCodeInjector {
             };
         }
 
-        let response = self.http.request(
+        let response = self.http_for(request.binding).request(
             "POST",
             &prompt,
             &authorization,
@@ -1032,7 +1077,7 @@ impl OpenCodeInjector {
             "{base}/session/{}/message/{user_message_id}",
             request.binding.session_id
         );
-        let Some(user) = self.http.request(
+        let Some(user) = self.http_for(request.binding).request(
             "GET",
             &user_url,
             &authorization,
@@ -1056,7 +1101,7 @@ impl OpenCodeInjector {
         let base = request.binding.endpoint.trim_end_matches('/').to_string();
         let session_url = format!("{base}/session/{}", request.binding.session_id);
         let response = self
-            .http
+            .http_for(request.binding)
             .request(
                 "GET",
                 &session_url,
@@ -1082,7 +1127,7 @@ impl OpenCodeInjector {
         let auth = route_authorization(&*self.table, binding)?;
         let base = binding.endpoint.trim_end_matches('/').to_string();
         let response = self
-            .http
+            .http_for(binding)
             .request(
                 "GET",
                 &format!("{base}/session/{}", binding.session_id),
@@ -1112,7 +1157,7 @@ impl OpenCodeInjector {
         }
         let (auth, base) = self.bound_route(binding)?;
         let response = self
-            .http
+            .http_for(binding)
             .request(
                 "GET",
                 &format!("{base}/question"),
@@ -1179,7 +1224,7 @@ impl OpenCodeInjector {
         if !proceed() {
             return ReplyOutcome::Held;
         }
-        let response = self.http.request(
+        let response = self.http_for(binding).request(
             "POST",
             &format!("{base}/question/{request_id}/reply"),
             &auth,
@@ -1238,7 +1283,7 @@ impl OpenCodeInjector {
     fn preflight(&self, request: &Request<'_>) -> Result<(String, String), Outcome> {
         let (auth, base) = self.session_auth(request)?;
         let status = self
-            .http
+            .http_for(request.binding)
             .request(
                 "GET",
                 &format!("{base}/session/status"),
@@ -1292,7 +1337,7 @@ impl OpenCodeInjector {
             if self.clock.now() >= deadline {
                 return Outcome::InDoubt(Failure::TimedOut);
             }
-            let user = self.http.request(
+            let user = self.http_for(request.binding).request(
                 "GET",
                 &user_url,
                 authorization,
@@ -1585,6 +1630,7 @@ mod tests {
             project_id: "prj_exact".into(),
             model_options: Default::default(),
             opencode_workspace_id: Some("wrk_exact".into()),
+            api: Default::default(),
             credential_reference: String::new(),
         };
         binding.credential_reference = credential_reference(&binding, "probe-marker");
@@ -2204,6 +2250,7 @@ mod tests {
             directory: std::env::current_dir().unwrap(),
             project_id: "prj_exact".into(),
             model_options: Default::default(),
+            api: Default::default(),
             opencode_workspace_id: None,
             credential_reference: String::new(),
         };
