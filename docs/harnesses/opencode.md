@@ -100,8 +100,9 @@ What OpenCode 2 does not have yet here:
   2.x loads plugins from project configs in every folder above, from the
   person's global config, from `.opencode/plugins/` and from whatever those
   import, after substituting `{env:}` and `{file:}`, and reloads them in its
-  server when they change. Review reproduced each of these on 2.5.1 against
-  a deny-list approach, so confinement waits for 2.x to offer a way to turn
+  server when they change. Review ran most of these against a deny-list
+  approach on 2.5.1 (the `{env:}` and `{file:}` cases were read from its
+  source, not run), so confinement waits for 2.x to offer a way to turn
   off plugin loading or reloading for a session.
 - **Native continuation.** `native_capability` requires a 1.x server, so it is
   always off for a 2.x binding, and an owner turn takes the peer route.
