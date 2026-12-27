@@ -93,3 +93,67 @@ test('a core that took the request ends it, whatever it answered', async t => {
   assert.equal(first.length, 1);
   assert.equal(second.length, 0, 'the next core is never asked');
 });
+
+// OpenCode 2.5.1's plugin context, as `setup` receives it: only what the
+// plugin reads. Its question tool takes the same input as OpenCode 1's, and
+// a tool hook ("execute.before") that throws refuses the tool.
+async function pluginV2(t) {
+  const root = fs.mkdtempSync(join(tmpdir(), 'relay-oc2-test-'));
+  fs.chmodSync(root, 0o700);
+  const runtime = join(root, 'opencode');
+  const source = fs.readFileSync(new URL('./agent-relay.js', import.meta.url), 'utf8')
+    .replaceAll('__RUNTIME__', JSON.stringify(runtime))
+    .replaceAll('__VERSION__', '8');
+  const file = join(root, 'agent-relay-v2.mjs');
+  fs.writeFileSync(file, source);
+  const hooks = new Map();
+  const disposed = [];
+  let created;
+  const ready = new Promise(resolve => { created = resolve; });
+  const context = {
+    location: { directory: root },
+    shell: { hook: async () => ({ dispose: async () => {} }) },
+    tool: { hook: async (name, fn) => { hooks.set(name, fn); return { dispose: async () => { disposed.push(name); } }; } },
+    session: {
+      get: async ({ sessionID }) => ({ id: sessionID, title: 'T', location: { directory: root }, time: { created: 1, updated: 1 } }),
+      context: async () => [], prompt: async () => ({}),
+    },
+    event: { subscribe: ({ signal }) => (async function* () {
+      yield { type: 'session.created', created: 1, data: { sessionID: SESSION, title: 'T', location: { directory: root } } };
+      created();
+      await new Promise(resolve => signal.addEventListener('abort', resolve));
+    })() },
+  };
+  const dispose = await (await import(file)).default.setup(context);
+  t.after(async () => { await dispose?.(); fs.rmSync(root, { recursive: true, force: true }); });
+  await ready;
+  return { root, hooks, disposed, dispose };
+}
+
+const askV2 = (hooks, sessionID = SESSION, tool = 'question') => hooks.get('execute.before')({
+  tool, sessionID, id: captured.input.callID, messageID: 'msg_1', agent: 'build',
+  input: structuredClone(captured.output.args) });
+
+test('OpenCode 2: a question goes to the core through its tool hook, and is refused with its reason', async t => {
+  const { root, hooks } = await pluginV2(t);
+  assert.equal(typeof hooks.get('execute.before'), 'function', 'the tool hook is registered');
+  const seen = await core(t, root, 'relay-socket', escalated);
+  await assert.rejects(askV2(hooks), { message: 'Sent to @triage as q1.' });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].session_id, SESSION);
+  assert.equal(seen[0].tool_name, 'question');
+  assert.deepEqual(seen[0].tool_input, captured.output.args);
+  assert.equal(seen[0].cwd, root);
+});
+
+test('OpenCode 2: anything else opens its own form, and the hook is disposed with the plugin', async t => {
+  const { root, hooks, disposed, dispose } = await pluginV2(t);
+  await askV2(hooks);
+  const seen = await core(t, root, 'relay-socket', reply(200, { escalated: false }));
+  await askV2(hooks);
+  await askV2(hooks, SESSION, 'bash');
+  await askV2(hooks, 'ses_notheld00000000');
+  assert.equal(seen.length, 1);
+  await dispose();
+  assert.deepEqual(disposed, ['execute.before']);
+});
