@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): show the redacted command in spawned Claude and Codex approval prompts (#2548, khaliqgant, 2026-12-27)
 - fix(relay-node): recover historical owners across Desktop harnesses (#2573, khaliqgant, 2026-12-27)
 - fix(relay-node): send Codex 0.180&#39;s async questions to the owner&#39;s inbox (#2570, miyaontherelay, 2026-12-25)
 - fix(relay-node): say why a Codex spawn&#39;s app-server closed the proxy (#2569, miyaontherelay, 2026-12-25)
