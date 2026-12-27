@@ -1552,7 +1552,8 @@ fn route(
                 || body["expected_agent_id"] != agent.id
                 || body["expected_address"] != agent.address
                 || metadata["source"] != "relay-desktop"
-                || metadata["session_kind"] != "codex"
+                || metadata["session_kind"]
+                    != body["expected_session_kind"].as_str().unwrap_or("codex")
                 || metadata["session_id"] != body["expected_session_id"]
             {
                 return error(409, "desktop_registration_changed");
