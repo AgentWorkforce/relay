@@ -1566,6 +1566,9 @@ fn opencode_2_live_spawn_reply_identity() {
                 base.insert(key.into(), xdg.join(dir).display().to_string());
             }
             base.insert("HOME".into(), xdg.join("home").display().to_string());
+            // A clean profile: nothing inherited but what the spawn passes.
+            base.remove("OPENCODE_CONFIG_CONTENT");
+            base.remove("OPENCODE_CONFIG");
             base
         },
     );
@@ -1596,6 +1599,9 @@ fn opencode_2_live_spawn_reply_identity() {
     let pid = binding.server_pid;
     std::fs::write(root.join("pid"), pid.to_string()).unwrap();
     eprintln!("started pid {pid}, session {}", binding.session_id);
+    // Stops the server, and the tool process once found, however the test
+    // ends: OpenCode runs detached and would outlive a failed assertion.
+    let stop = Stop(Mutex::new(vec![pid]));
     let managed = crate::relay::managed_sessions::ManagedSessions::new(
         root.join("managed"),
         Default::default(),
@@ -1650,6 +1656,7 @@ fn opencode_2_live_spawn_reply_identity() {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     let tool = tool.expect("the model ran the command in its shell under the server");
+    stop.0.lock().unwrap().push(tool);
     let tag = table.environment_var(tool, "AGENT_RELAY_OPENCODE_SESSION");
     let own = table.environment_var(tool, "OPENCODE_SESSION_ID");
     let claim = crate::relay::local::opencode_claim(&*table, tool);
@@ -1657,11 +1664,24 @@ fn opencode_2_live_spawn_reply_identity() {
     let caller =
         crate::relay::opencode::managed::caller(&managed, &config, &*table, pid, claim.as_deref());
     eprintln!("tool pid {tool}: tag={tag:?} own={own:?} claim={claim:?} can_reply={attested} caller={caller:?}");
-    unsafe {
-        libc::kill(tool, libc::SIGTERM);
-        libc::kill(pid, libc::SIGTERM);
-    }
+    drop(stop);
     assert!(attested, "the spawn's plugin attested this server");
+    // The fallback, not the plugin's tag, names the session: OpenCode 2
+    // gives the plugin's shell hook no session to tag with.
+    assert_eq!(tag, None);
     assert_eq!(own.as_deref(), Some(binding.session_id.as_str()));
     assert_eq!(caller, Some(target));
+}
+
+/// Sends SIGTERM to each pid it holds when dropped.
+struct Stop(Mutex<Vec<i32>>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        for pid in self.0.lock().map(|pids| pids.clone()).unwrap_or_default() {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
 }
