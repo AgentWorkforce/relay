@@ -661,7 +661,7 @@ fn an_opencode_1_binding_reads_and_writes_exactly_as_before() {
 
 /// Against a real OpenCode 2 server whose question tool is waiting on a
 /// form (see docs/harnesses/opencode.md): lists the form as OpenCode 1's
-/// question and answers each question's first option, through the real HTTP
+/// question and answers each question (its first option, or words), through the real HTTP
 /// transport.
 #[test]
 #[ignore = "needs a live OpenCode 2 server"]
@@ -689,10 +689,14 @@ fn live_opencode_2_question_round_trip() {
     eprintln!("listed: {listed}");
     let request = &listed[0];
     let questions = crate::relay::question::text::opencode_questions(request).unwrap();
-    // Each question's first option: one answer list per question.
+    // One answer list per question: its first option, or words for a
+    // question without options.
     let answers: Vec<Value> = questions
         .iter()
-        .map(|question| json!([question.options[0].label]))
+        .map(|question| match question.options.first() {
+            Some(option) => json!([option.label]),
+            None => json!(["live probe answer"]),
+        })
         .collect();
     let id = request["id"].as_str().unwrap();
     let hints = reply_hints(request).unwrap();
@@ -702,5 +706,11 @@ fn live_opencode_2_question_round_trip() {
         Some(json!({"answers": answers, "opencode2": hints})),
     );
     assert_eq!(reply.status, 200);
-    assert_eq!(json_of(&send("GET", "/question", None)), json!([]));
+    // The answered form is gone; others in the folder may still wait.
+    let after = json_of(&send("GET", "/question", None));
+    assert!(after
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|request| request["id"].as_str() != Some(id)));
 }

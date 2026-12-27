@@ -1124,10 +1124,31 @@ fn a_spawned_server_loads_agent_relays_plugin_beside_the_persons_configuration()
         std::fs::read_to_string(package.join("index.js")).unwrap(),
         server.opencode.plugin_source()
     );
-    assert!(
-        environment.contains_key("AGENT_RELAY_OPENCODE_OWNER_SOCKET")
-            == server.owner_socket.is_some()
-    );
+    assert!(!environment.contains_key("AGENT_RELAY_OPENCODE_OWNER_SOCKET"));
+    assert!(!environment.contains_key("AGENT_RELAY_OPENCODE_OWNER_PROBE"));
+
+    // With the core's owner socket, the plugin's owner tools are pointed at
+    // it and at this build, for either server.
+    let socket = folder.path().join("owner.sock");
+    server.owner_socket = Some(socket.clone());
+    let probe = std::env::current_exe().unwrap();
+    for api in [Api::V1, Api::V2] {
+        let environment = server.environment(api);
+        assert_eq!(
+            environment
+                .get("AGENT_RELAY_OPENCODE_OWNER_SOCKET")
+                .map(String::as_str),
+            socket.to_str(),
+            "{api:?}"
+        );
+        assert_eq!(
+            environment
+                .get("AGENT_RELAY_OPENCODE_OWNER_PROBE")
+                .map(String::as_str),
+            probe.to_str(),
+            "{api:?}"
+        );
+    }
 }
 
 #[test]
@@ -1350,6 +1371,71 @@ fn a_confined_opencode_2_agent_cannot_remove_worktrees_or_plant_code_outside_its
         opencode_2_effect(&v1, "edit", "../x").as_deref(),
         Some("allow")
     );
+}
+
+/// A project config that loads a plugin from a path, in the folder or above
+/// it up to the repository root, keeps a confined OpenCode 2 agent from
+/// being spawned: OpenCode 2 runs that plugin in its server and the agent
+/// could edit it. Package plugins, configs above the repository, full
+/// access and OpenCode 1 are unaffected.
+#[test]
+fn a_confined_opencode_2_agent_is_refused_where_a_config_loads_a_local_plugin() {
+    let repo = tempfile::tempdir().unwrap();
+    let folder = repo.path().join("pkg");
+    std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+    std::fs::create_dir_all(folder.join(".opencode")).unwrap();
+    // Package plugins only, with JSONC comments: spawned confined.
+    std::fs::write(
+        folder.join("opencode.jsonc"),
+        "// theirs\n{\"plugins\": [\"some-plugin@1\", {\"package\": \"other\"}],}",
+    )
+    .unwrap();
+    assert_eq!(v2_local_plugin_config(&folder), None);
+    for (file, body) in [
+        (
+            folder.join(".opencode/opencode.json"),
+            r#"{"plugins": ["./tools/x"]}"#,
+        ),
+        (
+            repo.path().join("opencode.json"),
+            r#"{"plugin": [{"package": "file:///w/x"}]}"#,
+        ),
+        (folder.join("opencode.json"), "{ not json"),
+    ] {
+        std::fs::write(&file, body).unwrap();
+        assert_eq!(
+            v2_local_plugin_config(&folder),
+            Some(file.clone()),
+            "{body}"
+        );
+        let with = |version: &'static str| {
+            let mut f = fixture(|_| {});
+            f.adapter.version = Arc::new(move |_: &Path| Some(version.to_string()));
+            f
+        };
+        let f = with("2.5.1");
+        let refused = f
+            .adapter
+            .launch(&launch(&folder, false), &|_, _| panic!("nothing starts"));
+        assert_eq!(
+            refused,
+            Err(LaunchError::Unavailable(
+                OPENCODE2_CONFINED_LOCAL_PLUGIN.replace("{config}", &file.display().to_string())
+            ))
+        );
+        assert!(f.server.starts.lock().unwrap().is_empty());
+        // Full access, or OpenCode 1, still spawn.
+        with("2.5.1")
+            .adapter
+            .launch(&launch(&folder, true), &|_, _| {})
+            .unwrap();
+        with("1.18.30")
+            .adapter
+            .launch(&launch(&folder, false), &|_, _| {})
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+    }
+    assert_eq!(v2_local_plugin_config(&folder), None);
 }
 
 #[test]
