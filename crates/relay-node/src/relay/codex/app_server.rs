@@ -2404,7 +2404,10 @@ pub(crate) mod tests {
             "full-message-id-123"
         );
         let notice = await_notice(THREAD);
-        assert_eq!(notice.description, "Codex requests permission to run a command. Command text is withheld because it may contain credentials.");
+        assert_eq!(
+            notice.description,
+            "Codex requests permission to run a command.\n```\ncargo test\n```"
+        );
         assert_eq!(
             drive::answer(
                 THREAD,
