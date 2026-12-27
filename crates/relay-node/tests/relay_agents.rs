@@ -1296,7 +1296,7 @@ async fn a_registration_credential_does_not_replace_the_desktop_consent_scope() 
     // scope while this older registration drains its queue.
     let store = h.home.join("app-data/injectable-agents.json");
     let mut switched: Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
-    switched["cloud"]["key"] = json!("rk_live_another000");
+    switched["cloud"]["key"] = json!("rk_live_another_key");
     std::fs::write(&store, switched.to_string()).unwrap();
     client.ok("workspace.refresh", json!({})).await;
     h.core.set_claude_delivery_restricted(true).unwrap();
@@ -7509,7 +7509,7 @@ async fn a_gate_only_refusal_after_a_workspace_switch_is_neither_kept_nor_used()
                     let store = home.join("app-data/injectable-agents.json");
                     let mut switched: Value =
                         serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
-                    switched["cloud"]["key"] = json!("rk_live_another000");
+                    switched["cloud"]["key"] = json!("rk_live_another_key");
                     std::fs::write(&store, switched.to_string()).unwrap();
                 }),
             );
@@ -7534,7 +7534,7 @@ async fn a_gate_only_refusal_after_a_workspace_switch_is_neither_kept_nor_used()
         &std::fs::read(h.home.join("app-data/injectable-agents.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(store["cloud"]["key"], "rk_live_another000");
+    assert_eq!(store["cloud"]["key"], "rk_live_another_key");
     assert!(store["cloud"].get("relaygateURL").is_none());
     h.stop().await;
 }

@@ -20,7 +20,7 @@ fn registration(name: &str, target: Target) -> Registration {
         title: name.into(),
         base_url: DEFAULT_BASE_URL.into(),
         registered_at: iso8601_from_seconds(0.0),
-        workspace_key: Some(Secret::new("rk_live_cloudcloud")),
+        workspace_key: Some(Secret::new("rk_live_cloud_cloud")),
         machine_prefix: Some(PREFIX.into()),
         added_by_session: None,
         auto_activated: None,
@@ -149,7 +149,7 @@ fn forward_owner_binding_survives_store_roundtrip_and_retires_with_agent() {
 
 fn cloud() -> CloudWorkspace {
     CloudWorkspace {
-        key: Secret::new("rk_live_cloudcloud"),
+        key: Secret::new("rk_live_cloud_cloud"),
         base_url: DEFAULT_BASE_URL.into(),
         workspace_id: Some("rw_cloud".into()),
         account_workspace_id: None,
@@ -163,11 +163,11 @@ fn cloud() -> CloudWorkspace {
 // same bytes: no `relaygateURL` key appears when there is no gate.
 #[test]
 fn a_cloud_record_without_a_gate_round_trips_byte_for_byte() {
-    let old = r#"{"key":"rk_live_cloudcloud","baseURL":"https://cast.agentrelay.com","workspaceID":"rw_cloud","accountWorkspaceID":"workspace","name":"Acme","relayfileWorkspaceID":"rf_1"}"#;
+    let old = r#"{"key":"rk_live_cloud_cloud","baseURL":"https://cast.agentrelay.com","workspaceID":"rw_cloud","accountWorkspaceID":"workspace","name":"Acme","relayfileWorkspaceID":"rf_1"}"#;
     let decoded: CloudWorkspace = serde_json::from_str(old).unwrap();
     assert_eq!(decoded.gate_url, None);
     assert_eq!(serde_json::to_string(&decoded).unwrap(), old);
-    let minimal = r#"{"key":"rk_live_cloudcloud","baseURL":""}"#;
+    let minimal = r#"{"key":"rk_live_cloud_cloud","baseURL":""}"#;
     let decoded: CloudWorkspace = serde_json::from_str(minimal).unwrap();
     assert_eq!(serde_json::to_string(&decoded).unwrap(), minimal);
 
@@ -380,7 +380,7 @@ fn desktop_identity_clear_generations_keep_their_own_sessions() {
         desktop_sync_source_id: Some(random_uuid()),
         cloud_session: Some(old_session.clone()),
         cloud: Some(CloudWorkspace {
-            key: Secret::new("rk_live_cloudcloud"),
+            key: Secret::new("rk_live_cloud_cloud"),
             base_url: DEFAULT_BASE_URL.into(),
             workspace_id: Some("rw_cast".into()),
             account_workspace_id: Some("workspace".into()),
