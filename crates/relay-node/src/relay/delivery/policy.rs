@@ -191,18 +191,18 @@ pub struct Delivery {
     /// A sender-supplied lookup hint for Cloud's post-send voice authority.
     /// It is never authorization by itself.
     pub cloud_voice_request_id: Option<String>,
-    /// Relaycast stored an owner approval with the message
-    /// (`has_owner_approval`): the core asks Agent Relay Cloud to attest it
-    /// (`relay::delegation`). Never the approval itself, which the core
-    /// never reads from Relaycast.
+    /// Attestation lookup hint, never authority. A generic evidence attachment
+    /// may have nothing to do with delegation. Only the service's verified
+    /// result may grant the sender an approval line.
     pub has_owner_approval: bool,
 }
 
-/// Whether any of `places` says `has_owner_approval: true`.
-fn has_owner_approval(places: &[&Value]) -> bool {
-    places
-        .iter()
-        .any(|place| place["has_owner_approval"].as_bool() == Some(true))
+/// Only server flags trigger lookup. Caller metadata and message text do not.
+pub(super) fn has_owner_approval(places: &[&Value]) -> bool {
+    places.iter().any(|place| {
+        place["has_owner_approval"].as_bool() == Some(true)
+            || place["has_private_evidence"].as_bool() == Some(true)
+    })
 }
 
 /// Why a message is not delivered into a Claude Code conversation its agent
@@ -1204,6 +1204,32 @@ pub fn relayfile_glob(provider: &str, resource: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn private_evidence_requests_attestation_on_live_and_queued_deliveries() {
+        for (message, expected) in [
+            (json!({"has_private_evidence": true}), true),
+            (json!({"has_owner_approval": true}), true),
+            (json!({"has_private_evidence": "true"}), false),
+            (json!({"metadata":{"has_private_evidence": true}}), false),
+            (
+                json!({"private_evidence": {"kind":"agentrelay.owner_approval"}}),
+                false,
+            ),
+        ] {
+            let queued = Delivery::from_queue_item(&json!({
+                "id":"d", "message_id":"m", "message":message
+            }))
+            .unwrap();
+            let live = Delivery::from_push_frame(&json!({
+                "type":"deliver", "delivery_id":"d", "msg_id":"m",
+                "payload":{"type":"dm.received", "data":{"message":message}}
+            }))
+            .unwrap();
+            assert_eq!(queued.has_owner_approval, expected);
+            assert_eq!(live.has_owner_approval, expected);
+        }
+    }
 
     // The owner line counts under either relayed header, and only on the
     // line the core writes it on: a body cannot reach it.

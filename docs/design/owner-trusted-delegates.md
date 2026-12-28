@@ -422,8 +422,16 @@ revocation hold.
 
 ### 6.3 Delivering (recipient node)
 
-- The node attests only messages that carry `owner_approval`, so ordinary
-  traffic costs nothing extra. It verifies the signature and checks that
+- The node requests attestation on `has_owner_approval` (legacy) or
+  `has_private_evidence` in live and queued deliveries. Each flag is a hint.
+  The service reads the pending proof with this recipient's token. For
+  `private_evidence`, it requires kind `agentrelay.owner_approval`, version
+  `1`, the product claim in `payload` and any quote in `excerpt` alone.
+  Unknown, mixed, edited or malformed claims grant no authority. Legacy
+  claims remain readable during rollout. Enable evidence sends only after
+  the recipient runtime and its service support them. Never downgrade a
+  failed evidence send to an ordinary message.
+- The node verifies the signature and checks that
   `message_id`, `recipient_agent_id` and `exp` match this delivery.
 - It writes the **delegate line** as line 2, in place of the peer framing,
   using the `with_line` / `*_framed` / `without_*_line` pattern:
