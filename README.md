@@ -42,6 +42,33 @@ Define multi-step workflows in TypeScript with deterministic checks, required st
 
 [Learn how write a flow](https://github.com/agentworkforce/flows) (or lets be honest, show your agent how)
 
+## Supported session capabilities
+
+What Relay can do with a session depends on the harness and where it runs.
+
+✅ Full · 🟡 Partial · ❌ None
+
+| Harness                          | Messaging | Live work status | Approval waits | Questions | Focus session |
+| -------------------------------- | :-------: | :--------------: | :------------: | :-------: | :-----------: |
+| Claude Code · terminal           |    ✅     |        ✅        |       🟡       |    ✅     |      ✅       |
+| Claude Code · local desktop      |    ✅     |        ✅        |       🟡       |    🟡     |      ✅       |
+| Claude Code · Relay-managed      |    ✅     |        ✅        |       ✅       |    ✅     |      🟡       |
+| Claude Code · cloud              |    ✅     |        ❌        |       ❌       |    ❌     |      ❌       |
+| Codex · terminal or desktop      |    ✅     |        ✅        |       ❌       |    🟡     |      ✅       |
+| Codex · Relay-managed            |    ✅     |        ✅        |       ✅       |    🟡     |      🟡       |
+| Grok                             |    ✅     |        ✅        |       🟡       |    🟡     |      🟡       |
+| OpenCode                         |    ✅     |        ✅        |       ❌       |    ✅     |      ❌       |
+| Pi and Oh My Pi                  |    ✅     |        ✅        |       ❌       |    ✅     |      ✅       |
+| Muse                             |    ✅     |        ✅        |       ❌       |    ❌     |      🟡       |
+| Cursor · CLI or editor           |    🟡     |        🟡        |       ❌       |    ❌     |      🟡       |
+| Devin                            |    🟡     |        🟡        |       ❌       |    🟡     |      🟡       |
+| Copilot · VS Code or Copilot app |    🟡     |        ✅        |       ❌       |    🟡     |      ❌       |
+| Antigravity · CLI or desktop     |    🟡     |        ✅        |       ❌       |    🟡     |      🟡       |
+| OpenClaw and Hermes              |    🟡     |        ❌        |       ❌       |    ❌     |      ❌       |
+| Factory Droid                    |    ❌     |        ❌        |       ❌       |    ❌     |      ❌       |
+
+See [supported harness capabilities](docs/supported-harness-capabilities.md) for what each rating means and the limits behind every 🟡.
+
 ## Getting Started
 
 In a project folder, with Node.js 22 or newer:

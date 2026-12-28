@@ -141,9 +141,7 @@ impl Core {
             return Some(OwnerReply::Unsaved);
         }
         let result = match decision {
-            ReplyDecision::Choose(_) => {
-                crate::relay::codex::app_server::drive::ReplyResult::InvalidChoice
-            }
+            ReplyDecision::Choose(_) => crate::relay::harness::runtime::ReplyResult::InvalidChoice,
             decision => requests::answer(
                 &context.namespace,
                 reference,

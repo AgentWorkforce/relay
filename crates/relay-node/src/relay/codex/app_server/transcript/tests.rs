@@ -833,3 +833,40 @@ fn a_regex_after_top_level_await_is_skipped() {
         vec!["agent-relay-probe whoami".to_string()]
     );
 }
+
+#[test]
+fn shared_stdio_bash_non_login_calls_keep_their_exact_command_witness() {
+    let _guard = VOUCH_TESTS.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let script = "/opt/relay/agent-relay-probe socket-request --socket '/run/relay.sock' --method GET --path /setup/status";
+    let input = format!(
+        "text(await tools.exec_command({{cmd:{},shell:\"/bin/bash\",login:false,max_output_tokens:1000}}));",
+        serde_json::to_string(script).unwrap()
+    );
+    let call = json!({"timestamp":at(STARTED-40), "type":"response_item", "payload":{
+        "type":"custom_tool_call", "name":"exec", "call_id":"call_stdio_bash_non_login", "input":input
+    }}).to_string();
+    let own = rollout(
+        dir.path(),
+        A,
+        &[event(STARTED - 5000, "task_started"), call],
+    );
+    let sibling = rollout(
+        dir.path(),
+        B,
+        &[
+            event(STARTED - 5000, "task_started"),
+            function(STARTED - 30, "call_sibling_bash", "pwd"),
+        ],
+    );
+    let held = rollouts(&[(A, &own), (B, &sibling)]);
+    let spawned = Spawned {
+        argv: vec!["/bin/bash".into(), "-c".into(), script.into()],
+        ..shell(9_817, script)
+    };
+    assert_eq!(vouch(&held, A, &spawned, 50, Duration::ZERO), Ok(()));
+    assert!(matches!(
+        vouch(&held, B, &spawned, 50, Duration::ZERO),
+        Err(Refusal::OtherChats(_))
+    ));
+}

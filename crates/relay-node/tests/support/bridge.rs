@@ -20,7 +20,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -143,6 +143,8 @@ pub struct FakeSessions(
     pub Mutex<Option<agent_relay_node::relay::aside::MayOpen>>,
     /// Why this pretend computer has no Aside.
     pub Mutex<Option<&'static str>>,
+    /// Verified predecessor and successor pairs from a Claude `/clear`.
+    pub Mutex<Vec<(Target, Target, i64)>>,
 );
 
 pub struct CallerGate {
@@ -167,6 +169,7 @@ impl FakeSessions {
             Mutex::new(sessions),
             Mutex::default(),
             Mutex::new(Ok(Vec::new())),
+            Mutex::default(),
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
@@ -331,6 +334,16 @@ impl SessionDirectory for FakeSessions {
         targets
             .iter()
             .filter(|target| archived.contains(*target))
+            .cloned()
+            .collect()
+    }
+
+    fn cleared(&self, targets: &[Target]) -> Vec<(Target, Target, i64)> {
+        self.20
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(old, _, _)| targets.contains(old))
             .cloned()
             .collect()
     }
@@ -618,6 +631,10 @@ impl Injector for FakeInjector {
 /// `METHOD path`, every call recorded.
 pub struct FakeCloud {
     pub account: Mutex<Option<CloudAccount>>,
+    /// Whether the attached install includes a Cloud workspace for its owner.
+    pub owner_has_workspace: AtomicBool,
+    /// What `identity_sync_generation` answers: a new sign-in raises it.
+    pub sync_generation: AtomicU64,
     pub answers: Mutex<HashMap<String, Result<Value, CloudError>>>,
     pub pinned_answer: Mutex<Option<Answer>>,
     pub calls: Mutex<Vec<(String, String, Option<Value>)>>,
@@ -637,6 +654,8 @@ impl FakeCloud {
                 workspace_id: "50587328-441d-4acb-b8f3-dbe1b3c5de99".into(),
                 user_id: Some(user_id.into()),
             })),
+            owner_has_workspace: AtomicBool::new(true),
+            sync_generation: AtomicU64::new(0),
             answers: Mutex::new(HashMap::new()),
             pinned_answer: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
@@ -668,12 +687,19 @@ impl CloudAccess for FakeCloud {
         let account = self.account()?;
         Some(agent_relay_node::relay::cloud_session::AgentOwner {
             user_id: account.user_id?,
-            workspace_id: Some(account.workspace_id),
+            workspace_id: self
+                .owner_has_workspace
+                .load(Ordering::SeqCst)
+                .then_some(account.workspace_id),
         })
     }
 
     fn account(&self) -> Option<CloudAccount> {
         self.account.lock().unwrap().clone()
+    }
+
+    fn identity_sync_generation(&self) -> u64 {
+        self.sync_generation.load(Ordering::SeqCst)
     }
 
     fn request(

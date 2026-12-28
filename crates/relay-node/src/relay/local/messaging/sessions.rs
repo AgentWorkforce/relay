@@ -28,13 +28,14 @@ fn capabilities_with_queue(
 }
 
 /// Codex terminal, app-server, desktop window, fleet worker, and spawned-Codex sessions.
-pub(super) struct CodexHarness {
+pub(crate) struct CodexHarness {
+    runtime: &'static str,
     injector: Arc<LocalInjector>,
 }
 
 impl CodexHarness {
-    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
-        Self { injector }
+    pub(crate) fn new(injector: Arc<LocalInjector>, runtime: &'static str) -> Self {
+        Self { injector, runtime }
     }
 
     fn deliver_codex(
@@ -43,13 +44,7 @@ impl CodexHarness {
         payload: &MessagePayload,
         hooks: bool,
     ) -> InjectOutcome {
-        let spawned = payload.registration().is_some_and(|registration| {
-            registration
-                .spawn
-                .as_ref()
-                .is_some_and(|spawn| spawn.harness == "codex" && spawn.taken_over_at.is_none())
-        });
-        if spawned {
+        if crate::relay::harness::codex::runtimes::managed_message(self.runtime, target, payload) {
             return if hooks {
                 self.injector
                     .codex
@@ -116,11 +111,12 @@ impl CodexHarness {
 
 impl MessagingHarness for CodexHarness {
     fn runtime_id(&self) -> &'static str {
-        "codex"
+        self.runtime
     }
 
     fn matches(&self, target: &Target) -> bool {
-        target.kind == SessionKind::Codex
+        crate::relay::harness::codex::runtimes::message_runtime(&self.injector, target, None)
+            .is_some_and(|r| r.id == self.runtime)
     }
 
     fn capabilities(&self, target: &Target) -> MessagingCapabilities {
@@ -157,12 +153,12 @@ impl MessagingHarness for CodexHarness {
 }
 
 /// Devin CLI (local lock-held inbox + hooks) with remote cloud fallback.
-pub(super) struct DevinHarness {
+pub(in crate::relay::local) struct DevinHarness {
     injector: Arc<LocalInjector>,
 }
 
 impl DevinHarness {
-    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+    pub(in crate::relay::local) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -219,12 +215,12 @@ impl MessagingHarness for DevinHarness {
 }
 
 /// Cursor CLI and Cursor editor sessions (store.db lock + `postToolUse`/`stop` hooks).
-pub(super) struct CursorCliHarness {
+pub(in crate::relay::local) struct CursorCliHarness {
     injector: Arc<LocalInjector>,
 }
 
 impl CursorCliHarness {
-    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+    pub(in crate::relay::local) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -271,12 +267,12 @@ impl MessagingHarness for CursorCliHarness {
 }
 
 /// Persistent Relay-owned Factory Droid JSON-RPC session.
-pub(super) struct DroidHarness {
+pub(in crate::relay::local) struct DroidHarness {
     injector: Arc<LocalInjector>,
 }
 
 impl DroidHarness {
-    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+    pub(in crate::relay::local) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -332,12 +328,12 @@ impl MessagingHarness for DroidHarness {
 }
 
 /// Copilot chat in VS Code / desktop (verified hooks, requires registration identity).
-pub(super) struct CopilotHarness {
+pub(in crate::relay::local) struct CopilotHarness {
     injector: Arc<LocalInjector>,
 }
 
 impl CopilotHarness {
-    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+    pub(in crate::relay::local) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -390,12 +386,12 @@ impl MessagingHarness for CopilotHarness {
 }
 
 /// Antigravity desktop conversation (verified hooks, requires registration identity).
-pub(super) struct AntigravityHarness {
+pub(in crate::relay::local) struct AntigravityHarness {
     injector: Arc<LocalInjector>,
 }
 
 impl AntigravityHarness {
-    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+    pub(in crate::relay::local) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -452,12 +448,12 @@ impl MessagingHarness for AntigravityHarness {
 /// always waits for the running turn to end: Aside also has `session steer`,
 /// which Agent Relay never uses, so another agent cannot redirect a turn
 /// that is already acting in the person's browser.
-pub(super) struct AsideHarness {
+pub(in crate::relay::local) struct AsideHarness {
     injector: Arc<LocalInjector>,
 }
 
 impl AsideHarness {
-    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+    pub(in crate::relay::local) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -511,13 +507,13 @@ impl MessagingHarness for AsideHarness {
 }
 
 /// Pi (`pi`) and Oh My Pi (`omp`) sessions connected through the bundled extension.
-pub(super) struct PiExtensionHarness {
+pub(in crate::relay::local) struct PiExtensionHarness {
     kind: SessionKind,
     injector: Arc<LocalInjector>,
 }
 
 impl PiExtensionHarness {
-    pub(super) fn new(kind: SessionKind, injector: Arc<LocalInjector>) -> Self {
+    pub(in crate::relay::local) fn new(kind: SessionKind, injector: Arc<LocalInjector>) -> Self {
         Self { kind, injector }
     }
 

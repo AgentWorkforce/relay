@@ -7,11 +7,22 @@
 //! shared app-server may hold several; a claimed thread still needs its lock.
 
 use crate::relay::process::{
-    codex_caller_thread, codex_locked_threads, codex_process_vouches_for_thread, is_codex_tui,
-    resume_argument, ProcessTable,
+    codex_caller_thread, codex_locked_threads, codex_process_vouches_for_reader,
+    codex_process_vouches_for_thread, is_codex_tui, resume_argument, scan_codex_locked_threads,
+    ProcessTable,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(windows)]
+const POINTER_READER_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(windows)]
+static POINTER_READER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// A live process backing a Codex thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +57,25 @@ pub fn process_sessions(
     uid: u32,
     threads: &BTreeSet<String>,
 ) -> Vec<CodexProcessSession> {
+    scan_sessions(table, uid, threads, None)
+}
+
+/// Status and focus need the writer in the selected home. A child tag or a
+/// matching thread ID from another store cannot establish that relationship.
+pub(crate) fn sessions_in_homes(
+    table: &dyn ProcessTable,
+    uid: u32,
+    homes: &HashMap<String, super::CodexConfig>,
+) -> Vec<CodexProcessSession> {
+    scan_sessions(table, uid, &homes.keys().cloned().collect(), Some(homes))
+}
+
+fn scan_sessions(
+    table: &dyn ProcessTable,
+    uid: u32,
+    threads: &BTreeSet<String>,
+    homes: Option<&HashMap<String, super::CodexConfig>>,
+) -> Vec<CodexProcessSession> {
     let mut found = Vec::new();
     if threads.is_empty() {
         return found;
@@ -61,8 +91,10 @@ pub fn process_sessions(
             start: process.start,
             authorizes_callers,
         };
-        if let Some(thread) = table
-            .environment_var(pid, "CODEX_THREAD_ID")
+        if let Some(thread) = homes
+            .is_none()
+            .then(|| table.environment_var(pid, "CODEX_THREAD_ID"))
+            .flatten()
             .map(|id| id.to_lowercase())
             .filter(|id| threads.contains(id))
         {
@@ -77,14 +109,53 @@ pub fn process_sessions(
         if !trust.trusted(table, &executable) {
             continue;
         }
-        for thread in codex_locked_threads(table, pid).intersection(threads) {
-            found.push(session(thread, false));
+        let Ok(files) = table.scan_open_files(pid) else {
+            continue;
+        };
+        let mut locked = BTreeSet::new();
+        let mut outside = BTreeSet::new();
+        for file in &files {
+            let Some(thread) = crate::relay::process::codex_thread_of_lock(file) else {
+                continue;
+            };
+            if let Some(config) = homes.and_then(|h| h.get(&thread)) {
+                if !config
+                    .home
+                    .canonicalize()
+                    .is_ok_and(|home| crate::relay::process::lock_in_home(file, &home))
+                {
+                    outside.insert(thread.clone());
+                }
+            }
+            locked.insert(thread);
         }
-        // The same older Codex can still be an authorizing `resume`.
+        for thread in locked.intersection(threads) {
+            if !outside.contains(thread) {
+                found.push(session(thread, false));
+            }
+        }
+        // Never let an argv match override a writer in another home.
+        if homes.is_some() && !locked.is_empty() {
+            continue;
+        }
+        // A completed empty scan allows the legacy argv route. With locks,
+        // the resumed thread must be one the process actually vouches for.
         let arguments = table.arguments(pid);
         if let Some(thread) = resume_argument(&arguments)
             .map(str::to_lowercase)
-            .filter(|id| threads.contains(id))
+            .filter(|id| {
+                threads.contains(id)
+                    && homes.is_none_or(|homes| {
+                        homes[id].home.canonicalize().is_ok_and(|home| {
+                            super::stop_hook::trust::live::terminal_home_matches(
+                                table, pid, &home, None,
+                            )
+                        })
+                    })
+                    && (locked.is_empty()
+                        || (locked.contains(id)
+                            && codex_process_vouches_for_thread(table, pid, id)))
+            })
         {
             found.push(session(&thread, true));
         }
@@ -92,10 +163,8 @@ pub fn process_sessions(
     found
 }
 
-/// Whether a trusted live Codex of this user runs `resume <thread>` without
-/// holding that thread's writer lock (a Codex too old to hold one). Its
-/// commands cannot be identified on the relay-send socket, which needs the
-/// lock, so a pointer handed to it could never be read: it gets whole texts.
+/// Whether a trusted live Codex of this user runs `resume <thread>` and a
+/// completed scan finds no writer locks (a Codex too old to hold one).
 pub fn resumed_without_lock(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool {
     let thread = thread.to_lowercase();
     if !crate::relay::store::is_uuid(&thread) {
@@ -108,8 +177,93 @@ pub fn resumed_without_lock(table: &dyn ProcessTable, uid: u32, thread: &str) ->
             && table
                 .executable(pid)
                 .is_some_and(|exe| trust.trusted(table, &exe))
-            && !codex_process_vouches_for_thread(table, pid, &thread)
+            && scan_codex_locked_threads(table, pid).is_ok_and(|locked| locked.is_empty())
     })
+}
+
+/// Whether an owned, trusted Codex has positive proof for a read command
+/// from this thread. Queue eligibility can also come from legacy argv or
+/// a shared host that cannot yet vouch for the reader.
+pub(crate) fn has_pointer_reader(table: &Arc<dyn ProcessTable>, uid: u32, thread: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + POINTER_READER_BUDGET;
+        let table = Arc::clone(table);
+        let thread = thread.to_owned();
+        return pointer_reader_before(&POINTER_READER_ACTIVE, deadline, move |deadline| {
+            find_pointer_reader(table.as_ref(), uid, &thread, Some(deadline))
+        });
+    }
+    #[cfg(not(windows))]
+    find_pointer_reader(table.as_ref(), uid, thread, None)
+}
+
+fn find_pointer_reader(
+    table: &dyn ProcessTable,
+    uid: u32,
+    thread: &str,
+    deadline: Option<Instant>,
+) -> bool {
+    let thread = thread.to_lowercase();
+    if !crate::relay::store::is_uuid(&thread) {
+        return false;
+    }
+    let mut trust = Trust::default();
+    for pid in table.all_pids() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
+        let Some(process) = table.process(pid).filter(|process| process.uid == uid) else {
+            continue;
+        };
+        if table
+            .executable(pid)
+            .is_some_and(|exe| trust.trusted(table, &exe))
+            && !table.zombie(pid)
+            && codex_process_vouches_for_reader(table, pid, &thread, deadline)
+            && table.process(pid) == Some(process)
+        {
+            return deadline.is_none_or(|deadline| Instant::now() < deadline);
+        }
+    }
+    false
+}
+
+/// The proof can touch the filesystem as well as waiting for native handle
+/// scans. Let the handoff stop waiting even if one query is stuck. Allow
+/// only one such lookup at a time so a stuck query cannot pile up workers.
+#[cfg(any(windows, test))]
+fn pointer_reader_before(
+    active: &'static AtomicBool,
+    deadline: Instant,
+    lookup: impl FnOnce(Instant) -> bool + Send + 'static,
+) -> bool {
+    struct LookupSlot(&'static AtomicBool);
+    impl Drop for LookupSlot {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+
+    if Instant::now() >= deadline || active.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    let slot = LookupSlot(active);
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("codex-pointer-reader".into())
+        .spawn(move || {
+            let found = Instant::now() < deadline && lookup(deadline);
+            drop(slot);
+            let _ = send.send(found);
+        });
+    if worker.is_err() {
+        return false;
+    }
+    receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(false)
+        && Instant::now() < deadline
 }
 
 /// Whether a Codex that drains `codex queue` runs `thread` now: the
@@ -562,7 +716,10 @@ pub fn reply_capable_threads<'a>(
         {
             continue;
         }
-        let found: Vec<String> = if codex_locked_threads(table, pid).is_empty() {
+        let Ok(locked) = scan_codex_locked_threads(table, pid) else {
+            continue;
+        };
+        let found: Vec<String> = if locked.is_empty() {
             resume_argument(&table.arguments(pid))
                 .map(str::to_lowercase)
                 .filter(|thread| pending.contains(thread))
@@ -570,7 +727,7 @@ pub fn reply_capable_threads<'a>(
                 .collect()
         } else {
             pending
-                .iter()
+                .intersection(&locked)
                 .filter(|thread| codex_process_vouches_for_thread(table, pid, thread))
                 .cloned()
                 .collect()
@@ -590,6 +747,11 @@ pub fn reply_capable_threads<'a>(
 /// ancestor can still identify its child from argv; a lock-backed Codex
 /// without that argv needs the probe client to preserve the environment.
 pub fn needs_probe_reply_client(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool {
+    // Windows always uses the probe for named pipes. Do not scan processes
+    // just to choose the reply command that Windows would use anyway.
+    if cfg!(windows) {
+        return true;
+    }
     let thread = thread.to_lowercase();
     if !crate::relay::store::is_uuid(&thread) {
         return false;
@@ -625,13 +787,17 @@ pub fn open_threads(table: &dyn ProcessTable, uid: u32) -> BTreeSet<String> {
         if !trust.trusted(table, &executable) {
             continue;
         }
-        open.extend(codex_locked_threads(table, pid));
-        if let Some(thread) = resume_argument(&table.arguments(pid))
-            .map(str::to_lowercase)
-            .filter(|id| crate::relay::store::is_uuid(id))
-        {
-            open.insert(thread);
+        let Ok(locked) = scan_codex_locked_threads(table, pid) else {
+            continue;
+        };
+        if locked.is_empty() {
+            open.extend(
+                resume_argument(&table.arguments(pid))
+                    .map(str::to_lowercase)
+                    .filter(|id| crate::relay::store::is_uuid(id)),
+            );
         }
+        open.extend(locked);
     }
     open
 }
@@ -813,6 +979,14 @@ pub(crate) mod tests {
         PathBuf::from("/opt/codex/bin/codex")
     }
 
+    pub fn writer(home: &Path, thread: &str) -> PathBuf {
+        let dir = home.join("thread-writer-locks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{thread}.lock"));
+        std::fs::write(&path, b"").unwrap();
+        path
+    }
+
     pub fn lock(thread: &str) -> PathBuf {
         PathBuf::from(format!(
             "/Users/test/.codex/thread-writer-locks/{thread}.lock"
@@ -975,10 +1149,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// A table that counts trust checks.
+    /// A table that counts trust checks and open-file reads.
     struct Counting {
         inner: FakeProcesses,
         checks: Mutex<Vec<PathBuf>>,
+        file_reads: Mutex<Vec<i32>>,
+        deadlines: Mutex<Vec<(i32, Instant)>>,
     }
 
     impl ProcessTable for Counting {
@@ -999,7 +1175,17 @@ pub(crate) mod tests {
             self.inner.command_line(pid)
         }
         fn open_files(&self, pid: i32) -> Vec<PathBuf> {
+            self.file_reads.lock().unwrap().push(pid);
             self.inner.open_files(pid)
+        }
+        fn scan_opened_files_before(
+            &self,
+            pid: i32,
+            deadline: Instant,
+        ) -> Result<Vec<crate::relay::process::OpenedFile>, crate::relay::process::OpenFilesError>
+        {
+            self.deadlines.lock().unwrap().push((pid, deadline));
+            self.inner.scan_opened_files_before(pid, deadline)
         }
         fn cwd(&self, pid: i32) -> Option<PathBuf> {
             self.inner.cwd(pid)
@@ -1016,6 +1202,8 @@ pub(crate) mod tests {
         let table = Counting {
             inner: trusted_table(),
             checks: Mutex::default(),
+            file_reads: Mutex::default(),
+            deadlines: Mutex::default(),
         };
         table
             .inner
@@ -1928,6 +2116,85 @@ pub(crate) mod tests {
         assert!(!resumed_without_lock(&table, UID, "not-a-thread"));
     }
 
+    #[test]
+    fn pointer_reader_scans_share_one_deadline() {
+        use std::time::Duration;
+
+        let table = Counting {
+            inner: trusted_table(),
+            checks: Mutex::default(),
+            file_reads: Mutex::default(),
+            deadlines: Mutex::default(),
+        };
+        table
+            .inner
+            .insert(600, codex_process(10, &["codex", "resume", OTHER]));
+        table.inner.insert(
+            601,
+            FakeProcess {
+                open_files: vec![lock(SESSION)],
+                ..codex_process(11, &["codex"])
+            },
+        );
+        assert!(!find_pointer_reader(
+            &table,
+            UID,
+            SESSION,
+            Some(Instant::now())
+        ));
+        assert!(table.deadlines.lock().unwrap().is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(find_pointer_reader(&table, UID, SESSION, Some(deadline)));
+        assert_eq!(
+            *table.deadlines.lock().unwrap(),
+            [(600, deadline), (601, deadline)]
+        );
+    }
+
+    #[test]
+    fn a_stuck_pointer_reader_does_not_hold_up_delivery() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        static ACTIVE: AtomicBool = AtomicBool::new(false);
+        let (release, wait) = mpsc::channel();
+        let (started, worker_started) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        assert!(!pointer_reader_before(&ACTIVE, deadline, move |_| {
+            let _ = started.send(());
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            true
+        }));
+        worker_started.recv_timeout(Duration::from_secs(1)).unwrap();
+        // The stalled lookup still holds its slot. Another delivery can
+        // fall back to full text without starting a second lookup.
+        let next_deadline = Instant::now() + Duration::from_secs(5);
+        assert!(!pointer_reader_before(&ACTIVE, next_deadline, |_| true));
+        release.send(()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_probe_reply_client_requires_no_handle_scan() {
+        let table = Counting {
+            inner: trusted_table(),
+            checks: Mutex::default(),
+            file_reads: Mutex::default(),
+            deadlines: Mutex::default(),
+        };
+        table.inner.insert(
+            600,
+            FakeProcess {
+                open_files: vec![lock(SESSION)],
+                ..codex_process(11, &["codex", "resume", SESSION])
+            },
+        );
+        assert!(needs_probe_reply_client(&table, UID, SESSION));
+        assert!(table.file_reads.lock().unwrap().is_empty());
+        assert!(table.checks.lock().unwrap().is_empty());
+    }
+
     // Review (local.rs reply hint): only a Codex that can vouch for its
     // commands makes a reply command possible.
     #[test]
@@ -1944,11 +2211,10 @@ pub(crate) mod tests {
         assert!(reply_capable(&table, UID, SESSION));
         assert!(reply_capable(&table, UID, OTHER));
         assert!(needs_probe_reply_client(&table, UID, SESSION));
-        assert!(!needs_probe_reply_client(
-            &table,
-            UID,
-            "33333333-3333-4333-8333-333333333333"
-        ));
+        assert_eq!(
+            needs_probe_reply_client(&table, UID, "33333333-3333-4333-8333-333333333333"),
+            cfg!(windows)
+        );
         table.insert(600, codex_process(10, &["codex", "app-server"]));
         // A TUI holding just this thread's lock.
         table.insert(
@@ -1967,13 +2233,16 @@ pub(crate) mod tests {
                 ..codex_process(11, &["codex", "resume", SESSION])
             },
         );
-        assert!(!needs_probe_reply_client(&table, UID, SESSION));
+        assert_eq!(
+            needs_probe_reply_client(&table, UID, SESSION),
+            cfg!(windows)
+        );
         assert!(!reply_capable(&table, UID + 1, SESSION));
         assert!(!reply_capable(&table, UID, OTHER));
         // An older Codex without locks, resumed on the thread.
         table.insert(602, codex_process(12, &["codex", "resume", OTHER]));
         assert!(reply_capable(&table, UID, OTHER));
-        assert!(!needs_probe_reply_client(&table, UID, OTHER));
+        assert_eq!(needs_probe_reply_client(&table, UID, OTHER), cfg!(windows));
         // A resume whose process holds another thread's lock cannot vouch.
         table.insert(
             602,
@@ -1984,6 +2253,60 @@ pub(crate) mod tests {
         );
         assert!(!reply_capable(&table, UID, OTHER));
         assert!(!reply_capable(&table, UID, "not-a-thread"));
+    }
+
+    #[test]
+    fn legacy_resume_requires_a_completed_scan_without_writer_locks() {
+        use crate::relay::process::{OpenFilesError, ProcessSnapshot};
+        use std::sync::Arc;
+
+        let cases = [
+            ("timeout", Some(OpenFilesError::TimedOut), vec![], false),
+            ("saturation", Some(OpenFilesError::Saturated), vec![], false),
+            (
+                "unavailable",
+                Some(OpenFilesError::Unavailable),
+                vec![],
+                false,
+            ),
+            ("wrong lock", None, vec![lock(OTHER)], false),
+            ("completed empty scan", None, vec![], true),
+        ];
+        for (case, error, open_files, expected) in cases {
+            let table = Arc::new(trusted_table());
+            table.insert(
+                600,
+                FakeProcess {
+                    open_files,
+                    ..codex_process(10, &["codex", "resume", SESSION])
+                },
+            );
+            if let Some(error) = error {
+                table.open_files_errors.lock().unwrap().insert(600, error);
+            }
+            let paths_first = ProcessSnapshot::new(table.clone());
+            let inodes_first = ProcessSnapshot::new(table);
+            assert_eq!(inodes_first.scan_opened_files(600).err(), error, "{case}");
+            for snapshot in [paths_first, inodes_first] {
+                assert_eq!(
+                    scan_codex_locked_threads(&snapshot, 600).err(),
+                    error,
+                    "{case}"
+                );
+                assert_eq!(reply_capable(&snapshot, UID, SESSION), expected, "{case}");
+                assert_eq!(
+                    resumed_without_lock(&snapshot, UID, SESSION),
+                    expected,
+                    "{case}"
+                );
+                assert_eq!(thread_is_live(&snapshot, UID, SESSION), expected, "{case}");
+                assert_eq!(
+                    open_threads(&snapshot, UID).contains(SESSION),
+                    expected,
+                    "{case}"
+                );
+            }
+        }
     }
 
     // Review (process.rs:208): a command below an `exec` Codex is not an

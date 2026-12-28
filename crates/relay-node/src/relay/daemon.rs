@@ -216,6 +216,10 @@ pub struct Core {
     /// `idle` or `active`. Retried every lifecycle pass until the update
     /// succeeds, so an outage never leaves an ended agent shown active.
     pub(crate) presence_pending: std::sync::Mutex<std::collections::BTreeMap<String, &'static str>>,
+    /// Desktop agents whose owner recovery could not be settled yet, by id.
+    /// Tried again every discovery pass until Relaycast answers.
+    pub(crate) desktop_recovery_pending: std::sync::Mutex<BTreeMap<String, u64>>,
+    pub(crate) desktop_recovery_sequence: std::sync::atomic::AtomicU64,
     /// Agents being renamed away from: what is already addressed to them
     /// is still delivered, to the same session, until they are removed.
     pub(crate) retiring: Mutex<BTreeMap<String, (Registration, Secret)>>,
@@ -296,7 +300,7 @@ impl Core {
         let relaycast_backoff = Arc::new(RelaycastBackoff::default());
         let (shutdown, _) = watch::channel(false);
         let store = StoreHandle::open_agent_store(
-            config.app_data_dir.join(app_store::STORE_FILE),
+            app_store::store_path(&config.app_data_dir),
             &machine_prefix,
         );
         // Persist the installation-scoped Cloud reconciliation id before
@@ -368,6 +372,8 @@ impl Core {
             presence_announced: std::sync::atomic::AtomicBool::new(false),
             integration_settings: std::sync::Mutex::new(()),
             presence_pending: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            desktop_recovery_pending: std::sync::Mutex::default(),
+            desktop_recovery_sequence: std::sync::atomic::AtomicU64::new(0),
             retiring: Mutex::default(),
             gate_locks: KeyedLocks::default(),
             gate_renewals: Mutex::default(),
@@ -1265,6 +1271,7 @@ mod key_migration_tests {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            registered_target: None,
             gate: None,
             control_url: None,
         }

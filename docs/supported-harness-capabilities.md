@@ -1,0 +1,156 @@
+# Supported harness capabilities
+
+What Relay can do with a session depends on the harness, where it runs, and which hooks or extensions are enabled. This page explains each rating in the [README table](../README.md#supported-session-capabilities).
+
+## How to read the ratings
+
+| Capability       | ✅ Full                                                        | 🟡 Partial                                                                   | ❌ None                               |
+| ---------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------- |
+| Messaging        | Relay can deliver messages to the session                      | Delivery is limited by hook timing, or goes to a separate session per sender | No enabled route                      |
+| Live work status | Relay reads whether the session is working from live evidence  | Only some sessions or turns are covered                                      | No verified source                    |
+| Approval waits   | Relay detects the wait, and an authorized caller can answer it | Relay detects the wait, but you answer it in the session                     | Relay cannot tell it is waiting       |
+| Questions        | Relay can send the session's questions to your inbox           | Only some versions or surfaces work, or the full path is not yet proven live | No route, or no question tool to hook |
+| Focus session    | A client can bring the existing session to the front           | Only some surfaces work, or an extra condition applies                       | No verified way to find its window    |
+
+A rating assumes the harness's hook, plugin or extension is installed and loaded in the session. "Relay-managed" means Relay started the session.
+
+## Claude Code
+
+| Capability       | Terminal                    | Local desktop                       | Relay-managed                   | Cloud              |
+| ---------------- | --------------------------- | ----------------------------------- | ------------------------------- | ------------------ |
+| Messaging        | ✅ Peer inbox               | ✅ Peer inbox                       | ✅ Native channel or peer inbox | ✅ Cloud transport |
+| Live work status | ✅ Local registry           | ✅ Local registry                   | ✅ Registry and managed process | ❌                 |
+| Approval waits   | 🟡 Detect only, in registry | 🟡 Detect only, in registry         | ✅ Detect and answer            | ❌                 |
+| Questions        | ✅ Hook                     | 🟡 Local hook, where available      | ✅ Hook                         | ❌                 |
+| Focus session    | ✅ Terminal                 | ✅ Link to the exact Claude session | 🟡 Needs a separate handover    | ❌                 |
+
+Relay's Claude Code hook does not run in cloud sessions, so questions there stay in Claude.
+
+## Codex
+
+| Capability       | Terminal or desktop                            | Relay-managed                       |
+| ---------------- | ---------------------------------------------- | ----------------------------------- |
+| Messaging        | ✅ Thread router                               | ✅ Managed router                   |
+| Live work status | ✅ Live thread and turn log                    | ✅ Thread or managed process        |
+| Approval waits   | ❌                                             | ✅ Detect and answer                |
+| Questions        | 🟡 Codex 0.135 or later; desktop unverified    | 🟡 Codex 0.135 or later             |
+| Focus session    | ✅ Terminal, or link to the exact Codex thread | 🟡 Only with a verified local owner |
+
+Older Codex versions ask in their own dialog. See [Codex questions](harnesses/codex.md).
+
+## Grok
+
+| Capability       | Support | Details                                                                                                     |
+| ---------------- | ------- | ----------------------------------------------------------------------------------------------------------- |
+| Messaging        | ✅      | Agent Client Protocol (ACP)                                                                                 |
+| Live work status | ✅      | Turn events                                                                                                 |
+| Approval waits   | 🟡      | Detect only                                                                                                 |
+| Questions        | 🟡      | Uses Relay's Claude Code hook. Returning an answer to a live session is [not yet proven](harnesses/grok.md) |
+| Focus session    | 🟡      | Interactive terminal sessions only                                                                          |
+
+## OpenCode
+
+| Capability       | Support | Details                                                                                               |
+| ---------------- | ------- | ----------------------------------------------------------------------------------------------------- |
+| Messaging        | ✅      | Relay-run server or plugin                                                                            |
+| Live work status | ✅      | Server or plugin status                                                                               |
+| Approval waits   | ❌      |                                                                                                       |
+| Questions        | ✅      | Server or plugin. The plugin route is not available on Windows. See [OpenCode](harnesses/opencode.md) |
+| Focus session    | ❌      | One process can hold several chats                                                                    |
+
+## Pi and Oh My Pi
+
+| Capability       | Support | Details                                                                     |
+| ---------------- | ------- | --------------------------------------------------------------------------- |
+| Messaging        | ✅      | Extension                                                                   |
+| Live work status | ✅      | Extension heartbeat                                                         |
+| Approval waits   | ❌      |                                                                             |
+| Questions        | ✅      | Extension. Not available on Windows. See [Pi and Oh My Pi](harnesses/pi.md) |
+| Focus session    | ✅      | Terminal                                                                    |
+
+## Muse
+
+| Capability       | Support | Details                                       |
+| ---------------- | ------- | --------------------------------------------- |
+| Messaging        | ✅      | Courier or Paseo                              |
+| Live work status | ✅      | Run events                                    |
+| Approval waits   | ❌      |                                               |
+| Questions        | ❌      | Not applicable: Muse has no question tool     |
+| Focus session    | 🟡      | Interactive terminal sessions only, not Paseo |
+
+This covers local Muse sessions. For the hosted assistant, see [muse.ai push via hooks](muse-ai-hooks.md).
+
+## Cursor
+
+Covers the CLI and the editor.
+
+| Capability       | Support | Details                                                                  |
+| ---------------- | ------- | ------------------------------------------------------------------------ |
+| Messaging        | 🟡      | [Hook delivery](#hook-delivery)                                          |
+| Live work status | 🟡      | Turn generation and hooks. Turns without a prompt hook can be missed     |
+| Approval waits   | ❌      |                                                                          |
+| Questions        | ❌      | Cursor asks through its own servers, where hooks cannot see the question |
+| Focus session    | 🟡      | CLI terminal only                                                        |
+
+## Devin
+
+| Capability       | Support | Details                                                                |
+| ---------------- | ------- | ---------------------------------------------------------------------- |
+| Messaging        | 🟡      | [Hook delivery](#hook-delivery) locally, with a cloud fallback         |
+| Live work status | 🟡      | Local hooks only; cloud sessions report nothing                        |
+| Approval waits   | ❌      |                                                                        |
+| Questions        | 🟡      | Local only, and [not yet proven in a live session](harnesses/devin.md) |
+| Focus session    | 🟡      | CLI terminal only                                                      |
+
+## Copilot
+
+Covers VS Code and the GitHub Copilot app on macOS and Windows. Standalone Copilot CLI sessions are not supported.
+
+| Capability       | Support | Details                                                             |
+| ---------------- | ------- | ------------------------------------------------------------------- |
+| Messaging        | 🟡      | [Hook delivery](#hook-delivery), up to 59 minutes after a turn ends |
+| Live work status | ✅      | Native turn journal                                                 |
+| Approval waits   | ❌      |                                                                     |
+| Questions        | 🟡      | Hooks, not yet proven end to end in either app                      |
+| Focus session    | ❌      |                                                                     |
+
+See [Copilot desktop and VS Code](harnesses/copilot-vscode.md) for setup.
+
+## Antigravity
+
+Covers the CLI and the desktop app.
+
+| Capability       | Support | Details                                                                    |
+| ---------------- | ------- | -------------------------------------------------------------------------- |
+| Messaging        | 🟡      | [Hook delivery](#hook-delivery)                                            |
+| Live work status | ✅      | Invocation and stop hooks                                                  |
+| Approval waits   | ❌      |                                                                            |
+| Questions        | 🟡      | CLI only, and [not yet proven in a live session](harnesses/antigravity.md) |
+| Focus session    | 🟡      | CLI terminal only                                                          |
+
+## OpenClaw and Hermes
+
+| Capability       | Support | Details                                                                                    |
+| ---------------- | ------- | ------------------------------------------------------------------------------------------ |
+| Messaging        | 🟡      | Local gateway, which must be enabled. Each sender gets its own session, not your open chat |
+| Live work status | ❌      |                                                                                            |
+| Approval waits   | ❌      |                                                                                            |
+| Questions        | ❌      | Not applicable: these sessions have no dialog for a person                                 |
+| Focus session    | ❌      |                                                                                            |
+
+## Factory Droid
+
+Every capability is ❌. Relay-managed Droid is disabled until inherited MCP server startup can be isolated, and Relay does not take over Droid sessions you start yourself. See [Factory Droid](harnesses/droid.md).
+
+## Hook delivery
+
+Cursor, Devin, Copilot and Antigravity receive local messages when one of their hooks runs. A message can arrive in the middle of a turn, and Relay cannot hold it for the next turn. An idle session can be woken only while its stop hook is waiting or another delivery route is available.
+
+## Reading status, focusing and answering
+
+- **Status:** use `sessions.list` and read `work_status`. **In progress** can include an approval wait Relay cannot see. When evidence expires or is ambiguous, status falls back to **Unknown** unless another fresh source is available. A pending question can coexist with ongoing work.
+- **Focus:** use `sessions.navigation` to request a focus plan. The client must verify the exact terminal or app target before opening it. Relay never starts or resumes a session to satisfy a focus request.
+- **Approvals:** only authorized callers can answer managed approval requests.
+- **Questions:** see [question escalation](question-escalation.md) for where questions go and how answers return.
+
+For platform limits, status freshness and adapter internals, see [runtime adapters in Relay](../crates/relay-node/docs/harness-adapters.md).

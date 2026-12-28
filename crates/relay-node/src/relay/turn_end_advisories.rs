@@ -120,6 +120,7 @@ pub enum Reach {
 pub fn reach(kind: SessionKind) -> Reach {
     use Reach::{Available, Unavailable};
     match kind {
+        SessionKind::External => Unavailable("External status reports have no hook"),
         SessionKind::Codex => Available("codex_stop_hook (Stop)"),
         SessionKind::Copilot => Available("copilot chat delivery hooks (stop, end_turn)"),
         SessionKind::Antigravity => Available("antigravity lifecycle hooks (Stop, NO_TOOL_CALL)"),
@@ -153,7 +154,7 @@ pub fn reach(kind: SessionKind) -> Reach {
 
 /// Every session kind, for [`reach_report`]. [`reach`] matches each one by
 /// name, so a new kind cannot be added without deciding its reach.
-pub const KINDS: [SessionKind; 18] = [
+pub const KINDS: [SessionKind; 19] = [
     SessionKind::ClaudeTerminal,
     SessionKind::ClaudeCloud,
     SessionKind::Codex,
@@ -172,6 +173,7 @@ pub const KINDS: [SessionKind; 18] = [
     SessionKind::Droid,
     SessionKind::Antigravity,
     SessionKind::Aside,
+    SessionKind::External,
 ];
 
 /// [`reach`] for every kind, as `status.get`-style JSON: `{kind:
@@ -355,6 +357,7 @@ mod tests {
             "grok-open",
             "openclaw",
             "hermes",
+            "external",
         ] {
             assert_eq!(report[unavailable]["available"], false, "{unavailable}");
         }

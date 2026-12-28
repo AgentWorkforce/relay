@@ -158,6 +158,9 @@ struct Record {
     notified: bool,
     /// Closed because the session answered it itself (OpenCode's dialog).
     answered_in_session: bool,
+    /// Confirmation of an actual blocking OpenCode dialog, independent of
+    /// the longer-lived inbox question. Never used as answer authority.
+    confirmed: Option<(Instant, i64)>,
     /// The owner-inbox items it was filed as, one per question, in order;
     /// empty when it went as a direct message.
     items: Vec<String>,
@@ -180,6 +183,47 @@ fn records() -> MutexGuard<'static, HashMap<String, Record>> {
     let now = Instant::now();
     records.retain(|_, record| now < record.expires + KEEP);
     records
+}
+
+#[derive(Default)]
+pub(crate) struct PendingQuestion {
+    pub blocking: bool,
+}
+
+/// Take a redacted snapshot before acquiring the presentation lock. A
+/// forwarded hook can continue immediately. Only native waits block a turn.
+pub(crate) fn pending_for_status(
+    store: &crate::relay::store::Store,
+) -> HashMap<Target, PendingQuestion> {
+    let records = records();
+    let now = Instant::now();
+    let mut result = HashMap::<Target, PendingQuestion>::new();
+    for record in records.values() {
+        if record.state != State::Open || record.expires <= now || record.answered_in_session {
+            continue;
+        }
+        let Some(registration) = store.registration_for(&record.target) else {
+            continue;
+        };
+        if registration.archived_at.is_some()
+            || registration.agent_id != record.agent_id
+            || registration
+                .spawn
+                .as_ref()
+                .is_some_and(|s| s.taken_over_at.is_some())
+        {
+            continue;
+        }
+        // Codex and Claude already check their native pending stores on
+        // every read. A hook refusal alone never proves a blocked turn.
+        let blocking = matches!(record.via, Via::OpenCode { .. })
+            && record.confirmed.is_some_and(|(start, at)| {
+                now.saturating_duration_since(start) < crate::relay::session_status::TTL
+                    && crate::relay::session_status::fresh(at, crate::relay::state::now_ms())
+            });
+        result.entry(record.target.clone()).or_default().blocking |= blocking;
+    }
+    result
 }
 
 fn new_reference() -> Option<String> {
@@ -700,7 +744,7 @@ fn opencode_polled() -> MutexGuard<'static, HashMap<Target, String>> {
 /// waits on (`pending`, or `None` when the session is gone): answered or
 /// dismissed in its own dialog, or the session ended. A late inbox answer
 /// is then refused.
-fn close_answered_in_session(target: &Target, pending: Option<&[String]>) {
+fn close_answered_in_session(target: &Target, pending: Option<(&str, &[String], (Instant, i64))>) {
     for record in records().values_mut() {
         let Via::OpenCode { request } = &record.via else {
             continue;
@@ -708,11 +752,18 @@ fn close_answered_in_session(target: &Target, pending: Option<&[String]>) {
         if record.target != *target || !matches!(record.state, State::Open | State::Unsent) {
             continue;
         }
-        if pending.is_none_or(|pending| !pending.contains(request)) {
-            record.state = State::Answered;
-            record.answered_in_session = true;
-            record.notified = true;
+        if let Some((agent_id, ids, read_at)) = pending {
+            if record.agent_id != agent_id {
+                continue;
+            }
+            if ids.contains(request) {
+                record.confirmed = Some(read_at);
+                continue;
+            }
         }
+        record.state = State::Answered;
+        record.answered_in_session = true;
+        record.notified = true;
     }
 }
 
@@ -791,7 +842,23 @@ impl Core {
         asked: Asked<'_>,
         limit: Duration,
     ) -> Escalation {
-        match tokio::time::timeout(limit, self.escalate_question(registration, asked)).await {
+        self.escalate_question_within_as(registration, None, asked, limit)
+            .await
+    }
+
+    /// `escalate_question_within`, sent with `held`, the token of a spawn
+    /// that has not saved `registration` yet, when the store holds none
+    /// for it.
+    pub(crate) async fn escalate_question_within_as(
+        &self,
+        registration: &Registration,
+        held: Option<Secret>,
+        asked: Asked<'_>,
+        limit: Duration,
+    ) -> Escalation {
+        match tokio::time::timeout(limit, self.escalate_question_as(registration, held, asked))
+            .await
+        {
             Ok(escalation) => escalation,
             Err(_) => {
                 crate::relay::diagnostics::write(format_args!(
@@ -813,6 +880,15 @@ impl Core {
         registration: &Registration,
         asked: Asked<'_>,
     ) -> Escalation {
+        self.escalate_question_as(registration, None, asked).await
+    }
+
+    async fn escalate_question_as(
+        &self,
+        registration: &Registration,
+        held: Option<Secret>,
+        asked: Asked<'_>,
+    ) -> Escalation {
         if !self.store.read(settings::on) || asked.questions.is_empty() {
             return Escalation::Off;
         }
@@ -827,10 +903,15 @@ impl Core {
         if let Some((reference, inbox)) = open_for(&base_key, &registration.agent_id) {
             return Escalation::Sent { reference, inbox };
         }
-        // A launched agent acts through its relaygate registration.
-        let Some((acting, token)) = self
+        // A launched agent acts through its relaygate registration; a
+        // spawn that has not saved it yet, through the token it holds.
+        let Some((base_url, token)) = self
             .agent_credential(&registration.name)
             .filter(|(current, _)| current.agent_id == registration.agent_id)
+            .map(|(current, token)| (current.base_url, token))
+            // A saved agent of the same name but another id is not this
+            // one: `held` is this intent's own agent's token.
+            .or_else(|| held.map(|token| (registration.base_url.clone(), token)))
         else {
             return Escalation::Failed(format!("@{} is not registered", registration.name));
         };
@@ -844,10 +925,7 @@ impl Core {
                 return escalation;
             }
         }
-        let (inbox, inbox_id) = match self
-            .question_inbox(registration, (&acting.base_url, &token))
-            .await
-        {
+        let (inbox, inbox_id) = match self.question_inbox(registration, (&base_url, &token)).await {
             Ok(inbox) => inbox,
             Err(error) => return Escalation::Failed(error),
         };
@@ -866,6 +944,7 @@ impl Core {
             sending: false,
             notified: false,
             answered_in_session: false,
+            confirmed: None,
             items: Vec::new(),
         };
         let (reference, key) = loop {
@@ -893,7 +972,7 @@ impl Core {
             TTL.as_secs() / 60,
         );
         let sent = client::send_dm(
-            &acting.base_url,
+            &base_url,
             &token,
             &Endpoint::Name(inbox.clone()),
             &message,
@@ -1310,6 +1389,7 @@ impl Core {
         let spawned = registration.spawn.is_some();
         let registration = registration.clone();
         let (injector, held) = (self.plugins.injector.clone(), registration.clone());
+        let read_at = (Instant::now(), crate::relay::state::now_ms());
         let Some(pending) = tokio::task::spawn_blocking(move || injector.opencode_questions(&held))
             .await
             .ok()
@@ -1321,7 +1401,10 @@ impl Core {
             .iter()
             .filter_map(|request| request["id"].as_str().map(str::to_string))
             .collect();
-        close_answered_in_session(&registration.target, Some(&ids));
+        close_answered_in_session(
+            &registration.target,
+            Some((&registration.agent_id, &ids, read_at)),
+        );
         for request in &pending {
             let Some(id) = request["id"].as_str() else {
                 continue;
@@ -1397,7 +1480,16 @@ impl Core {
                     self.answer_opencode_unasked(&registration, request, "it was not sent")
                         .await;
                 }
-                Escalation::Sent { .. } | Escalation::Off => {}
+                Escalation::Sent { reference, .. } => {
+                    if let Some(record) = records().get_mut(&reference).filter(|r| {
+                        r.target == registration.target
+                            && r.agent_id == registration.agent_id
+                            && matches!(&r.via,Via::OpenCode{request} if request==id)
+                    }) {
+                        record.confirmed = Some(read_at);
+                    }
+                }
+                Escalation::Off => {}
             }
         }
     }

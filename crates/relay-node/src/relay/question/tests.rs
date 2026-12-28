@@ -254,6 +254,7 @@ fn record(registration: &Registration, base_key: &str) -> Record {
         sending: false,
         notified: false,
         answered_in_session: false,
+        confirmed: None,
         items: Vec::new(),
     }
 }
@@ -2469,6 +2470,97 @@ fn codex_hook_payloads_keep_their_shape_across_versions() {
     }
 }
 
+/// Codex 0.180's `request_user_input_async` (captured live from an
+/// app-server thread) asks `{questions: [{title, options: [label]}]}`: read
+/// whole, each question taking an answer in the person's own words. Any
+/// other shape is not read, and Codex runs the tool.
+#[test]
+fn codex_0_180_async_questions_are_read() {
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/codex-0.180-pre-tool-use-request-user-input-async.json"
+    ));
+    assert_eq!(input["hook_event_name"], "PreToolUse");
+    assert_eq!(input["tool_name"], "request_user_input_async");
+    let tool = input["tool_name"].as_str().unwrap();
+    assert!(crate::relay::codex::stop_hook::QUESTION_TOOLS.contains(&tool));
+    let questions = text::codex_tool_questions(&input["tool_input"]).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].text, "Pick a colour?");
+    assert_eq!(
+        questions[0]
+            .options
+            .iter()
+            .map(|choice| choice.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Red", "Blue"]
+    );
+    assert!(questions[0].free && !questions[0].multi);
+    // No options: one open question.
+    let open = text::codex_tool_questions(&json!({"questions": [{"title": "Why?"}]})).unwrap();
+    assert!(open[0].options.is_empty() && open[0].free);
+    for bad in [
+        json!({"questions": []}),
+        json!({"questions": [{"title": "  "}]}),
+        json!({"questions": [{"title": "Pick?", "options": "Red"}]}),
+        json!({"questions": [{"title": "Pick?", "options": [{"x": 1}]}]}),
+        json!({"questions": [{"options": ["Red"]}]}),
+    ] {
+        assert!(text::codex_tool_questions(&bad).is_none(), "{bad}");
+    }
+}
+
+/// Codex 0.180's async question, with nobody named, is filed in the owner's
+/// inbox with a severity and its options as choices, and the tapped choice
+/// is typed into the session as the person's next message.
+#[tokio::test]
+async fn a_codex_0_180_async_question_is_filed_in_the_owners_inbox() {
+    let (base, hits) = relaycast(false);
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/codex-0.180-pre-tool-use-request-user-input-async.json"
+    ));
+    let thread = input["session_id"].as_str().unwrap();
+    let asker = registration(
+        "asker-codex-async",
+        Target::new(SessionKind::Codex, thread),
+        &base,
+    );
+    let cloud = InboxCloud::new([
+        json!({"status": "pending"}),
+        json!({"data": {"status": "answered", "answer": "Blue", "choice_ids": ["o2"], "choice_id": "o2"}}),
+    ]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let reason = core
+        .escalate_codex_hook_question(&asker, &input["tool_input"], "/work/project")
+        .await
+        .expect("filed");
+    assert!(reason.contains("Needs your input"), "{reason}");
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    let body = &filed[0];
+    assert_eq!(body["severity"], "blocking");
+    assert_eq!(body["choices"][0]["label"], "Red");
+    assert_eq!(body["choices"][1]["label"], "Blue");
+    let (reference, via) = records()
+        .iter()
+        .find(|(_, record)| record.target.id == thread)
+        .map(|(reference, record)| (reference.clone(), record.via.clone()))
+        .unwrap();
+    assert_eq!(via, Via::Session, "the answer is typed into the session");
+    until("the answer", || !injector.typed().is_empty()).await;
+    assert_eq!(
+        injector.typed(),
+        vec![format!("[Answer to question {reference}] 2. Blue")]
+    );
+    assert!(
+        hits.lock()
+            .unwrap()
+            .iter()
+            .all(|hit| !hit.starts_with("POST /v1/dm")),
+        "no direct message"
+    );
+}
+
 /// Antigravity's `ask_question` (`fixtures/questions/agy-1.6.1-...`, from
 /// agy's own hook reference and tool schema): sent once to the inbox, each
 /// question with its options and Antigravity's write-in; another shape asks
@@ -3443,6 +3535,7 @@ async fn an_opencode_question_is_answered_from_the_inbox_once() {
     let (core, _temp) = opencode_core(&base, &asker, &server);
     server.ask(Some(vec![opencode_request(session, "que_oc_1")]));
     core.poll_opencode_questions().await;
+    assert!(pending_for_status(&core.store.snapshot())[&asker.target].blocking);
     core.poll_opencode_questions().await;
     assert_eq!(dm_count(&hits), 1, "once");
     let reference = reference_for(session);
@@ -3465,6 +3558,7 @@ async fn an_opencode_question_is_answered_from_the_inbox_once() {
     else {
         panic!("answered");
     };
+    assert!(!pending_for_status(&core.store.snapshot()).contains_key(&asker.target));
     assert_eq!(
         server.replies.lock().unwrap().as_slice(),
         [("que_oc_1".to_string(), json!([["pnpm"]]))]
@@ -3902,6 +3996,7 @@ async fn a_spawned_opencode_question_goes_to_the_inbox_or_gets_no_answer() {
     else {
         panic!("answered");
     };
+    assert!(!pending_for_status(&core.store.snapshot()).contains_key(&asker.target));
     assert_eq!(
         server.replies.lock().unwrap().as_slice(),
         [("que_sp_1".to_string(), json!([["npm"]]))]
@@ -4790,4 +4885,158 @@ async fn an_answer_read_as_the_account_changes_is_not_delivered() {
         vec![text::expired_line(&reference)],
         "closed, not answered"
     );
+}
+
+#[test]
+fn a_long_session_line_keeps_every_question_s_typed_words() {
+    let label = |c: char| "x".repeat(99) + &c.to_string();
+    let ask = |header: &str, labels: &[String]| Question {
+        id: String::new(),
+        header: header.into(),
+        text: String::new(),
+        options: labels
+            .iter()
+            .map(|label| Choice {
+                label: label.clone(),
+                description: String::new(),
+            })
+            .collect(),
+        multi: true,
+        free: true,
+    };
+    let (a, b, c) = (label('a'), label('b'), label('c'));
+    let first = ask("First", &[a.clone(), b.clone()]);
+    let second = ask("Second", &[c.clone(), "d".into()]);
+    let mixed = |labels: &[(usize, &String)], words: &str| Answer {
+        values: labels
+            .iter()
+            .map(|(_, label)| (*label).clone())
+            .chain([words.to_string()])
+            .collect(),
+        shown: labels
+            .iter()
+            .map(|(number, label)| format!("{number}. {label}"))
+            .chain([words.to_string()])
+            .collect::<Vec<_>>()
+            .join(", "),
+        brief: Some(text::with_typed(
+            &text::numbered(labels.iter().map(|(number, _)| *number)),
+            words,
+        )),
+    };
+    let long = format!("{} keep the logs", "y".repeat(3_980));
+    let answers = [
+        mixed(&[(1, &a), (2, &b)], &long),
+        mixed(&[(1, &c)], "only after a backup"),
+    ];
+    let questions = [first.clone(), second.clone()];
+    let line = text::answer_line("q0123abcd", &questions, &answers);
+    assert!(line.contains(&format!("First: options 1, 2; typed: {long}")));
+    assert!(line.ends_with("Second: option 1; typed: only after a backup"));
+    // A line that fits keeps its labels.
+    let short = [mixed(&[(2, &"d".to_string())], "now")];
+    assert_eq!(
+        text::answer_line("q0123abcd", std::slice::from_ref(&second), &short),
+        "[Answer to question q0123abcd] 2. d, now"
+    );
+    // Where even the short form does not fit, the line says it is cut.
+    let longer = format!("{} only after a backup", "z".repeat(80));
+    let answers = [mixed(&[(1, &a)], &long), mixed(&[(1, &c)], &longer)];
+    let line = text::answer_line("q0123abcd", &questions, &answers);
+    let body = line
+        .strip_prefix("[Answer to question q0123abcd] ")
+        .unwrap();
+    assert_eq!(body.chars().count(), text::MAX_ANSWER);
+    assert!(
+        line.ends_with(text::CUT_NOTE),
+        "{}",
+        &line[line.len() - 120..]
+    );
+}
+
+#[test]
+fn a_choice_only_answer_with_long_labels_gives_way_to_a_later_condition() {
+    let ask = |header: &str, labels: Vec<String>| Question {
+        id: String::new(),
+        header: header.into(),
+        text: String::new(),
+        options: labels
+            .into_iter()
+            .map(|label| Choice {
+                label,
+                description: String::new(),
+            })
+            .collect(),
+        multi: true,
+        free: true,
+    };
+    let labels: Vec<String> = (0..10).map(|n| format!("{n}{}", "L".repeat(189))).collect();
+    let first = ask("First", labels.clone());
+    let second = ask("Second", vec!["go".into(), "stop".into()]);
+    let questions = [first.clone(), second.clone()];
+    // First: all ten long labels by number (as text::resolve gives them).
+    let all = (1..=10)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let chose = text::resolve(std::slice::from_ref(&first), &all).unwrap();
+    assert_eq!(
+        chose[0].brief.as_deref(),
+        Some("options 1, 2, 3, 4, 5, 6, 7, 8, 9, 10")
+    );
+    let words = format!("{} only after a backup", "w".repeat(2_280));
+    let typed = Answer {
+        values: vec!["go".into(), words.clone()],
+        shown: format!("1. go, {words}"),
+        brief: Some(text::with_typed("option 1", &words)),
+    };
+    let line = text::answer_line("q0123abcd", &questions, &[chose[0].clone(), typed]);
+    assert!(!line.ends_with(text::CUT_NOTE));
+    assert!(line.starts_with("[Answer to question q0123abcd] First: options 1, 2, 3"));
+    assert!(line.ends_with("only after a backup"));
+}
+
+#[test]
+fn status_only_exposes_open_unexpired_questions_for_the_exact_registration() {
+    use crate::relay::store::Store;
+    let target = Target::new(SessionKind::OpenCode, "ses_statusProof");
+    let mut store = Store::default();
+    let asker = registration("status-proof", target.clone(), "https://cast.test");
+    store.registrations.push(asker.clone());
+    let (reference, _) = reserved(&asker, "question-status-proof");
+    assert!(!pending_for_status(&store)[&target].blocking);
+    store.registrations[0].agent_id.push('2');
+    assert!(pending_for_status(&store).is_empty());
+    store.registrations[0] = asker.clone();
+    store.registrations[0].target.kind = SessionKind::OpenCodeOpen;
+    assert!(pending_for_status(&store).is_empty());
+    store.registrations[0] = asker;
+    records().get_mut(&reference).unwrap().via = Via::OpenCode {
+        request: "req".into(),
+    };
+    let agent = &store.registrations[0].agent_id;
+    let ids = vec!["req".to_string()];
+    let now = crate::relay::state::now_ms();
+    assert!(!pending_for_status(&store)[&target].blocking);
+    close_answered_in_session(&target, Some((agent, &ids, (Instant::now(), now - 60_000))));
+    assert!(!pending_for_status(&store)[&target].blocking);
+    close_answered_in_session(&target, Some((agent, &ids, (Instant::now(), now))));
+    assert!(pending_for_status(&store)[&target].blocking);
+    for state in [
+        State::Delivering,
+        State::Answered,
+        State::Unsent,
+        State::Expired,
+    ] {
+        records().get_mut(&reference).unwrap().state = state;
+        assert!(pending_for_status(&store).is_empty());
+    }
+    {
+        let mut records = records();
+        let item = records.get_mut(&reference).unwrap();
+        item.state = State::Open;
+        item.expires = Instant::now();
+    }
+    assert!(pending_for_status(&store).is_empty());
+    records().remove(&reference);
 }

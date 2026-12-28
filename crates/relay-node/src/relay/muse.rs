@@ -308,6 +308,35 @@ impl From<PaseoSession> for RegistrySession {
 /// `~/.local/share` of its `HOME`, never the probe's. A courier the probe
 /// launched is not one. The pid is the serve process.
 fn paseo_sessions(table: &dyn ProcessTable, uid: u32) -> Vec<PaseoSession> {
+    paseo_candidates(table, uid, true)
+}
+
+/// Preserve ambiguous owners for live evidence, even when discovery collapses them.
+pub(crate) fn status_candidates(
+    config: &MuseConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> Vec<OpenSession> {
+    active_sessions(config, table, uid)
+        .into_iter()
+        .map(|session| OpenSession {
+            session,
+            store: config.clone(),
+            paseo_agent: None,
+        })
+        .chain(
+            paseo_candidates(table, uid, false)
+                .into_iter()
+                .map(|p| OpenSession {
+                    store: p.store.clone(),
+                    paseo_agent: Some(p.agent_id.clone()),
+                    session: p.into(),
+                }),
+        )
+        .collect()
+}
+
+fn paseo_candidates(table: &dyn ProcessTable, uid: u32, dedup: bool) -> Vec<PaseoSession> {
     // As `active_sessions`: none on Windows.
     if !platform::SUPPORTED {
         return Vec::new();
@@ -348,7 +377,7 @@ fn paseo_sessions(table: &dyn ProcessTable, uid: u32) -> Vec<PaseoSession> {
             continue;
         };
         if session_log(&store, &recorded.session_id).is_none()
-            || !seen.insert(recorded.session_id.clone())
+            || (dedup && !seen.insert(recorded.session_id.clone()))
         {
             continue;
         }

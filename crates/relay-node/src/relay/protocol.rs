@@ -394,6 +394,19 @@ impl RpcError {
                 ErrorKind::RelaycastUnreachable,
                 "Agent Relay could not be reached.",
             ),
+            // The SDK's own node socket turned the registration down. The
+            // core registers over its own socket (sdk_gaps), so this is not
+            // expected here; it follows the SDK's verdict on retrying.
+            relaycast::RelayError::RegistrationRejected {
+                retryable: true, ..
+            } => RpcError::new(
+                ErrorKind::RelaycastUnreachable,
+                "Agent Relay could not complete the node registration.",
+            ),
+            relaycast::RelayError::RegistrationRejected { .. } => RpcError::new(
+                ErrorKind::RelaycastRefused,
+                "Agent Relay refused the node registration.",
+            ),
             // A response the SDK could not read, or an origin it could not
             // parse, does not change on retry.
             relaycast::RelayError::Json(_)

@@ -33,7 +33,7 @@ use crate::relay::harness::codex;
 use crate::relay::links::Endpoint;
 use crate::relay::sdk_gaps;
 use crate::relay::state::SpawnClaimState;
-use crate::relay::store::{Registration, SpawnRequester};
+use crate::relay::store::{Registration, SpawnRequester, Target};
 use crate::relay::workspace::{Secret, Workspace};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -56,8 +56,8 @@ fn permission_requester(registration: &Registration) -> Option<&SpawnRequester> 
         .filter(|requester| !requester.agent_id.is_empty())
 }
 
-fn watching() -> MutexGuard<'static, HashSet<String>> {
-    static WATCHING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+fn watching() -> MutexGuard<'static, HashSet<Target>> {
+    static WATCHING: OnceLock<Mutex<HashSet<Target>>> = OnceLock::new();
     WATCHING
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
@@ -125,11 +125,8 @@ pub(crate) enum PairConversation {
 /// How long the conversation lookup may take.
 const PAIR_LOOKUP_WAIT: Duration = Duration::from_secs(3);
 
-pub(crate) enum ReplyDecision {
-    Approve,
-    Deny,
-    Choose(usize),
-}
+use crate::relay::harness::runtime::ApprovalChannel;
+pub(crate) use crate::relay::harness::runtime::ReplyDecision;
 
 pub(crate) fn parse_reply(text: &str) -> Option<(ReplyDecision, &str)> {
     let mut words = text.split_ascii_whitespace();
@@ -329,6 +326,11 @@ async fn send_approval_dm_keyed(
     .await
 }
 
+/// The longest wait for the platform's owner-bot verdict that decides an
+/// owner delegate's line (`Core::owner_delegate_sent`); the owner-input
+/// verdict itself waits at most `report_back::REQUESTER_WAIT` of it.
+const OWNER_DELEGATE_WAIT: Duration = Duration::from_secs(5);
+
 /// How many times at most a leader's copy of an approval DM is sent: once,
 /// and again only after a failed send, never once per watcher tick.
 pub(crate) const LEADER_SENDS: u32 = 3;
@@ -410,6 +412,12 @@ pub(crate) fn audit_line(
 }
 
 impl Core {
+    pub(crate) fn watch_spawned(&self, registration: &Registration) {
+        if let Some(channel) = ApprovalChannel::for_spawn(registration) {
+            (channel.watch)(self, registration);
+        }
+    }
+
     /// Idempotent across a spawn and later deliveries. A restarted core
     /// starts the watcher on its first subsequent delivery.
     pub(crate) fn watch_spawned_codex(&self, registration: &Registration) {
@@ -417,7 +425,8 @@ impl Core {
             return;
         };
         let thread = registration.target.id.clone();
-        if !watching().insert(thread.clone()) {
+        let watched = registration.target.clone();
+        if !watching().insert(watched.clone()) {
             return;
         }
         let (agent_id, agent_name) = (registration.agent_id.clone(), registration.name.clone());
@@ -434,7 +443,7 @@ impl Core {
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            watching().remove(&thread);
+            watching().remove(&watched);
         });
     }
 
@@ -991,7 +1000,11 @@ impl Core {
         // A requester another prompt just found and saved, though the
         // caller's copy predates it.
         let mut current = registration.clone();
-        if let Some(spawn) = current.spawn.as_mut().filter(|spawn| spawn.requester.is_none()) {
+        if let Some(spawn) = current
+            .spawn
+            .as_mut()
+            .filter(|spawn| spawn.requester.is_none())
+        {
             let saved = self.store.read(|store| {
                 store
                     .registrations
@@ -1055,7 +1068,9 @@ impl Core {
             if lookup.none_recorded {
                 return Some(current);
             }
-            lookup.waiting.retain(|_, first| first.elapsed() < PLAN_KEPT);
+            lookup
+                .waiting
+                .retain(|_, first| first.elapsed() < PLAN_KEPT);
             lookup.waiting.entry(reference.to_string()).or_insert(now);
             if lookup
                 .last
@@ -1175,16 +1190,9 @@ impl Core {
     /// verification). An ended Claude's requests are not open: a message
     /// to it is settled as ended, never answered.
     async fn open_request(&self, registration: &Registration, reference: &str) -> Option<bool> {
-        let thread = &registration.target.id;
-        if driven_codex(registration) {
-            return drive::pending_approvable(thread, reference);
-        }
-        if !self.driven_claude(registration) {
-            return None;
-        }
-        let approvable =
-            crate::relay::harness::claude::requests::pending_approvable(thread, reference)?;
-        (!self.claude_ended(registration).await).then_some(approvable)
+        ApprovalChannel::for_registration(self, registration)?
+            .open_request(self, registration, reference)
+            .await
     }
 
     /// Whether the organization's hold, while there is one, lets
@@ -1314,7 +1322,7 @@ impl Core {
     /// The verified owner's id, when `delivery` is their direct message to a
     /// spawned Codex or Claude the desktop drives.
     async fn owner_sent(&self, registration: &Registration, delivery: &Delivery) -> Option<String> {
-        let driven = driven_codex(registration) || self.driven_claude(registration);
+        let driven = ApprovalChannel::for_registration(self, registration).is_some();
         if !driven || !direct_from(delivery, delivery.sender_id.as_deref()) {
             return None;
         }
@@ -1487,6 +1495,46 @@ impl Core {
         self.native_input_authority(registration, delivery)
             .await
             .is_some()
+    }
+
+    /// Whether Agent Relay Cloud attests `delivery`'s direct sender, for this
+    /// exact message, recipient and session, as a bot the signed-in owner of
+    /// this computer operates (the owner-input verdict
+    /// `CloudAccess::attest_owner_input`). The verdict is matched by
+    /// immutable ids only, never a name, a roster entry or the message's
+    /// text, and the platform gives none for a worker an owned bot launched
+    /// or for another owner's bot. The owner's own message is not one: it
+    /// is the person's, not a delegate's. Anything short of a current
+    /// positive verdict (an ordinary peer, a refusal, an outage, a timeout)
+    /// is `None`, so the message stays a peer's. `Some` holds when the
+    /// verdict expires; the line is handed over only before then
+    /// (`Core::owner_delegate_current`). Selects nothing and grants no
+    /// approval: it only decides `policy::owner_delegate_line`.
+    pub(crate) async fn owner_delegate_sent(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Option<i64> {
+        if !direct_from(delivery, delivery.sender_id.as_deref())
+            || self
+                .current_identity()
+                .is_some_and(|person| delivery.sender_id.as_deref() == Some(&person.agent_id))
+        {
+            return None;
+        }
+        // The line is never worth holding a peer's message up for: past
+        // the wait the message goes on as a peer's.
+        let verdict = tokio::time::timeout(
+            OWNER_DELEGATE_WAIT,
+            self.native_input_authority_checked_selected(registration, delivery, false),
+        )
+        .await;
+        match verdict {
+            Ok(Ok(authority)) if !direct_from(delivery, Some(&authority.owner_agent_id)) => {
+                authority.expires_at_ms
+            }
+            _ => None,
+        }
     }
 
     pub(crate) async fn native_input_authority(
@@ -1673,14 +1721,21 @@ impl Core {
         registration: &Registration,
         delivery: &Delivery,
     ) -> OwnerReply {
-        if let Some(reply) = self.codex_mobile_reply(registration, delivery).await {
-            return reply;
-        }
-        if let Some(reply) = self.mobile_permission_reply(registration, delivery).await {
-            return reply;
+        if let Some(provider) = crate::relay::harness::runtime::catalog(&registration.target) {
+            if let Some(reply) = provider.mobile_reply(self, registration, delivery).await {
+                return reply;
+            }
         }
         let text = delivery.text.as_deref().unwrap_or_default();
         let Some((decision, reference)) = parse_reply(text) else {
+            return OwnerReply::NotOne;
+        };
+        if registration.target.kind == crate::relay::store::SessionKind::External {
+            return self
+                .extension_permission(registration, delivery, decision, reference)
+                .await;
+        }
+        let Some(channel) = ApprovalChannel::for_registration(self, registration) else {
             return OwnerReply::NotOne;
         };
         let Some(approver) = self.approver(registration, delivery, reference).await else {
@@ -1699,27 +1754,8 @@ impl Core {
             return OwnerReply::Unsaved;
         }
         let (thread, sender) = (&registration.target.id, delivery.sender_id.as_deref());
-        let allowed = Some(approver.id());
-        let (harness, result) = if !driven_codex(registration) {
-            (
-                "Claude",
-                claude::answer(thread, (decision, reference), sender, approver.id()),
-            )
-        } else {
-            let result = match decision {
-                ReplyDecision::Choose(choice) => {
-                    drive::answer_choice(thread, reference, sender, allowed, choice)
-                }
-                decision => drive::answer(
-                    thread,
-                    reference,
-                    sender,
-                    allowed,
-                    matches!(decision, ReplyDecision::Approve),
-                ),
-            };
-            ("Codex", result)
-        };
+        let harness = channel.label;
+        let result = channel.reply(thread, reference, sender, approver.id(), decision);
         crate::relay::diagnostics::write(format_args!(
             "{}",
             audit_line(harness, &registration.name, reference, &approver, result)
@@ -1727,6 +1763,67 @@ impl Core {
         OwnerReply::Settled(format!(
             "{harness} approval reply from {}: {result:?}",
             approver.describe()
+        ))
+    }
+
+    // Third-party permissions are opt-in and owner-only. Never let an external
+    // registration fall through to either built-in's request store.
+    async fn extension_permission(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        decision: ReplyDecision,
+        reference: &str,
+    ) -> OwnerReply {
+        use crate::relay::{
+            harness::{extension, sessions},
+            sessions::SessionPartition,
+        };
+        let target = &registration.target;
+        let Some(id) = extension::owner(target) else {
+            return OwnerReply::NotOne;
+        };
+        let Some(adapter) = sessions::facet(SessionPartition::Extension(id)) else {
+            return OwnerReply::NotOne;
+        };
+        if matches!(decision, ReplyDecision::Choose(_))
+            || !registration
+                .spawn
+                .as_ref()
+                .is_some_and(|s| s.harness == id.name() && s.taken_over_at.is_none())
+            || registration.archived_at.is_some()
+            || !direct_from(delivery, delivery.sender_id.as_deref())
+            || !self.organization_admits(registration, delivery)
+            || !adapter.permission_open(target, reference)
+        {
+            return OwnerReply::NotOne;
+        }
+        let Some((_, owner)) = self.verified_owner(registration).await else {
+            return OwnerReply::NotOne;
+        };
+        if !direct_from(delivery, Some(&owner))
+            || !self
+                .store
+                .read(|store| store.registration_for(target) == Some(registration))
+            || !adapter.permission_open(target, reference)
+        {
+            return OwnerReply::NotOne;
+        }
+        if self
+            .store
+            .remember(|store| store.record_injected(&delivery.id))
+            .is_err()
+        {
+            return OwnerReply::Unsaved;
+        }
+        let answered = adapter.decide_permission(
+            target,
+            reference,
+            matches!(decision, ReplyDecision::Approve),
+        );
+        OwnerReply::Settled(format!(
+            "{} owner permission reply accepted: {answered}",
+            id.label()
         ))
     }
 }

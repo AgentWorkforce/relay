@@ -36,7 +36,7 @@ pub(crate) fn is_notice(id: &str) -> bool {
 /// a party-less notice into the exact existing chat. Future kinds need review.
 fn supported(kind: SessionKind) -> bool {
     match kind {
-        SessionKind::OpenClaw | SessionKind::Hermes => false,
+        SessionKind::External | SessionKind::OpenClaw | SessionKind::Hermes => false,
         SessionKind::Droid
         | SessionKind::Pi
         | SessionKind::Omp

@@ -395,7 +395,7 @@ impl Outbound {
         let workspace = self
             .core
             .workspace()
-            .ok_or_else(OutboundError::not_registered)?;
+            .ok_or_else(|| OutboundError::not_registered())?;
         let (registration, token) = self
             .core
             .store
@@ -409,7 +409,7 @@ impl Outbound {
                             && self.core.key_for(registered).as_ref() == Some(&workspace.key)
                     })
             })
-            .ok_or_else(OutboundError::not_registered)?;
+            .ok_or_else(|| OutboundError::not_registered())?;
         self.workspace_owner_question(registration, token, body)
             .await
     }
@@ -439,13 +439,15 @@ impl Outbound {
                     && !workspace.key.expose().is_empty()
                     && key.as_ref() == Some(&workspace.key)
                     && registration.gate.is_none()
-            }) && store
-                .agent_owners
-                .get(&registration.agent_id)
-                .is_none_or(|owner| {
-                    account.user_id.as_ref() == Some(&owner.user_id)
-                        && owner.workspace_id.as_deref() == Some(account.workspace_id.as_str())
-                })
+            }) && store.owner_of(&registration.agent_id).is_none_or(|owner| {
+                // An owner saved before a Cloud workspace was attached
+                // names none; the key and origin above tie it to this one.
+                account.user_id.as_ref() == Some(&owner.user_id)
+                    && owner
+                        .workspace_id
+                        .as_deref()
+                        .is_none_or(|id| id == account.workspace_id)
+            })
         });
         if !matches_workspace {
             return Err(OutboundError::new(

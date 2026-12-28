@@ -746,6 +746,15 @@ pub fn devin_hook(development: bool, question: bool) -> Result<()> {
         Some((socket, advisory))
     })
     .flatten();
+    if !development {
+        let _ = crate::relay::devin::activity::observe(
+            &config,
+            &crate::relay::process::SystemProcesses::default(),
+            std::process::id() as i32,
+            &payload,
+            answer.is_some() || turn_end.is_some(),
+        );
+    }
     if let Some((_, advisory)) = &turn_end {
         let (output, consumed) = answer.unwrap_or_else(|| (json!({}), Vec::new()));
         answer = Some((

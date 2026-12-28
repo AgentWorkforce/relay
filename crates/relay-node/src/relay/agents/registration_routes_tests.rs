@@ -157,8 +157,17 @@ async fn activate(
     Arc<Core>,
     tempfile::TempDir,
 ) {
-    activate_with(move |_, plugins| {
+    activate_with(move |home, plugins| {
         if let Some(cloud) = cloud {
+            if let Some(account) = cloud.account() {
+                // A signed-in Desktop has saved this Cloud workspace binding
+                // even if its history install has not attached after restart.
+                let path = home.join("app-data/injectable-agents.json");
+                let mut store: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                store["cloud"]["accountWorkspaceID"] = Value::String(account.workspace_id);
+                std::fs::write(path, store.to_string()).unwrap();
+            }
             plugins.cloud = cloud;
         }
     })
@@ -242,11 +251,19 @@ async fn an_open_grok_session_joins_a_signed_out_computer() {
 
 #[tokio::test]
 async fn a_sign_in_that_has_no_person_yet_binds_nothing() {
-    let (directory, failures, fake, _core, _temp) = activate(Some(Arc::new(UnknownPerson))).await;
+    let (directory, failures, fake, core, _temp) = activate(Some(Arc::new(UnknownPerson))).await;
     assert!(directory.bound.lock().unwrap().is_none());
     assert_eq!(fake.calls("POST", "/v1/agents").len(), 0);
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(failures[0].contains("could not confirm who is signed in"));
+    for _ in 0..6 {
+        core.activate_new_sessions().await;
+    }
+    assert_eq!(
+        core.store
+            .read(|store| store.auto_activation_events.as_ref().map(Vec::len)),
+        Some(crate::relay::agents::AUTO_ACTIVATE_MAX_PER_WINDOW)
+    );
 }
 
 /// A saved sign-in after a restart: the account has no person in memory and
@@ -315,14 +332,108 @@ impl CloudAccess for SavedSignIn {
     }
 }
 
+/// Sign-out or account replacement while the held bearer is being renewed.
+struct ChangingSignIn {
+    saved: SavedSignIn,
+    account: Mutex<Option<CloudAccount>>,
+    next: Mutex<Option<Option<CloudAccount>>>,
+}
+
+impl ChangingSignIn {
+    fn start() -> Self {
+        let saved = SavedSignIn::start();
+        let account = CloudAccount {
+            site_url: saved.site.clone(),
+            ..account(None)
+        };
+        Self {
+            saved,
+            account: Mutex::new(Some(account)),
+            next: Mutex::new(None),
+        }
+    }
+}
+
+impl CloudAccess for ChangingSignIn {
+    fn account(&self) -> Option<CloudAccount> {
+        self.account.lock().unwrap().clone()
+    }
+
+    fn agent_owner(&self) -> Option<AgentOwner> {
+        None
+    }
+
+    fn request(
+        &self,
+        _: &'static str,
+        _: String,
+        _: Option<Value>,
+    ) -> BoxFuture<'_, Result<Value, CloudError>> {
+        Box::pin(async { Err(CloudError::SignedOut) })
+    }
+
+    fn credential(&self, refused: Option<Secret>) -> BoxFuture<'_, Option<(String, Secret)>> {
+        if let Some(next) = self.next.lock().unwrap().take() {
+            *self.account.lock().unwrap() = next;
+        }
+        self.saved.credential(refused)
+    }
+}
+
 #[tokio::test]
 async fn a_saved_sign_in_owns_its_session_after_a_restart() {
-    let (directory, failures, fake, _core, _temp) =
+    let (directory, failures, fake, core, _temp) =
         activate(Some(Arc::new(SavedSignIn::start()))).await;
     assert!(failures.is_empty(), "{failures:?}");
     let bound = directory.bound.lock().unwrap().clone().unwrap();
     assert_eq!(bound.owner_id, "user-saved");
     assert_eq!(fake.calls("POST", "/v1/agents").len(), 1);
+    let registered = core
+        .store
+        .read(|store| store.registration_for(&OpenGrok::row().target).cloned())
+        .unwrap();
+    assert_eq!(
+        core.store
+            .read(|store| store.owner_of(&registered.agent_id).cloned()),
+        Some(AgentOwner {
+            user_id: "user-saved".into(),
+            workspace_id: Some("rw_account".into()),
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_saved_sign_in_waits_for_its_workspace_binding() {
+    let cloud = Arc::new(SavedSignIn::start());
+    let (directory, failures, fake, core, _temp) =
+        activate_with(move |_, plugins| plugins.cloud = cloud).await;
+    assert!(directory.bound.lock().unwrap().is_none());
+    assert_eq!(fake.calls("POST", "/v1/agents").len(), 0);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("still verifying the owner"));
+    assert!(core.store.read(|store| store.agent_owners.is_empty()));
+}
+
+#[tokio::test]
+async fn an_open_grok_owner_is_not_taken_from_a_sign_out_or_account_switch() {
+    for switch_account in [false, true] {
+        let cloud = Arc::new(ChangingSignIn::start());
+        let (_, failures, _, core, _) = activate(Some(cloud.clone())).await;
+        assert!(failures.is_empty(), "{failures:?}");
+        let replacement = switch_account.then(|| CloudAccount {
+            site_url: cloud.saved.site.clone(),
+            ..account(Some("another-person"))
+        });
+        *cloud.next.lock().unwrap() = Some(replacement);
+        let workspace = core.workspace().unwrap();
+        let result = core
+            .registration_owner_for_session(&OpenGrok::row(), &workspace)
+            .await;
+        assert!(
+            result.is_err_and(|error| error.message.contains("still verifying the owner")),
+            "switch_account={switch_account}"
+        );
+    }
 }
 
 // `agent-relay cloud login` alone: the CLI's file does not make `CloudAccess`
