@@ -156,6 +156,10 @@ pub struct T3Credential {
     /// Names the OAuth sign-in `token` belongs to, never the token itself:
     /// T3 Code dedupes a `clientRequestId` only within one sign-in.
     pub sign_in: String,
+    /// The environment verified when this sign-in was authorized. When
+    /// bound, a different environment at the same URL cannot use this
+    /// pairing for discovery, delivery or Full access launches.
+    pub expected_environment: Option<String>,
     /// The person agreed that threads Agent Relay starts in T3 Code run in
     /// Full access.
     pub full_access: bool,
@@ -937,6 +941,15 @@ impl T3Adapter {
         else {
             return Err(CallError::Refused("T3 Code named no environment".into()));
         };
+        if credential
+            .expected_environment
+            .as_ref()
+            .is_some_and(|expected| expected != &environment_id)
+        {
+            let reason = "The local T3 Code environment changed. Reconnect T3 Code in Settings.";
+            self.remember_gate(credential, Err(reason.into()));
+            return Err(CallError::Refused(reason.into()));
+        }
         self.remember_gate(credential, Ok(environment_id.clone()));
         Ok((connection, environment_id))
     }

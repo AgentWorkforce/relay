@@ -401,6 +401,7 @@ fn world() -> World {
         mcp_url: fake.url.clone(),
         token: Secret::new("t3-token"),
         sign_in: "sign-in-1".into(),
+        expected_environment: None,
         full_access: true,
     })));
     let mut adapter = T3Adapter::with(
@@ -736,6 +737,23 @@ fn another_environment_at_the_address_is_refused_and_sent_nothing() {
     assert!(world.adapter.release(&launched.target, None).is_err());
     assert!(world.fake.tool_calls("t3_thread_interrupt").is_empty());
     assert!(world.adapter.alive(&launched.target, None));
+}
+
+#[test]
+fn pairing_cannot_discover_or_launch_in_a_replacement_environment() {
+    let world = world();
+    world
+        .access
+        .set(|credential| credential.expected_environment = Some("env-1".into()));
+    assert!(world.adapter.ui_sessions().is_some());
+    let reads = world.fake.tool_calls("t3_thread_list").len();
+    world.fake.script().environment = "env-2".into();
+    assert!(world.adapter.ui_sessions().is_none());
+    assert_eq!(world.fake.tool_calls("t3_thread_list").len(), reads);
+    assert!(
+        matches!(launch(&world), Err(LaunchError::Unavailable(reason)) if reason.contains("Reconnect T3 Code"))
+    );
+    assert!(world.fake.tool_calls("t3_thread_launch").is_empty());
 }
 
 #[test]
