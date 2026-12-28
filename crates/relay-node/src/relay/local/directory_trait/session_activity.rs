@@ -47,6 +47,81 @@ fn remembered(target: &Target, find: impl FnOnce() -> Option<PathBuf>) -> Option
 }
 
 impl LocalSessions {
+    pub(super) fn local_work(
+        &self,
+        targets: &[Target],
+    ) -> HashMap<Target, crate::relay::session_status::WorkObservation> {
+        use crate::relay::session_status::{
+            SessionWorkSource as Source, SessionWorkState as State, WorkObservation,
+        };
+        let mut result = HashMap::new();
+        if targets
+            .iter()
+            .any(|t| t.kind == SessionKind::ClaudeTerminal)
+        {
+            let mut statuses = HashMap::new();
+            for session in claude::terminal_sessions(&self.config.claude, &*self.table) {
+                let state = State::registry(session.status.as_deref());
+                statuses
+                    .entry(session.session_id)
+                    .and_modify(|old| *old = State::Unknown)
+                    .or_insert(state);
+            }
+            for target in targets
+                .iter()
+                .filter(|t| t.kind == SessionKind::ClaudeTerminal)
+            {
+                if let Some(state) = statuses.get(&target.id) {
+                    result.insert(
+                        target.clone(),
+                        WorkObservation {
+                            state: *state,
+                            source: Source::ClaudeRegistry,
+                        },
+                    );
+                }
+            }
+        }
+        if targets.iter().any(|t| t.kind == SessionKind::Codex) {
+            // Recent database rows can be present without a running process.
+            // Require independent ownership before consulting a historical rollout.
+            let ids = targets
+                .iter()
+                .filter(|t| t.kind == SessionKind::Codex)
+                .map(|t| t.id.to_lowercase())
+                .collect();
+            let held: std::collections::HashSet<_> =
+                codex::processes::process_sessions(&*self.scans, self.config.uid, &ids)
+                    .into_iter()
+                    .map(|p| p.thread)
+                    .collect();
+            let homes = super::super::codex_homes::HomeSet::read(&self.config);
+            for target in targets
+                .iter()
+                .filter(|t| t.kind == SessionKind::Codex && held.contains(&t.id.to_lowercase()))
+            {
+                let Some(config) = homes.hinted(&self.codex_home_index, &target.id) else {
+                    continue;
+                };
+                let Some(path) = remembered_rollout(&config.home, target, || {
+                    rollout::rollout_path(&config, &target.id)
+                }) else {
+                    continue;
+                };
+                if let Some(summary) = RolloutSummary::read(&path) {
+                    result.insert(
+                        target.clone(),
+                        WorkObservation {
+                            state: summary.work_state(),
+                            source: Source::CodexRollout,
+                        },
+                    );
+                }
+            }
+        }
+        result
+    }
+
     pub(super) fn session_activity(
         &self,
         sessions: &[(Target, Option<String>)],

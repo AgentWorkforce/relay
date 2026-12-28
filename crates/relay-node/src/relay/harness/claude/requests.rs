@@ -259,6 +259,18 @@ pub fn forget(session: &str) {
     pending().retain(|_, entry| entry.notice.session != session);
 }
 
+/// Presentation only. Never expose the request, reference, or a capability to answer.
+pub(crate) fn work_requests(id: &str) -> crate::relay::session_status::Requests {
+    let mut requests = crate::relay::session_status::Requests::default();
+    let now = Instant::now();
+    for p in pending().values() {
+        if p.notice.session == id && p.answer.is_none() && now < p.deadline {
+            requests.add(p.notice.approvable);
+        }
+    }
+    requests
+}
+
 /// Whether `session` has a request no one has answered yet.
 pub fn waiting(session: &str) -> bool {
     pending()

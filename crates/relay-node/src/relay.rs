@@ -158,6 +158,7 @@ pub mod server;
 pub mod session_cli;
 pub mod session_socket;
 pub mod session_sources;
+pub mod session_status;
 pub mod session_titles;
 pub mod session_tokens;
 pub mod sessions;

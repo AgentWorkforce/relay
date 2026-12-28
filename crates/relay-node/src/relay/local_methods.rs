@@ -237,12 +237,20 @@ pub fn discovered_sessions(core: &Core) -> Vec<DiscoveredSession> {
 
 /// Present completed discovery and unexpired presence without provider I/O.
 async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
-    let found = core
-        .session_snapshot
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .1
-        .clone();
+    let harness = core.harness_work();
+    let (found, work) = {
+        let snapshot = core
+            .session_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let work = core
+            .session_snapshot
+            .work
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot(&harness);
+        (snapshot.1.clone(), work)
+    };
     let store = core.store.snapshot();
     // Runtime checks belong to background discovery, not an RPC read. If
     // discovery stalls, an expired snapshot must not promise a waiting route.
@@ -293,6 +301,11 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
                 .then(|| {
                     "Registered; waiting for a verified turn hook or desktop owner.".to_string()
                 }),
+            work_status: if running {
+                work.get(&session.target).copied()
+            } else {
+                None
+            },
             running: Some(running),
             holder: session.holder,
             updated_at_ms: session.updated_at_ms,
@@ -384,6 +397,9 @@ fn sessions_shape(listing: &Value) -> Value {
     for row in listing["sessions"].as_array_mut().into_iter().flatten() {
         if let Some(row) = row.as_object_mut() {
             row.remove("updated_at_ms");
+        }
+        if let Some(work) = row["work_status"].as_object_mut() {
+            work.remove("observed_at_ms");
         }
         if let Some(registration) = row["registration"].as_object_mut() {
             registration.remove("push");

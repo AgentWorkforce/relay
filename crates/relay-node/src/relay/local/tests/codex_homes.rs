@@ -303,6 +303,44 @@ fn a_fleet_worker_still_beats_a_shared_home() {
 }
 
 #[test]
+fn work_needs_a_live_holder_and_reads_only_the_shared_threads_home() {
+    use crate::relay::session_status::SessionWorkState as State;
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_codex_thread(&second, THREAD);
+    for (home, kind) in [(&default, "task_complete"), (&second, "task_started")] {
+        let dir = home.join("sessions/2026/12/19");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("rollout-2026-12-19T08-00-00-{THREAD}.jsonl")),
+            serde_json::json!({"type":"event_msg","payload":{"type":kind,"turn_id":"t"}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+    let target = Target::new(SessionKind::Codex, THREAD);
+    let injector = injector(&world, &sent());
+    // Establish the same home hint used during normal discovery.
+    assert!(injector.prepare_input_store(&target, "test").is_some());
+    let sessions = LocalSessions::new(world.sessions.config.clone(), world.table.clone())
+        .with_codex_home_index(injector.home_index.clone());
+    let read = || sessions.work_observations(std::slice::from_ref(&target));
+    assert!(read().is_empty());
+    world.table.insert(
+        500,
+        FakeProcess {
+            executable: Some(codex_exe()),
+            arguments: vec!["codex".into(), "app-server".into()],
+            open_files: vec![second
+                .join("thread-writer-locks")
+                .join(format!("{THREAD}.lock"))],
+            ..process(1, 500)
+        },
+    );
+    assert_eq!(read()[&target].state, State::InProgress);
+}
+
+#[test]
 fn the_final_answer_is_read_from_the_threads_own_home() {
     let world = world();
     let (default, second, _) = homes(&world);

@@ -33,6 +33,51 @@ pub fn ended_line(name: &str, turn_in_progress: bool, pending: Option<u32>) -> S
 }
 
 impl Core {
+    /// Only use timestamped, current observations of this registration's running harness.
+    pub(crate) fn harness_work(
+        &self,
+    ) -> std::collections::HashMap<Target, (crate::relay::session_status::SessionWorkState, i64)>
+    {
+        let registrations = self.spawned_registrations();
+        if registrations.is_empty() {
+            return Default::default();
+        }
+        let ledger = self.ledger();
+        let state = ledger.lock();
+        let now = Utc::now();
+        registrations
+            .into_iter()
+            .filter_map(|r| {
+                if r.spawn.as_ref()?.taken_over_at.is_some() {
+                    return None;
+                }
+                let record = state.agents.get(&r.name)?;
+                let process = record.process?;
+                if process.current(now, lifecycle::EVIDENCE_TTL)? != ProcessLiveness::Running {
+                    return None;
+                }
+                let work = record.work?;
+                // A name can be reused. Never transfer the old agent's observation.
+                let registered = chrono::DateTime::parse_from_rfc3339(&r.registered_at).ok()?;
+                if process.at < registered
+                    || process.at > now
+                    || work.at < registered
+                    || work.at > now
+                {
+                    return None;
+                }
+                let value = work.current(now, lifecycle::EVIDENCE_TTL)?;
+                Some((
+                    r.target,
+                    (
+                        crate::relay::session_status::SessionWorkState::harness(value),
+                        work.at.timestamp_millis(),
+                    ),
+                ))
+            })
+            .collect()
+    }
+
     /// What each spawned agent's harness last said of its turn, by name.
     pub(crate) fn spawned_work(
         &self,

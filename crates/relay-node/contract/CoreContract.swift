@@ -2467,8 +2467,10 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
     public let target: Target
     public let title: String
     public let updatedAtMs: Int64?
+    /// Local presentation only. Missing on older cores and rows without a current observation.
+    public let workStatus: SessionWorkStatus?
 
-    public init(deliveryWait: String? = nil, directory: String? = nil, holder: SessionHolder? = nil, host: String? = nil, live: Bool, project: String? = nil, registration: SessionRegistration? = nil, running: Bool? = nil, suggestedName: String, target: Target, title: String, updatedAtMs: Int64? = nil) {
+    public init(deliveryWait: String? = nil, directory: String? = nil, holder: SessionHolder? = nil, host: String? = nil, live: Bool, project: String? = nil, registration: SessionRegistration? = nil, running: Bool? = nil, suggestedName: String, target: Target, title: String, updatedAtMs: Int64? = nil, workStatus: SessionWorkStatus? = nil) {
         self.deliveryWait = deliveryWait
         self.directory = directory
         self.holder = holder
@@ -2481,6 +2483,7 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
         self.target = target
         self.title = title
         self.updatedAtMs = updatedAtMs
+        self.workStatus = workStatus
     }
 
     enum CodingKeys: String, CodingKey {
@@ -2496,6 +2499,7 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
         case target
         case title
         case updatedAtMs = "updated_at_ms"
+        case workStatus = "work_status"
     }
 
     public init(from decoder: Decoder) throws {
@@ -2512,6 +2516,7 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
         self.target = try c.decode(Target.self, forKey: .target)
         self.title = try c.decode(String.self, forKey: .title)
         self.updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)
+        self.workStatus = try c.decodeIfPresent(SessionWorkStatus.self, forKey: .workStatus)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -2528,6 +2533,7 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.target, forKey: .target)
         try c.encode(self.title, forKey: .title)
         try c.encode(self.updatedAtMs, forKey: .updatedAtMs)
+        try c.encodeIfPresent(self.workStatus, forKey: .workStatus)
     }
 }
 
@@ -4499,6 +4505,81 @@ public struct SessionTitleUpdated: Codable, Equatable, Hashable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.title, forKey: .title)
+    }
+}
+
+public enum SessionWorkSource: String, Codable, CaseIterable, Hashable, Sendable {
+    case claudeRegistry = "claude_registry"
+    case codexRollout = "codex_rollout"
+    case harness
+    case pendingRequest = "pending_request"
+    case unknown
+
+    /// A value this build does not know reads as `unknown`.
+    public init(from decoder: Decoder) throws {
+        self = SessionWorkSource(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+public enum SessionWorkState: String, Codable, CaseIterable, Hashable, Sendable {
+    case working
+    case waitingForApproval = "waiting_for_approval"
+    case needsInput = "needs_input"
+    case idle
+    case done
+    case interrupted
+    case failed
+    case unknown
+    /// A turn is open, possibly blocked on an unobserved request.
+    case inProgress = "in_progress"
+
+    /// A value this build does not know reads as `unknown`.
+    public init(from decoder: Decoder) throws {
+        self = SessionWorkState(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+public struct SessionWorkStatus: Codable, Equatable, Hashable, Sendable {
+    /// Last successful verification, not the time of the last user message.
+    public let observedAtMs: Int64?
+    /// Semantic changes only. Scoped to the lifetime of this core.
+    public let revision: Int
+    public let source: SessionWorkSource
+    public let stale: Bool
+    public let state: SessionWorkState
+
+    public init(observedAtMs: Int64? = nil, revision: Int, source: SessionWorkSource, stale: Bool, state: SessionWorkState) {
+        self.observedAtMs = observedAtMs
+        self.revision = revision
+        self.source = source
+        self.stale = stale
+        self.state = state
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case observedAtMs = "observed_at_ms"
+        case revision
+        case source
+        case stale
+        case state
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.observedAtMs = try c.decodeIfPresent(Int64.self, forKey: .observedAtMs)
+        self.revision = try c.decode(Int.self, forKey: .revision)
+        self.source = try c.decode(SessionWorkSource.self, forKey: .source)
+        self.stale = try c.decode(Bool.self, forKey: .stale)
+        self.state = try c.decode(SessionWorkState.self, forKey: .state)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.observedAtMs, forKey: .observedAtMs)
+        try c.encode(self.revision, forKey: .revision)
+        try c.encode(self.source, forKey: .source)
+        try c.encode(self.stale, forKey: .stale)
+        try c.encode(self.state, forKey: .state)
     }
 }
 

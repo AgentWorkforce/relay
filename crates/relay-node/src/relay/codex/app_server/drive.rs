@@ -41,6 +41,18 @@ pub fn last_progress(thread: &str) -> Option<i64> {
     progress_times().get(&thread.to_ascii_lowercase()).copied()
 }
 
+/// Presentation only. Never expose the request, reference, or a capability to answer.
+pub(crate) fn work_requests(id: &str) -> crate::relay::session_status::Requests {
+    let mut requests = crate::relay::session_status::Requests::default();
+    let now = Instant::now();
+    for p in pending().values() {
+        if p.notice.thread.eq_ignore_ascii_case(id) && p.answer.is_none() && now < p.deadline {
+            requests.add(p.notice.approvable);
+        }
+    }
+    requests
+}
+
 pub fn awaiting_input(thread: &str) -> bool {
     let now = Instant::now();
     pending().values().any(|pending| {

@@ -403,6 +403,13 @@ impl SessionDirectory for LocalSessions {
             && !self.without_fleet_owned(vec![session.clone()]).is_empty()
     }
 
+    fn work_observations(
+        &self,
+        targets: &[Target],
+    ) -> HashMap<Target, crate::relay::session_status::WorkObservation> {
+        self.local_work(targets)
+    }
+
     fn activity(
         &self,
         sessions: &[(Target, Option<String>)],

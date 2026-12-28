@@ -72,6 +72,9 @@ pub struct LocalSession {
     /// provider's own: `conductor` or `paseo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Local presentation only. Missing on older cores and rows without a current observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_status: Option<crate::relay::session_status::SessionWorkStatus>,
     pub registration: Option<SessionRegistration>,
     /// The name `agents.register` uses without one.
     pub suggested_name: String,

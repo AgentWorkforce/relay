@@ -429,6 +429,15 @@ pub trait SessionDirectory: Send + Sync + 'static {
         false
     }
 
+    /// Local-only work signals. Runs off the RPC path; do not read task text or
+    /// publish observations. Unknown providers can omit a target.
+    fn work_observations(
+        &self,
+        _targets: &[Target],
+    ) -> std::collections::HashMap<Target, crate::relay::session_status::WorkObservation> {
+        Default::default()
+    }
+
     /// What each of `sessions` (with its working directory, when known) is
     /// doing, from its own records (`relay::activity`). May block.
     fn activity(

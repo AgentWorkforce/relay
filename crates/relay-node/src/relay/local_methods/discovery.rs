@@ -12,6 +12,7 @@ use tokio::time::Instant as Deadline;
 /// them; only the watch's own cadence runs discovery.
 #[derive(Default)]
 pub(crate) struct PresentationSnapshot {
+    pub(super) work: Mutex<crate::relay::session_status::WorkBook>,
     rows: Mutex<(u64, Vec<DiscoveredSession>)>,
 }
 impl PresentationSnapshot {
@@ -54,6 +55,9 @@ pub(super) async fn watch(core: Arc<Core>) {
         busy: false,
     });
     let mut jobs = JoinSet::new();
+    // A slow provider's status reads must not delay discovery or other providers.
+    let mut work_jobs = JoinSet::new();
+    let mut sampling = std::collections::HashSet::new();
     let mut authority_ready = false;
     let mut housekeeping = JoinSet::new();
     housekeeping.spawn(maintain(core.clone()));
@@ -71,13 +75,30 @@ pub(super) async fn watch(core: Arc<Core>) {
         tokio::select! {
             _ = stopping.wait_for(|stop| *stop) => break,
             _ = tokio::time::sleep_until(next) => {},
+            Some(Ok((partition, batch, observations))) = work_jobs.join_next(), if !work_jobs.is_empty() => {
+                sampling.remove(&partition);
+                core.session_snapshot.work.lock().unwrap_or_else(|e| e.into_inner())
+                    .apply(batch, observations);
+            },
             Some(result) = jobs.join_next(), if !jobs.is_empty() => {
                 if let Ok(done) = result {
                     let slot = &mut slots[done.slot];
                     slot.busy = false;
                     slot.due = Deadline::now() + WATCH_EVERY;
                     if slot.partition.is_none() { authority_ready = true; }
-                    publish(&core, slot.partition, done);
+                    if let Some(batch) = publish(&core, slot.partition, done) {
+                        if sampling.insert(slot.partition) {
+                            let provider = core.plugins.sessions.clone();
+                            let partition = slot.partition;
+                            work_jobs.spawn(async move {
+                                let targets = batch.targets();
+                                let values = tokio::task::spawn_blocking(move || {
+                                    provider.work_observations(&targets)
+                                }).await.unwrap_or_default();
+                                (partition, batch, values)
+                            });
+                        }
+                    }
                 }
             },
         }
@@ -125,12 +146,17 @@ fn start_due(
     }
 }
 
-fn publish(core: &Arc<Core>, partition: Option<SessionPartition>, done: Completed) {
+fn publish(
+    core: &Arc<Core>,
+    partition: Option<SessionPartition>,
+    done: Completed,
+) -> Option<crate::relay::session_status::Batch> {
     let mut snapshot = core
         .session_snapshot
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut changed = false;
+    let verified = snapshot.0 == done.generation && done.found.is_some();
     if snapshot.0 == done.generation {
         if let (Some(partition), Some(mut found)) = (partition, done.found) {
             // A partition cannot erase or manufacture another provider's rows.
@@ -174,6 +200,12 @@ fn publish(core: &Arc<Core>, partition: Option<SessionPartition>, done: Complete
             .sort_by_key(|row| partition_order(SessionPartition::for_target(&row.target)));
         core.hub.invalidated(Listing::Sessions);
     }
+    let partition = partition?;
+    core.session_snapshot
+        .work
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reconcile(&snapshot.1, partition, verified)
 }
 
 fn same_presentation(left: &DiscoveredSession, right: &DiscoveredSession) -> bool {

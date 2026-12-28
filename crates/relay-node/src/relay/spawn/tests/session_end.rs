@@ -93,6 +93,41 @@ fn registered(core: &Core, name: &str) -> bool {
 }
 
 #[tokio::test]
+async fn session_status_only_uses_current_spawn_evidence_before_takeover() {
+    use crate::relay::session_status::SessionWorkState as State;
+    let home = tempfile::tempdir().unwrap();
+    let core = core(home.path(), Arc::new(FakeSpawner::default()));
+    let observer = observed(&core);
+    spawn(&core, "w1").await;
+    let target = named(&core, "w1").target;
+    observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
+    core.observe_spawned().await;
+    assert_eq!(core.harness_work()[&target].0, State::InProgress);
+    {
+        let ledger = core.ledger();
+        let mut state = ledger.lock();
+        let work = state.agents.get_mut("w1").unwrap().work.as_mut().unwrap();
+        work.at -= chrono::Duration::seconds(61);
+    }
+    assert!(!core.harness_work().contains_key(&target));
+
+    observer.set("w1", ProcessLiveness::Running, WorkState::Idle, false);
+    core.observe_spawned().await;
+    assert_eq!(core.harness_work()[&target].0, State::Idle);
+    core.store
+        .update(|store| {
+            let r = store
+                .registrations
+                .iter_mut()
+                .find(|r| r.name == "w1")
+                .unwrap();
+            r.spawn.as_mut().unwrap().taken_over_at = Some(chrono::Utc::now().to_rfc3339());
+        })
+        .unwrap();
+    assert!(!core.harness_work().contains_key(&target));
+}
+
+#[tokio::test]
 async fn a_spawned_agent_leaves_the_relay_once_its_session_has_ended_past_the_grace() {
     let home = tempfile::tempdir().unwrap();
     let (base, deleted) = accepting_relaycast();

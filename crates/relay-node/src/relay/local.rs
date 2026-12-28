@@ -2937,6 +2937,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn registry_work_requires_the_same_claude_process() {
+        use crate::relay::session_status::SessionWorkState as State;
+        let world = world();
+        let path = world._temp.path().join(".claude/sessions/300.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let target = Target::new(SessionKind::ClaudeTerminal, CLAUDE);
+        let read = || {
+            world
+                .sessions
+                .work_observations(std::slice::from_ref(&target))
+        };
+        for (status, expected) in [
+            ("busy", State::Working),
+            ("waiting_for_approval", State::WaitingForApproval),
+            ("waiting", State::Unknown),
+            ("idle", State::Idle),
+        ] {
+            record["status"] = status.into();
+            std::fs::write(&path, record.to_string()).unwrap();
+            assert_eq!(read()[&target].state, expected);
+        }
+        world.table.insert(300, process(1, 200));
+        assert!(read().is_empty());
+    }
+
     /// A Claude Code session (pid 300, started at tick 100) with a shell
     /// (310) and a command (320) inside it.
     fn world() -> World {
