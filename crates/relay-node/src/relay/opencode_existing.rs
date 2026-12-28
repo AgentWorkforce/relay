@@ -1210,13 +1210,24 @@ impl OpenCodeInjector {
         let Ok(pending) = self.pending_questions(binding) else {
             return ReplyOutcome::Unavailable;
         };
-        if !pending
+        let Some(request) = pending
             .iter()
-            .any(|request| request["id"].as_str() == Some(request_id))
-        {
+            .find(|request| request["id"].as_str() == Some(request_id))
+        else {
             return ReplyOutcome::NoLongerPending;
-        }
-        let Ok(body) = serde_json::to_vec(&json!({"answers": answers})) else {
+        };
+        // OpenCode 2's form reply needs the form's session and each field's
+        // kind: they go with the answers, from the request just read, so the
+        // reply is one request right after `proceed` (`v2`). OpenCode 1's
+        // body is unchanged.
+        let body = match binding.api {
+            Api::V1 => json!({"answers": answers}),
+            Api::V2 => match v2::reply_hints(request) {
+                Some(hints) => json!({"answers": answers, "opencode2": hints}),
+                None => return ReplyOutcome::Unavailable,
+            },
+        };
+        let Ok(body) = serde_json::to_vec(&body) else {
             return ReplyOutcome::Unavailable;
         };
         // The checks above took time: what let the answer through must
@@ -2665,6 +2676,86 @@ mod tests {
             injector.pending_questions(&plugin),
             Err(Failure::InvalidBinding)
         );
+    }
+
+    /// OpenCode 2: the form is read once, before `proceed`; the reply is
+    /// the one request after it, carrying the form's session and field
+    /// kinds, and a held reply sends nothing.
+    #[test]
+    fn an_opencode_2_reply_is_one_request_after_the_last_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeHttp::default());
+        let injector = injector(&temp.path().join("journal"), table(), http.clone());
+        let mut bound = binding();
+        bound.api = Api::V2;
+        bound.opencode_workspace_id = None;
+        let session = || {
+            serde_json::to_vec(
+                &json!({"data": {"id": "ses_exact", "projectID": "prj_exact",
+                "location": {"directory": "/work/project"}, "time": {"created": 1, "updated": 2}}}),
+            )
+            .unwrap()
+        };
+        let forms = || {
+            serde_json::to_vec(&json!({"location": {"directory": "/work/project"}, "data": [{
+                "id": "frm_exact", "sessionID": "ses_exact", "title": "Questions",
+                "metadata": {"kind": "question"},
+                "fields": [
+                    {"key": "q0", "title": "Tool", "description": "Which?", "type": "string",
+                     "options": [{"value": "pnpm", "label": "pnpm"}], "custom": true},
+                    {"key": "q1", "title": "Checks", "description": "Run?", "type": "multiselect",
+                     "options": [{"value": "Lint", "label": "Lint"}, {"value": "Test", "label": "Test"}], "custom": true},
+                ],
+            }]}))
+            .unwrap()
+        };
+        let answers = json!([["pnpm"], ["Lint", "Test"]]);
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, forms());
+        http.push(204, Vec::new());
+        let checked_at = std::sync::Mutex::new(0);
+        let proceed = || {
+            *checked_at.lock().unwrap() = http.calls.lock().unwrap().len();
+            true
+        };
+        assert_eq!(
+            injector.reply_question(&bound, "frm_exact", &answers, &proceed),
+            ReplyOutcome::Taken
+        );
+        let calls = http.calls.lock().unwrap().clone();
+        let checked_at = *checked_at.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            checked_at + 1,
+            "only the reply after the check"
+        );
+        let post = calls.last().unwrap();
+        assert_eq!(post.0, "POST");
+        assert!(
+            post.1
+                .ends_with("/api/session/ses_exact/form/frm_exact/reply"),
+            "{post:?}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&post.3).unwrap(),
+            json!({"answer": {"q0": "pnpm", "q1": ["Lint", "Test"]}})
+        );
+
+        // Held at the last check: no reply is sent.
+        let before = http.calls.lock().unwrap().len();
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, forms());
+        assert_eq!(
+            injector.reply_question(&bound, "frm_exact", &answers, &|| false),
+            ReplyOutcome::Held
+        );
+        assert!(http.calls.lock().unwrap()[before..]
+            .iter()
+            .all(|call| call.0 == "GET"));
     }
 
     /// A reply goes once to the exact pending question of the bound

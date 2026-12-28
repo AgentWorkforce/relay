@@ -48,7 +48,7 @@ pub struct ServerStart {
     /// and the name of its log and pending-server record.
     pub spawn_id: String,
     pub title: String,
-    /// The session's permission rules (`harness::opencode::permission_rules_for`).
+    /// The session's permission rules (`harness::opencode::permission_rules`).
     pub rules: Value,
     /// The server `executable` runs: OpenCode 1's, or OpenCode 2's.
     pub api: Api,
@@ -107,7 +107,7 @@ impl SystemServer {
     /// server's configuration (`opencode::managed::spawned`), so a shell of the
     /// session can reply over the relay-send socket. A server that cannot
     /// load it still starts; its agent replies through MCP only.
-    pub(super) fn environment(&self) -> BTreeMap<String, String> {
+    pub(super) fn environment(&self, api: Api) -> BTreeMap<String, String> {
         let base: BTreeMap<String, String> = std::env::vars().collect();
         let mut environment =
             crate::relay::workspace::without_workspace_key_env(match &self.environment {
@@ -117,7 +117,7 @@ impl SystemServer {
         let uid = crate::relay::peer::current_uid();
         environment.remove("AGENT_RELAY_OPENCODE_OWNER_PROBE");
         environment.remove("AGENT_RELAY_OPENCODE_OWNER_SOCKET");
-        if spawned::load_plugin(&self.opencode, uid, &mut environment).is_ok() {
+        if spawned::load_plugin_for(&self.opencode, uid, &mut environment, api).is_ok() {
             if let (Some(socket), Ok(probe)) = (&self.owner_socket, std::env::current_exe()) {
                 if let (Some(socket), Some(probe)) = (socket.to_str(), probe.to_str()) {
                     environment.insert("AGENT_RELAY_OPENCODE_OWNER_PROBE".into(), probe.into());
@@ -339,7 +339,7 @@ impl OpenCodeServer for SystemServer {
         let serve = Serve {
             table: &*self.table,
             owner_uid: crate::relay::peer::current_uid(),
-            environment: self.environment(),
+            environment: self.environment(start.api),
             timeout: START_TIMEOUT,
             start: &launch,
             terminate: &terminate,

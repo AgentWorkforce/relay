@@ -1098,7 +1098,7 @@ fn a_spawned_server_loads_agent_relays_plugin_beside_the_persons_configuration()
         environment.insert(CONFIG_CONTENT.into(), r#"{"plugin":["theirs"]}"#.into());
         environment
     }));
-    let environment = server.environment();
+    let environment = server.environment(Api::V1);
     let inline: Value = serde_json::from_str(&environment[CONFIG_CONTENT]).unwrap();
     let file = folder.path().join("rt/plugin/agent-relay-spawn.js");
     assert_eq!(
@@ -1113,6 +1113,42 @@ fn a_spawned_server_loads_agent_relays_plugin_beside_the_persons_configuration()
         server.opencode.spawn_plugin_source()
     );
     assert!(!folder.path().join("config").exists());
+
+    // OpenCode 2 reads `plugins`, and loads only a package from it.
+    let environment = server.environment(Api::V2);
+    let inline: Value = serde_json::from_str(&environment[CONFIG_CONTENT]).unwrap();
+    let package = folder.path().join("rt/plugin/agent-relay-spawn");
+    assert_eq!(inline["plugin"], json!(["theirs"]));
+    assert_eq!(inline["plugins"], json!([package.to_str().unwrap()]));
+    assert_eq!(
+        std::fs::read_to_string(package.join("index.js")).unwrap(),
+        server.opencode.plugin_source()
+    );
+    assert!(!environment.contains_key("AGENT_RELAY_OPENCODE_OWNER_SOCKET"));
+    assert!(!environment.contains_key("AGENT_RELAY_OPENCODE_OWNER_PROBE"));
+
+    // With the core's owner socket, the plugin's owner tools are pointed at
+    // it and at this build, for either server.
+    let socket = folder.path().join("owner.sock");
+    server.owner_socket = Some(socket.clone());
+    let probe = std::env::current_exe().unwrap();
+    for api in [Api::V1, Api::V2] {
+        let environment = server.environment(api);
+        assert_eq!(
+            environment
+                .get("AGENT_RELAY_OPENCODE_OWNER_SOCKET")
+                .map(String::as_str),
+            socket.to_str(),
+            "{api:?}"
+        );
+        assert_eq!(
+            environment
+                .get("AGENT_RELAY_OPENCODE_OWNER_PROBE")
+                .map(String::as_str),
+            probe.to_str(),
+            "{api:?}"
+        );
+    }
 }
 
 #[test]
@@ -1186,7 +1222,7 @@ fn opencode2_answers(directory: String) -> impl Fn(&str, &str) -> Option<HttpRes
                 "projectID": "prj_2",
                 "location": {"directory": directory},
                 "time": {"created": 1, "updated": 1},
-                "permissions": permission_rules_for(true, Api::V2)
+                "permissions": permission_rules(true)
                     .as_array()
                     .unwrap()
                     .iter()
@@ -1212,7 +1248,7 @@ fn opencode2_answers(directory: String) -> impl Fn(&str, &str) -> Option<HttpRes
 }
 
 #[test]
-fn opencode_2_is_offered_and_its_sessions_never_ask_through_forms() {
+fn opencode_2_is_offered_and_its_question_tool_is_allowed() {
     let mut f = fixture(|_| {});
     f.adapter.version = Arc::new(|_: &Path| Some("2.5.1".to_string()));
     assert_eq!(f.adapter.detect(), Installed::Yes);
@@ -1222,18 +1258,14 @@ fn opencode_2_is_offered_and_its_sessions_never_ask_through_forms() {
     let starts = f.server.starts.lock().unwrap();
     assert_eq!(starts[0].api, Api::V2);
     assert_eq!(starts[0].model, None);
-    assert_eq!(starts[0].rules, permission_rules_for(true, Api::V2));
+    // Its question forms reach the inbox (`opencode_existing::v2`), so the
+    // tool is allowed as OpenCode 1's is.
     assert_eq!(
         starts[0].rules,
         json!([
             {"permission": "*", "pattern": "*", "action": "allow"},
-            {"permission": "question", "pattern": "*", "action": "deny"},
+            {"permission": "question", "pattern": "*", "action": "allow"},
         ])
-    );
-    assert_eq!(permission_rules_for(true, Api::V1), permission_rules(true));
-    assert_eq!(
-        permission_rules_for(false, Api::V1),
-        permission_rules(false)
     );
     assert_eq!(api(Some("2.5.1")), Api::V2);
     assert_eq!(api(Some("1.18.30")), Api::V1);
@@ -1252,7 +1284,7 @@ fn a_confined_opencode_2_agent_is_refused_before_anything_starts() {
         Err(LaunchError::Unavailable(OPENCODE2_CONFINED.into()))
     );
     assert!(f.server.starts.lock().unwrap().is_empty());
-    // OpenCode 1 still spawns confined agents.
+    // OpenCode 1 still spawns confined agents, with its rules unchanged.
     f.adapter.version = Arc::new(|_: &Path| Some("1.18.30".to_string()));
     f.adapter.versions = VersionCache::default();
     f.adapter
@@ -1313,7 +1345,7 @@ fn an_opencode_2_server_creates_its_session_through_its_own_routes() {
         process
     });
     start.api = Api::V2;
-    start.rules = permission_rules_for(true, Api::V2);
+    start.rules = permission_rules(true);
     let directory = start.directory.display().to_string();
     let (server, http) = system_server(table, folder.path(), opencode2_answers(directory));
     let mut created = None;
@@ -1354,7 +1386,7 @@ fn an_opencode_2_server_that_drops_the_rules_is_refused() {
     let table = Arc::new(FakeProcesses::default());
     let (served, mut start) = provable_server(&table, folder.path(), 5);
     start.api = Api::V2;
-    start.rules = permission_rules_for(true, Api::V2);
+    start.rules = permission_rules(true);
     let directory = start.directory.display().to_string();
     let answers = opencode2_answers(directory);
     let (server, _) = system_server(table, folder.path(), move |method, url| {
@@ -1431,7 +1463,7 @@ fn opencode_2_live_smoke() {
         directory: work.canonicalize().unwrap(),
         spawn_id: SPAWN.into(),
         title: "@smoke".into(),
-        rules: permission_rules_for(true, Api::V2),
+        rules: permission_rules(true),
         api: Api::V2,
         // OpenCode's own free model, set on the session as a spawn sets one.
         model: Some(json!({"providerID": "opencode", "modelID": "big-pickle"})),

@@ -131,31 +131,21 @@ pub fn permission_rules(full_access: bool) -> Value {
     Value::Array(rules)
 }
 
-/// A spawned session's permission rules for the server `api`. OpenCode 2
-/// asks its questions through forms, which Agent Relay does not answer yet,
-/// so its question tool is denied rather than left waiting on a form nobody
-/// sees. OpenCode 2 agents are spawned with full access only
-/// (`OPENCODE2_CONFINED`), so everything else stays allowed.
-pub fn permission_rules_for(full_access: bool, api: Api) -> Value {
-    let mut rules = permission_rules(full_access);
-    if api == Api::V2 {
-        if let Some(rules) = rules.as_array_mut() {
-            rules.pop();
-            rules.push(json!({"permission": "question", "pattern": "*", "action": "deny"}));
-        }
-    }
-    rules
-}
-
-/// Why an OpenCode 2 agent cannot be spawned without full access.
-pub const OPENCODE2_CONFINED: &str = "OpenCode 2 agents can be spawned with full access only: without it, an agent asks its owner through the tools Agent Relay's OpenCode plugin adds, and OpenCode 2 does not load that plugin, while its question tool asks through forms Agent Relay does not answer yet. Turn on full access for this agent, or install OpenCode 1 to spawn it confined.";
+/// Why an OpenCode 2 agent cannot be spawned without full access. Its
+/// owner tools and question forms work (Agent Relay's plugin loads, and
+/// `opencode_existing::v2` answers the forms), but no permission rules can
+/// keep a confined agent's edits from running as code: OpenCode 2 loads
+/// plugins from project and global configs at any level above the folder,
+/// from `.opencode/plugins/` and from what those import, after substituting
+/// `{env:}` and `{file:}`, and reloads them in its server when they change.
+pub const OPENCODE2_CONFINED: &str = "OpenCode 2 agents can be spawned with full access only: OpenCode 2 runs project and global plugins, and the code they import, inside its server and reloads them when they change, so an agent allowed to edit its folder could run code outside its permission rules. Turn on full access for this agent, or install OpenCode 1 to spawn it confined.";
 
 /// Why an OpenCode 2 agent cannot be spawned with a reasoning effort alone.
 pub const OPENCODE2_EFFORT_WITHOUT_MODEL: &str = "OpenCode 2 sets a reasoning effort only together with its model: name the model too (provider/model), or leave the effort out.";
 
 /// An OpenCode 2 spawn's session model (`ServerStart::model`), or why it
-/// cannot be spawned: OpenCode 2 cannot keep a confined agent able to ask
-/// its owner, nor set a reasoning effort without a model.
+/// cannot be spawned: OpenCode 2 cannot keep a confined agent inside its
+/// rules (`OPENCODE2_CONFINED`), nor set a reasoning effort without a model.
 fn v2_session_model(launch: &Launch) -> Result<Option<Value>, LaunchError> {
     if !launch.full_access {
         return Err(LaunchError::Unavailable(OPENCODE2_CONFINED.into()));
@@ -390,7 +380,7 @@ impl SpawnFacet for OpenCodeAdapter {
                 directory,
                 spawn_id: launch.session_id.clone(),
                 title: format!("@{}", launch.name),
-                rules: permission_rules_for(launch.full_access, api),
+                rules: permission_rules(launch.full_access),
                 api,
                 model,
             })
