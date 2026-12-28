@@ -46,3 +46,8 @@ their owners' marks. Do not assume the MIT License above covers them.
 - Antigravity (antigravity.svg): Google's Antigravity logo
 - Hermes (hermes.svg): the Hermes Agent logo
 - OpenClaw (openclaw.svg): the OpenClaw logo
+
+VS Code icon (vscode.svg): the vscode-24 mark from GitHub Octicons
+(https://github.com/primer/octicons), recolored to white. MIT License,
+Copyright (c) 2026 GitHub Inc., on the same MIT terms as above. Visual Studio
+Code is a trademark of Microsoft.
