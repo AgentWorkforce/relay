@@ -339,6 +339,23 @@ fn work_needs_a_live_holder_and_reads_only_the_shared_threads_home() {
     assert!(read().is_empty());
     assert!(sessions.navigation(&target).pid.is_none());
     world.table.insert(501, terminal(&second));
+    let owner = || {
+        let mut owners = Default::default();
+        sessions
+            .discover_with_owners(crate::relay::sessions::SessionPartition::Codex, &mut owners)
+            .unwrap();
+        owners.remove(&target)
+    };
+    let first = owner().unwrap();
+    assert_eq!(first.0, 501);
+    world.table.insert(
+        501,
+        FakeProcess {
+            start: 777,
+            ..terminal(&second)
+        },
+    );
+    assert_ne!(owner().unwrap(), first);
     assert_eq!(read()[&target].state, State::InProgress);
     assert_eq!(sessions.navigation(&target).pid, Some(501));
     world.table.remove(500);
@@ -619,6 +636,15 @@ fn disabling_the_default_home_revokes_cached_and_implicit_runtime_hints() {
         .unwrap();
     assert!(sessions.rollout_homes()(THREAD).is_none());
     assert!(sessions.rollout_homes()("uncached").is_none());
+    let (_, second, _) = homes(&world);
+    seed_codex_thread(&second, OTHER_THREAD);
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), true, &default)
+        .unwrap();
+    let fresh = LocalSessions::new(config.clone(), world.table.clone());
+    assert!(fresh.rollout_homes()(THREAD).is_none());
+    assert_eq!(fresh.rollout_homes()(OTHER_THREAD).unwrap().home, second);
 }
 
 #[test]
@@ -1127,6 +1153,10 @@ fn the_default_homes_listing_is_unchanged() {
         listed(&sessions),
         HashMap::from([(THREAD.into(), true), (OTHER_THREAD.into(), false)])
     );
+    assert_eq!(sessions.codex_home_index.get(THREAD), None);
+    sessions
+        .discover_with_owners(SessionPartition::Codex, &mut Default::default())
+        .unwrap();
     assert_eq!(sessions.codex_home_index.get(THREAD), None);
 }
 

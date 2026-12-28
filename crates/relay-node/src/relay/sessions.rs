@@ -280,6 +280,19 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// Resolve the actual advisory after proof, before committing idle.
+    fn antigravity_hook_with_advisory(
+        &self,
+        pid: i32,
+        payload: &serde_json::Value,
+        still_current: &(dyn Fn() -> bool + Sync),
+        take: &mut dyn FnMut() -> bool,
+    ) -> Option<serde_json::Value> {
+        let answer = self.antigravity_hook(pid, payload, still_current)?;
+        take();
+        Some(answer)
+    }
+
     /// An Antigravity-owned sidecar may nudge an idle desktop chat whose
     /// current workspace still has an offered hook message.
     fn antigravity_wake_candidate(

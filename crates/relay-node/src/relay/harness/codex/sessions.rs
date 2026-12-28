@@ -98,9 +98,50 @@ impl RolloutSummary {
     }
 }
 
+// Discovery and work use identical home and process proofs. The
+// discovery scan supplies the cache epoch without reading any rollout.
+fn holders(
+    local: &LocalSessions,
+    homes: &HashMap<String, codex::CodexConfig>,
+) -> HashMap<String, Vec<codex::processes::CodexProcessSession>> {
+    let (table, uid) = (local.scan(), local.configuration().uid);
+    let mut held = HashMap::<_, Vec<_>>::new();
+    for record in codex::processes::sessions_in_homes(table, uid, homes) {
+        if table
+            .process(record.pid)
+            .is_some_and(|p| p.start == record.start && p.uid == uid && !table.zombie(p.pid))
+        {
+            held.entry(record.thread.clone()).or_default().push(record);
+        }
+    }
+    held
+}
+
 impl SessionFacet for Sessions {
     fn discover(&self, local: &LocalSessions) -> Option<Vec<DiscoveredSession>> {
         local.codex_sessions()
+    }
+    fn discover_with_owners(
+        &self,
+        local: &LocalSessions,
+        owners: &mut crate::relay::sessions::SessionOwners,
+    ) -> Option<Vec<DiscoveredSession>> {
+        let rows = self.discover(local)?;
+        let home = local.just_listed_homes();
+        let homes = rows
+            .iter()
+            .filter_map(|r| Some((r.target.id.to_lowercase(), home(&r.target.id)?)))
+            .collect();
+        let (table, uid) = (local.scan(), local.configuration().uid);
+        let held = holders(local, &homes);
+        for row in &rows {
+            if let Some(records) = held.get(&row.target.id.to_lowercase()) {
+                if let Some((_, p)) = runtimes::owner(table, uid, records) {
+                    owners.insert(row.target.clone(), (p.pid, Some(p.start.to_string())));
+                }
+            }
+        }
+        Some(rows)
     }
     fn retained(&self, local: &LocalSessions) -> Vec<DiscoveredSession> {
         local.retained_codex()
@@ -119,15 +160,7 @@ impl SessionFacet for Sessions {
             .filter_map(|t| Some((t.id.to_lowercase(), home(&t.id)?)))
             .collect();
         let (table, uid) = (local.scan(), local.configuration().uid);
-        let mut held = HashMap::<_, Vec<_>>::new();
-        for record in codex::processes::sessions_in_homes(table, uid, &homes) {
-            if table
-                .process(record.pid)
-                .is_some_and(|p| p.start == record.start && p.uid == uid && !table.zombie(p.pid))
-            {
-                held.entry(record.thread.clone()).or_default().push(record);
-            }
-        }
+        let held = holders(local, &homes);
         let mut result = HashMap::new();
         for &target in targets {
             let id = target.id.to_lowercase();

@@ -154,12 +154,6 @@ const TURN_VERSION: u32 = 1;
 /// `stop` names it (`stop_seen`).
 #[derive(Serialize, Deserialize)]
 struct CurrentTurn {
-    #[serde(
-        default,
-        deserialize_with = "Hook::optional",
-        skip_serializing_if = "Option::is_none"
-    )]
-    activity: Option<Hook>,
     version: u32,
     generation: String,
     /// Whether its `stop` ran. Cursor starts a turn only once the one
@@ -217,7 +211,6 @@ fn start_turn(
     }
     let written = generation.filter(|generation| {
         let turn = CurrentTurn {
-            activity: None,
             version: TURN_VERSION,
             generation: generation.to_string(),
             ended,
@@ -303,7 +296,6 @@ pub fn stop_seen(config: &CursorConfig, payload: &Value) {
                     config,
                     session,
                     &CurrentTurn {
-                        activity: None,
                         ended: true,
                         ..turn
                     },
@@ -319,6 +311,18 @@ use crate::relay::{
     process::ProcessInfo,
     session_status::hook::{Hook, Phase},
 };
+
+// Activity is optional. A continuation must be able to discard it
+// without rewriting the turn history used for waiting and delivery.
+fn activity_path(config: &CursorConfig, sid: &str) -> PathBuf {
+    dir(config).join(format!("{sid}.activity"))
+}
+
+fn read_activity(config: &CursorConfig, sid: &str, generation: &str) -> Option<Hook> {
+    let (id, hook): (String, Hook) =
+        serde_json::from_slice(&std::fs::read(activity_path(config, sid)).ok()?).ok()?;
+    (id == generation).then_some(hook)
+}
 
 /// Unauthenticated turn_seen is deliberately insufficient. Only a holder
 /// proven by the normal hook route can attach evidence to this generation.
@@ -346,15 +350,21 @@ pub(super) fn observe(
         phase,
     )?;
     locked(config, sid, || {
-        let mut turn = read_turn(config, sid)?;
+        let turn = read_turn(config, sid)?;
         if turn.generation != generation
             || turn.ended != stop
             || turn.earlier.iter().any(|s| s == generation)
         {
             return None;
         }
-        turn.activity = Some(hook.merge(turn.activity));
-        write_turn(config, sid, &turn).then_some(())
+        let sample = hook.merge(read_activity(config, sid, generation));
+        let bytes = serde_json::to_vec(&(generation, sample)).ok()?;
+        let path = activity_path(config, sid);
+        if !replace(config, &path, &bytes) {
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+        Some(())
     })?
 }
 
@@ -364,14 +374,9 @@ pub(super) fn continued(config: &CursorConfig, payload: &Value) -> Option<()> {
     let sid = payload_session(payload)?;
     let generation = generation(payload)?;
     locked(config, sid, || {
-        let mut turn = read_turn(config, sid)?;
-        if turn.generation == generation && turn.ended && turn.activity.take().is_some() {
-            if !write_turn(config, sid, &turn) {
-                // As in start_turn, discard the obsolete generation under
-                // its lock if the atomic replacement could not be published.
-                let _ = std::fs::remove_file(turn_file(config, sid));
-                return None;
-            }
+        let turn = read_turn(config, sid)?;
+        if turn.generation == generation && turn.ended {
+            std::fs::remove_file(activity_path(config, sid)).ok()?;
         }
         Some(())
     })?
@@ -382,7 +387,7 @@ pub(crate) fn activity(config: &CursorConfig, sid: &str, p: ProcessInfo) -> Opti
         return None;
     }
     let turn = read_turn(config, sid)?;
-    let (at, phase) = turn.activity?.sample(p, sid)?;
+    let (at, phase) = read_activity(config, sid, &turn.generation)?.sample(p, sid)?;
     if turn.generation.is_empty() || turn.ended == matches!(phase, Phase::InProgress) {
         return None;
     }

@@ -57,6 +57,24 @@ impl SessionDirectory for LocalSessions {
         )
     }
 
+    fn antigravity_hook_with_advisory(
+        &self,
+        pid: i32,
+        payload: &serde_json::Value,
+        still_current: &(dyn Fn() -> bool + Sync),
+        take: &mut dyn FnMut() -> bool,
+    ) -> Option<serde_json::Value> {
+        crate::relay::antigravity::hook_with_advisory(
+            &self.config.antigravity,
+            &*self.table,
+            self.config.uid,
+            pid,
+            payload,
+            still_current,
+            take,
+        )
+    }
+
     fn antigravity_wake_candidate(
         &self,
         pid: i32,
@@ -225,7 +243,7 @@ impl SessionDirectory for LocalSessions {
         partition: SessionPartition,
         owners: &mut crate::relay::sessions::SessionOwners,
     ) -> Option<Vec<DiscoveredSession>> {
-        self.provider_sessions_with_owners(partition, owners)
+        self.provider_sessions_with_owners(partition, Some(owners))
     }
 
     fn refresh_presentation_authority(&self) {

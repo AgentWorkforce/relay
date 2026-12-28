@@ -4019,13 +4019,14 @@ fn agy_status_is_hook_dated_not_renewed_by_stop_polls_or_presence() {
                     ..Default::default()
                 },
             );
-            hook_answer(
+            hook_with_advisory(
                 &config,
                 &*table,
                 501,
                 310,
-                &json!({"conversationId":sid,"relayEvent":event,"terminationReason":"NO_TOOL_CALL","relayAdvisoryPending":advisory}),
+                &json!({"conversationId":sid,"relayEvent":event,"terminationReason":"NO_TOOL_CALL"}),
                 &|| true,
+                &mut || advisory,
             )
         };
         assert_eq!(

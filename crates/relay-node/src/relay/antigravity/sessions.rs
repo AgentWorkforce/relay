@@ -683,6 +683,22 @@ pub fn hook_answer(
     payload: &Value,
     still_current: &(dyn Fn() -> bool + Sync),
 ) -> Option<Value> {
+    hook_with_advisory(config, table, uid, pid, payload, still_current, &mut || {
+        false
+    })
+}
+
+/// Take an advisory only after authenticating the hook. A pending hint
+/// alone does not establish that the final answer continues the turn.
+pub(crate) fn hook_with_advisory(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    pid: i32,
+    payload: &Value,
+    still_current: &(dyn Fn() -> bool + Sync),
+    take: &mut dyn FnMut() -> bool,
+) -> Option<Value> {
     let table = table.uncached().unwrap_or(table);
     let sid = payload["conversationId"].as_str().filter(|s| is_uuid(s))?;
     let event = payload["relayEvent"].as_str()?;
@@ -748,7 +764,10 @@ pub fn hook_answer(
             })
     };
     let answer = take_answer(config, payload, sid, event, still_current, &still_waiting)?;
-    if answer["decision"] != "continue" && payload["relayAdvisoryPending"] != true {
+    if answer["decision"] == "continue" {
+        drop(_lock);
+        take();
+    } else if !take() {
         if let Some(record) = idle {
             let _ = save_record(config, sid, &record);
         }

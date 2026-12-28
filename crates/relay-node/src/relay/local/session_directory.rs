@@ -319,19 +319,22 @@ impl LocalSessions {
         &self,
         partition: SessionPartition,
     ) -> Option<Vec<DiscoveredSession>> {
-        self.provider_sessions_with_owners(partition, &mut Default::default())
+        self.provider_sessions_with_owners(partition, None)
     }
 
     pub(super) fn provider_sessions_with_owners(
         &self,
         partition: SessionPartition,
-        owners: &mut crate::relay::sessions::SessionOwners,
+        owners: Option<&mut crate::relay::sessions::SessionOwners>,
     ) -> Option<Vec<DiscoveredSession>> {
         if partition == SessionPartition::All {
             return Some(self.all());
         }
         let provider = crate::relay::harness::sessions::facet(partition)?;
-        let mut rows = provider.discover_with_owners(self, owners)?;
+        let mut rows = match owners {
+            Some(owners) => provider.discover_with_owners(self, owners)?,
+            None => provider.discover(self)?,
+        };
         rows.retain(|row| partition.contains(&row.target));
         Some(rows)
     }
