@@ -235,7 +235,7 @@ impl SystemServer {
             }
             let port = url::Url::parse(&probe.endpoint)
                 .ok()
-                .and_then(|endpoint| endpoint.port());
+                .and_then(|endpoint| endpoint.port_or_known_default());
             if port.is_some_and(|port| !self.table.owns_tcp_listener(pid, "127.0.0.1", port))
                 && same_process()
             {
