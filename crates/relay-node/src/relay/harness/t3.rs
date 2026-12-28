@@ -825,6 +825,12 @@ impl T3Adapter {
         self.access.as_ref()?.credential()
     }
 
+    fn launch_allowed(&self, credential: &T3Credential) -> bool {
+        self.credential().is_some_and(|current| {
+            current.full_access && Self::gate_key(&current) == Self::gate_key(credential)
+        })
+    }
+
     fn gate_key(credential: &T3Credential) -> String {
         format!("{}\n{}", credential.mcp_url, credential.sign_in)
     }
@@ -1262,20 +1268,23 @@ impl SpawnFacet for T3Adapter {
             "message": launch.text,
             "clientRequestId": launch.message_id,
         });
+        if !self.launch_allowed(&credential) {
+            return Err(LaunchError::Unavailable(
+                "The T3 Code pairing or its Full access consent changed before launch.".into(),
+            ));
+        }
         // A lost answer is asked once more with the same clientRequestId,
         // which T3 Code answers with the same thread, but only within the
         // same sign-in; after that the launch is in doubt and not retried.
         let launched = match connection.call("t3_thread_launch", arguments.clone()) {
             Err(CallError::Lost(first)) => {
-                let same_sign_in = self
-                    .credential()
-                    .is_some_and(|now| now.sign_in == credential.sign_in);
-                let retried = if same_sign_in {
-                    Connection::open(self.http.as_ref(), &credential, self.timeout)
-                        .and_then(|mut again| again.call("t3_thread_launch", arguments))
-                } else {
-                    Err(CallError::Lost(first))
-                };
+                let retried = self
+                    .launch_allowed(&credential)
+                    .then(|| self.connect(&credential).ok())
+                    .flatten()
+                    .filter(|(_, current)| current == &environment_id && self.launch_allowed(&credential))
+                    .ok_or(CallError::Lost(first))
+                    .and_then(|(mut again, _)| again.call("t3_thread_launch", arguments));
                 match retried {
                     Err(CallError::Lost(_) | CallError::NotSent(_) | CallError::SignIn(_)) => {
                         return Err(LaunchError::Failed(
