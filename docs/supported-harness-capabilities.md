@@ -28,13 +28,13 @@ Relay's Claude Code hook does not run in cloud sessions, so questions there stay
 
 ## Codex
 
-| Capability       | Terminal or desktop                            | Relay-managed                       |
-| ---------------- | ---------------------------------------------- | ----------------------------------- |
-| Messaging        | ✅ Thread router                               | ✅ Managed router                   |
-| Live work status | ✅ Live thread and turn log                    | ✅ Thread or managed process        |
-| Approval waits   | ❌                                             | ✅ Detect and answer                |
-| Questions        | 🟡 Codex 0.135 or later; desktop unverified    | 🟡 Codex 0.135 or later             |
-| Focus session    | ✅ Terminal, or link to the exact Codex thread | 🟡 Only with a verified local owner |
+| Capability       | Terminal                    | Desktop                           | Relay-managed                       |
+| ---------------- | --------------------------- | --------------------------------- | ----------------------------------- |
+| Messaging        | ✅ Thread router            | ✅ Thread router                  | ✅ Managed router                   |
+| Live work status | ✅ Live thread and turn log | ✅ Live thread and turn log       | ✅ Thread or managed process        |
+| Approval waits   | ❌                          | ❌                                | ✅ Detect and answer                |
+| Questions        | 🟡 Codex 0.135 or later     | 🟡 Not yet verified               | 🟡 Codex 0.135 or later             |
+| Focus session    | ✅ Terminal                 | ✅ Link to the exact Codex thread | 🟡 Only with a verified local owner |
 
 Older Codex versions ask in their own dialog. See [Codex questions](harnesses/codex.md).
 
@@ -68,7 +68,7 @@ Covers local chats on macOS and Linux, not cloud agents. Relay recognizes the ap
 
 ## Cursor CLI
 
-The `agent` command, formerly `cursor-agent`, from Cursor's own installer. Relay does not yet recognize the version from the unified x.ai installer.
+The `agent` command, formerly `cursor-agent`, from Cursor's own installer, on macOS and Linux. Relay cannot reach it on Windows. Relay does not yet recognize the version from the unified x.ai installer.
 
 | Capability       | Support | Details                                                                    |
 | ---------------- | ------- | -------------------------------------------------------------------------- |
@@ -76,7 +76,7 @@ The `agent` command, formerly `cursor-agent`, from Cursor's own installer. Relay
 | Live work status | 🟡      | Turn generation and hooks. Turns without a prompt hook can be missed       |
 | Approval waits   | ❌      |                                                                            |
 | Questions        | ❌      | The CLI asks through Cursor's servers, where hooks cannot see the question |
-| Focus session    | ✅      | Terminal                                                                   |
+| Focus session    | 🟡      | Terminal, only when the CLI process holds one conversation                 |
 
 ## OpenCode
 
@@ -89,6 +89,8 @@ The `agent` command, formerly `cursor-agent`, from Cursor's own installer. Relay
 | Focus session    | ❌      | One process can hold several chats                                                                    |
 
 ## Pi and Oh My Pi
+
+Both use the same Relay extension and have the same ratings.
 
 | Capability       | Support | Details                                                                     |
 | ---------------- | ------- | --------------------------------------------------------------------------- |
@@ -122,7 +124,7 @@ This covers local Muse sessions. For the hosted assistant, see [muse.ai push via
 
 ## Copilot
 
-Covers VS Code and the GitHub Copilot app on macOS and Windows. Standalone Copilot CLI sessions are not supported.
+VS Code and the GitHub Copilot app have the same ratings, on macOS and Windows. Standalone Copilot CLI sessions are not supported.
 
 | Capability       | Support | Details                                                             |
 | ---------------- | ------- | ------------------------------------------------------------------- |
@@ -136,17 +138,17 @@ See [Copilot desktop and VS Code](harnesses/copilot-vscode.md) for setup.
 
 ## Antigravity
 
-Covers the CLI and the desktop app.
-
-| Capability       | Support | Details                                                                    |
-| ---------------- | ------- | -------------------------------------------------------------------------- |
-| Messaging        | 🟡      | [Hook delivery](#hook-delivery)                                            |
-| Live work status | ✅      | Invocation and stop hooks                                                  |
-| Approval waits   | ❌      |                                                                            |
-| Questions        | 🟡      | CLI only, and [not yet proven in a live session](harnesses/antigravity.md) |
-| Focus session    | 🟡      | CLI terminal only                                                          |
+| Capability       | CLI                                                             | Desktop                                    |
+| ---------------- | --------------------------------------------------------------- | ------------------------------------------ |
+| Messaging        | 🟡 [Hook delivery](#hook-delivery)                              | 🟡 [Hook delivery](#hook-delivery)         |
+| Live work status | ✅ Invocation and stop hooks                                    | ✅ Invocation and stop hooks               |
+| Approval waits   | ❌                                                              | ❌                                         |
+| Questions        | 🟡 [Not yet proven in a live session](harnesses/antigravity.md) | ❌ The app may not run the hook this needs |
+| Focus session    | 🟡 Terminal, only when the CLI process holds one conversation   | ❌                                         |
 
 ## OpenClaw and Hermes
+
+Both have the same ratings.
 
 | Capability       | Support | Details                                                                                    |
 | ---------------- | ------- | ------------------------------------------------------------------------------------------ |
