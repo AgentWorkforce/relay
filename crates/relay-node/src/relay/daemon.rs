@@ -132,7 +132,7 @@ impl Config {
         let app_data_dir = app_store::resolve_data_dir(data_dir, &lookup, &home);
         if options.observer && !crate::relay::observer::is_data_dir(&app_data_dir) {
             return Err(SafeError(format!(
-                "An observer's --app-data-dir must be a folder named {}.",
+                "An observer's --app-data-dir must be a folder named {}, not a link to one.",
                 crate::relay::observer::DATA_DIR
             ))
             .into());

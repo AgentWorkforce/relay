@@ -312,6 +312,55 @@ fn an_observer_refuses_another_cores_data_directory() {
     assert_eq!(std::fs::read_dir(home.0.path()).unwrap().count(), 0);
 }
 
+/// The same directory under an observer's name is still another core's.
+#[cfg(unix)]
+#[test]
+fn an_observer_refuses_a_link_to_another_cores_data() {
+    let home = Home::new();
+    let messaging = home.0.path().join("com.agentrelay.desktop");
+    std::fs::create_dir(&messaging).unwrap();
+    let link = home
+        .0
+        .path()
+        .join(agent_relay_node::relay::observer::DATA_DIR);
+    std::os::unix::fs::symlink(&messaging, &link).unwrap();
+    let refused = home
+        .command(&["serve", "--observer", "--app-data-dir"])
+        .arg(&link)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(std::fs::read_dir(&messaging).unwrap().count(), 0);
+}
+
+/// A tool may stop reading and only then close stdin.
+#[test]
+fn it_stops_with_stdin_even_when_its_output_is_not_read() {
+    let home = Home::new();
+    let mut child = Running(
+        home.command(&["observe", "--core", "existing"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = child.0.stdin.take().unwrap();
+    // Each is refused with its id: far more than any pipe holds.
+    let id = "x".repeat(8 * 1024);
+    for _ in 0..200 {
+        writeln!(stdin, "{}", json!({ "id": id })).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(child.0.try_wait().unwrap().is_none());
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "it waits for its reader");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Hermes is only asked whether its API answers, so an observer lists it.
 #[cfg(unix)]
 #[test]

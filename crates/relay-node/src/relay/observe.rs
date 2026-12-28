@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 /// Which core `observe` may read from.
@@ -54,6 +54,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// The list is re-read on change; this notices a core that stopped answering.
 const REREAD_EVERY: Duration = Duration::from_secs(30);
 const ANSWER_WITHIN: Duration = Duration::from_secs(20);
+/// After stdin closes, a tool still reading gets the last lines.
+const FLUSH_WITHIN: Duration = Duration::from_secs(1);
 const RETRY_FIRST: Duration = Duration::from_millis(500);
 const RETRY_MOST: Duration = Duration::from_secs(10);
 
@@ -111,6 +113,8 @@ pub fn run(choice: CoreChoice, socket: Option<&Path>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let (requests, open) = stdin_lines();
+    let (out, written) = Out::start(std::io::stdout(), open);
     let result = runtime.block_on(async move {
         Observe {
             finder: Finder {
@@ -119,35 +123,90 @@ pub fn run(choice: CoreChoice, socket: Option<&Path>) -> Result<()> {
                 shared,
                 private: None,
             },
-            out: std::io::stdout(),
+            out,
             last: None,
         }
-        .stream(stdin_lines())
+        .stream(requests)
         .await
     });
+    // What is already said still goes out, unless nobody reads it.
+    let _ = written.recv_timeout(FLUSH_WITHIN);
     // A read of stdin cannot be cancelled; do not wait for it.
     runtime.shutdown_background();
     result
 }
 
-/// Stdin's lines, on a thread of their own; the channel closes at EOF or at
-/// a line longer than a bridge request may be.
-fn stdin_lines() -> mpsc::Receiver<String> {
+/// Stdin's lines, on a thread of their own; both channels close at EOF or at
+/// a line longer than a bridge request may be. Unbounded, so that requests
+/// nobody handles yet cannot hide the EOF behind them.
+fn stdin_lines() -> (mpsc::UnboundedReceiver<String>, watch::Receiver<()>) {
     use std::io::{BufRead, Read};
-    let (lines, receiver) = mpsc::channel(32);
+    let (lines, receiver) = mpsc::unbounded_channel();
+    let (reading, open) = watch::channel(());
     std::thread::spawn(move || {
+        let _reading = reading;
         let mut input = std::io::stdin().lock();
         loop {
             let mut line = String::new();
             let read = (&mut input)
                 .take(MAX_FRAME_BYTES as u64 + 1)
                 .read_line(&mut line);
-            if !matches!(read, Ok(1..=MAX_FRAME_BYTES)) || lines.blocking_send(line).is_err() {
+            if !matches!(read, Ok(1..=MAX_FRAME_BYTES)) || lines.send(line).is_err() {
                 return;
             }
         }
     });
-    receiver
+    (receiver, open)
+}
+
+/// Lines for the tool, which a thread of their own writes: a tool that stops
+/// reading holds up its own events, never the notice that its stdin closed.
+struct Out {
+    lines: mpsc::Sender<String>,
+    /// Closes when stdin does.
+    open: watch::Receiver<()>,
+}
+
+impl Out {
+    /// Writes to `out`; the receiver ends once everything is written.
+    fn start(
+        mut out: impl std::io::Write + Send + 'static,
+        open: watch::Receiver<()>,
+    ) -> (Out, std::sync::mpsc::Receiver<()>) {
+        let (lines, mut unwritten) = mpsc::channel::<String>(16);
+        let (writing, written) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _writing = writing;
+            while let Some(line) = unwritten.blocking_recv() {
+                if out
+                    .write_all(line.as_bytes())
+                    .and_then(|()| out.flush())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        (Out { lines, open }, written)
+    }
+
+    /// Waits for a tool that is slow to read, but not once stdin has closed.
+    async fn write(&mut self, line: &Value) -> std::result::Result<(), Done> {
+        tokio::select! {
+            biased;
+            sent = self.lines.send(format!("{line}\n")) => sent.map_err(|_| Done),
+            _ = self.open.changed() => Err(Done),
+        }
+    }
+
+    /// Answers a request made while there is no core.
+    async fn refuse(&mut self, request: &str) -> std::result::Result<(), Done> {
+        let line = match navigation(request) {
+            Ok((id, _)) => unavailable(id),
+            Err(refusal) => refusal,
+        };
+        self.write(&line).await
+    }
 }
 
 /// A greeted, subscribed connection to a core.
@@ -435,9 +494,9 @@ async fn answered(socket: &Path, source: Source) -> std::result::Result<Link, Mi
     }
 }
 
-struct Observe<W> {
+struct Observe {
     finder: Finder,
-    out: W,
+    out: Out,
     /// The sessions last written, so an unchanged list is not repeated.
     last: Option<Value>,
 }
@@ -445,8 +504,8 @@ struct Observe<W> {
 /// Stdin or stdout is gone: the tool that started this command is done.
 struct Done;
 
-impl<W: std::io::Write> Observe<W> {
-    async fn stream(mut self, mut requests: mpsc::Receiver<String>) -> Result<()> {
+impl Observe {
+    async fn stream(mut self, mut requests: mpsc::UnboundedReceiver<String>) -> Result<()> {
         let mut retry = RETRY_FIRST;
         // Until when only the core that was lost is tried again.
         let mut grace: Option<Instant> = None;
@@ -468,7 +527,7 @@ impl<W: std::io::Write> Observe<W> {
                         found = &mut finding => break found,
                         request = requests.recv() => {
                             let Some(request) = request else { return Ok(()) };
-                            if refuse(&mut self.out, &request).is_err() { return Ok(()) }
+                            if self.out.refuse(&request).await.is_err() { return Ok(()) }
                         }
                     }
                 }
@@ -492,7 +551,7 @@ impl<W: std::io::Write> Observe<W> {
                 said = Some(missing);
                 let line =
                     json!({"event": "core", "state": "unavailable", "reason": missing.reason()});
-                if self.write(&line).is_err() {
+                if self.out.write(&line).await.is_err() {
                     return Ok(());
                 }
             }
@@ -507,7 +566,7 @@ impl<W: std::io::Write> Observe<W> {
                     () = &mut pause => break,
                     request = requests.recv() => {
                         let Some(request) = request else { return Ok(()) };
-                        if refuse(&mut self.out, &request).is_err() { return Ok(()) }
+                        if self.out.refuse(&request).await.is_err() { return Ok(()) }
                     }
                 }
             }
@@ -523,10 +582,10 @@ impl<W: std::io::Write> Observe<W> {
         &mut self,
         mut link: Link,
         list: Value,
-        requests: &mut mpsc::Receiver<String>,
+        requests: &mut mpsc::UnboundedReceiver<String>,
     ) -> std::result::Result<(Missing, Source), Done> {
-        self.connected(&link)?;
-        self.sessions(list)?;
+        self.connected(&link).await?;
+        self.sessions(list).await?;
         // A change can land between the first list and here.
         let mut stale = !matches!(link.read_list(), Ok(true));
         let mut reread = tokio::time::interval(REREAD_EVERY);
@@ -569,12 +628,12 @@ impl<W: std::io::Write> Observe<W> {
                     let Some(waiting) = line["id"].as_u64().and_then(|id| link.waiting.remove(&id))
                     else { continue };
                     match waiting.client {
-                        Some(id) => self.write(&reply(id, &line)).map_err(|_| Done)?,
+                        Some(id) => self.out.write(&reply(id, &line)).await?,
                         None => {
                             let result = &line["result"];
                             if !result["sessions"].is_array() { break Missing::Lost }
                             if result["discovering"] != true {
-                                self.sessions(result["sessions"].clone())?;
+                                self.sessions(result["sessions"].clone()).await?;
                             }
                             if std::mem::take(&mut stale) && link.read_list().is_err() {
                                 break Missing::Lost;
@@ -589,20 +648,20 @@ impl<W: std::io::Write> Observe<W> {
                             let asked = link
                                 .send(method::SessionsNavigation::NAME, json!({"target": target}));
                             let Ok(asked) = asked else {
-                                self.write(&unavailable(id)).map_err(|_| Done)?;
+                                self.out.write(&unavailable(id)).await?;
                                 break Missing::Lost;
                             };
                             link.waiting.insert(asked, Waiting { client: Some(id), since: Instant::now() });
                         }
-                        Err(refusal) => self.write(&refusal).map_err(|_| Done)?,
+                        Err(refusal) => self.out.write(&refusal).await?,
                     }
                 }
                 Some((next, list)) = better.recv() => {
                     // What the core being left was asked is not answered twice.
-                    self.fail_waiting(&mut link)?;
+                    self.fail_waiting(&mut link).await?;
                     link = next;
-                    self.connected(&link)?;
-                    self.sessions(list)?;
+                    self.connected(&link).await?;
+                    self.sessions(list).await?;
                     stale = !matches!(link.read_list(), Ok(true));
                 }
                 _ = reread.tick() => {
@@ -613,42 +672,40 @@ impl<W: std::io::Write> Observe<W> {
             }
         };
         drop(looking);
-        self.fail_waiting(&mut link)?;
+        self.fail_waiting(&mut link).await?;
         Ok((lost, link.source))
     }
 
-    fn fail_waiting(&mut self, link: &mut Link) -> std::result::Result<(), Done> {
+    async fn fail_waiting(&mut self, link: &mut Link) -> std::result::Result<(), Done> {
         for (_, waiting) in link.waiting.drain() {
             if let Some(id) = waiting.client {
-                self.write(&unavailable(id)).map_err(|_| Done)?;
+                self.out.write(&unavailable(id)).await?;
             }
         }
         Ok(())
     }
 
-    fn connected(&mut self, link: &Link) -> std::result::Result<(), Done> {
-        self.write(&json!({
-            "event": "core",
-            "state": "connected",
-            "source": link.source.name(),
-            "version": link.hello.daemon_version,
-            "pid": link.hello.pid,
-        }))
-        .map_err(|_| Done)
+    async fn connected(&mut self, link: &Link) -> std::result::Result<(), Done> {
+        self.out
+            .write(&json!({
+                "event": "core",
+                "state": "connected",
+                "source": link.source.name(),
+                "version": link.hello.daemon_version,
+                "pid": link.hello.pid,
+            }))
+            .await
     }
 
-    fn sessions(&mut self, list: Value) -> std::result::Result<(), Done> {
+    async fn sessions(&mut self, list: Value) -> std::result::Result<(), Done> {
         if self.last.as_ref() == Some(&list) {
             return Ok(());
         }
-        self.write(&json!({"event": "sessions", "sessions": list}))
-            .map_err(|_| Done)?;
+        self.out
+            .write(&json!({"event": "sessions", "sessions": list}))
+            .await?;
         self.last = Some(list);
         Ok(())
-    }
-
-    fn write(&mut self, line: &Value) -> std::io::Result<()> {
-        write_line(&mut self.out, line)
     }
 }
 
@@ -657,21 +714,6 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-/// Blocking: a tool that does not read its output holds up only itself.
-fn write_line(out: &mut impl std::io::Write, line: &Value) -> std::io::Result<()> {
-    out.write_all(format!("{line}\n").as_bytes())?;
-    out.flush()
-}
-
-/// Answers a request made while there is no core.
-fn refuse(out: &mut impl std::io::Write, request: &str) -> std::io::Result<()> {
-    let line = match navigation(request) {
-        Ok((id, _)) => unavailable(id),
-        Err(refusal) => refusal,
-    };
-    write_line(out, &line)
 }
 
 /// The id and target of a `navigation` request, or the refusal to write.
