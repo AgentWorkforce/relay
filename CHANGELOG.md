@@ -5,7 +5,14 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Minor]
+## [Unreleased - Patch]
+
+### Changed
+
+- docs(readme): make session capabilities scannable (#2586, willwashburn, 2026-12-28)
+- chore(relay-node): reqwest 0.13, tokio-tungstenite 0.30 and the SDK&#39;s aws-lc-rs TLS (#2406, willwashburn, 2026-12-28)
+
+## [18.26.0] - 2026-12-28
 
 ### Added
 
@@ -28,8 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- docs(readme): make session capabilities scannable (#2586, willwashburn, 2026-12-28)
-- chore(relay-node): reqwest 0.13, tokio-tungstenite 0.30 and the SDK&#39;s aws-lc-rs TLS (#2406, willwashburn, 2026-12-28)
 - docs(agents): routine work under an owner delegate line is assigned work (#2553, khaliqgant, 2026-12-27)
 - chore(security): disable npm install scripts and harden the publish workflow (#2561, willwashburn, 2026-12-27)
 - Scope Codex join hooks and hints to the Desktop profile (#2424, AgentRelayBot, 2026-12-26)
