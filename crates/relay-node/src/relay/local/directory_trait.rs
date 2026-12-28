@@ -213,7 +213,7 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn presentation_partitions(&self) -> Vec<SessionPartition> {
-        vec![
+        let mut partitions = vec![
             SessionPartition::Codex,
             SessionPartition::Claude,
             SessionPartition::Grok,
@@ -227,7 +227,12 @@ impl SessionDirectory for LocalSessions {
             SessionPartition::Antigravity,
             SessionPartition::OpenClaw,
             SessionPartition::Hermes,
-        ]
+        ];
+        if self.t3.is_some() {
+            // Populate the catalog before legacy process discovery.
+            partitions.insert(0, SessionPartition::T3);
+        }
+        partitions
     }
 
     fn discover_partition(&self, partition: SessionPartition) -> Option<Vec<DiscoveredSession>> {
@@ -292,6 +297,13 @@ impl SessionDirectory for LocalSessions {
         &self,
         candidate: &crate::relay::sessions::AutomaticCandidate,
     ) -> bool {
+        if candidate.session.target.kind == SessionKind::T3 {
+            return self
+                .t3
+                .as_ref()
+                .and_then(|t3| t3.current_ui_session(&candidate.session))
+                .is_some_and(|session| self.runtime_admitted(&session));
+        }
         let Some(proof) = candidate.runtime.as_ref() else {
             // A Codex row's home may have been turned off since it was
             // read: recheck its sharing before admitting it.
@@ -915,9 +927,9 @@ impl LocalSessions {
                 // proof; like Codex, it joins only with the opt-in.
                 SessionKind::CursorCli | SessionKind::Copilot | SessionKind::Antigravity => true,
                 SessionKind::OpenClaw | SessionKind::Hermes => false,
-                // Launched by the probe through T3 Code's server, which
-                // registers it itself.
-                SessionKind::T3 => false,
+                // Only paired T3 UI chats reach this scan. The store still
+                // requires the person's normal automatic activation opt-in.
+                SessionKind::T3 => true,
             }
         }
     }

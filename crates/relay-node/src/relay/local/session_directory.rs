@@ -99,9 +99,15 @@ impl LocalSessions {
             codex_home_index,
             codex_hook: None,
             managed: None,
+            t3: None,
             openclaw: Default::default(),
             hermes: Default::default(),
         }
+    }
+
+    pub(crate) fn with_t3(mut self, t3: Option<Arc<crate::relay::harness::t3::T3Adapter>>) -> Self {
+        self.t3 = t3;
+        self
     }
 
     pub fn with_codex_hook(mut self, hook: Arc<codex::stop_hook::StopHookInbox>) -> Self {
@@ -316,6 +322,15 @@ impl LocalSessions {
             SessionPartition::Codex => self.codex_sessions()?,
             SessionPartition::Claude => {
                 let mut found = claude::discover(&self.config.claude, &*self.scans);
+                if let Some(t3) = &self.t3 {
+                    let registry = claude::registry(&self.config.claude, &*self.scans);
+                    found.retain(|row| {
+                        !registry.sessions.iter().any(|session| {
+                            session.session_id == row.target.id
+                                && t3.claims_ui_process(&*self.scans, session.pid)
+                        })
+                    });
+                }
                 // Claude Code on the web sessions the remote sources list.
                 crate::relay::claude_web::extend(&self.config, &mut found);
                 found
@@ -352,9 +367,10 @@ impl LocalSessions {
                 .filter(|c| c.enabled())
                 .map(|config| self.hermes.sessions(config))
                 .unwrap_or_default(),
-            // Threads Agent Relay starts in T3 Code are spawned agents, not
-            // discovered sessions.
-            SessionPartition::T3 => Vec::new(),
+            SessionPartition::T3 => match &self.t3 {
+                Some(t3) => t3.ui_sessions()?,
+                None => Vec::new(),
+            },
         };
         Some(found)
     }

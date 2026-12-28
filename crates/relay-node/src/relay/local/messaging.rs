@@ -6,6 +6,7 @@ use crate::relay::harness::messaging::{
     FramingPolicy, MessageIntent, MessagePayload, MessagingHarness, MessagingRegistry,
     OutboundMessage,
 };
+use crate::relay::harness::t3::ui::UiMessaging;
 use crate::relay::inject::InjectOutcome;
 use crate::relay::store::{SessionKind, Target};
 use std::sync::Arc;
@@ -25,7 +26,7 @@ impl LocalInjector {
     /// registered ahead of broader fallbacks (`claude-terminal`).
     pub fn messaging(&self) -> MessagingRegistry {
         let shared = Arc::new(self.clone());
-        MessagingRegistry::new()
+        let registry = MessagingRegistry::new()
             .with_harness(claude::ClaudeSpawnedHarness::new(shared.clone()))
             .with_harness(claude::ClaudeDesktopLocalHarness::new(shared.clone()))
             .with_harness(claude::ClaudeTerminalHarness::new(shared.clone()))
@@ -50,7 +51,11 @@ impl LocalInjector {
             .with_harness(managed::OpenCodeOpenHarness::new(shared.clone()))
             .with_harness(managed::MuseOpenHarness::new(shared.clone()))
             .with_harness(managed::OpenClawHarness::new(shared.clone()))
-            .with_harness(managed::HermesHarness::new(shared))
+            .with_harness(managed::HermesHarness::new(shared));
+        match &self.t3 {
+            Some(t3) => registry.with_harness(UiMessaging(t3.clone())),
+            None => registry,
+        }
     }
 
     /// Delivers `payload` through the single [`MessagingHarness`] matching
@@ -79,6 +84,20 @@ impl LocalInjector {
         let shared = Arc::new(self.clone());
         match target.kind {
             SessionKind::ClaudeTerminal => {
+                if let Some(t3) = &self.t3 {
+                    if crate::relay::claude::terminal_session(
+                        &self.config.claude,
+                        &*self.table,
+                        &target.id,
+                    )
+                    .is_some_and(|session| t3.claims_ui_process(&*self.table, session.pid))
+                    {
+                        return InjectOutcome::Refused(
+                            "This Claude chat receives Relay messages through its T3 Code thread."
+                                .into(),
+                        );
+                    }
+                }
                 let spawned = claude::ClaudeSpawnedHarness::new(shared.clone());
                 if spawned.matches(target) {
                     return spawned.deliver(target, &message);
@@ -122,11 +141,10 @@ impl LocalInjector {
                 managed::OpenClawHarness::new(shared).deliver(target, &message)
             }
             SessionKind::Hermes => managed::HermesHarness::new(shared).deliver(target, &message),
-            // Delivered by its spawn facet (`harness::t3`) only.
-            SessionKind::T3 => InjectOutcome::Refused(
-                "A T3 Code thread takes messages only through the agent Agent Relay started in it."
-                    .into(),
-            ),
+            SessionKind::T3 => match &self.t3 {
+                Some(t3) => UiMessaging(t3.clone()).deliver(target, &message),
+                None => InjectOutcome::Refused("T3 Code delivery is disabled.".into()),
+            },
         }
     }
 }

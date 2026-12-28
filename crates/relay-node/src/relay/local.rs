@@ -208,6 +208,7 @@ pub struct LocalSessions {
     /// The installed, trusted hook reaches runtime-proven Codex user chats.
     codex_hook: Option<Arc<codex::stop_hook::StopHookInbox>>,
     managed: Option<Arc<ManagedSessions>>,
+    t3: Option<Arc<crate::relay::harness::t3::T3Adapter>>,
     /// The Gateway's agents as last listed.
     openclaw: crate::relay::openclaw::Listing,
     /// Whether the Hermes API answered, as last checked.
@@ -1027,6 +1028,7 @@ pub struct LocalInjector {
     /// Runs `claude --cloud`, with the agents' environment.
     claude: claude::SystemRunner,
     managed: Option<Arc<ManagedSessions>>,
+    t3: Option<Arc<crate::relay::harness::t3::T3Adapter>>,
     opencode: Option<Arc<opencode_existing::OpenCodeInjector>>,
     managed_cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
@@ -1295,6 +1297,11 @@ fn verified_fleet_codex_binding(
 }
 
 impl LocalInjector {
+    pub(crate) fn with_t3(mut self, t3: Option<Arc<crate::relay::harness::t3::T3Adapter>>) -> Self {
+        self.t3 = t3;
+        self
+    }
+
     pub fn new(
         config: LocalConfig,
         table: Arc<dyn ProcessTable>,
@@ -1323,6 +1330,7 @@ impl LocalInjector {
             serving,
             claude: claude::SystemRunner::default(),
             managed: None,
+            t3: None,
             opencode: None,
             managed_cancellations: Arc::new(Mutex::default()),
         }

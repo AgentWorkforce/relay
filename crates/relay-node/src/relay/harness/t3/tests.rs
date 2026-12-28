@@ -10,6 +10,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "../../../../tests/support/fake_relaycast.rs"]
+mod fake_relaycast;
+
 /// What the fake does with one tool call.
 #[derive(Clone, Debug)]
 enum Behavior {
@@ -38,6 +41,8 @@ struct Script {
     projects: Vec<Value>,
     providers: Value,
     thread_status: String,
+    ui_threads: Vec<Value>,
+    queued_messages: BTreeSet<(String, String)>,
     archived: bool,
     /// Every request is answered with this status, as a refused sign-in.
     status: Option<u16>,
@@ -91,7 +96,12 @@ impl Fake {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(Script {
             version: "0.1.14".into(),
-            tools: REQUIRED_TOOLS.iter().map(|tool| tool.to_string()).collect(),
+            tools: REQUIRED_TOOLS
+                .iter()
+                .copied()
+                .chain(["t3_thread_list"])
+                .map(str::to_string)
+                .collect(),
             environment: "env-1".into(),
             projects: vec![json!({
                 "id": "project-1",
@@ -101,6 +111,8 @@ impl Fake {
             })],
             providers: json!([codex_provider(), claude_provider()]),
             thread_status: "running".into(),
+            ui_threads: Vec::new(),
+            queued_messages: BTreeSet::new(),
             archived: false,
             status: None,
             sse: false,
@@ -298,25 +310,38 @@ fn default_answer(script: &mut Script, tool: &str, arguments: &Value) -> Value {
                 "status": "starting",
             })
         }
-        "t3_thread_send" => json!({
-            "threadId": arguments["threadId"],
-            "messageId": "message-1",
-            "runId": "run-2",
-            "status": "queued",
-            "delivery": "queued",
-        }),
-        "t3_thread_read" => json!({
-            "thread": {
+        "t3_thread_list" => json!({"threads": script.ui_threads, "nextCursor": null}),
+        "t3_thread_send" => {
+            script.queued_messages.insert((
+                arguments["threadId"].as_str().unwrap().into(),
+                arguments["clientRequestId"].as_str().unwrap().into(),
+            ));
+            json!({
                 "threadId": arguments["threadId"],
-                "status": script.thread_status,
-                "archived": script.archived,
-                "pendingRequestCount": 0,
-            },
-            "recentRuns": [],
-            "items": [],
-            "nextPosition": null,
-            "hasMore": false,
-        }),
+                "messageId": "message-1",
+                "runId": "run-2",
+                "status": "queued",
+                "delivery": "queued",
+            })
+        }
+        "t3_thread_read" => {
+            let mut thread = script
+                .ui_threads
+                .iter()
+                .find(|row| row["threadId"] == arguments["threadId"])
+                .cloned()
+                .unwrap_or_else(|| json!({"threadId": arguments["threadId"]}));
+            thread["status"] = json!(script.thread_status);
+            thread["archived"] = json!(script.archived);
+            thread["pendingRequestCount"] = json!(0);
+            json!({
+                "thread": thread,
+                "recentRuns": [],
+                "items": [],
+                "nextPosition": null,
+                "hasMore": false,
+            })
+        }
         "t3_thread_interrupt" => json!({
             "threadId": arguments["threadId"],
             "runId": null,
@@ -1033,4 +1058,223 @@ fn ids_versions_and_links() {
         world.adapter.open_link(&launched.target),
         Err(NO_WINDOWS_LINKS.into())
     );
+}
+
+fn ui_thread(id: &str, actor: &str, source: &str) -> Value {
+    json!({
+        "threadId": id,
+        "projectId": "project-1",
+        "title": "Pair on the diff",
+        "createdBy": actor,
+        "creationSource": source,
+        "relationshipToParent": null,
+        "updatedAt": "2026-12-28T06:00:00Z",
+        "status": "idle",
+    })
+}
+
+#[test]
+fn discovers_paginated_ui_threads_without_adopting_automation_or_owned_threads() {
+    let world = world();
+    let (_, spawned, _) = launch(&world).unwrap();
+    let mut child = ui_thread("child", "user", "web");
+    child["relationshipToParent"] = json!("subagent");
+    world.fake.queue("t3_thread_list", &[
+        Behavior::Answer(json!({
+            "threads": [ui_thread("ui-web", "user", "web"), ui_thread("automation", "agent", "mcp"), child],
+            "nextCursor": 100,
+        })),
+        Behavior::Answer(json!({
+            "threads": [ui_thread("ui-mobile", "user", "mobile"), ui_thread(&thread_of(&spawned.target), "user", "web")],
+            "nextCursor": null,
+        })),
+    ]);
+    let sessions = world.adapter.ui_sessions().unwrap();
+    assert_eq!(
+        sessions
+            .iter()
+            .map(|row| row.target.id.as_str())
+            .collect::<Vec<_>>(),
+        ["env-1/ui-web", "env-1/ui-mobile"],
+    );
+    assert!(sessions.iter().all(|row| row.live
+        && row.directory.as_deref() == world.project.to_str()
+        && row.updated_at_ms.is_some()));
+    let requests = world.fake.tool_calls("t3_thread_list");
+    assert_eq!(requests[0].arguments["allProjects"], true);
+    assert_eq!(requests[0].arguments["includeSubagents"], false);
+    assert_eq!(requests[1].arguments["cursor"], 100);
+
+    *world.access.0.lock().unwrap() = None;
+    let calls = world.fake.calls().len();
+    assert!(world.adapter.ui_sessions().unwrap().is_empty());
+    assert_eq!(world.fake.calls().len(), calls);
+}
+
+#[test]
+fn ui_delivery_reads_the_exact_thread_and_reuses_the_relay_delivery_id() {
+    use crate::relay::harness::messaging::{FramingPolicy, MessagePayload, MessagingHarness};
+
+    let world = world();
+    world.fake.script().ui_threads = vec![ui_thread("ui-web", "user", "web")];
+    world
+        .access
+        .set(|credential| credential.full_access = false);
+    let route = ui::UiMessaging(Arc::new(world.adapter));
+    let target = Target::new(SessionKind::T3, "env-1/ui-web");
+    let payload = MessagePayload::new("delivery-23", "Hello from Relay");
+    for _ in 0..2 {
+        assert_eq!(
+            route.wake(&target, &payload, FramingPolicy::Any),
+            InjectOutcome::Delivered
+        );
+    }
+    let calls = world.fake.tool_calls("t3_thread_send");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].arguments, calls[1].arguments);
+    assert_eq!(
+        calls[0].arguments,
+        json!({
+            "threadId": "ui-web", "mode": "queue", "message": "Hello from Relay",
+            "clientRequestId": "delivery-23",
+        })
+    );
+    assert_eq!(world.fake.script().queued_messages.len(), 1);
+
+    world.fake.script().archived = true;
+    assert!(matches!(
+        route.wake(&target, &payload, FramingPolicy::Any),
+        InjectOutcome::Refused(_)
+    ));
+    world.fake.script().archived = false;
+    world.fake.script().ui_threads = vec![ui_thread("ui-web", "agent", "mcp")];
+    assert!(matches!(
+        route.wake(&target, &payload, FramingPolicy::Any),
+        InjectOutcome::Refused(_)
+    ));
+    world.fake.script().environment = "replacement".into();
+    assert!(matches!(
+        route.wake(&target, &payload, FramingPolicy::Any),
+        InjectOutcome::Refused(_)
+    ));
+    assert_eq!(world.fake.tool_calls("t3_thread_send").len(), 2);
+}
+
+#[test]
+fn registries_and_the_session_directory_share_spawn_claims() {
+    let world = world();
+    let mut context = HarnessContext::system(
+        &BTreeMap::new(),
+        world._root.path(),
+        &world.app_data,
+        Arc::new(crate::relay::process::FakeProcesses::default()),
+    );
+    context.t3_code = Some(world.access.clone());
+    let directory = T3Adapter::for_context(&context).unwrap();
+    let registry = super::super::Registry::builtin(&context);
+    let spawn = registry.get(ID).unwrap().spawn().unwrap();
+    let launched = spawn
+        .launch(&launch_in(&world.project), &|_, _| {})
+        .unwrap();
+    world.fake.script().ui_threads = vec![ui_thread(&thread_of(&launched.target), "user", "web")];
+    assert!(directory.ui_sessions().unwrap().is_empty());
+    assert!(directory.alive(&launched.target, None));
+}
+
+#[tokio::test]
+async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_once() {
+    use crate::relay::codex::{CodexRouter, SystemCodexRoutes};
+    use crate::relay::daemon::{Config, Core, Plugins};
+    use crate::relay::delivery::{policy::Delivery, DeliveryTiming};
+    use crate::relay::local::{LocalConfig, LocalInjector, LocalSessions};
+    use crate::relay::paths::CorePaths;
+    use crate::relay::process::FakeProcesses;
+    use crate::relay::push::PushTiming;
+
+    let world = world();
+    world.fake.script().ui_threads = vec![ui_thread("ui-local", "user", "web")];
+    let home = world._root.path();
+    let mut config = LocalConfig::from_env(&|_| None, home);
+    config.auto_activate_excluded_dirs.clear();
+    let table = Arc::new(FakeProcesses::default());
+    let adapter = Arc::new(world.adapter);
+    let sessions = LocalSessions::new(config.clone(), table.clone()).with_t3(Some(adapter.clone()));
+    let router = CodexRouter::new(Arc::new(SystemCodexRoutes::new(
+        config.codex.clone(),
+        table.clone(),
+        config.uid,
+    )));
+    let injector =
+        LocalInjector::new(config, table, router, Default::default()).with_t3(Some(adapter));
+    let relay = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    fake_relaycast::sign_in_store(
+        &world.app_data,
+        fake_relaycast::WORKSPACE_KEY,
+        &relay.base_url,
+    );
+    let (core, _signals) = Core::with_plugins(
+        Config {
+            paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
+            home: home.to_path_buf(),
+            app_data_dir: world.app_data,
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "Test Desk".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: PushTiming::default(),
+            delivery_timing: DeliveryTiming::default(),
+        },
+        Plugins {
+            sessions: Arc::new(sessions),
+            injector: Arc::new(injector),
+            ..Default::default()
+        },
+    );
+
+    core.rediscover_workspace();
+    assert!(core.activate_new_sessions().await.is_empty());
+    assert!(relay.calls("POST", "/v1/agents").is_empty());
+    core.store
+        .update(|store| store.auto_activate = Some(true))
+        .unwrap();
+    assert!(core.activate_new_sessions().await.is_empty());
+    let target = Target::new(SessionKind::T3, "env-1/ui-local");
+    let registration = core
+        .store
+        .read(|store| store.registration_for(&target).cloned())
+        .unwrap();
+    assert!(registration.spawn.is_none());
+    assert_eq!(relay.calls("POST", "/v1/agents").len(), 1);
+
+    relay.seed_agent(
+        "t3-peer",
+        "agent",
+        json!({
+            "source": "relay-desktop",
+            "session_kind": "t3",
+            "session_id": "env-remote/ui-remote",
+        }),
+    );
+    let (id, _) = relay.send_dm("t3-peer", &registration.name, "Can you review this?");
+    let queued = relay.delivery_state(&id).unwrap();
+    let delivery = Delivery::from_queue_item(&queued.item).unwrap();
+    core.handle_native_fixture(&delivery, &registration).await;
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(relay.delivery_state(&id).unwrap().state, "acked");
+    let sends = world.fake.tool_calls("t3_thread_send");
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].arguments["clientRequestId"], id);
+    let body = sends[0].arguments["message"].as_str().unwrap();
+    assert!(body.contains(r#""senderThreadId":"ui-remote""#), "{body}");
+    assert!(
+        body.contains(r#""senderEnvironmentId":"env-remote""#),
+        "{body}"
+    );
+    assert!(body.contains("Can you review this?"), "{body}");
+
+    let (echo, _) = relay.send_dm(&registration.name, &registration.name, "An echo");
+    let queued = relay.delivery_state(&echo).unwrap();
+    let delivery = Delivery::from_queue_item(&queued.item).unwrap();
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(world.fake.tool_calls("t3_thread_send").len(), 1);
 }

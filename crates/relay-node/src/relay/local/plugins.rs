@@ -373,6 +373,7 @@ pub fn plugins_with_options(
             table.clone(),
         )
     };
+    let t3 = crate::relay::harness::t3::T3Adapter::for_context(&harnesses);
     let spawner = Arc::new(crate::relay::spawn::launch::RegistrySpawner(
         crate::relay::harness::Registry::builtin(&harnesses),
     ));
@@ -402,26 +403,28 @@ pub fn plugins_with_options(
     // Which shared Codex home each thread was last proven in, one record for
     // delivery and the session directory (`codex_homes`).
     let codex_home_index = super::CodexHomeIndex::default();
+    let injector = LocalInjector::new(
+        local.clone(),
+        table.clone(),
+        CodexRouter::new(routes).with_stop_hook(stop_hook_inbox.clone()),
+        serving.clone(),
+    )
+    .with_codex_home_index(codex_home_index.clone())
+    .with_codex_home_hooks(home_hooks.clone())
+    .with_managed(managed.clone())
+    .with_agent_environment(agent_environment)
+    .with_t3(t3.clone());
+
+    let sessions = LocalSessions::new(local.clone(), table.clone())
+        .with_codex_home_index(codex_home_index)
+        .with_scans(scans.clone())
+        .with_codex_hook(stop_hook_inbox.clone())
+        .with_managed(managed)
+        .with_t3(t3);
+
     Plugins {
-        injector: Arc::new(
-            LocalInjector::new(
-                local.clone(),
-                table.clone(),
-                CodexRouter::new(routes).with_stop_hook(stop_hook_inbox.clone()),
-                serving.clone(),
-            )
-            .with_codex_home_index(codex_home_index.clone())
-            .with_codex_home_hooks(home_hooks.clone())
-            .with_managed(managed.clone())
-            .with_agent_environment(agent_environment),
-        ),
-        sessions: Arc::new(
-            LocalSessions::new(local.clone(), table.clone())
-                .with_codex_home_index(codex_home_index)
-                .with_scans(scans.clone())
-                .with_codex_hook(stop_hook_inbox.clone())
-                .with_managed(managed),
-        ),
+        injector: Arc::new(injector),
+        sessions: Arc::new(sessions),
         settings: {
             // The Codex homes watched (`codex_dirs`), kept in this client's
             // relay home; delivery reads them through `LocalConfig`.
