@@ -422,6 +422,23 @@ impl LocalSessions {
             // walk. We already saw OpenCode, so losing the host must not
             // turn a session caller into a person caller.
             Err(CallerMiss::NotASession) if opencode_nearest => Err(CallerMiss::Unattributed),
+            // Nor may it lend the caller whatever outer session the walk
+            // reaches instead (the Claude Code or Codex session OpenCode ran
+            // inside, once a subreaper adopts the orphan). A nearer agent the
+            // walk recognises is still its own caller: OpenCode stays nearest
+            // only when the walk found something OpenCode's check does not
+            // list, so refuse only when OpenCode has left the ancestry.
+            Ok(target)
+                if opencode_nearest
+                    && !matches!(
+                        target.kind,
+                        SessionKind::OpenCode | SessionKind::OpenCodeOpen
+                    )
+                    && !self.opencode_is_nearest(pid, &claude) =>
+            {
+                crate::relay::diagnostics::attribution_refused(pid, "opencode_host_lost");
+                Err(CallerMiss::Unattributed)
+            }
             result => result,
         };
         if matches!(&found, Err(miss) if !matches!(miss, CallerMiss::NotASession)) {
@@ -8306,6 +8323,67 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             sessions.caller_for_person_guard(673),
             Err(CallerMiss::Unattributed)
         ));
+        // Reparented instead under the Claude Code session OpenCode ran
+        // inside (a subreaper, say), the caller is still nobody: losing the
+        // OpenCode host must not lend it the outer session.
+        world.table.insert(672, shell(672, Some(held)));
+        let mut under_claude = shell(672, Some(held));
+        under_claude.parent = 300;
+        *world.table.replace_after_first_caller_read.lock().unwrap() =
+            Some((672, under_claude.clone()));
+        assert!(matches!(
+            sessions.caller(673),
+            Err(CallerMiss::Unattributed)
+        ));
+        world.table.insert(672, shell(672, Some(held)));
+        *world.table.replace_after_first_caller_read.lock().unwrap() = Some((672, under_claude));
+        assert!(matches!(
+            sessions.caller_for_person_guard(673),
+            Err(CallerMiss::Unattributed)
+        ));
+        // The same under a live outer Codex session, outside OpenCode.
+        let outer_thread = "0199a213-81c0-7800-8aa1-bbab2a035a54";
+        world.table.insert(
+            680,
+            FakeProcess {
+                parent: 1,
+                uid,
+                start: 680,
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "resume".into(), outer_thread.into()],
+                open_files: vec![PathBuf::from(format!(
+                    "/Users/me/.codex/thread-writer-locks/{outer_thread}.lock"
+                ))],
+                ..FakeProcess::default()
+            },
+        );
+        let mut under_codex = shell(672, Some(held));
+        under_codex.parent = 680;
+        for person in [false, true] {
+            world.table.insert(672, shell(672, Some(held)));
+            *world.table.replace_after_first_caller_read.lock().unwrap() =
+                Some((672, under_codex.clone()));
+            let found = if person {
+                sessions.caller_for_person_guard(673)
+            } else {
+                sessions.caller(673)
+            };
+            assert!(
+                matches!(found, Err(CallerMiss::Unattributed)),
+                "a caller orphaned under an outer Codex is nobody (person guard: {person})"
+            );
+        }
+        // Without the race, a shell under that Codex is its thread.
+        world.table.insert(681, {
+            let mut tool = shell(681, None);
+            tool.parent = 680;
+            tool
+        });
+        assert_eq!(
+            sessions.caller_target(681).ok(),
+            Some(Target::new(SessionKind::Codex, outer_thread))
+        );
+        world.table.insert(672, shell(672, Some(held)));
         // Holding two sessions, the tag cannot be told from one another
         // shell under the same OpenCode set: it names neither.
         let other = "ses_other000000000";
