@@ -10,6 +10,21 @@ cannot be handed over is asked as OpenCode would ask it, except in an agent
 Agent Relay spawned, where nobody watches the dialog: there it is answered with
 no answer and the turn goes on (below).
 
+## Session replies
+
+OpenCode 1.x passes the session ID to Relay's `shell.env` plugin hook.
+OpenCode 2.x (seen in 2.5.1 and 2.6.7) gives that hook no session ID and sets
+`OPENCODE_SESSION_ID` on the shell tool only after it runs, so the Relay tag
+is missing from a 2.x shell, including one in an agent Relay spawned. Relay
+accepts the shell's native ID when the Relay tag is missing or inherited from
+an outer session, and verifies it against the nearest OpenCode process's
+plugin record or managed binding. A process holding several sessions needs a
+session send token. A reply recovered from conflicting tags still requires
+session-level authorization. On a server Relay spawned (1.x or 2.x), a native
+ID alone identifies replies through the session socket, checked against that
+server's managed binding. The person-action bridge refuses a managed shell
+that supplies only a native ID.
+
 ## Questions on a server Agent Relay runs
 
 Every 2 s the core reads `GET /question` from each of its servers, through the
