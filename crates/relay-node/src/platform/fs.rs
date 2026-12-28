@@ -10,6 +10,8 @@
 use std::fs::{DirBuilder, FileType, Metadata, OpenOptions};
 use std::io;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// `options` creating files with `mode` (Unix); unchanged on Windows.
@@ -463,6 +465,39 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+/// An absolute extended path for Win32 APIs, without querying the filesystem.
+#[cfg(windows)]
+fn extended_windows_path(path: &Path) -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+
+    // GetFullPathNameW normalizes relative paths, separators and dot segments
+    // without opening the directory. canonicalize would require querying its
+    // ancestors' normalized names, which a writable SMB share may forbid.
+    let absolute = std::path::absolute(path)?;
+    let mut extended = OsString::from(r"\\?\");
+    match absolute.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => extended.push(absolute.as_os_str()),
+            Prefix::UNC(..) => {
+                extended.push(r"UNC\");
+                let rest: Vec<u16> = absolute.as_os_str().encode_wide().skip(2).collect();
+                extended.push(OsString::from_wide(&rest));
+            }
+            // Already verbatim, or a device namespace whose spelling must stay.
+            _ => return Ok(absolute),
+        },
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected an absolute Windows path",
+            ));
+        }
+    }
+    Ok(PathBuf::from(extended))
+}
+
 /// [`write_atomic`], telling a failure that left the old file in place from
 /// one after `path` was replaced.
 pub fn write_atomic_outcome(path: &Path, body: &[u8]) -> Result<(), AtomicWriteError> {
@@ -473,12 +508,12 @@ pub fn write_atomic_outcome(path: &Path, body: &[u8]) -> Result<(), AtomicWriteE
         .unwrap_or_else(|| Path::new("."));
     // tempfile passes these paths directly to Win32 when it persists a file.
     // Rust's ordinary file APIs accept long paths, but MoveFileExW needs the
-    // extended path form. Resolve the existing parent before creating the
-    // temporary file, so both sides of the rename use that form even though
-    // the destination does not exist yet.
+    // extended path form. Normalize the parent without opening it before
+    // creating the temporary file, so both sides of the rename use that form
+    // even though the destination does not exist yet.
     #[cfg(windows)]
     let (parent, path) = {
-        let parent = std::fs::canonicalize(parent).map_err(NotReplaced)?;
+        let parent = extended_windows_path(parent).map_err(NotReplaced)?;
         let name = path.file_name().ok_or_else(|| {
             NotReplaced(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -536,6 +571,53 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn extended_paths_normalize_without_querying_directories() {
+        // These need not exist: conversion must not open a local directory
+        // or query a share whose ancestors may deny normalized-name access.
+        for (input, expected) in [
+            (
+                r"C:/relay-path-test-missing/child/../journal",
+                r"\\?\C:\relay-path-test-missing\journal",
+            ),
+            (
+                r"\\relay-path-test.invalid\share\child\..\journal",
+                r"\\?\UNC\relay-path-test.invalid\share\journal",
+            ),
+            (r"\\?\C:\journal", r"\\?\C:\journal"),
+            (
+                r"\\?\UNC\relay-path-test.invalid\share\journal",
+                r"\\?\UNC\relay-path-test.invalid\share\journal",
+            ),
+        ] {
+            assert_eq!(
+                extended_windows_path(Path::new(input)).unwrap(),
+                Path::new(expected)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_normalizes_parent_dot_segments() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("journal");
+        std::fs::create_dir(&parent).unwrap();
+        let path = root
+            .path()
+            .join("unused")
+            .join("..")
+            .join("journal")
+            .join("selection.json");
+        write_atomic(&path, b"selection").unwrap();
+        assert_eq!(
+            std::fs::read(parent.join("selection.json")).unwrap(),
+            b"selection"
+        );
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+    }
 
     #[cfg(windows)]
     #[test]
