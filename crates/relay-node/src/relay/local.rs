@@ -195,6 +195,7 @@ pub struct LocalSessions {
     /// themselves, read on every check
     /// (`SessionDirectory::forced_repositories_from`).
     forced_repositories: std::sync::Mutex<Option<crate::relay::sessions::ForcedRepositories>>,
+    registered_targets: Mutex<Option<crate::relay::sessions::RegisteredTargets>>,
     /// Codex's threads as last read, kept while Codex holds its database.
     codex_threads: std::sync::Mutex<session_directory::CodexDiscoveryCache>,
     /// The other shared Codex homes' threads as last read, kept while one

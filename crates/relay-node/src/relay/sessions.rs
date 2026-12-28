@@ -159,6 +159,8 @@ impl SessionPartition {
     }
 }
 
+pub type RegisteredTargets = std::sync::Arc<dyn Fn() -> HashSet<Target> + Send + Sync>;
+
 /// Where a session directory reads the organization's forced repositories
 /// (`SessionDirectory::forced_repositories_from`).
 pub type ForcedRepositories = std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -387,6 +389,10 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// automatic activation leaves out. It is read on every check, so no
     /// caller can leave an older list in place.
     fn forced_repositories_from(&self, _source: ForcedRepositories) {}
+
+    /// The registered targets, read when discovery finds two local routes
+    /// for one chat and needs to preserve its existing address.
+    fn registered_targets_from(&self, _source: RegisteredTargets) {}
 
     fn archived(&self, _targets: &[Target]) -> HashSet<Target> {
         HashSet::new()

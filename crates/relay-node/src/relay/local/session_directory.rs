@@ -93,6 +93,7 @@ impl LocalSessions {
             table,
             fleet_owned: Default::default(),
             forced_repositories: Default::default(),
+            registered_targets: Default::default(),
             codex_threads: Default::default(),
             codex_other_threads: Default::default(),
             codex_loaded: Default::default(),
@@ -140,11 +141,9 @@ impl LocalSessions {
     /// Automatic admission needs fresh evidence, not retained presentation.
     pub(super) fn fresh_sessions(&self) -> Vec<DiscoveredSession> {
         self.refresh_fleet_ownership();
-        self.without_fleet_owned(
-            self.collect_partitions(|partition| {
-                self.provider_sessions(partition).unwrap_or_default()
-            }),
-        )
+        let rows = self
+            .collect_partitions(|partition| self.provider_sessions(partition).unwrap_or_default());
+        self.without_fleet_owned(self.without_t3_aliases(rows))
     }
 
     fn collect_partitions(
@@ -263,7 +262,7 @@ impl LocalSessions {
 
     pub(super) fn discovered_sessions(&self) -> Vec<DiscoveredSession> {
         self.refresh_fleet_ownership();
-        self.without_fleet_owned(self.all())
+        self.without_fleet_owned(self.without_t3_aliases(self.all()))
     }
 
     pub(super) fn refresh_fleet_ownership(&self) {
@@ -322,15 +321,6 @@ impl LocalSessions {
             SessionPartition::Codex => self.codex_sessions()?,
             SessionPartition::Claude => {
                 let mut found = claude::discover(&self.config.claude, &*self.scans);
-                if let Some(t3) = &self.t3 {
-                    let registry = claude::registry(&self.config.claude, &*self.scans);
-                    found.retain(|row| {
-                        !registry.sessions.iter().any(|session| {
-                            session.session_id == row.target.id
-                                && t3.claims_ui_process(&*self.scans, session.pid)
-                        })
-                    });
-                }
                 // Claude Code on the web sessions the remote sources list.
                 crate::relay::claude_web::extend(&self.config, &mut found);
                 found
@@ -368,11 +358,80 @@ impl LocalSessions {
                 .map(|config| self.hermes.sessions(config))
                 .unwrap_or_default(),
             SessionPartition::T3 => match &self.t3 {
-                Some(t3) => t3.ui_sessions()?,
+                Some(t3) => {
+                    let mut sessions = t3.ui_sessions()?;
+                    if !sessions.is_empty() {
+                        let registered = self.registered_targets();
+                        let claimed: HashSet<Target> = self
+                            .t3_claude_aliases()
+                            .into_iter()
+                            .filter_map(|(claude, t3)| registered.contains(&claude).then_some(t3))
+                            .collect();
+                        sessions.retain(|row| !claimed.contains(&row.target));
+                    }
+                    sessions
+                }
                 None => Vec::new(),
             },
         };
         Some(found)
+    }
+
+    pub(super) fn without_t3_aliases(
+        &self,
+        mut rows: Vec<DiscoveredSession>,
+    ) -> Vec<DiscoveredSession> {
+        if self.t3.is_none() || !rows.iter().any(|row| row.target.kind == SessionKind::T3) {
+            return rows;
+        }
+        let registered = self.registered_targets();
+        let aliases = self.t3_claude_aliases();
+        let t3_rows: HashSet<_> = rows
+            .iter()
+            .filter(|row| row.target.kind == SessionKind::T3)
+            .map(|row| row.target.clone())
+            .collect();
+        let legacy: HashSet<_> = aliases
+            .iter()
+            .filter_map(|(claude, t3)| registered.contains(claude).then_some(t3))
+            .collect();
+        rows.retain(|row| {
+            !legacy.contains(&row.target)
+                && (registered.contains(&row.target)
+                    || !aliases
+                        .get(&row.target)
+                        .is_some_and(|target| t3_rows.contains(target)))
+        });
+        rows
+    }
+
+    fn registered_targets(&self) -> HashSet<Target> {
+        let source = self
+            .registered_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        source.map(|read| read()).unwrap_or_default()
+    }
+
+    /// Preserve a registered Claude route when pairing uncovers another
+    /// route into the same chat. A new chat uses its T3 route.
+    fn t3_claude_aliases(&self) -> HashMap<Target, Target> {
+        let Some(t3) = &self.t3 else {
+            return HashMap::new();
+        };
+        let registry = claude::registry(&self.config.claude, &*self.scans);
+        registry
+            .sessions
+            .iter()
+            .filter(|session| claude::app::is_t3_chat(&*self.scans, session, &registry))
+            .filter_map(|session| {
+                Some((
+                    Target::new(SessionKind::ClaudeTerminal, &session.session_id),
+                    t3.ui_target_for_process(&*self.scans, session.pid)?,
+                ))
+            })
+            .collect()
     }
 
     /// Every shared Codex home's threads (`codex_homes_sessions`). Each

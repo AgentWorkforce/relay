@@ -6,6 +6,7 @@ use crate::relay::harness::messaging::{
     DeliverySupport, FramingPolicy, MessagePayload, MessagingCapabilities, MessagingHarness,
 };
 use crate::relay::sessions::DiscoveredSession;
+use std::collections::HashSet;
 
 const HOST: &str = "T3 Code";
 
@@ -14,6 +15,7 @@ const HOST: &str = "T3 Code";
 #[derive(Default)]
 pub(super) struct UiThreads {
     pairing: String,
+    environment: String,
     ids: BTreeSet<String>,
 }
 
@@ -134,6 +136,7 @@ impl T3Adapter {
             .collect();
         *self.ui_threads.lock().unwrap_or_else(|e| e.into_inner()) = UiThreads {
             pairing: Self::gate_key(&credential),
+            environment,
             ids,
         };
         Some(sessions)
@@ -173,25 +176,49 @@ impl T3Adapter {
         Ok((environment, threads, projects))
     }
 
-    pub(crate) fn claims_ui_process(
+    pub(crate) fn ui_target_for_process(
         &self,
         table: &dyn crate::relay::process::ProcessTable,
         pid: i32,
-    ) -> bool {
-        let Some(credential) = self.credential() else {
-            return false;
-        };
+    ) -> Option<Target> {
+        let credential = self.credential()?;
         let known = self.ui_threads.lock().unwrap_or_else(|e| e.into_inner());
-        known.pairing == Self::gate_key(&credential)
-            && !known.ids.is_empty()
-            && table
-                .environment_var(pid, THREAD_ENV)
-                .is_some_and(|thread| known.ids.contains(thread.trim()))
+        if known.pairing != Self::gate_key(&credential) || known.ids.is_empty() {
+            return None;
+        }
+        let tag = table.environment_var(pid, THREAD_ENV)?;
+        let thread = tag.trim();
+        known
+            .ids
+            .contains(thread)
+            .then(|| Target::new(SessionKind::T3, target_id(&known.environment, thread)))
     }
 
     fn same_pairing(&self, credential: &T3Credential) -> bool {
         self.credential()
             .is_some_and(|current| Self::gate_key(&current) == Self::gate_key(credential))
+    }
+
+    fn read_thread(
+        &self,
+        connection: &mut Connection<'_>,
+        credential: &T3Credential,
+        thread_id: &str,
+    ) -> Result<Thread, CallError> {
+        let read = connection.call(
+            "t3_thread_read",
+            json!({"threadId": thread_id, "limit": 1, "runLimit": 1, "maxCharsPerItem": 1}),
+        );
+        if matches!(read, Err(CallError::SignIn(_))) {
+            self.note_sign_in(credential, true);
+        }
+        let read: Read = decode(read?, "t3_thread_read")?;
+        if read.thread.thread_id != thread_id {
+            return Err(CallError::Refused(
+                "T3 Code returned a different thread".into(),
+            ));
+        }
+        Ok(read.thread)
     }
 
     fn read_ui_thread(
@@ -200,29 +227,101 @@ impl T3Adapter {
         credential: &T3Credential,
         thread_id: &str,
     ) -> Result<Thread, InjectOutcome> {
-        let read = connection.call(
-            "t3_thread_read",
-            json!({"threadId": thread_id, "limit": 1, "runLimit": 1, "maxCharsPerItem": 1}),
-        );
-        if matches!(read, Err(CallError::SignIn(_))) {
-            self.note_sign_in(credential, true);
-        }
-        let value = read.map_err(|error| match &error {
-            CallError::Tool { code, .. } if code == "thread_not_found" => {
-                InjectOutcome::Refused("The T3 Code thread no longer exists.".into())
-            }
-            _ => not_sent(error),
-        })?;
-        let read: Read = decode(value, "t3_thread_read").map_err(not_sent)?;
-        if read.thread.thread_id != thread_id
-            || read.thread.archived != Some(false)
-            || !read.thread.is_ui_chat()
-        {
+        let thread = self
+            .read_thread(connection, credential, thread_id)
+            .map_err(|error| match &error {
+                CallError::Tool { code, .. }
+                    if code == "thread_not_found" || code == "thread_archived" =>
+                {
+                    InjectOutcome::Refused("The T3 Code thread is no longer active.".into())
+                }
+                _ => not_sent(error),
+            })?;
+        if thread.archived != Some(false) || !thread.is_ui_chat() {
             return Err(InjectOutcome::Refused(
                 "The target is no longer a T3 Code UI chat that can receive messages.".into(),
             ));
         }
-        Ok(read.thread)
+        Ok(thread)
+    }
+
+    /// Resolve actual worktrees before the ordinary directory policy sees
+    /// candidates. Use one MCP connection for the pass.
+    pub(crate) fn resolve_ui_directories(&self, rows: &mut [DiscoveredSession]) {
+        let mut ui_rows = rows
+            .iter_mut()
+            .filter(|row| row.target.kind == SessionKind::T3)
+            .peekable();
+        if ui_rows.peek().is_none() {
+            return;
+        }
+        let Some(credential) = self.credential() else {
+            ui_rows.for_each(|row| row.live = false);
+            return;
+        };
+        let Ok((mut connection, environment)) = self.connect(&credential) else {
+            ui_rows.for_each(|row| row.live = false);
+            return;
+        };
+        let deadline = Instant::now() + self.timeout;
+        ui_rows.for_each(|row| {
+            let Some((_, thread)) = split_target(&row.target.id).filter(|(env, _)| {
+                *env == environment && Instant::now() < deadline && !self.held_back(&credential)
+            }) else {
+                row.live = false;
+                return;
+            };
+            match self.read_ui_thread(&mut connection, &credential, thread) {
+                Ok(detail) if self.same_pairing(&credential) => set_worktree(row, detail),
+                _ => row.live = false,
+            }
+        });
+    }
+
+    /// Only a positive archive from the paired environment releases the
+    /// Relay address. A disconnect, missing thread, or failed read does not.
+    pub(crate) fn archived_ui_targets(&self, targets: &[Target]) -> HashSet<Target> {
+        let Some(credential) = self.credential() else {
+            return HashSet::new();
+        };
+        let catalog = self.ui_threads.lock().unwrap_or_else(|e| e.into_inner());
+        let pending: Vec<_> = targets
+            .iter()
+            .filter(|target| target.kind == SessionKind::T3 && !self.owned.contains(&target.id))
+            .filter_map(|target| {
+                let (env, thread) = split_target(&target.id)?;
+                let listed = catalog.pairing == Self::gate_key(&credential)
+                    && catalog.environment == env
+                    && catalog.ids.contains(thread);
+                (!listed).then_some((target, env, thread))
+            })
+            .collect();
+        drop(catalog);
+        if pending.is_empty() {
+            return HashSet::new();
+        }
+        let Ok((mut connection, environment)) = self.connect(&credential) else {
+            return HashSet::new();
+        };
+        let deadline = Instant::now() + self.timeout;
+        let mut archived = HashSet::new();
+        for (target, env, thread) in pending {
+            if Instant::now() >= deadline || self.held_back(&credential) {
+                break;
+            }
+            if env == environment
+                && self
+                    .read_thread(&mut connection, &credential, thread)
+                    .is_ok_and(|detail| detail.archived == Some(true))
+            {
+                archived.insert(target.clone());
+            }
+        }
+        if self.same_pairing(&credential) {
+            archived
+        } else {
+            HashSet::new()
+        }
     }
 
     pub(crate) fn current_ui_session(
@@ -238,12 +337,7 @@ impl T3Adapter {
             return None;
         }
         let mut session = candidate.clone();
-        if let Some(path) = thread
-            .worktree_path
-            .filter(|path| Path::new(path).is_absolute())
-        {
-            session.directory = Some(path);
-        }
+        set_worktree(&mut session, thread);
         Some(session)
     }
 
@@ -276,6 +370,15 @@ impl T3Adapter {
             delivery_id,
             &payload.text,
         )
+    }
+}
+
+fn set_worktree(session: &mut DiscoveredSession, thread: Thread) {
+    if let Some(path) = thread
+        .worktree_path
+        .filter(|path| Path::new(path).is_absolute())
+    {
+        session.directory = Some(path);
     }
 }
 

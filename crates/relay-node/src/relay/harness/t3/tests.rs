@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::relay::spawn::launch::Launch;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -310,6 +310,7 @@ fn default_answer(script: &mut Script, tool: &str, arguments: &Value) -> Value {
                 "status": "starting",
             })
         }
+        "t3_thread_list" if script.archived => json!({"threads": [], "nextCursor": null}),
         "t3_thread_list" => json!({"threads": script.ui_threads, "nextCursor": null}),
         "t3_thread_send" => {
             script.queued_messages.insert((
@@ -1192,10 +1193,12 @@ async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_
     use crate::relay::push::PushTiming;
 
     let world = world();
-    world.fake.script().ui_threads = vec![ui_thread("ui-local", "user", "web")];
     let home = world._root.path();
+    let mut local = ui_thread("ui-local", "user", "web");
+    local["worktreePath"] = json!(home.join("feature"));
+    world.fake.script().ui_threads = vec![local];
     let mut config = LocalConfig::from_env(&|_| None, home);
-    config.auto_activate_excluded_dirs.clear();
+    config.auto_activate_excluded_dirs = vec![world.project.clone()];
     let table = Arc::new(FakeProcesses::default());
     let adapter = Arc::new(world.adapter);
     let sessions = LocalSessions::new(config.clone(), table.clone()).with_t3(Some(adapter.clone()));
@@ -1277,4 +1280,110 @@ async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_
     let delivery = Delivery::from_queue_item(&queued.item).unwrap();
     core.handle_native_fixture(&delivery, &registration).await;
     assert_eq!(world.fake.tool_calls("t3_thread_send").len(), 1);
+
+    let manual_target = Target::new(SessionKind::T3, "env-1/manual");
+    world
+        .fake
+        .script()
+        .ui_threads
+        .push(ui_thread("manual", "user", "web"));
+    let manual = core
+        .register_target(&manual_target, Some("manual-t3"), None)
+        .await
+        .unwrap();
+    assert!(core
+        .store
+        .read(|store| store.registration_for(&manual_target).is_some()));
+
+    world.fake.script().status = Some(503);
+    assert!(core.activate_new_sessions().await.is_empty());
+    assert!(core
+        .store
+        .read(|store| store.registration_for(&manual_target).is_some()));
+    world.fake.script().status = None;
+    world.fake.script().archived = true;
+    assert!(core.activate_new_sessions().await.is_empty());
+    assert!(core
+        .store
+        .read(|store| store.registration_for(&manual_target).is_none()));
+    assert!(relay.agent(&manual.name).is_none());
+}
+
+#[test]
+fn pairing_prefers_an_already_registered_claude_route_for_the_same_t3_chat() {
+    use crate::relay::local::{LocalConfig, LocalSessions};
+    use crate::relay::process::{FakeProcess, FakeProcesses, StartClock};
+    use crate::relay::sessions::{SessionDirectory, SessionPartition};
+
+    let world = world();
+    world.fake.script().ui_threads = vec![ui_thread("ui-claude", "user", "web")];
+    let home = world._root.path();
+    let config = LocalConfig::from_env(&|_| None, home);
+    let table = Arc::new(FakeProcesses {
+        clock: Some(StartClock::Ticks),
+        ..Default::default()
+    });
+    table.insert(
+        12,
+        FakeProcess {
+            uid: config.uid,
+            parent: 1,
+            executable: Some("/opt/T3 Code (Beta)/t3code".into()),
+            ..Default::default()
+        },
+    );
+    table.insert(
+        21,
+        FakeProcess {
+            uid: config.uid,
+            parent: 12,
+            start: 100,
+            executable: Some("/opt/bin/claude".into()),
+            arguments: vec![
+                "claude".into(),
+                "--input-format=stream-json".into(),
+                "--output-format=stream-json".into(),
+            ],
+            environment: [(THREAD_ENV.into(), "ui-claude".into())].into(),
+            ..Default::default()
+        },
+    );
+    let claude = Target::new(
+        SessionKind::ClaudeTerminal,
+        "11111111-2222-3333-4444-555555555555",
+    );
+    let registry = config.claude.home.join("sessions");
+    std::fs::create_dir_all(&registry).unwrap();
+    std::fs::write(
+        registry.join("21.json"),
+        json!({
+            "sessionId": claude.id,
+            "pid": 21,
+            "procStart": "100",
+            "kind": "interactive",
+            "cwd": world.project,
+            "peerProtocol": 1,
+            "messagingSocketPath": home.join("peer.sock"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let directory = LocalSessions::new(config, table).with_t3(Some(Arc::new(world.adapter)));
+    let registered = claude.clone();
+    directory.registered_targets_from(Arc::new(move || HashSet::from([registered.clone()])));
+
+    let t3 = Target::new(SessionKind::T3, "env-1/ui-claude");
+    let rows = directory.sessions();
+    assert!(rows.iter().any(|row| row.live && row.target == claude));
+    assert!(!rows.iter().any(|row| row.target == t3));
+    assert!(directory.find_session(&t3).is_none());
+
+    directory.registered_targets_from(Arc::new(HashSet::new));
+    let mut rows = directory
+        .discover_partition(SessionPartition::Claude)
+        .unwrap();
+    rows.extend(directory.discover_partition(SessionPartition::T3).unwrap());
+    let rows = directory.filter_presentation(rows);
+    assert!(rows.iter().any(|row| row.live && row.target == t3));
+    assert!(!rows.iter().any(|row| row.target == claude));
 }

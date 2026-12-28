@@ -84,20 +84,6 @@ impl LocalInjector {
         let shared = Arc::new(self.clone());
         match target.kind {
             SessionKind::ClaudeTerminal => {
-                if let Some(t3) = &self.t3 {
-                    if crate::relay::claude::terminal_session(
-                        &self.config.claude,
-                        &*self.table,
-                        &target.id,
-                    )
-                    .is_some_and(|session| t3.claims_ui_process(&*self.table, session.pid))
-                    {
-                        return InjectOutcome::Refused(
-                            "This Claude chat receives Relay messages through its T3 Code thread."
-                                .into(),
-                        );
-                    }
-                }
                 let spawned = claude::ClaudeSpawnedHarness::new(shared.clone());
                 if spawned.matches(target) {
                     return spawned.deliver(target, &message);
