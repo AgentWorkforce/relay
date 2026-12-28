@@ -324,13 +324,18 @@ fn an_observer_refuses_a_link_to_another_cores_data() {
         .path()
         .join(agent_relay_node::relay::observer::DATA_DIR);
     std::os::unix::fs::symlink(&messaging, &link).unwrap();
-    let refused = home
-        .command(&["serve", "--observer", "--app-data-dir"])
-        .arg(&link)
-        .output()
-        .unwrap();
-    assert!(!refused.status.success(), "{refused:?}");
-    assert_eq!(std::fs::read_dir(&messaging).unwrap().count(), 0);
+    for end in ["", "/", "/."] {
+        let refused = home
+            .command(&["serve", "--observer", "--app-data-dir"])
+            .arg(format!("{}{end}", link.display()))
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("must be a folder named"),
+            "{end:?}: {refused:?}"
+        );
+        assert_eq!(std::fs::read_dir(&messaging).unwrap().count(), 0);
+    }
 }
 
 /// A tool may stop reading and only then close stdin.

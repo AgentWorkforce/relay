@@ -42,8 +42,9 @@ pub const DATA_DIR: &str = "com.agentrelay.desktop.observer";
 /// no other, so it can never open a messaging core's store.
 pub(crate) fn is_data_dir(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == DATA_DIR)
-        // Not another core's directory under this name.
-        && !std::fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_symlink())
+        // Not another core's directory under this name. Rebuilt without a
+        // trailing `/` or `/.`, which would follow the link.
+        && !std::fs::symlink_metadata(path.with_file_name(DATA_DIR)).is_ok_and(|found| found.file_type().is_symlink())
 }
 
 /// The shared observer's socket, beside the default one. It names the bridge
