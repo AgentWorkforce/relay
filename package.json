@@ -1,6 +1,6 @@
 {
   "name": "@agent-relay/monorepo",
-  "version": "18.0.0",
+  "version": "18.26.0",
   "private": true,
   "description": "Agent Relay monorepo",
   "type": "module",
@@ -10,7 +10,7 @@
   "scripts": {
     "typecheck": "npm run build:core-bridge && npm run build:chief-execution-bridge && npm run build:session && npm run build:config && npm run build:cloud && npm run build:utils && npm run build:sdk && npm run build:cli-surface && cd packages/cli && npx tsc --noEmit",
     "build": "npm run clean && npm run build:core",
-    "build:core": "npm run build:core-bridge && npm run build:chief-execution-bridge && npm run build:session && npm run build:config && npm run build:cloud && npm run build:utils && npm run build:sdk && npm run build:integration-prompts && npm run build:cli-surface && npm run build:connect && npm run build:cli",
+    "build:core": "npm run build:core-bridge && npm run build:chief-execution-bridge && npm run build:session && npm run build:events-shim && npm run build:spawn-placement && npm run build:config && npm run build:cloud && npm run build:utils && npm run build:sdk && npm run build:integration-prompts && npm run build:cli-surface && npm run build:connect && npm run build:cli",
     "build:packages": "npm run build:core",
     "build:packages:watch": "echo 'Package watch build was removed with the simplified core surface. Use package-specific watch commands instead.'",
     "build:cli": "npm --prefix packages/cli run build",
@@ -23,21 +23,23 @@
     "build:integration-prompts": "npm --prefix packages/integration-prompts run build",
     "build:sdk": "npm --prefix packages/sdk run build",
     "build:session": "npm --prefix packages/session run build",
+    "build:events-shim": "npm --prefix packages/events-shim run build",
+    "build:spawn-placement": "npm --prefix packages/spawn-placement run build",
     "dev:watch": "cd packages/cli && npx tsc -w",
     "dev:local": "npm run build && (cd packages/cli && npm link) && echo '✓ agent-relay linked globally'",
     "dev:unlink": "(cd packages/cli && npm unlink -g agent-relay) && echo '✓ agent-relay unlinked'",
     "dev:rebuild": "npm run build && echo '✓ Rebuilt (linked version updated)'",
     "start": "node packages/cli/dist/cli/index.js",
-    "pretest": "npm run build",
-    "test": "vitest run",
-    "pretest:coverage": "npm run build",
-    "test:coverage": "vitest run --coverage",
+    "test": "npm run build && vitest run",
+    "test:standalone-target": "node --test scripts/standalone-target.test.mjs",
+    "test:coverage": "npm run build && vitest run --coverage",
     "test:watch": "vitest",
     "lint": "npm --prefix packages/cli run lint",
     "knip": "knip",
     "syncpack": "syncpack lint",
     "audit:deps": "npm --prefix packages/cli run audit:deps",
     "pack:validate": "npm --prefix packages/cli run pack:validate",
+    "rebuild:native": "npm rebuild cpu-features ssh2 --ignore-scripts=false",
     "clean": "rm -rf packages/cli/dist && find packages -maxdepth 2 -name dist -type d -exec rm -rf {} + 2>/dev/null || true",
     "hooks:install": "./scripts/hooks/install.sh",
     "format": "prettier --write .",
@@ -79,16 +81,11 @@
   "homepage": "https://github.com/AgentWorkforce/relay#readme",
   "devDependencies": {
     "@agent-assistant/telemetry": "^0.4.35",
-    "@agent-relay/harness-driver": "17.2.1",
-    "@agentworkforce/runtime": "^4.1.23",
     "@eslint/js": "^10.0.1",
     "@relaycast/sdk": "^8.0.7",
-    "@relayfile/adapter-github": "0.5.9",
     "@relayfile/relay-helpers": "^0.4.6",
     "@relayflows/sdk": "2.0.66",
-    "@testing-library/jest-dom": "^6.9.1",
     "@types/node": "^22.19.3",
-    "@types/ssh2": "^1.15.5",
     "@types/ws": "^8.18.1",
     "@typescript-eslint/eslint-plugin": "^8.65.0",
     "@typescript-eslint/parser": "^8.65.0",
@@ -98,7 +95,6 @@
     "knip": "^5.84.1",
     "prettier": "^3.6.2",
     "syncpack": "^14.0.0",
-    "turbo": "^2.8.10",
     "typescript": "5.9.3",
     "vitest": "^4.1.0",
     "yaml": "^2.7.0",
@@ -124,8 +120,9 @@
     "smol-toml": "^1.7.1",
     "tar": "^7.5.22",
     "@relayflows/sdk": {
-      "@agent-relay/sdk": "18.0.0",
-      "@agent-relay/harness-driver": "17.2.1"
-    }
+      "re2js": "2.8.7",
+      "@agent-relay/sdk": "18.26.0"
+    },
+    "minimatch@^10.0.3": "^11.0.9"
   }
 }

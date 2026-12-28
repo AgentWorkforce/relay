@@ -1,6 +1,14 @@
 import { chmodSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { canonical, hash, type Assignment, type ReportState, type WorkerReport } from './protocol.js';
+import {
+  canonical,
+  FAILURE_REASONS,
+  hash,
+  type Assignment,
+  type FailureReason,
+  type ReportState,
+  type WorkerReport,
+} from './protocol.js';
 
 export type TaskState = 'queued' | 'invoking' | 'launched' | 'running' | 'completed' | 'failed';
 export type ClaimedResult = 'completed' | 'failed';
@@ -21,7 +29,16 @@ export interface TaskRow {
   invokingAt?: number;
   runningAt?: number;
   stopPending: boolean;
+  /** The commit the bridge refreshed the folder to before invoking, when it did. */
+  revision?: string;
+  /** When the core first listed this task's agent, with `detectDeadWorkers`. */
+  workerSeenAt?: number;
+  /** Since when the core has listed the agent as gone, with `detectDeadWorkers`. */
+  workerGoneAt?: number;
 }
+
+/** What the core said about a running task's agent on one poll. */
+export type WorkerObservation = 'live' | 'exited' | 'absent';
 
 export interface PendingReport {
   report: WorkerReport;
@@ -32,6 +49,30 @@ export type ClaimOutcome = 'claimed' | 'over_budget' | 'duplicate' | 'conflict';
 
 const REPORT_RETRY_BASE_MS = 5000;
 const REPORT_RETRY_MAX_MS = 300_000;
+/** Ledger reasons that are a spawn failing, reported to the chief as one. */
+const SPAWN_FAILURES = new Set([
+  'spawn_failed',
+  'spawn_refused',
+  'spawn_not_ready',
+  'repository_refresh_failed',
+]);
+
+/**
+ * Maps the bridge's recorded failure reason onto the report's enum. Anything without a closer
+ * match is `agent_failed`. The input is always the bridge's own code, never agent text.
+ * @param reason The reason recorded in the ledger.
+ * @returns The reason a `failed` report carries.
+ */
+export function reportReason(reason: string | undefined): FailureReason {
+  if (reason && SPAWN_FAILURES.has(reason)) return 'spawn_failed';
+  return (FAILURE_REASONS as readonly string[]).includes(reason ?? '')
+    ? (reason as FailureReason)
+    : 'agent_failed';
+}
+
+/** Report fields beyond the original v1 shape, sent only when the chief accepts them. */
+type ReportExtensions = Pick<WorkerReport, 'findings' | 'reason'>;
+
 /** Rows kept in `quarantine`, newest first. Any peer can DM the worker, so it must be bounded. */
 const QUARANTINE_MAX_ROWS = 10_000;
 
@@ -69,7 +110,9 @@ export class BridgeStore {
         invoking_at INTEGER,
         running_at INTEGER,
         finished_at INTEGER,
-        stop_pending INTEGER NOT NULL DEFAULT 0
+        stop_pending INTEGER NOT NULL DEFAULT 0,
+        findings TEXT,
+        revision TEXT
       );
       CREATE TABLE IF NOT EXISTS reports(
         task_id TEXT NOT NULL REFERENCES tasks(task_id),
@@ -90,6 +133,16 @@ export class BridgeStore {
         at INTEGER NOT NULL
       );
     `);
+    // Ledgers written before these columns existed gain them; existing rows keep NULL.
+    const columns = this.db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
+    for (const column of ['findings', 'revision']) {
+      if (!columns.some((c) => c.name === column))
+        this.db.exec(`ALTER TABLE tasks ADD COLUMN ${column} TEXT`);
+    }
+    for (const column of ['worker_seen_at', 'worker_gone_at']) {
+      if (!columns.some((c) => c.name === column))
+        this.db.exec(`ALTER TABLE tasks ADD COLUMN ${column} INTEGER`);
+    }
   }
 
   close(): void {
@@ -126,6 +179,8 @@ export class BridgeStore {
     invocationKey: string;
     budgetMicros: number;
     now: number;
+    /** Adds `reason` to a refused task's `failed` report. */
+    reportExtensions?: boolean;
   }): ClaimOutcome {
     const { assignment, digest, now } = input;
     return this.transaction(() => {
@@ -156,12 +211,23 @@ export class BridgeStore {
           now,
           overBudget ? now : null
         );
-      this.enqueue(assignment.taskId, digest, 1, overBudget ? 'failed' : 'accepted', now);
+      const extensions: ReportExtensions =
+        overBudget && input.reportExtensions ? { reason: reportReason('budget_exceeded') } : {};
+      this.enqueue(assignment.taskId, digest, 1, overBudget ? 'failed' : 'accepted', now, extensions);
       return overBudget ? 'over_budget' : 'claimed';
     });
   }
 
-  private enqueue(taskId: string, digest: string, sequence: number, state: ReportState, now: number): void {
+  private enqueue(
+    taskId: string,
+    digest: string,
+    sequence: number,
+    state: ReportState,
+    now: number,
+    extensions: ReportExtensions = {}
+  ): void {
+    // Undefined fields are left out of the canonical payload, so a report without
+    // extensions is byte-identical to the original v1 shape.
     const report: WorkerReport = {
       protocol: 'relay-chief.report.v1',
       taskId,
@@ -169,6 +235,8 @@ export class BridgeStore {
       sequence,
       state,
       artifactRefs: [],
+      findings: state === 'completed' ? extensions.findings : undefined,
+      reason: state === 'failed' ? extensions.reason : undefined,
     };
     this.db
       .prepare('INSERT INTO reports(task_id, sequence, payload, next_attempt_at) VALUES (?, ?, ?, ?)')
@@ -192,6 +260,9 @@ export class BridgeStore {
       invokingAt: (raw.invoking_at as number | null) ?? undefined,
       runningAt: (raw.running_at as number | null) ?? undefined,
       stopPending: raw.stop_pending === 1,
+      revision: (raw.revision as string | null) ?? undefined,
+      workerSeenAt: (raw.worker_seen_at as number | null) ?? undefined,
+      workerGoneAt: (raw.worker_gone_at as number | null) ?? undefined,
     };
   }
 
@@ -215,12 +286,17 @@ export class BridgeStore {
     return raw ? this.row(raw as Record<string, unknown>) : undefined;
   }
 
-  /** Records intent before the network call. False if another pass already took it. */
-  markInvoking(taskId: string, now: number): boolean {
+  /**
+   * Records intent before the network call. False if another pass already took it. The
+   * revision is kept so a repeated invoke carries the same task text under the same key.
+   */
+  markInvoking(taskId: string, now: number, revision?: string): boolean {
     return (
       this.db
-        .prepare(`UPDATE tasks SET state='invoking', invoking_at=? WHERE task_id=? AND state='queued'`)
-        .run(now, taskId).changes === 1
+        .prepare(
+          `UPDATE tasks SET state='invoking', invoking_at=?, revision=? WHERE task_id=? AND state='queued'`
+        )
+        .run(now, revision ?? null, taskId).changes === 1
     );
   }
 
@@ -252,24 +328,44 @@ export class BridgeStore {
       .run(agentId, taskId);
   }
 
-  /** The first claimed outcome wins; an agent cannot revise it. */
-  setPendingResult(taskId: string, result: ClaimedResult): void {
+  /**
+   * The first claimed outcome wins; an agent cannot revise it. Findings travel with that
+   * claim and are kept only for the report: untrusted text, never logged or acted on.
+   */
+  setPendingResult(taskId: string, result: ClaimedResult, findings?: string): void {
     this.db
-      .prepare('UPDATE tasks SET pending_result=? WHERE task_id=? AND pending_result IS NULL')
-      .run(result, taskId);
+      .prepare('UPDATE tasks SET pending_result=?, findings=? WHERE task_id=? AND pending_result IS NULL')
+      .run(result, findings ?? null, taskId);
   }
 
-  /** Ends a task and queues its report atomically. A second call changes nothing. */
-  finish(taskId: string, state: 'completed' | 'failed', reason: string | undefined, now: number): boolean {
+  /**
+   * Ends a task and queues its report atomically. A second call changes nothing. With
+   * `reportExtensions`, a `completed` report carries the stored findings and a `failed`
+   * report the mapped reason.
+   */
+  finish(
+    taskId: string,
+    state: 'completed' | 'failed',
+    reason: string | undefined,
+    now: number,
+    options: { reportExtensions?: boolean } = {}
+  ): boolean {
     return this.transaction(() => {
       const row = this.db
         .prepare(
-          `SELECT digest, next_sequence, invoking_at FROM tasks
+          `SELECT digest, next_sequence, invoking_at, findings FROM tasks
            WHERE task_id=? AND state NOT IN ('completed','failed')`
         )
-        .get(taskId) as { digest: string; next_sequence: number; invoking_at: number | null } | undefined;
+        .get(taskId) as
+        | { digest: string; next_sequence: number; invoking_at: number | null; findings: string | null }
+        | undefined;
       if (!row) return false;
-      this.enqueue(taskId, row.digest, row.next_sequence, state, now);
+      const extensions: ReportExtensions = !options.reportExtensions
+        ? {}
+        : state === 'completed'
+          ? { findings: row.findings ?? undefined }
+          : { reason: reportReason(reason) };
+      this.enqueue(taskId, row.digest, row.next_sequence, state, now, extensions);
       this.db
         .prepare(
           `UPDATE tasks SET state=?, reason=?, finished_at=?, next_sequence=next_sequence+1, stop_pending=?
@@ -278,6 +374,26 @@ export class BridgeStore {
         .run(state, reason ?? null, now, row.invoking_at === null ? 0 : 1, taskId);
       return true;
     });
+  }
+
+  /**
+   * Records what the core said about a running task's agent. A listed agent counts as seen;
+   * a live one clears any gone mark, and a gone one keeps the earliest. An absent agent counts
+   * as gone only once it has been seen, so a name the core never lists cannot fail a task.
+   */
+  observeWorker(taskId: string, observation: WorkerObservation, now: number): void {
+    // Plain `?` only: Node 22.14's node:sqlite does not bind numbered `?N` placeholders positionally.
+    const [sql, times] = {
+      live: ['worker_seen_at=COALESCE(worker_seen_at, ?), worker_gone_at=NULL', 1],
+      exited: ['worker_seen_at=COALESCE(worker_seen_at, ?), worker_gone_at=COALESCE(worker_gone_at, ?)', 2],
+      absent: [
+        'worker_gone_at=CASE WHEN worker_seen_at IS NULL THEN NULL ELSE COALESCE(worker_gone_at, ?) END',
+        1,
+      ],
+    }[observation] as [string, number];
+    this.db
+      .prepare(`UPDATE tasks SET ${sql} WHERE task_id=? AND state='running'`)
+      .run(...Array<number>(times).fill(now), taskId);
   }
 
   stopPending(): TaskRow[] {

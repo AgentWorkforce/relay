@@ -2,16 +2,20 @@
 //! `can_use_tool` (a permission prompt or an `AskUserQuestion`),
 //! `elicitation` (an MCP server's form or URL) and `request_user_dialog`.
 //!
-//! Each gets a short random reference and a fixed summary; what Claude asked
-//! (a command, a path, a form) is never copied into it, since it may hold a
-//! credential. Only the verified machine owner may answer, by Relaycast's
-//! immutable id for the signed-in person, and the agent that asked for the
-//! spawn only when **Approvals from the spawning agent** lets it
-//! (`spawn::drive::Core::approving_requester`): never any other. The first
-//! answer counts. One not answered within five minutes is denied; when Claude's
+//! Each gets a short random reference and a summary. A `Bash` request's
+//! summary shows its command and description, redacted, cut and fenced
+//! (`crate::relay::command_preview`), so whoever may answer sees what they
+//! approve; anything else Claude asked (a path, a form, a tool's input) is
+//! never copied into it, since it may hold a credential. Only the verified
+//! machine owner may answer, by Relaycast's immutable id for the signed-in
+//! person, and the agent that asked for the spawn only when **Approvals from the spawning agent** lets it
+//! (`spawn::drive::Core::approving_requester`), and a listed workspace
+//! leader's approve or deny of an approvable one only when **Approvals from
+//! workspace leaders** lets it (`spawn::drive::Core::approving_leader`):
+//! never any other. The first answer counts. One not answered within five minutes is denied; when Claude's
 //! input goes, so do its references, and a later reply finds nothing.
 
-use crate::relay::codex::app_server::drive::ReplyResult;
+use crate::relay::harness::runtime::ReplyResult;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -104,7 +108,11 @@ fn classify_tool(request: &Value) -> Classified {
     let tool = request["tool_name"].as_str().unwrap_or_default();
     let input = &request["input"];
     let description = match tool {
-        "Bash" => "Claude requests permission to run a command. Command text is withheld because it may contain credentials.".to_string(),
+        "Bash" => crate::relay::command_preview::render(
+            "Claude",
+            input["command"].as_str(),
+            input["description"].as_str(),
+        ),
         // A path outside Claude's folder widens what it may touch.
         tool if FILE_TOOLS.contains(&tool) && request["blocked_path"].is_string() => {
             "Claude requests permission to change files outside its folder.".into()
@@ -212,6 +220,13 @@ pub fn register(session: &str, event: &Value) -> Option<String> {
     {
         return None;
     }
+    // An `AskUserQuestion` the PreToolUse hook already escalated
+    // (`crate::relay::question`) is refused at once with the same reason the
+    // hook gave, never forwarded a second time.
+    let escalated = (classified.kind == Kind::Question)
+        .then(|| crate::relay::question::escalated(session, &request["input"]))
+        .flatten()
+        .map(|reason| json!({"behavior": "deny", "message": reason}));
     entries.insert(
         reference.clone(),
         Pending {
@@ -226,8 +241,8 @@ pub fn register(session: &str, event: &Value) -> Option<String> {
             kind: classified.kind,
             input: request["input"].clone(),
             deadline: Instant::now() + REQUEST_TTL,
-            forwarded: false,
-            answer: None,
+            forwarded: escalated.is_some(),
+            answer: escalated,
         },
     );
     None
@@ -244,6 +259,18 @@ pub fn forget(session: &str) {
     pending().retain(|_, entry| entry.notice.session != session);
 }
 
+/// Presentation only. Never expose the request, reference, or a capability to answer.
+pub(crate) fn work_requests(id: &str) -> crate::relay::session_status::Requests {
+    let mut requests = crate::relay::session_status::Requests::default();
+    let now = Instant::now();
+    for p in pending().values() {
+        if p.notice.session == id && p.answer.is_none() && now < p.deadline {
+            requests.add(p.notice.approvable);
+        }
+    }
+    requests
+}
+
 /// Whether `session` has a request no one has answered yet.
 pub fn waiting(session: &str) -> bool {
     pending()
@@ -254,6 +281,12 @@ pub fn waiting(session: &str) -> bool {
 /// Whether this namespace owns a live, unanswered reference.
 pub fn has_pending(session: &str, reference: &str) -> bool {
     live(&mut pending(), session, reference).is_some()
+}
+
+/// Whether `session`'s live `reference` may be approved (not a question or
+/// a dialog); `None` when it is not live, as [`has_pending`].
+pub fn pending_approvable(session: &str, reference: &str) -> Option<bool> {
+    live(&mut pending(), session, reference).map(|entry| entry.notice.approvable)
 }
 
 /// Notices not yet relayed. Each is marked only once Relaycast took it.

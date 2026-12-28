@@ -139,13 +139,13 @@ fn replacement_while_verifying_never_inherits_or_overwrites_a_new_verdict() {
 }
 
 #[test]
-fn failed_verdicts_are_shared_and_changed_files_are_reverified() {
+fn failed_verdicts_are_shared_briefly_and_changed_files_are_reverified() {
     let cache = Cache::<u64>::default();
     assert!(!cache.trusted(Path::new("/codex"), |_| Some(1), |_| false));
     assert!(!cache.trusted(
         Path::new("/codex"),
         |_| Some(1),
-        |_| panic!("cached rejection")
+        |_| panic!("a rejection is reused within its lifetime")
     ));
     assert!(cache.trusted(Path::new("/codex"), |_| Some(2), |_| true));
     assert!(!cache.trusted(
@@ -168,5 +168,32 @@ fn replacement_during_a_cached_lookup_is_rejected_too() {
             2
         }),
         |_| panic!("cached lookup must not rerun verification")
+    ));
+}
+
+#[test]
+fn a_rejection_is_retried_once_it_expires() {
+    let cache = Cache::<u64>::with_lifetimes(Duration::from_secs(600), Duration::ZERO);
+    assert!(!cache.trusted(Path::new("/code"), |_| Some(1), |_| false));
+    // The file could not be verified a moment ago; now it can.
+    assert!(cache.trusted(Path::new("/code"), |_| Some(1), |_| true));
+}
+
+#[test]
+fn an_acceptance_is_verified_again_once_it_expires() {
+    let cache = Cache::<u64>::with_lifetimes(Duration::ZERO, Duration::from_secs(600));
+    assert!(cache.trusted(Path::new("/code"), |_| Some(1), |_| true));
+    // Its certificate has since expired: a fresh check refuses it.
+    assert!(!cache.trusted(Path::new("/code"), |_| Some(1), |_| false));
+}
+
+#[test]
+fn an_unexpired_acceptance_is_reused_without_verifying_again() {
+    let cache = Cache::<u64>::default();
+    assert!(cache.trusted(Path::new("/code"), |_| Some(1), |_| true));
+    assert!(cache.trusted(
+        Path::new("/code"),
+        |_| Some(1),
+        |_| panic!("an acceptance is reused within its lifetime")
     ));
 }

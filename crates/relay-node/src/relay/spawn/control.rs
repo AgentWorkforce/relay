@@ -9,7 +9,7 @@ use crate::relay::diagnostic_http::HttpClient;
 use crate::relay::protocol::{ErrorKind, RefusalReason, RpcError};
 use crate::relay::sdk_gaps;
 use crate::relay::store::{Registration, Store};
-use crate::relay::workspace::{Secret, Workspace};
+use crate::relay::workspace::{KeyKind, Secret, Workspace};
 use relaycast::RequestOptions;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -24,7 +24,10 @@ pub(crate) async fn call(
     match name {
         method::SpawnTargets::NAME => Some(
             answer::<method::SpawnTargets, _>(raw, |_| async {
-                targets(&workspace_http(core)?).await
+                let workspace = workspace(core)?;
+                let mut listed = targets(workspace.kind(), &workspace_http(&workspace)?).await?;
+                with_own_accounts(core, &workspace, &mut listed).await;
+                Ok(listed)
             })
             .await,
         ),
@@ -163,9 +166,9 @@ fn workspace(core: &Core) -> Result<Workspace, RpcError> {
         )
     })
 }
-fn workspace_http(core: &Core) -> Result<HttpClient, RpcError> {
-    let workspace = workspace(core)?;
-    sdk_gaps::http(&workspace.base_url, &workspace.key).map_err(|e| RpcError::from_relaycast(&e))
+fn workspace_http(workspace: &Workspace) -> Result<HttpClient, RpcError> {
+    sdk_gaps::workspace_http(workspace)
+        .map_err(|e| RpcError::from_relaycast_for(workspace.kind(), &e))
 }
 
 /// How a `spawn.*` call's bridge connection resolved, before its params
@@ -233,6 +236,9 @@ enum Caller {
         agent_id: String,
         token: Secret,
         recheck: Option<Arc<dyn SpawnCallers>>,
+        /// The session's own identity, from the registration this core
+        /// authenticated it by: sent as the spawn's `owner`.
+        orchestrator: crate::relay::store::SpawnOrchestrator,
     },
     External {
         caller: ExternalCaller,
@@ -278,20 +284,6 @@ impl Caller {
     where
         F: std::future::Future<Output = Result<SpawnControlInvocation, RpcError>>,
     {
-        self.admitted_keeping(call, run, |_| {}).await
-    }
-
-    /// [`Caller::admitted`], handing a receipt the plugin could not record
-    /// to `unrecorded`, to keep it for the retry.
-    async fn admitted_keeping<F>(
-        &self,
-        call: SpawnCall<'_>,
-        run: F,
-        unrecorded: impl FnOnce(&SpawnControlInvocation),
-    ) -> Result<SpawnControlInvocation, RpcError>
-    where
-        F: std::future::Future<Output = Result<SpawnControlInvocation, RpcError>>,
-    {
         let (caller, plugin) = match self {
             Caller::Session { recheck, .. } => {
                 if let Some(plugin) = recheck {
@@ -310,10 +302,7 @@ impl Caller {
         let permit = plugin.admit(caller, &call)?;
         let outcome = run.await;
         match (plugin.record(permit, &outcome), outcome) {
-            (Err(error), Ok(receipt)) => {
-                unrecorded(&receipt);
-                Err(error)
-            }
+            (Err(error), Ok(_)) => Err(error),
             (_, outcome) => outcome,
         }
     }
@@ -333,36 +322,41 @@ fn caller_in(
         Resolved::Session { recheck } => recheck,
     };
     let name = name.ok_or_else(unbound)?;
-    let (agent_id, token) = core.store.read(|store| {
+    let (agent_id, token, orchestrator) = core.store.read(|store| {
         let token = caller_token(store, workspace, name)?;
-        let agent_id = store
+        let registration = store
             .registrations
             .iter()
             .find(|r| r.name == name && active(r, workspace))
-            .map(|r| r.agent_id.clone())
             .ok_or_else(refused)?;
-        Ok::<_, RpcError>((agent_id, token))
+        let orchestrator =
+            crate::relay::spawn::orchestrator::of_session(registration, &core.machine_prefix);
+        Ok::<_, RpcError>((registration.agent_id.clone(), token, orchestrator))
     })?;
     Ok(Caller::Session {
         agent_id,
         token,
         recheck,
+        orchestrator,
     })
 }
 
-/// The directory an external caller may launch in. Restricted paths are
-/// resolved once and the resolved path is the one sent to Relaycast, so a
-/// caller cannot swap an allowed symlink while the node lookup is in flight.
-fn scoped_directory(
-    caller: &ExternalCaller,
-    harness: &str,
-    directory: &str,
-) -> Result<std::path::PathBuf, RpcError> {
+fn scoped_harness(caller: &ExternalCaller, harness: &str) -> Result<(), RpcError> {
     if let Some(harnesses) = &caller.harnesses {
         if !harnesses.iter().any(|allowed| allowed == harness) {
             return Err(outside_scope());
         }
     }
+    Ok(())
+}
+
+/// The directory an external caller may launch in. Restricted paths are
+/// resolved once and the resolved path is the one sent to Relaycast, so a
+/// caller cannot swap an allowed symlink while the request is in flight.
+fn scoped_directory(
+    caller: &ExternalCaller,
+    directory: &str,
+) -> Result<std::path::PathBuf, RpcError> {
     let Some(roots) = &caller.directory_roots else {
         return Ok(directory.into());
     };
@@ -387,12 +381,15 @@ fn target(value: &Value) -> Result<SpawnControlTarget, RpcError> {
         .iter()
         .filter_map(|v| v.as_str().or_else(|| v["name"].as_str()))
         .filter(|v| {
-            v.strip_prefix("spawn:")
-                .and_then(crate::relay::harness::HarnessId::from_name)
-                .is_some()
+            // The account marker too: a caller checks it before naming one.
+            *v == super::wire::ACCOUNT_CAPABILITY
+                || v.strip_prefix("spawn:")
+                    .and_then(crate::relay::harness::HarnessId::from_name)
+                    .is_some()
         })
         .map(str::to_string)
         .collect();
+    let accounts = advertised_accounts(value);
     let reserved = value
         .get("reserved_agents")
         .map(Value::as_u64)
@@ -407,9 +404,101 @@ fn target(value: &Value) -> Result<SpawnControlTarget, RpcError> {
         active_agents: count("active_agents")?,
         reserved_agents: reserved.unwrap_or(0),
         max_agents: count("max_agents")?,
+        accounts,
     })
 }
-async fn targets(http: &HttpClient) -> Result<SpawnTargets, RpcError> {
+
+/// The longest account path or label read from a listing.
+const MAX_ACCOUNT_TEXT: usize = 4096;
+
+/// The logins each `spawn:<harness>` capability lists in
+/// `metadata.configured.accounts`. Read leniently: an entry that is not a
+/// bare folder name (`.claude-work`, never a path) with a label is left
+/// out, never the whole target.
+fn advertised_accounts(value: &Value) -> Vec<SpawnControlAccount> {
+    let Some(capabilities) = value["capabilities"].as_array() else {
+        return Vec::new();
+    };
+    capabilities
+        .iter()
+        .filter_map(|capability| {
+            let harness = capability["name"]
+                .as_str()?
+                .strip_prefix("spawn:")
+                .and_then(crate::relay::harness::HarnessId::from_name)?;
+            let listed = capability["metadata"]["configured"]["accounts"].as_array()?;
+            Some(listed.iter().filter_map(move |account| {
+                let path = account["path"].as_str()?;
+                let label = account["label"].as_str()?;
+                let valid = |text: &str| {
+                    !text.is_empty() && text.len() <= MAX_ACCOUNT_TEXT && !text.contains('\0')
+                };
+                (valid(label) && super::account::bare_name(path)).then(|| SpawnControlAccount {
+                    harness: harness.name().to_string(),
+                    path: path.to_string(),
+                    label: label.to_string(),
+                    default: account["default"] == true,
+                })
+            }))
+        })
+        .flatten()
+        .collect()
+}
+
+/// This computer's own node lists the logins this core offers now, from
+/// its own folders, whatever the listing carried: the only node a native
+/// spawn may target (`invoke`), and the one whose folders are known here.
+/// Read off the async workers and bounded (`account::Lookups`): a watched
+/// folder on a volume that stalls keeps the listing's own entries instead.
+async fn with_own_accounts(core: &Arc<Core>, workspace: &Workspace, listed: &mut SpawnTargets) {
+    let own = super::node::enrolled_name(
+        &core.config.app_data_dir,
+        &workspace.base_url,
+        &core.own_spawn_node_name(),
+    );
+    for target in listed.targets.iter_mut().filter(|t| t.name == own) {
+        let (core, capabilities) = (core.clone(), target.capabilities.clone());
+        let read = super::account::Lookups::shared()
+            .run(
+                "spawn.targets".into(),
+                super::account::LOOKUP_TIMEOUT,
+                move || own_accounts(&core, &capabilities),
+            )
+            .await;
+        if let Ok(accounts) = read {
+            target.accounts = accounts;
+        }
+    }
+}
+
+/// The logins offered for each harness in `capabilities` (`spawn:<harness>`):
+/// only those an agent can be started under (`account::offered`).
+fn own_accounts(core: &Core, capabilities: &[String]) -> Vec<SpawnControlAccount> {
+    capabilities
+        .iter()
+        .filter_map(|capability| {
+            capability
+                .strip_prefix("spawn:")
+                .and_then(crate::relay::harness::HarnessId::from_name)
+        })
+        .flat_map(|harness| {
+            super::account::offered(
+                core.plugins.spawner.as_ref(),
+                harness,
+                crate::relay::paths::home().ok().as_deref(),
+            )
+            .into_iter()
+            .map(move |account| SpawnControlAccount {
+                harness: harness.name().to_string(),
+                path: account.path.to_string_lossy().into_owned(),
+                label: account.label,
+                default: account.default,
+            })
+        })
+        .collect()
+}
+/// The live spawn targets, listed with a workspace credential of `kind`.
+async fn targets(kind: KeyKind, http: &HttpClient) -> Result<SpawnTargets, RpcError> {
     let data: Value = http
         .get(
             "/v1/nodes",
@@ -417,7 +506,7 @@ async fn targets(http: &HttpClient) -> Result<SpawnTargets, RpcError> {
             None,
         )
         .await
-        .map_err(|e| RpcError::from_relaycast(&e))?;
+        .map_err(|e| RpcError::from_relaycast_for(kind, &e))?;
     Ok(SpawnTargets {
         targets: data
             .as_array()
@@ -464,6 +553,18 @@ fn receipt(data: &Value) -> Result<SpawnControlInvocation, RpcError> {
     })
 }
 
+const STRICT_SPAWN_REPLAY_RESUME_SCHEMA: &str = "relay.spawn.invoke.logical-replay-resume/1";
+const STRICT_SPAWN_REPLAY_RESUME_CAPABILITY: &str = "relay.spawn.replay-resume/1";
+
+fn strict_spawn_receipt(data: &Value) -> Result<SpawnControlInvocation, RpcError> {
+    if data["spawn_contract_applied"] != STRICT_SPAWN_REPLAY_RESUME_SCHEMA
+        || data["spawn_replay_capability_applied"] != STRICT_SPAWN_REPLAY_RESUME_CAPABILITY
+    {
+        return Err(malformed());
+    }
+    receipt(data)
+}
+
 /// Only stable allowlisted codes cross the bridge. Legacy plain errors append
 /// free-form reasons; structured details are projected to their code alone.
 fn error_code(data: &Value) -> Option<String> {
@@ -479,6 +580,7 @@ fn error_code(data: &Value) -> Option<String> {
             "spawn_target_offline",
             "spawn_agent_name_in_use",
             "spawn_disabled",
+            "spawn_account_refused",
             "release_identity_mismatch",
             "release_failed",
             "handler_unavailable",
@@ -508,13 +610,15 @@ async fn invoke(
     key(&params.idempotency_key)?;
     let workspace = workspace(core)?;
     // Only this computer's own node, under the name it enrolled with (an
-    // alternate when another node held its own): status and release bind a
-    // worker to the exact identity its local registration saved, which a
-    // spawn on another computer never leaves here.
+    // alternate when another node held its own; on a gate-only install the
+    // name Control bound the desktop's relay-node credential to): status
+    // and release bind a worker to the exact identity its local
+    // registration saved, which a spawn on another computer never leaves
+    // here.
     let own = super::node::enrolled_name(
         &core.config.app_data_dir,
         &workspace.base_url,
-        &super::node_name(&core.machine_prefix),
+        &core.own_spawn_node_name(),
     );
     if params.node_name != own {
         return Err(RpcError::new(
@@ -531,6 +635,31 @@ async fn invoke(
     {
         return Err(invalid());
     }
+    // Empty is the default login, as the node reads it: sent as absent.
+    let mut params = params;
+    if params.account.as_deref() == Some("") {
+        params.account = None;
+    }
+    if let Some(account) = &params.account {
+        if !super::account::valid_request(account) {
+            return Err(invalid());
+        }
+    }
+    // Empty is no task, as the node reads it. Anything else must be one the
+    // node would accept, so the spawn is never refused after it is sent.
+    if params.task_id.as_deref() == Some("") {
+        params.task_id = None;
+    }
+    if params
+        .task_id
+        .as_deref()
+        .is_some_and(|id| !super::orchestrator::valid_task_id(id))
+    {
+        return Err(invalid());
+    }
+    // Whether the login is offered is the node's to say, when it spawns
+    // (`spawn_account_refused`): checking it here would also refuse the
+    // replay of a spawn already made under a login since turned off.
     let caller = caller_in(core, &workspace, resolved, params.caller_name.as_deref())?;
     let call = SpawnCall {
         peer_pid: context.peer_pid,
@@ -538,27 +667,8 @@ async fn invoke(
         workspace: &workspace,
         request: SpawnRequest::Invoke(&params),
     };
-    // A receipt whose record failed is kept for this caller and key; the
-    // same request again returns it before the node's liveness is checked,
-    // since the invocation was already accepted and may not be sent again
-    // once the node went offline or lost its handlers.
-    let folder = &core.config.app_data_dir;
-    let external = caller.external().map(|external| external.agent_id.as_str());
-    let run = async {
-        let kept = external.and_then(|caller_id| {
-            claims::unrecorded_receipt(folder, &workspace, caller_id, &params)
-        });
-        match kept {
-            Some(receipt) => Ok(receipt),
-            None => invoke_as(&caller, &workspace, harness, &params).await,
-        }
-    };
     caller
-        .admitted_keeping(call, run, |receipt| {
-            if let Some(caller_id) = external {
-                claims::keep_unrecorded_receipt(folder, &workspace, caller_id, &params, receipt);
-            }
-        })
+        .admitted(call, invoke_as(&caller, &workspace, harness, &params))
         .await
 }
 
@@ -568,26 +678,100 @@ async fn invoke_as(
     harness: crate::relay::harness::HarnessId,
     params: &SpawnInvokeParams,
 ) -> Result<SpawnControlInvocation, RpcError> {
-    let directory = match caller.external() {
-        Some(external) => scoped_directory(external, &params.harness, &params.directory)?,
-        None => params.directory.clone().into(),
-    };
-    let directory = directory.to_str().ok_or_else(outside_scope)?;
     let http = caller.http(workspace)?;
-    let workspace_client = sdk_gaps::http(&workspace.base_url, &workspace.key)
-        .map_err(|e| RpcError::from_relaycast(&e))?;
-    let listed = targets(&workspace_client).await?;
-    if !listed.targets.iter().any(|t| {
-        t.id == params.node_id
-            && t.name == params.node_name
-            && t.live
-            && t.handlers_live
-            && !t.stale
-            && t.capabilities.contains(&harness.capability())
-    }) {
-        return Err(refused());
+    if let Some(external) = caller.external() {
+        scoped_harness(external, &params.harness)?;
+        // Relaycast's strict spawn contract takes no other input fields, so
+        // a task here could not reach the node: refused, never dropped.
+        if params.task_id.is_some() {
+            return Err(invalid());
+        }
+        let mut logical = json!({
+            "schema": STRICT_SPAWN_REPLAY_RESUME_SCHEMA,
+            "target_node_id": params.node_id,
+            "target_node": params.node_name,
+            "name": params.name,
+            "cli": params.harness,
+            "task": params.task,
+            "directory": params.directory,
+            "verify_ready": true,
+        });
+        // Only when chosen, so a spawn without one is the request it was.
+        if let Some(account) = &params.account {
+            logical["account"] = json!(account);
+        }
+        let options = || {
+            Some(RequestOptions::with_idempotency_key(
+                params.idempotency_key.clone(),
+            ))
+        };
+        let directory = match scoped_directory(external, &params.directory) {
+            Ok(directory) => directory,
+            Err(scope_error) => {
+                let replay: relaycast::Result<Value> = http
+                    .post(
+                        "/v1/actions/spawn/replay",
+                        Some(json!({"logical_request": logical})),
+                        options(),
+                    )
+                    .await;
+                return match replay {
+                    Ok(result) => strict_spawn_receipt(&result),
+                    Err(error) if error.is_not_found() => Err(scope_error),
+                    Err(error) => Err(RpcError::from_relaycast(&error)),
+                };
+            }
+        };
+        let directory = directory.to_str().ok_or_else(outside_scope)?;
+        let mut body = json!({"input": {
+            "spawn_contract": STRICT_SPAWN_REPLAY_RESUME_SCHEMA,
+            "target_node_id": params.node_id,
+            "target_node": params.node_name,
+            "name": params.name,
+            "cli": params.harness,
+            "task": params.task,
+            "worker_cwd": directory,
+            "verify_ready": true,
+            "logical_request": logical,
+        }});
+        if let Some(account) = &params.account {
+            body["input"]["account"] = json!(account);
+        }
+        let result: Value = http
+            .post("/v1/actions/spawn/strict-invoke", Some(body), options())
+            .await
+            .map_err(|error| RpcError::from_relaycast(&error))?;
+        return strict_spawn_receipt(&result);
     }
-    let body = json!({"input": {"name": params.name, "cli": params.harness, "task": params.task, "target_node": params.node_name, "worker_cwd": directory, "verify_ready": true}});
+
+    // Session calls retain their local workspace target preflight.
+    {
+        let workspace_client = workspace_http(workspace)?;
+        let listed = targets(workspace.kind(), &workspace_client).await?;
+        if !listed.targets.iter().any(|t| {
+            t.id == params.node_id
+                && t.name == params.node_name
+                && t.live
+                && t.handlers_live
+                && !t.stale
+                && t.capabilities.contains(&harness.capability())
+        }) {
+            return Err(refused());
+        }
+    }
+    let directory = params.directory.as_str();
+    let mut body = json!({"input": {"name": params.name, "cli": params.harness, "task": params.task, "target_node": params.node_name, "worker_cwd": directory, "verify_ready": true}});
+    if let Some(account) = &params.account {
+        body["input"]["account"] = json!(account);
+    }
+    // The calling session's own identity, for the task tree; the node
+    // verifies it against Relaycast's record of who invoked the spawn.
+    if let Some(input) = session_provenance(caller, params) {
+        body["input"]
+            .as_object_mut()
+            .expect("the input is an object")
+            .extend(input);
+    }
     let result: Value = http
         .post(
             "/v1/actions/spawn/invoke",
@@ -599,6 +783,23 @@ async fn invoke_as(
         .await
         .map_err(|e| RpcError::from_relaycast(&e))?;
     receipt(&result)
+}
+
+/// The `owner` (a session caller's own identity) and `task_id` a spawn's
+/// input carries; none for a service caller.
+fn session_provenance(
+    caller: &Caller,
+    params: &SpawnInvokeParams,
+) -> Option<serde_json::Map<String, Value>> {
+    let Caller::Session { orchestrator, .. } = caller else {
+        return None;
+    };
+    let mut input = serde_json::Map::new();
+    input.insert("owner".into(), super::orchestrator::wire(orchestrator));
+    if let Some(task_id) = &params.task_id {
+        input.insert("task_id".into(), json!(task_id));
+    }
+    Some(input)
 }
 
 async fn invocation(
@@ -681,8 +882,9 @@ fn release_target(store: &Store, workspace: &Workspace, params: &SpawnReleasePar
     release_targets(store, workspace, params).next().is_some()
 }
 
-/// [`release_target`], narrowed to a worker whose recorded requester (as
-/// Relaycast reported it, never the caller's word) is `requester_id`. Only
+/// [`release_target`], narrowed to a worker whose recorded requester or
+/// launcher (as Relaycast reported it, never the caller's word) is
+/// `requester_id`. Only
 /// external callers that may release just their own agents are held to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ReleaseOwnership {
@@ -702,7 +904,7 @@ fn release_target_ownership(
         .spawn
         .as_ref()?;
     Some(match spawn.requester.as_ref() {
-        Some(requester) if requester.agent_id == requester_id => ReleaseOwnership::Owned,
+        Some(_) if spawn.asked_by(requester_id) => ReleaseOwnership::Owned,
         Some(_) => ReleaseOwnership::Other,
         None => ReleaseOwnership::Unknown(spawn.invocation_id.clone()),
     })
@@ -772,9 +974,13 @@ async fn release_as(
         Some(ReleaseOwnership::Owned) => true,
         Some(ReleaseOwnership::Other) => return Err(not_owner()),
         Some(ReleaseOwnership::Unknown(invocation_id)) => {
-            crate::relay::spawn::report_back::requester(workspace, &invocation_id)
-                .await
-                .is_some_and(|requester| requester.agent_id == caller.agent_id())
+            crate::relay::spawn::report_back::requester(
+                workspace,
+                &core.config.app_data_dir,
+                &invocation_id,
+            )
+            .await
+            .is_some_and(|asked| asked.includes(caller.agent_id()))
         }
         None => false,
     };

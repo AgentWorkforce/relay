@@ -25,7 +25,9 @@
 mod answers;
 mod metadata;
 mod native;
+mod v2;
 pub use metadata::{inspect_session, inspect_session_metadata, SessionMetadata};
+pub use v2::{v2_rule, Api, V2Http};
 
 use crate::relay::existing_session;
 use crate::relay::existing_session::platform::{self, DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -33,7 +35,6 @@ use crate::relay::process::ProcessTable;
 use crate::relay::store::random_hex;
 use crate::relay::workspace::Secret;
 use base64::Engine;
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -59,9 +60,18 @@ pub struct Binding {
     pub executable: PathBuf,
     pub directory: PathBuf,
     pub project_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::relay::spawn::wire::ModelOptions::omitted"
+    )]
+    pub model_options: crate::relay::spawn::wire::ModelOptions,
     pub opencode_workspace_id: Option<String>,
     /// An opaque probe-owned marker. The Basic-auth password is never stored.
     pub credential_reference: String,
+    /// The server the process runs: OpenCode 1 unless it says otherwise, so
+    /// a binding written before OpenCode 2 reads, and writes, as it did.
+    #[serde(default, skip_serializing_if = "Api::is_v1")]
+    pub api: Api,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +89,24 @@ pub enum Failure {
     CancelledAfterAcceptance,
     PriorAttemptUncertain,
     JournalUnavailable,
+}
+
+/// What answering an OpenCode question came to (`reply_question`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyOutcome {
+    /// OpenCode took the answer.
+    Taken,
+    /// OpenCode no longer waits on it: answered or dismissed in the session.
+    NoLongerPending,
+    /// The reply went out and no full answer came back: it may have landed.
+    Unknown,
+    /// OpenCode refused it; it is still waiting in the session.
+    Refused,
+    /// Nothing was sent: the server could not be proven or reached.
+    Unavailable,
+    /// Nothing was sent: the delivery policy changed before the reply (an
+    /// organization hold may have begun), so it is decided again.
+    Held,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,9 +314,14 @@ fn exact_process_credentials(
         .environment_var(binding.server_pid, "OPENCODE_SERVER_PASSWORD")
         .filter(|value| printable(value, 4096))
         .ok_or(Failure::AuthenticationUnavailable)?;
-    let username = table
-        .environment_var(binding.server_pid, "OPENCODE_SERVER_USERNAME")
-        .unwrap_or_else(|| "opencode".into());
+    // OpenCode 2 takes Basic auth as `opencode` only, whatever its
+    // environment names.
+    let username = match binding.api {
+        Api::V2 => "opencode".into(),
+        Api::V1 => table
+            .environment_var(binding.server_pid, "OPENCODE_SERVER_USERNAME")
+            .unwrap_or_else(|| "opencode".into()),
+    };
     if !printable(&username, 256) || username.contains(':') {
         return Err(Failure::AuthenticationUnavailable);
     }
@@ -310,6 +343,35 @@ pub fn route_authorization(table: &dyn ProcessTable, binding: &Binding) -> Resul
         return Ok(String::new());
     }
     exact_process_credentials(table, binding).map(|credentials| authorization(&credentials))
+}
+
+/// `http` as the binding's server needs it: unchanged for OpenCode 1, and
+/// translated to OpenCode 2's routes for OpenCode 2 (`V2Http`).
+pub fn transport<'a>(
+    http: &'a dyn HttpTransport,
+    binding: &Binding,
+) -> Box<dyn HttpTransport + 'a> {
+    match binding.api {
+        Api::V1 => Box::new(Direct(http)),
+        Api::V2 => Box::new(V2Http { inner: http }),
+    }
+}
+
+struct Direct<'a>(&'a dyn HttpTransport);
+
+impl HttpTransport for Direct<'_> {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        authorization: &str,
+        directory: &Path,
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Option<HttpResponse> {
+        self.0
+            .request(method, url, authorization, directory, body, timeout)
+    }
 }
 
 /// Proves a plugin route: the same kernel process, this user's, running
@@ -601,6 +663,9 @@ pub(crate) fn credential_reference(binding: &Binding, marker: &str) -> String {
 
 fn binding_valid(binding: &Binding, relay_workspace_id: &str) -> bool {
     binding.relay_workspace_id == relay_workspace_id
+        && binding
+            .model_options
+            .valid_for(crate::relay::harness::opencode::ID)
         && printable(relay_workspace_id, 256)
         && printable(&binding.owner_id, 256)
         && printable(&binding.session_id, 256)
@@ -680,7 +745,7 @@ impl Journal {
 
     fn request_hash(request: &Request<'_>) -> String {
         let binding = request.binding;
-        Self::digest(&[
+        let original = Self::digest(&[
             &binding.relay_workspace_id,
             &binding.owner_id,
             &binding.session_id,
@@ -695,7 +760,21 @@ impl Journal {
             &binding.credential_reference,
             request.message_id,
             request.text,
-        ])
+        ]);
+        // Retain pre-upgrade delivery receipts when the prompt is unchanged.
+        if binding.model_options.omitted() {
+            original
+        } else {
+            Self::digest(&[
+                &original,
+                binding.model_options.model.as_deref().unwrap_or(""),
+                binding
+                    .model_options
+                    .reasoning_effort
+                    .as_deref()
+                    .unwrap_or(""),
+            ])
+        }
     }
 
     fn path(&self, delivery_id: &str) -> PathBuf {
@@ -726,27 +805,8 @@ impl Journal {
 
     fn with_lock<T>(&self, binding: &Binding, run: impl FnOnce() -> T) -> std::io::Result<T> {
         let path = self.lock_path(binding);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .custom_flags(platform::O_NOFOLLOW)
-            .mode(0o600)
-            .open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.uid() != platform::getuid()
-            || metadata.mode() & 0o077 != 0
-        {
-            return Err(std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                "OpenCode route lock is not private",
-            ));
-        }
-        file.lock_exclusive()?;
-        let result = run();
-        FileExt::unlock(&file)?;
-        Ok(result)
+        let _file = crate::platform::fs::lock_exclusive(&path)?;
+        Ok(run())
     }
 
     fn claim(&self, request: &Request<'_>) -> std::io::Result<Claim> {
@@ -862,6 +922,11 @@ impl OpenCodeInjector {
         )
     }
 
+    /// The transport for the binding's server (`transport`).
+    fn http_for(&self, binding: &Binding) -> Box<dyn HttpTransport + '_> {
+        transport(&*self.http, binding)
+    }
+
     pub fn message_id(request: &Request<'_>) -> String {
         format!(
             "msg_relay_{}",
@@ -910,7 +975,11 @@ impl OpenCodeInjector {
             || !(Duration::from_secs(1)..=Duration::from_secs(120)).contains(&request.timeout))
     }
 
-    fn inject_locked(&self, request: &Request<'_>, admit: Option<&dyn Fn() -> bool>) -> Outcome {
+    fn inject_locked(
+        &self,
+        request: &Request<'_>,
+        admit: Option<&dyn crate::relay::inject::NativeAdmission>,
+    ) -> Outcome {
         match self.journal.claim(request) {
             Ok(Claim::Completed(receipt_id)) => return Outcome::Completed { receipt_id },
             Ok(Claim::Reconcile) => return self.reconcile(request),
@@ -931,16 +1000,23 @@ impl OpenCodeInjector {
             }
         };
         let user_message_id = Self::message_id(request);
-        let body = serde_json::to_vec(&json!({
+        let mut payload = json!({
             "messageID": user_message_id,
             "parts": [{"type": "text", "text": request.text}],
-        }))
-        .unwrap();
+        });
+        let options = &request.binding.model_options;
+        if let Some((provider, model)) = options.model.as_deref().and_then(|id| id.split_once('/'))
+        {
+            payload["model"] = json!({"providerID":provider,"modelID":model});
+        }
+        if let Some(variant) = &options.reasoning_effort {
+            payload["variant"] = json!(variant);
+        }
+        let body = serde_json::to_vec(&payload).unwrap();
         let prompt = format!("{base}/session/{}/prompt_async", request.binding.session_id);
         // All provider reads are complete. Recheck the core's current owner,
         // scope and opt-in at the last boundary before mutating this session.
-        if !native::may_submit(request, admit) {
-            let outcome = Outcome::Refused(Failure::CancelledBeforeSend);
+        if let Err(outcome) = native::may_submit(request, admit) {
             return if self.journal.release(request).is_ok() {
                 outcome
             } else {
@@ -948,7 +1024,7 @@ impl OpenCodeInjector {
             };
         }
 
-        let response = self.http.request(
+        let response = self.http_for(request.binding).request(
             "POST",
             &prompt,
             &authorization,
@@ -1001,7 +1077,7 @@ impl OpenCodeInjector {
             "{base}/session/{}/message/{user_message_id}",
             request.binding.session_id
         );
-        let Some(user) = self.http.request(
+        let Some(user) = self.http_for(request.binding).request(
             "GET",
             &user_url,
             &authorization,
@@ -1025,7 +1101,7 @@ impl OpenCodeInjector {
         let base = request.binding.endpoint.trim_end_matches('/').to_string();
         let session_url = format!("{base}/session/{}", request.binding.session_id);
         let response = self
-            .http
+            .http_for(request.binding)
             .request(
                 "GET",
                 &session_url,
@@ -1042,6 +1118,139 @@ impl OpenCodeInjector {
             return Err(Outcome::Refused(Failure::SessionMismatch));
         }
         Ok((auth, base))
+    }
+
+    /// The binding's route, proven as delivery proves it (the exact server
+    /// process, its credentials, and the session's identity): its
+    /// `Authorization` header and base URL.
+    fn bound_route(&self, binding: &Binding) -> Result<(String, String), Failure> {
+        let auth = route_authorization(&*self.table, binding)?;
+        let base = binding.endpoint.trim_end_matches('/').to_string();
+        let response = self
+            .http_for(binding)
+            .request(
+                "GET",
+                &format!("{base}/session/{}", binding.session_id),
+                &auth,
+                &binding.directory,
+                None,
+                Duration::from_secs(5),
+            )
+            .ok_or(Failure::EndpointUnavailable)?;
+        if response.status == 401 || response.status == 403 {
+            return Err(Failure::AuthenticationRefused);
+        }
+        if response.status != 200 || !session_matches(&response.body, binding) {
+            return Err(Failure::SessionMismatch);
+        }
+        Ok((auth, base))
+    }
+
+    /// The questions OpenCode's question tool is waiting on in the bound
+    /// session (`GET /question`, OpenCode 1.18): each `{id, sessionID,
+    /// questions, tool?}`, only this session's. Only a server the binding
+    /// still proves is asked.
+    pub fn pending_questions(&self, binding: &Binding) -> Result<Vec<Value>, Failure> {
+        if binding.endpoint.starts_with("unix:") {
+            // The plugin socket answers delivery's requests only.
+            return Err(Failure::InvalidBinding);
+        }
+        let (auth, base) = self.bound_route(binding)?;
+        let response = self
+            .http_for(binding)
+            .request(
+                "GET",
+                &format!("{base}/question"),
+                &auth,
+                &binding.directory,
+                None,
+                Duration::from_secs(5),
+            )
+            .ok_or(Failure::EndpointUnavailable)?;
+        if response.status != 200 || response.body.len() > MAX_BODY {
+            return Err(Failure::EndpointUnavailable);
+        }
+        let listed: Value =
+            serde_json::from_slice(&response.body).map_err(|_| Failure::EndpointUnavailable)?;
+        Ok(listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|request| {
+                request["sessionID"].as_str() == Some(binding.session_id.as_str())
+                    && request["id"].as_str().is_some_and(|id| printable(id, 256))
+            })
+            .cloned()
+            .collect())
+    }
+
+    /// Answers the bound session's question `request_id` with `answers` (one
+    /// list of labels per question), once: `POST /question/{id}/reply`. No
+    /// outcome is retried.
+    pub fn reply_question(
+        &self,
+        binding: &Binding,
+        request_id: &str,
+        answers: &Value,
+        proceed: &(dyn Fn() -> bool + Send + Sync),
+    ) -> ReplyOutcome {
+        if binding.endpoint.starts_with("unix:")
+            || !printable(request_id, 256)
+            || !request_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            || !answers.is_array()
+        {
+            return ReplyOutcome::Unavailable;
+        }
+        let Ok((auth, base)) = self.bound_route(binding) else {
+            return ReplyOutcome::Unavailable;
+        };
+        // Only a question of this session that is still waiting is answered.
+        let Ok(pending) = self.pending_questions(binding) else {
+            return ReplyOutcome::Unavailable;
+        };
+        let Some(request) = pending
+            .iter()
+            .find(|request| request["id"].as_str() == Some(request_id))
+        else {
+            return ReplyOutcome::NoLongerPending;
+        };
+        // OpenCode 2's form reply needs the form's session and each field's
+        // kind: they go with the answers, from the request just read, so the
+        // reply is one request right after `proceed` (`v2`). OpenCode 1's
+        // body is unchanged.
+        let body = match binding.api {
+            Api::V1 => json!({"answers": answers}),
+            Api::V2 => match v2::reply_hints(request) {
+                Some(hints) => json!({"answers": answers, "opencode2": hints}),
+                None => return ReplyOutcome::Unavailable,
+            },
+        };
+        let Ok(body) = serde_json::to_vec(&body) else {
+            return ReplyOutcome::Unavailable;
+        };
+        // The checks above took time: what let the answer through must
+        // still stand right before it goes.
+        if !proceed() {
+            return ReplyOutcome::Held;
+        }
+        let response = self.http_for(binding).request(
+            "POST",
+            &format!("{base}/question/{request_id}/reply"),
+            &auth,
+            &binding.directory,
+            Some(&body),
+            Duration::from_secs(10),
+        );
+        match response {
+            // No full answer to a request that went out: it may have landed.
+            None => ReplyOutcome::Unknown,
+            Some(response) if response.status == 200 => ReplyOutcome::Taken,
+            // OpenCode answers a question it no longer waits on with 404.
+            Some(response) if response.status == 404 => ReplyOutcome::NoLongerPending,
+            Some(_) => ReplyOutcome::Refused,
+        }
     }
 
     /// Reads the completed answer for the exact Relay message reference.
@@ -1085,7 +1294,7 @@ impl OpenCodeInjector {
     fn preflight(&self, request: &Request<'_>) -> Result<(String, String), Outcome> {
         let (auth, base) = self.session_auth(request)?;
         let status = self
-            .http
+            .http_for(request.binding)
             .request(
                 "GET",
                 &format!("{base}/session/status"),
@@ -1139,7 +1348,7 @@ impl OpenCodeInjector {
             if self.clock.now() >= deadline {
                 return Outcome::InDoubt(Failure::TimedOut);
             }
-            let user = self.http.request(
+            let user = self.http_for(request.binding).request(
                 "GET",
                 &user_url,
                 authorization,
@@ -1430,7 +1639,9 @@ mod tests {
             executable: std::env::current_exe().unwrap(),
             directory: PathBuf::from("/work/project"),
             project_id: "prj_exact".into(),
+            model_options: Default::default(),
             opencode_workspace_id: Some("wrk_exact".into()),
+            api: Default::default(),
             credential_reference: String::new(),
         };
         binding.credential_reference = credential_reference(&binding, "probe-marker");
@@ -1469,6 +1680,21 @@ mod tests {
     }
 
     #[test]
+    fn old_bindings_keep_defaults_and_prompt_settings_are_part_of_replay_identity() {
+        let prior = serde_json::to_value(binding()).unwrap();
+        assert!(prior.get("model_options").is_none());
+        let mut binding: Binding = serde_json::from_value(prior).unwrap();
+        let cancel = AtomicBool::new(false);
+        let before = Journal::request_hash(&request(&binding, &cancel));
+        binding.model_options.reasoning_effort = Some("low".into());
+        assert_ne!(before, Journal::request_hash(&request(&binding, &cancel)));
+        binding.model_options.model = Some("missing-provider".into());
+        assert!(!OpenCodeInjector::valid_request(&request(
+            &binding, &cancel
+        )));
+    }
+
+    #[test]
     fn exact_prompt_and_parent_receipt_complete_once_without_leaking_basic_secret() {
         let temp = tempfile::tempdir().unwrap();
         let http = Arc::new(FakeHttp::default());
@@ -1476,7 +1702,11 @@ mod tests {
         http.push(200, br#"{}"#.to_vec());
         http.push(204, Vec::new());
         let cancelled = AtomicBool::new(false);
-        let binding = binding();
+        let mut binding = binding();
+        binding.model_options.model = Some("router/owner/model".into());
+        binding.model_options.reasoning_effort = Some("high".into());
+        let binding: Binding =
+            serde_json::from_value(serde_json::to_value(binding).unwrap()).unwrap();
         let request = request(&binding, &cancelled);
         let user_id = OpenCodeInjector::message_id(&request);
         http.push(
@@ -1509,6 +1739,12 @@ mod tests {
         assert_eq!(prompt.0, "POST");
         assert!(prompt.1.ends_with("/session/ses_exact/prompt_async"));
         assert!(!String::from_utf8_lossy(&prompt.3).contains("super-secret"));
+        let payload: Value = serde_json::from_slice(&prompt.3).unwrap();
+        assert_eq!(
+            payload["model"],
+            json!({"providerID":"router","modelID":"owner/model"})
+        );
+        assert_eq!(payload["variant"], "high");
         assert!(prompt.2.starts_with("Basic "));
     }
 
@@ -2024,6 +2260,8 @@ mod tests {
             executable: table.executable(process.pid).unwrap(),
             directory: std::env::current_dir().unwrap(),
             project_id: "prj_exact".into(),
+            model_options: Default::default(),
+            api: Default::default(),
             opencode_workspace_id: None,
             credential_reference: String::new(),
         };
@@ -2391,6 +2629,221 @@ mod tests {
         // The receipt is replayed from the journal; OpenCode is not asked again.
         assert_eq!(injector.inject(&request), completed);
         assert_eq!(server.posts.load(Ordering::SeqCst), 1);
+    }
+
+    fn question_list() -> Vec<u8> {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "fixtures/questions/opencode-1.18.31-question-list.json"
+        ))
+        .unwrap();
+        // The captured list, its first question put in the bound session.
+        let mut list = fixture["list"].clone();
+        list[0]["id"] = json!("que_exact");
+        list[0]["sessionID"] = json!("ses_exact");
+        list[1]["id"] = json!("que_other_session");
+        serde_json::to_vec(&list).unwrap()
+    }
+
+    /// The bound session's pending questions, from a server the binding
+    /// still proves; another session's are left out.
+    #[test]
+    fn pending_questions_are_the_bound_sessions_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeHttp::default());
+        http.push(200, session());
+        http.push(200, question_list());
+        let injector = injector(&temp.path().join("journal"), table(), http.clone());
+        let pending = injector.pending_questions(&binding()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["id"], "que_exact");
+        let calls = http.calls.lock().unwrap();
+        assert!(calls[1].1.ends_with("/question"), "{:?}", calls[1]);
+        drop(calls);
+        // Another session behind the binding, or a server that is gone.
+        http.push(200, br#"{"id":"ses_wrong"}"#.to_vec());
+        assert_eq!(
+            injector.pending_questions(&binding()),
+            Err(Failure::SessionMismatch)
+        );
+        http.responses.lock().unwrap().push_back(None);
+        assert_eq!(
+            injector.pending_questions(&binding()),
+            Err(Failure::EndpointUnavailable)
+        );
+        let mut plugin = binding();
+        plugin.endpoint = "unix:/run/x/42.sock".into();
+        assert_eq!(
+            injector.pending_questions(&plugin),
+            Err(Failure::InvalidBinding)
+        );
+    }
+
+    /// OpenCode 2: the form is read once, before `proceed`; the reply is
+    /// the one request after it, carrying the form's session and field
+    /// kinds, and a held reply sends nothing.
+    #[test]
+    fn an_opencode_2_reply_is_one_request_after_the_last_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeHttp::default());
+        let injector = injector(&temp.path().join("journal"), table(), http.clone());
+        let mut bound = binding();
+        bound.api = Api::V2;
+        bound.opencode_workspace_id = None;
+        let session = || {
+            serde_json::to_vec(
+                &json!({"data": {"id": "ses_exact", "projectID": "prj_exact",
+                "location": {"directory": "/work/project"}, "time": {"created": 1, "updated": 2}}}),
+            )
+            .unwrap()
+        };
+        let forms = || {
+            serde_json::to_vec(&json!({"location": {"directory": "/work/project"}, "data": [{
+                "id": "frm_exact", "sessionID": "ses_exact", "title": "Questions",
+                "metadata": {"kind": "question"},
+                "fields": [
+                    {"key": "q0", "title": "Tool", "description": "Which?", "type": "string",
+                     "options": [{"value": "pnpm", "label": "pnpm"}], "custom": true},
+                    {"key": "q1", "title": "Checks", "description": "Run?", "type": "multiselect",
+                     "options": [{"value": "Lint", "label": "Lint"}, {"value": "Test", "label": "Test"}], "custom": true},
+                ],
+            }]}))
+            .unwrap()
+        };
+        let answers = json!([["pnpm"], ["Lint", "Test"]]);
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, forms());
+        http.push(204, Vec::new());
+        let checked_at = std::sync::Mutex::new(0);
+        let proceed = || {
+            *checked_at.lock().unwrap() = http.calls.lock().unwrap().len();
+            true
+        };
+        assert_eq!(
+            injector.reply_question(&bound, "frm_exact", &answers, &proceed),
+            ReplyOutcome::Taken
+        );
+        let calls = http.calls.lock().unwrap().clone();
+        let checked_at = *checked_at.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            checked_at + 1,
+            "only the reply after the check"
+        );
+        let post = calls.last().unwrap();
+        assert_eq!(post.0, "POST");
+        assert!(
+            post.1
+                .ends_with("/api/session/ses_exact/form/frm_exact/reply"),
+            "{post:?}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&post.3).unwrap(),
+            json!({"answer": {"q0": "pnpm", "q1": ["Lint", "Test"]}})
+        );
+
+        // Held at the last check: no reply is sent.
+        let before = http.calls.lock().unwrap().len();
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, forms());
+        assert_eq!(
+            injector.reply_question(&bound, "frm_exact", &answers, &|| false),
+            ReplyOutcome::Held
+        );
+        assert!(http.calls.lock().unwrap()[before..]
+            .iter()
+            .all(|call| call.0 == "GET"));
+    }
+
+    /// A reply goes once to the exact pending question of the bound
+    /// session; one that is no longer pending, or refused, is not retried.
+    #[test]
+    fn a_reply_goes_once_to_the_exact_pending_question() {
+        let temp = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeHttp::default());
+        let injector = injector(&temp.path().join("journal"), table(), http.clone());
+        let answers = json!([["pnpm"]]);
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, question_list());
+        http.push(200, b"true".to_vec());
+        assert_eq!(
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
+            ReplyOutcome::Taken
+        );
+        let post = http.calls.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(post.0, "POST");
+        assert!(post.1.ends_with("/question/que_exact/reply"), "{post:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&post.3).unwrap(),
+            json!({"answers": [["pnpm"]]})
+        );
+        // Answered or dismissed in the session meanwhile: nothing is posted.
+        let before = http.calls.lock().unwrap().len();
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, b"[]".to_vec());
+        assert_eq!(
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
+            ReplyOutcome::NoLongerPending
+        );
+        assert!(http.calls.lock().unwrap()[before..]
+            .iter()
+            .all(|call| call.0 == "GET"));
+        // Another session's question, or an id that is not one.
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, question_list());
+        assert_eq!(
+            injector.reply_question(&binding(), "que_other_session", &answers, &|| true),
+            ReplyOutcome::NoLongerPending
+        );
+        assert_eq!(
+            injector.reply_question(&binding(), "../session", &answers, &|| true),
+            ReplyOutcome::Unavailable
+        );
+        // Refused by OpenCode: one attempt.
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, question_list());
+        http.push(500, Vec::new());
+        assert_eq!(
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
+            ReplyOutcome::Refused
+        );
+        // Gone after the reply was posted: OpenCode no longer waits on it.
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, question_list());
+        http.push(404, Vec::new());
+        assert_eq!(
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
+            ReplyOutcome::NoLongerPending
+        );
+        // Posted, and no full answer came back: it may have landed.
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, question_list());
+        http.responses.lock().unwrap().push_back(None);
+        assert_eq!(
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
+            ReplyOutcome::Unknown
+        );
+        // The server cannot be proven: nothing is sent.
+        http.responses.lock().unwrap().push_back(None);
+        assert_eq!(
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
+            ReplyOutcome::Unavailable
+        );
     }
 
     #[test]

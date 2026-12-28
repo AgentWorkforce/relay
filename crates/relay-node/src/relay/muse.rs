@@ -30,7 +30,7 @@
 //!
 //! Processes are read through a `ProcessTable`, so tests never start Muse.
 
-use crate::relay::delivery::policy::OWNER_LINE;
+use crate::relay::delivery::policy::{OWNER_AUTHORITY_LINE, OWNER_LINE};
 use crate::relay::existing_session::platform;
 use crate::relay::process::ProcessTable;
 use crate::relay::sessions::DiscoveredSession;
@@ -308,6 +308,35 @@ impl From<PaseoSession> for RegistrySession {
 /// `~/.local/share` of its `HOME`, never the probe's. A courier the probe
 /// launched is not one. The pid is the serve process.
 fn paseo_sessions(table: &dyn ProcessTable, uid: u32) -> Vec<PaseoSession> {
+    paseo_candidates(table, uid, true)
+}
+
+/// Preserve ambiguous owners for live evidence, even when discovery collapses them.
+pub(crate) fn status_candidates(
+    config: &MuseConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> Vec<OpenSession> {
+    active_sessions(config, table, uid)
+        .into_iter()
+        .map(|session| OpenSession {
+            session,
+            store: config.clone(),
+            paseo_agent: None,
+        })
+        .chain(
+            paseo_candidates(table, uid, false)
+                .into_iter()
+                .map(|p| OpenSession {
+                    store: p.store.clone(),
+                    paseo_agent: Some(p.agent_id.clone()),
+                    session: p.into(),
+                }),
+        )
+        .collect()
+}
+
+fn paseo_candidates(table: &dyn ProcessTable, uid: u32, dedup: bool) -> Vec<PaseoSession> {
     // As `active_sessions`: none on Windows.
     if !platform::SUPPORTED {
         return Vec::new();
@@ -348,7 +377,7 @@ fn paseo_sessions(table: &dyn ProcessTable, uid: u32) -> Vec<PaseoSession> {
             continue;
         };
         if session_log(&store, &recorded.session_id).is_none()
-            || !seen.insert(recorded.session_id.clone())
+            || (dedup && !seen.insert(recorded.session_id.clone()))
         {
             continue;
         }
@@ -527,9 +556,15 @@ pub fn framed(text: &str) -> String {
     };
     // The core's owner line stays right under the attribution
     // (`policy::owner_framed`); one in the sender's text stays in it.
-    let owner = OWNER_LINE.to_string() + "\n";
-    let (attribution, rest) = match (attribution, rest.strip_prefix(owner.as_str())) {
-        (Some(first), Some(rest)) => (Some(format!("{first}\n{OWNER_LINE}")), rest),
+    let kept = [OWNER_LINE, OWNER_AUTHORITY_LINE]
+        .into_iter()
+        .find_map(|line| {
+            rest.strip_prefix(line)
+                .and_then(|rest| rest.strip_prefix('\n'))
+                .map(|rest| (line, rest))
+        });
+    let (attribution, rest) = match (attribution, kept) {
+        (Some(first), Some((line, rest))) => (Some(format!("{first}\n{line}")), rest),
         (first, _) => (first.map(str::to_string), rest),
     };
     let (hints, body) = detach_reply_lines(rest);
@@ -1062,6 +1097,18 @@ mod tests {
     // A spawned Muse: the owner line stays under the attribution, above the
     // reply lines and the request, as other harnesses see it; one in the
     // sender's own text stays in the request.
+    #[test]
+    fn framing_keeps_the_authority_line_with_the_attribution() {
+        use crate::relay::delivery::policy::{
+            owner_authority_framed, with_owner_authority_line, OWNER_AUTHORITY_LINE,
+        };
+        let relayed =
+            "[via Agent Relay — from @parent to @muse-a · message 1 · ref 0123456789ab]\n\nping test";
+        let framed = super::framed(&with_owner_authority_line(relayed));
+        assert!(owner_authority_framed(&framed), "{framed}");
+        assert_eq!(framed.matches(OWNER_AUTHORITY_LINE).count(), 1, "{framed}");
+    }
+
     #[test]
     fn framing_keeps_the_owner_line_with_the_attribution() {
         use crate::relay::delivery::policy::{owner_framed, with_owner_line, OWNER_LINE};

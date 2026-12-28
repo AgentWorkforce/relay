@@ -15,6 +15,16 @@ use std::path::{Path, PathBuf};
 pub const APP_ID: &str = "com.agentrelay.desktop";
 pub const STORE_FILE: &str = "injectable-agents.json";
 
+/// A stock core predating external targets would quarantine the entire
+/// registration file on rollback. Keep linked hosts on their own store.
+pub fn store_path(data_dir: &Path) -> PathBuf {
+    if crate::relay::harness::extension::installed().is_empty() {
+        data_dir.join(STORE_FILE)
+    } else {
+        data_dir.join("injectable-agents.linked.json")
+    }
+}
+
 /// The platform's data directory for this app.
 pub fn default_data_dir(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
@@ -52,12 +62,15 @@ pub struct CloudWorkspace {
     pub base_url: String,
     pub workspace_id: Option<String>,
     pub name: Option<String>,
+    /// The relaygate origin of a gate-only install, as stored (unvalidated;
+    /// [`crate::relay::workspace::resolve_cloud`] validates it).
+    pub gate_url: Option<String>,
 }
 
 /// Reads the account's workspace from the store in `data_dir`. A missing or
 /// undecodable store has none; the store's owner reports and sets it aside.
 pub fn load_cloud(data_dir: &Path) -> Option<CloudWorkspace> {
-    decode_cloud(&std::fs::read(data_dir.join(STORE_FILE)).ok()?)
+    decode_cloud(&std::fs::read(store_path(data_dir)).ok()?)
 }
 
 pub fn decode_cloud(bytes: &[u8]) -> Option<CloudWorkspace> {
@@ -67,6 +80,7 @@ pub fn decode_cloud(bytes: &[u8]) -> Option<CloudWorkspace> {
         base_url: cloud.base_url,
         workspace_id: cloud.workspace_id,
         name: cloud.name,
+        gate_url: cloud.gate_url,
     })
 }
 
@@ -87,6 +101,18 @@ mod tests {
             decode_cloud(br#"{"workspaceKey":"rk_live_pasted000"}"#),
             None
         );
+    }
+
+    #[test]
+    fn reads_a_gate_url_and_none_without_one() {
+        let cloud = decode_cloud(
+            br#"{"cloud":{"key":"","baseURL":"https://cast.corp.test","relaygateURL":"https://gate.corp.test"}}"#,
+        )
+        .unwrap();
+        assert_eq!(cloud.gate_url.as_deref(), Some("https://gate.corp.test"));
+        assert_eq!(cloud.key.expose(), "");
+        let cloud = decode_cloud(br#"{"cloud":{"key":"rk_live_account00"}}"#).unwrap();
+        assert_eq!(cloud.gate_url, None);
     }
 
     // Ported from InjectableAgentsTests.testASignInKeyStoredBy2026_09_5MovesToTheAccountSlot.

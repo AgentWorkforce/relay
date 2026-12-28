@@ -24,14 +24,14 @@ fn codex_hook_upgrade_failure_keeps_created_config_cleanup() -> anyhow::Result<(
         edit()?;
         std::fs::write(home.join("config.toml"), "").map_err(|e| e.to_string())
     });
-    settings.live_refresh = Box::new(|_, _| Err("live owner unavailable".into()));
+    settings.live_refresh = std::sync::Arc::new(|_, _| Err("live owner unavailable".into()));
     assert!(settings.install().is_err());
     assert!(!inbox.is_ready());
     assert!(
         state.join(CONFIG_CREATED).exists(),
         "created config ownership must survive live failure"
     );
-    settings.live_refresh = Box::new(|_, _| Ok(()));
+    settings.live_refresh = std::sync::Arc::new(|_, _| Ok(()));
     settings.install().map_err(anyhow::Error::msg)?;
     assert!(state.join(CONFIG_CREATED).exists());
     settings.remove().map_err(anyhow::Error::msg)?;

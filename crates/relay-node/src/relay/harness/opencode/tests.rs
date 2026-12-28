@@ -1,6 +1,7 @@
+use super::server::{not_up, NotReady};
 use super::*;
 use crate::relay::managed_sessions::{ManagedLaunch, ManagedRuntime};
-use crate::relay::opencode_existing::{Binding, Failure, HttpResponse, HttpTransport};
+use crate::relay::opencode_existing::{Api, Binding, Failure, HttpResponse, HttpTransport};
 use crate::relay::opencode_serve::Served;
 use crate::relay::process::{FakeProcess, FakeProcesses};
 use std::collections::HashSet;
@@ -89,7 +90,9 @@ fn binding(pid: i32, start: u64, directory: &Path) -> Binding {
         executable: PathBuf::from("/opt/opencode/bin/opencode"),
         directory: directory.to_path_buf(),
         project_id: "prj_1".into(),
+        model_options: Default::default(),
         opencode_workspace_id: None,
+        api: Default::default(),
         credential_reference: format!("probe:opencode:{}", "0".repeat(64)),
     }
 }
@@ -137,6 +140,7 @@ fn fixture(server: impl FnOnce(&mut FakeServer)) -> Fixture {
 
 fn launch(directory: &Path, full_access: bool) -> Launch {
     Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "o1".into(),
         text: "[via Agent Relay]\n\nFix CI".into(),
@@ -144,6 +148,8 @@ fn launch(directory: &Path, full_access: bool) -> Launch {
         full_access,
         message_id: "spawn-inv_o1".into(),
         session_id: SPAWN.into(),
+        fork: None,
+        account: None,
     }
 }
 
@@ -186,7 +192,7 @@ fn opencode_is_offered_for_a_version_whose_server_agent_relay_drives() {
     assert_eq!(f.adapter.detect(), Installed::Yes);
     for (version, refusal) in [
         (Some("0.15.31"), "is too old to spawn"),
-        (Some("2.0.10"), "cannot be spawned yet"),
+        (Some("3.0.0"), "cannot be spawned yet"),
         (
             Some("unexpected wrapper output"),
             "did not report its version",
@@ -281,6 +287,8 @@ fn the_executable_is_found_where_opencode_installs_it() {
 
 #[test]
 fn spawned_sessions_never_ask_and_off_keeps_them_to_reading_and_editing() {
+    // No permission asks; the question tool is allowed, as Agent Relay
+    // hands its questions to the inbox or dismisses them.
     let actions = |rules: &Value| -> Vec<(String, String, String)> {
         rules
             .as_array()
@@ -300,7 +308,7 @@ fn spawned_sessions_never_ask_and_off_keeps_them_to_reading_and_editing() {
         assert!(rules.iter().all(|rule| rule.2 != "ask"));
         assert_eq!(
             rules.last().unwrap(),
-            &("question".into(), "*".into(), "deny".into())
+            &("question".into(), "*".into(), "allow".into())
         );
     }
     let allowed = |permission: &str| {
@@ -309,6 +317,7 @@ fn spawned_sessions_never_ask_and_off_keeps_them_to_reading_and_editing() {
             .any(|rule| rule.0 == permission && rule.1 == "*" && rule.2 == "allow")
     };
     assert!(allowed("edit") && allowed("read") && allowed("grep"));
+    assert!(allowed("ask_owner_question") && allowed("get_owner_question"));
     assert!(!allowed("bash") && !allowed("webfetch") && !allowed("external_directory"));
     assert!(confined.contains(&("read".into(), "*.env".into(), "deny".into())));
 }
@@ -462,6 +471,7 @@ type Answer = dyn Fn(&str, &str) -> Option<HttpResponse> + Send + Sync;
 struct FakeHttp {
     answer: Box<Answer>,
     asked: Mutex<Vec<(String, String)>>,
+    authorizations: Mutex<Vec<String>>,
 }
 
 impl HttpTransport for FakeHttp {
@@ -469,12 +479,16 @@ impl HttpTransport for FakeHttp {
         &self,
         method: &str,
         url: &str,
-        _: &str,
+        authorization: &str,
         _: &Path,
         _: Option<&[u8]>,
         _: std::time::Duration,
     ) -> Option<HttpResponse> {
         self.asked.lock().unwrap().push((method.into(), url.into()));
+        self.authorizations
+            .lock()
+            .unwrap()
+            .push(authorization.into());
         (self.answer)(method, url)
     }
 }
@@ -520,6 +534,7 @@ fn provable_server(table: &FakeProcesses, folder: &Path, start: u64) -> (Served,
         process: table.process(4300).unwrap(),
         endpoint: "http://127.0.0.1:4096".into(),
         marker,
+        executable: None,
     };
     let start = ServerStart {
         executable,
@@ -527,6 +542,8 @@ fn provable_server(table: &FakeProcesses, folder: &Path, start: u64) -> (Served,
         spawn_id: SPAWN.into(),
         title: "@o1".into(),
         rules: permission_rules(true),
+        api: Api::V1,
+        model: None,
     };
     (served, start)
 }
@@ -539,6 +556,7 @@ fn system_server(
     let http = Arc::new(FakeHttp {
         answer: Box::new(answer),
         asked: Mutex::default(),
+        authorizations: Mutex::default(),
     });
     let server = SystemServer {
         table,
@@ -547,6 +565,7 @@ fn system_server(
         systemd_run: None,
         logs: folder.join("logs"),
         journal: folder.join("journal"),
+        owner_socket: None,
         opencode: OpenCodeConfig {
             config_dir: folder.join("config/opencode"),
             data_dir: folder.join("data/opencode"),
@@ -591,7 +610,7 @@ fn a_server_creates_its_session_once_and_it_is_read_back() {
     assert_eq!(binding.relay_workspace_id, SPAWN_AUTHORITY);
     assert_eq!(binding.owner_id, SPAWN);
     assert_eq!((binding.server_pid, binding.server_start), (4300, 5));
-    assert!(server.ready(&served, &start, &mut created).is_some());
+    assert!(server.ready(&served, &start, &mut created).is_ok());
     assert_eq!(http.posts(), 1, "created once");
 }
 
@@ -608,7 +627,10 @@ fn a_server_not_serving_yet_is_asked_nothing_that_creates() {
         _ => None,
     });
     let mut created = None;
-    assert_eq!(server.ready(&served, &start, &mut created), None);
+    assert_eq!(
+        server.ready(&served, &start, &mut created),
+        Err(NotReady::StatusRefused(503))
+    );
     assert_eq!(http.posts(), 0);
 }
 
@@ -626,7 +648,7 @@ fn a_create_whose_answer_is_lost_is_never_sent_again() {
     let mut created = None;
     let failed = server.ready(&served, &start, &mut created);
     assert!(
-        matches!(&failed, Some(Err(reason)) if reason.contains("did not answer")),
+        matches!(&failed, Ok(Err(reason)) if reason.contains("did not answer")),
         "{failed:?}"
     );
     assert_eq!(http.posts(), 1);
@@ -642,7 +664,7 @@ fn a_server_that_replaced_an_ended_one_gets_a_session_of_its_own() {
     let mut created = None;
     assert!(matches!(
         server.ready(&first, &start, &mut created),
-        Some(Ok(_))
+        Ok(Ok(_))
     ));
     let (second, _) = provable_server(&table, folder.path(), 6);
     let binding = server
@@ -652,6 +674,124 @@ fn a_server_that_replaced_an_ended_one_gets_a_session_of_its_own() {
     assert_eq!(binding.server_start, 6);
     assert_eq!(http.posts(), 2);
     assert_eq!(created.map(|(process, _)| process.start), Some(6));
+}
+
+/// Linux nodes start OpenCode through a shim (mise's `~/.local/bin/opencode`
+/// script runs `mise x opencode -- opencode`), whose process execs the real
+/// binary from another path. The server is proved against the binary it
+/// runs, so its session is created and read back (#2566).
+#[test]
+fn a_server_started_through_a_shim_is_proved_against_the_binary_it_runs() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (mut served, mut start) = provable_server(&table, folder.path(), 5);
+    let shim = folder.path().join("bin/opencode");
+    std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    std::fs::write(
+        &shim,
+        "#!/bin/bash\nexec mise x opencode -- opencode \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let real = start.executable.clone();
+    start.executable = shim;
+    served.executable = Some(real.clone());
+    let directory = start.directory.display().to_string();
+    let (server, http) = system_server(table, folder.path(), opencode_answers(directory));
+    let mut created = None;
+    let binding = server
+        .ready(&served, &start, &mut created)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.executable, real);
+    assert_eq!(binding.session_id, SESSION);
+    assert_eq!(http.posts(), 1);
+}
+
+/// Pinning the shim itself, as before #2566, is refused before anything is
+/// asked, and the refusal names the binary the process runs.
+#[test]
+fn a_server_running_another_binary_than_pinned_names_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, mut start) = provable_server(&table, folder.path(), 5);
+    let shim = folder.path().join("bin/opencode");
+    std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    std::fs::write(&shim, "#!/bin/bash\n").unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    start.executable = shim.clone();
+    let directory = start.directory.display().to_string();
+    let (server, http) = system_server(table, folder.path(), opencode_answers(directory));
+    let mut created = None;
+    let refused = server.ready(&served, &start, &mut created);
+    let Err(NotReady::Unproved(why)) = &refused else {
+        panic!("{refused:?}");
+    };
+    assert!(why.contains("its process runs"), "{why}");
+    assert!(why.contains(&shim.display().to_string()), "{why}");
+    assert!(http.asked.lock().unwrap().is_empty(), "nothing is asked");
+    assert_eq!(created, None);
+}
+
+#[test]
+fn a_server_without_its_listener_names_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, start) = provable_server(&table, folder.path(), 5);
+    let mut process = table.processes.lock().unwrap()[&4300].clone();
+    process.tcp_listeners.clear();
+    table.insert(4300, process);
+    let (server, _) = system_server(table, folder.path(), |_, _| None);
+    let refused = server.ready(&served, &start, &mut None);
+    assert_eq!(
+        refused,
+        Err(NotReady::Unproved(
+            "its process does not hold its port's listener".into()
+        ))
+    );
+}
+
+#[test]
+fn a_server_that_reads_nothing_back_names_the_step() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, start) = provable_server(&table, folder.path(), 5);
+    let (server, http) = system_server(table, folder.path(), |method, url| {
+        let ok = |body: Value| {
+            Some(HttpResponse {
+                status: 200,
+                body: body.to_string().into_bytes(),
+            })
+        };
+        match (method, url.rsplit('/').next().unwrap_or_default()) {
+            ("GET", "status") => ok(json!({})),
+            ("POST", "session") => ok(json!({"id": SESSION, "permission": permission_rules(true)})),
+            _ => None,
+        }
+    });
+    let mut created = None;
+    let refused = server.ready(&served, &start, &mut created);
+    assert!(matches!(refused, Err(NotReady::Unread(_))), "{refused:?}");
+    assert_eq!(http.posts(), 1);
+}
+
+#[test]
+fn a_server_that_never_comes_up_names_its_last_step() {
+    assert_eq!(
+        not_up(Some(&NotReady::StatusUnanswered)),
+        "its server did not come up with a session; last step: its server did not answer /session/status"
+    );
+    assert_eq!(
+        not_up(Some(&NotReady::StatusRefused(401))),
+        "its server did not come up with a session; last step: its server answered /session/status with HTTP 401"
+    );
+    assert_eq!(
+        not_up(Some(&NotReady::Unproved("its process runs /a where /b was pinned".into()))),
+        "its server did not come up with a session; last step: its server could not be proved: its process runs /a where /b was pinned"
+    );
+    assert!(not_up(Some(&NotReady::Unread(Failure::SessionMismatch)))
+        .ends_with("last step: its created session could not be read back: SessionMismatch"));
+    assert!(not_up(None).ends_with("its process never started as this user"));
 }
 
 #[test]
@@ -687,9 +827,16 @@ fn a_session_the_registry_cannot_prove_ends_its_server() {
 
 fn intent(target: Option<Target>, process: Option<SpawnedProcess>) -> Intent {
     Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: "inv_o1".into(),
+        gate_launch: false,
         name: "o1".into(),
         harness: ID,
+        approval_profile: None,
+        approval_profile_defaulted: false,
+        codex_full_access: false,
         node_id: "node_desktop_1".into(),
         node_name: "mac-desktop".into(),
         title: "Fix CI".into(),
@@ -707,8 +854,10 @@ fn intent(target: Option<Target>, process: Option<SpawnedProcess>) -> Intent {
         agent_id: None,
         token: None,
         requester: None,
+        launcher: None,
         target,
         process,
+        control_url: None,
     }
 }
 
@@ -949,7 +1098,7 @@ fn a_spawned_server_loads_agent_relays_plugin_beside_the_persons_configuration()
         environment.insert(CONFIG_CONTENT.into(), r#"{"plugin":["theirs"]}"#.into());
         environment
     }));
-    let environment = server.environment();
+    let environment = server.environment(Api::V1);
     let inline: Value = serde_json::from_str(&environment[CONFIG_CONTENT]).unwrap();
     let file = folder.path().join("rt/plugin/agent-relay-spawn.js");
     assert_eq!(
@@ -964,6 +1113,42 @@ fn a_spawned_server_loads_agent_relays_plugin_beside_the_persons_configuration()
         server.opencode.spawn_plugin_source()
     );
     assert!(!folder.path().join("config").exists());
+
+    // OpenCode 2 reads `plugins`, and loads only a package from it.
+    let environment = server.environment(Api::V2);
+    let inline: Value = serde_json::from_str(&environment[CONFIG_CONTENT]).unwrap();
+    let package = folder.path().join("rt/plugin/agent-relay-spawn");
+    assert_eq!(inline["plugin"], json!(["theirs"]));
+    assert_eq!(inline["plugins"], json!([package.to_str().unwrap()]));
+    assert_eq!(
+        std::fs::read_to_string(package.join("index.js")).unwrap(),
+        server.opencode.plugin_source()
+    );
+    assert!(!environment.contains_key("AGENT_RELAY_OPENCODE_OWNER_SOCKET"));
+    assert!(!environment.contains_key("AGENT_RELAY_OPENCODE_OWNER_PROBE"));
+
+    // With the core's owner socket, the plugin's owner tools are pointed at
+    // it and at this build, for either server.
+    let socket = folder.path().join("owner.sock");
+    server.owner_socket = Some(socket.clone());
+    let probe = std::env::current_exe().unwrap();
+    for api in [Api::V1, Api::V2] {
+        let environment = server.environment(api);
+        assert_eq!(
+            environment
+                .get("AGENT_RELAY_OPENCODE_OWNER_SOCKET")
+                .map(String::as_str),
+            socket.to_str(),
+            "{api:?}"
+        );
+        assert_eq!(
+            environment
+                .get("AGENT_RELAY_OPENCODE_OWNER_PROBE")
+                .map(String::as_str),
+            probe.to_str(),
+            "{api:?}"
+        );
+    }
 }
 
 #[test]
@@ -1019,4 +1204,331 @@ fn an_unverified_model_start_is_reported_without_resending_the_prompt() {
         TaskHandoff::Unconfirmed("model_start_unconfirmed")
     );
     assert_eq!(f.server.prompts.lock().unwrap().len(), 1);
+}
+
+fn opencode2_answers(directory: String) -> impl Fn(&str, &str) -> Option<HttpResponse> {
+    let ok = |body: Value| {
+        Some(HttpResponse {
+            status: 200,
+            body: body.to_string().into_bytes(),
+        })
+    };
+    move |method, url| {
+        let path = url.strip_prefix("http://127.0.0.1:4096").unwrap_or(url);
+        match (method, path) {
+            ("GET", "/api/session/active") => ok(json!({"data": {}})),
+            ("POST", "/api/session") => ok(json!({"data": {
+                "id": SESSION,
+                "projectID": "prj_2",
+                "location": {"directory": directory},
+                "time": {"created": 1, "updated": 1},
+                "permissions": permission_rules(true)
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(crate::relay::opencode_existing::v2_rule)
+                    .collect::<Vec<_>>(),
+            }})),
+            ("GET", p) if p == format!("/api/session/{SESSION}") => ok(json!({"data": {
+                "id": SESSION,
+                "projectID": "prj_2",
+                "location": {"directory": directory},
+                "time": {"created": 1, "updated": 1},
+            }})),
+            ("GET", p) if p.starts_with(&format!("/api/session/{SESSION}/message")) => {
+                ok(json!({"data": [
+                    {"id": "msg_a", "type": "assistant", "finish": "stop",
+                     "time": {"created": 3, "completed": 4}, "content": [{"type": "text", "text": "ok"}]},
+                    {"id": "msg_u", "type": "user", "text": "hi", "time": {"created": 2}},
+                ]}))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn opencode_2_is_offered_and_its_question_tool_is_allowed() {
+    let mut f = fixture(|_| {});
+    f.adapter.version = Arc::new(|_: &Path| Some("2.5.1".to_string()));
+    assert_eq!(f.adapter.detect(), Installed::Yes);
+    f.adapter
+        .launch(&launch(f.home.path(), true), &|_, _| {})
+        .unwrap();
+    let starts = f.server.starts.lock().unwrap();
+    assert_eq!(starts[0].api, Api::V2);
+    assert_eq!(starts[0].model, None);
+    // Its question forms reach the inbox (`opencode_existing::v2`), so the
+    // tool is allowed as OpenCode 1's is.
+    assert_eq!(
+        starts[0].rules,
+        json!([
+            {"permission": "*", "pattern": "*", "action": "allow"},
+            {"permission": "question", "pattern": "*", "action": "allow"},
+        ])
+    );
+    assert_eq!(api(Some("2.5.1")), Api::V2);
+    assert_eq!(api(Some("1.18.30")), Api::V1);
+    assert_eq!(api(None), Api::V1);
+}
+
+#[test]
+fn a_confined_opencode_2_agent_is_refused_before_anything_starts() {
+    let mut f = fixture(|_| {});
+    f.adapter.version = Arc::new(|_: &Path| Some("2.5.1".to_string()));
+    let refused = f.adapter.launch(&launch(f.home.path(), false), &|_, _| {
+        panic!("nothing starts")
+    });
+    assert_eq!(
+        refused,
+        Err(LaunchError::Unavailable(OPENCODE2_CONFINED.into()))
+    );
+    assert!(f.server.starts.lock().unwrap().is_empty());
+    // OpenCode 1 still spawns confined agents, with its rules unchanged.
+    f.adapter.version = Arc::new(|_: &Path| Some("1.18.30".to_string()));
+    f.adapter.versions = VersionCache::default();
+    f.adapter
+        .launch(&launch(f.home.path(), false), &|_, _| {})
+        .unwrap();
+    assert_eq!(
+        f.server.starts.lock().unwrap()[0].rules,
+        permission_rules(false)
+    );
+}
+
+#[test]
+fn an_opencode_2_session_is_created_with_its_model_and_effort() {
+    let mut f = fixture(|server| {
+        server.binding.model_options.model = Some("opencode/big-pickle".into());
+        server.binding.model_options.reasoning_effort = Some("high".into());
+    });
+    f.adapter.version = Arc::new(|_: &Path| Some("2.5.1".to_string()));
+    let mut chosen = launch(f.home.path(), true);
+    chosen.model_options.model = Some("opencode/big-pickle".into());
+    chosen.model_options.reasoning_effort = Some("high".into());
+    f.adapter.launch(&chosen, &|_, _| {}).unwrap();
+    assert_eq!(
+        f.server.starts.lock().unwrap()[0].model,
+        Some(json!({"providerID": "opencode", "modelID": "big-pickle", "variant": "high"}))
+    );
+    let mut effort_only = launch(f.home.path(), true);
+    effort_only.model_options.reasoning_effort = Some("high".into());
+    assert_eq!(
+        f.adapter
+            .launch(&effort_only, &|_, _| panic!("nothing starts")),
+        Err(LaunchError::Unavailable(
+            OPENCODE2_EFFORT_WITHOUT_MODEL.into()
+        ))
+    );
+    assert_eq!(f.server.starts.lock().unwrap().len(), 1);
+    // OpenCode 1 keeps sending them with each prompt, as before.
+    let v1 = fixture(|server| {
+        server.binding.model_options = chosen.model_options.clone();
+    });
+    chosen.directory = v1.home.path().to_path_buf();
+    v1.adapter.launch(&chosen, &|_, _| {}).unwrap();
+    assert_eq!(v1.server.starts.lock().unwrap()[0].model, None);
+}
+
+#[test]
+fn an_opencode_2_server_creates_its_session_through_its_own_routes() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, mut start) = provable_server(&table, folder.path(), 5);
+    // OpenCode 2 refuses any Basic-auth user but `opencode`.
+    table.insert(4300, {
+        let mut process = table.process_record(4300).unwrap();
+        process.environment.insert(
+            "OPENCODE_SERVER_USERNAME".into(),
+            "relay-0123456789abcdef".into(),
+        );
+        process
+    });
+    start.api = Api::V2;
+    start.rules = permission_rules(true);
+    let directory = start.directory.display().to_string();
+    let (server, http) = system_server(table, folder.path(), opencode2_answers(directory));
+    let mut created = None;
+    let binding = server
+        .ready(&served, &start, &mut created)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.api, Api::V2);
+    assert_eq!(binding.session_id, SESSION);
+    assert_eq!(binding.project_id, "prj_2");
+    assert_eq!(binding.opencode_workspace_id, None);
+    let asked = http.asked.lock().unwrap().clone();
+    assert!(
+        asked.iter().all(|(_, url)| url.contains("/api/")),
+        "{asked:?}"
+    );
+    assert_eq!(http.posts(), 1);
+    let expected = format!(
+        "Basic {}",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("opencode:{}", "p".repeat(64))
+        )
+    );
+    assert!(http
+        .authorizations
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|authorization| authorization == &expected));
+    assert_eq!(server.status(&binding).as_deref(), Some("idle"));
+    assert_eq!(server.startup(&binding), Ok(true));
+}
+
+#[test]
+fn an_opencode_2_server_that_drops_the_rules_is_refused() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, mut start) = provable_server(&table, folder.path(), 5);
+    start.api = Api::V2;
+    start.rules = permission_rules(true);
+    let directory = start.directory.display().to_string();
+    let answers = opencode2_answers(directory);
+    let (server, _) = system_server(table, folder.path(), move |method, url| {
+        if method == "POST" {
+            return Some(HttpResponse {
+                status: 200,
+                body: json!({"data": {"id": SESSION, "permissions": []}})
+                    .to_string()
+                    .into_bytes(),
+            });
+        }
+        answers(method, url)
+    });
+    let mut created = None;
+    let refused = server.ready(&served, &start, &mut created);
+    assert!(
+        matches!(&refused, Ok(Err(reason)) if reason == RULES_REFUSED),
+        "{refused:?}"
+    );
+}
+
+/// The live OpenCode 2 smoke test: a real `opencode serve` of the version
+/// in `OPENCODE2_SMOKE_BIN`, with its config, data, state and cache folders
+/// in `OPENCODE2_SMOKE_DIR`, driven through `SystemServer` as a spawn is:
+/// start and create, prompt, read status and the first reply, stop.
+/// `cargo test -- --ignored opencode_2_live`; it needs a model that answers.
+#[test]
+#[ignore = "starts a real OpenCode 2 server"]
+fn opencode_2_live_smoke() {
+    let (Ok(executable), Ok(root)) = (
+        std::env::var("OPENCODE2_SMOKE_BIN"),
+        std::env::var("OPENCODE2_SMOKE_DIR"),
+    ) else {
+        panic!("set OPENCODE2_SMOKE_BIN and OPENCODE2_SMOKE_DIR");
+    };
+    let root = PathBuf::from(root);
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let logs = root.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let xdg = root.clone();
+    let environment: crate::relay::claude::AgentEnvironment = Arc::new(
+        move |_: &str, mut base: std::collections::BTreeMap<String, String>| {
+            for (key, dir) in [
+                ("XDG_CONFIG_HOME", "cfg"),
+                ("XDG_DATA_HOME", "data"),
+                ("XDG_STATE_HOME", "state"),
+                ("XDG_CACHE_HOME", "cache"),
+            ] {
+                base.insert(key.into(), xdg.join(dir).display().to_string());
+            }
+            base
+        },
+    );
+    let version = std::process::Command::new(&executable)
+        .arg("--version")
+        .envs((environment)("opencode", Default::default()))
+        .output()
+        .unwrap();
+    let version = String::from_utf8_lossy(&version.stdout).to_string();
+    assert_eq!(api(Some(&version)), Api::V2, "{version}");
+    let server = SystemServer {
+        table: Arc::new(crate::relay::process::SystemProcesses::default()),
+        http: Arc::new(crate::relay::opencode_existing::SystemHttp),
+        environment: Some(environment),
+        systemd_run: None,
+        logs: logs.clone(),
+        journal: root.join("journal"),
+        opencode: OpenCodeConfig::from_env(&|_| None, &root),
+        owner_socket: None,
+    };
+    let start = ServerStart {
+        executable: PathBuf::from(&executable),
+        directory: work.canonicalize().unwrap(),
+        spawn_id: SPAWN.into(),
+        title: "@smoke".into(),
+        rules: permission_rules(true),
+        api: Api::V2,
+        // OpenCode's own free model, set on the session as a spawn sets one.
+        model: Some(json!({"providerID": "opencode", "modelID": "big-pickle"})),
+    };
+    let binding = server.start(&start).expect("OpenCode 2 starts and creates");
+    let pid = binding.server_pid;
+    std::fs::write(root.join("pid"), pid.to_string()).unwrap();
+    let stop = || unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    };
+    eprintln!("started pid {pid}, session {}", binding.session_id);
+    // A delivery id of this run's own: the journal refuses one it already
+    // holds for another session.
+    let delivery = format!("smoke-{}", binding.session_id);
+    let outcome = server.prompt(&binding, &delivery, "reply with the word ok");
+    eprintln!("prompt: {outcome:?}");
+    let mut first = Ok(false);
+    let mut status = None;
+    for _ in 0..240 {
+        status = server.status(&binding);
+        first = server.startup(&binding);
+        if first != Ok(false) && status.as_deref() == Some("idle") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    eprintln!("status: {status:?}, first reply: {first:?}");
+    // The reply as the transcript holds it: the text of the assistant
+    // message answering the receipt's user message.
+    let user_id = match &outcome {
+        Outcome::Completed { receipt_id } => receipt_id.trim_start_matches("opencode:").to_string(),
+        _ => String::new(),
+    };
+    let authorization =
+        crate::relay::opencode_existing::route_authorization(&*server.table, &binding).unwrap();
+    let transcript = crate::relay::opencode_existing::transport(&*server.http, &binding)
+        .request(
+            "GET",
+            &format!(
+                "{}/session/{}/message",
+                binding.endpoint.trim_end_matches('/'),
+                binding.session_id
+            ),
+            &authorization,
+            &binding.directory,
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+    let messages: Vec<Value> = serde_json::from_slice(&transcript.body).unwrap();
+    let reply: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["info"]["parentID"] == user_id.as_str())
+        .flat_map(|message| message["parts"].as_array().cloned().unwrap_or_default())
+        .filter(|part| part["type"] == "text")
+        .map(|part| part["text"].as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>()
+        .leak()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    eprintln!("reply: {reply:?}");
+    stop();
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+    assert_eq!(first, Ok(true));
+    assert_eq!(status.as_deref(), Some("idle"));
+    assert!(reply.join(" ").to_lowercase().contains("ok"), "{reply:?}");
 }

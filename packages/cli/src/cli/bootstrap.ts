@@ -6,7 +6,6 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 import { Command } from 'commander';
-import { config as dotenvConfig } from 'dotenv';
 
 import { checkForUpdatesInBackground } from '@agent-relay/utils';
 import { redactCredentialValues } from '@agent-relay/cloud';
@@ -28,6 +27,8 @@ import {
 } from './telemetry/index.js';
 
 import { ensureWebSocketGlobal } from './lib/ensure-websocket.js';
+import { loadLocalEnv } from './lib/local-env.js';
+import { CfAccessConfigError, installCfAccess, redactCfAccess } from './lib/cf-access.js';
 import { assertSupportedNodeVersion } from './lib/node-version.js';
 import { CliExit } from './lib/exit.js';
 import { exitAfterFlush } from './lib/flush-stdio.js';
@@ -38,6 +39,8 @@ import { registerNodeCommands, registerRemovedBrokerCommands } from './commands/
 import { registerStatusCommand } from './commands/status.js';
 import { registerLocalWorkflowCommands } from './commands/local-workflow.js';
 import { registerCloudCommands } from './commands/cloud.js';
+import { registerDelegatesCommands } from './commands/delegates.js';
+import { registerAuthCommands } from './commands/auth.js';
 import { registerWorkspaceCommands } from './commands/workspace.js';
 import { registerInitCommand } from './commands/init.js';
 import { registerObserverCommands } from './commands/observer.js';
@@ -49,8 +52,16 @@ import { registerCapabilitiesCommands } from './commands/capabilities.js';
 import { registerFleetCommands } from './commands/fleet.js';
 import { registerSkillsCommands } from './commands/skills.js';
 import { registerProductSurfaceCommands } from './commands/product-surfaces.js';
+import {
+  isHelperVerb,
+  registerDesktopHelperCommands,
+  runDesktopHelper,
+  type HelperVerb,
+} from './commands/desktop-helper.js';
 
-dotenvConfig({ quiet: true });
+// Desktop commands must not inherit overrides from a project's .env file.
+const DESKTOP_HELPER_ENV = { ...process.env };
+loadLocalEnv();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -372,7 +383,7 @@ function installExitHooks(): void {
   });
 }
 
-export function createProgram(options: { name?: string } = {}): Command {
+export function createProgram(options: { name?: string; helperEnv?: NodeJS.ProcessEnv } = {}): Command {
   const program = new Command();
 
   // Commander echoes offending tokens verbatim (`error: unknown option
@@ -380,7 +391,7 @@ export function createProgram(options: { name?: string } = {}): Command {
   // live key in stderr, scrollback, and CI logs. Redact at the output
   // boundary; subcommands inherit this via copyInheritedSettings.
   program.configureOutput({
-    writeErr: (str) => process.stderr.write(redactCredentialValues(str)),
+    writeErr: (str) => process.stderr.write(redactCfAccess(redactCredentialValues(str))),
   });
 
   program
@@ -417,6 +428,8 @@ export function createProgram(options: { name?: string } = {}): Command {
   registerStatusCommand(program);
   registerSetupCommands(program);
   registerCloudCommands(program);
+  registerDelegatesCommands(program);
+  registerAuthCommands(program);
   registerInitCommand(program, { cliVersion: VERSION });
   registerWorkspaceCommands(program);
   registerObserverCommands(program);
@@ -431,6 +444,7 @@ export function createProgram(options: { name?: string } = {}): Command {
   // command tree; nothing about those commands is reimplemented here. Loading
   // is lazy, so this costs an unrelated invocation nothing.
   registerProductSurfaceCommands(program);
+  registerDesktopHelperCommands(program, { env: options.helperEnv ?? DESKTOP_HELPER_ENV });
 
   program
     .command('mcp')
@@ -482,9 +496,43 @@ function collectTopLevelVerbs(program: Command): Set<string> {
   return verbs;
 }
 
-export async function runCli(argv: string[] = process.argv): Promise<Command> {
+function desktopHelperCall(argv: string[]): { name: HelperVerb; args: string[] } | undefined {
+  const parts = argv[2] === '--' ? argv.slice(3) : argv.slice(2);
+  if (isHelperVerb(parts[0])) return { name: parts[0], args: parts.slice(1) };
+  if (parts[0] === 'help' && isHelperVerb(parts[1])) {
+    return { name: parts[1], args: ['--help'] };
+  }
+  return undefined;
+}
+
+export async function runCli(
+  argv: string[] = process.argv,
+  helperEnv: NodeJS.ProcessEnv = DESKTOP_HELPER_ENV
+): Promise<Command> {
   assertSupportedNodeVersion();
   ensureWebSocketGlobal();
+  // Desktop commands use only their installed helper and original environment.
+  // Decide before parent Cloud configuration and telemetry can run.
+  const helperCall = desktopHelperCall(argv);
+  if (helperCall) {
+    const program = createProgram({ name: resolveProgramName(argv), helperEnv });
+    process.exitCode = await runDesktopHelper(helperCall.name, helperCall.args, helperEnv);
+    return program;
+  }
+  // Before anything connects: a half-set Cloudflare Access token stops the
+  // CLI here, as it stops agent-relay-node, instead of failing later. Exit 1
+  // with relay-node's wording, so both clients fail alike (relay-node avoids
+  // 2 because its hook commands share its entry, and Claude Code reads a
+  // hook's exit status 2 as a blocking error).
+  try {
+    installCfAccess();
+  } catch (err) {
+    if (err instanceof CfAccessConfigError) {
+      process.stderr.write(`Agent Relay cannot start: ${err.message}.\n`);
+      return exitAfterFlush(1);
+    }
+    throw err;
+  }
   maybeRunUpdateCheck(VERSION, argv);
   const orchestratorHarness = propagateTelemetryContextToChildren();
 
@@ -499,7 +547,7 @@ export async function runCli(argv: string[] = process.argv): Promise<Command> {
     });
   }
 
-  const program = createProgram({ name: resolveProgramName(argv) });
+  const program = createProgram({ name: resolveProgramName(argv), helperEnv });
   installTelemetryHooks(program);
   installExitHooks();
 

@@ -1,0 +1,52 @@
+{
+  "id": "compact_4sjlqqbuxp66",
+  "version": 1,
+  "type": "compacted",
+  "compactedAt": "2026-12-10T05:08:48.134Z",
+  "sourceTrajectories": [
+    "traj_pmcckc7yhapm"
+  ],
+  "dateRange": {
+    "start": "2026-12-10T05:01:15.406Z",
+    "end": "2026-12-10T05:08:41.565Z"
+  },
+  "summary": {
+    "totalDecisions": 1,
+    "totalEvents": 1,
+    "uniqueAgents": [
+      "relay-changelog-writer"
+    ]
+  },
+  "decisionGroups": [
+    {
+      "category": "other",
+      "decisions": [
+        {
+          "question": "Record merged PRs and stable release membership in separate immutable files",
+          "chosen": "Record merged PRs and stable release membership in separate immutable files",
+          "reasoning": "Immutable release membership and regeneration after replay let PR merges continue while a release is in flight. The tag snapshot can recover merged PRs if their changelog job has not run yet.",
+          "fromTrajectory": "traj_pmcckc7yhapm"
+        }
+      ]
+    }
+  ],
+  "keyLearnings": [],
+  "keyFindings": [],
+  "filesAffected": [
+    ".gitattributes",
+    ".github/workflows/changelog.yml",
+    ".github/workflows/publish.yml",
+    ".prettierignore",
+    "AGENTS.md",
+    "changelog.d/README.md",
+    "changelog.d/cutover",
+    "changelog.d/legacy.md",
+    "plans/001-adopt-ai-sdk-harnesses.md",
+    "scripts/changelog.mjs",
+    "scripts/changelog.test.mjs",
+    "specs/relay-cli-product-surfaces.md"
+  ],
+  "commits": [
+    "7bde1f636034fd99db81ef72b95b6a6b9d613c84"
+  ]
+}

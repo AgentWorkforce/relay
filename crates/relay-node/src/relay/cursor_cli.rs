@@ -49,9 +49,10 @@ pub struct CursorConfig {
     /// The user's home. Cursor reads user hooks from `~/.cursor/hooks.json`
     /// whatever the data and config directories are.
     pub home: PathBuf,
-    /// Agent Relay Dev stages and drains its own inbox, so neither build's
-    /// hook consumes the other's messages.
-    pub development: bool,
+    /// Optional inbox override used by legacy `--dev` hooks to run the full
+    /// hook lifecycle against an unmigrated `inbox-dev.d` without reading
+    /// production's `inbox.d`.
+    inbox_override: Option<PathBuf>,
 }
 
 impl CursorConfig {
@@ -68,13 +69,15 @@ impl CursorConfig {
                 .or_else(|| set("XDG_CONFIG_HOME").map(|dir| dir.join("cursor")))
                 .unwrap_or_else(|| home.join(".cursor")),
             home: home.to_path_buf(),
-            development: false,
+            inbox_override: None,
         }
     }
 
-    /// This configuration selecting Agent Relay Dev's inbox.
-    pub fn development(mut self, development: bool) -> CursorConfig {
-        self.development = development;
+    /// Directs this config at a specific inbox directory (used by legacy
+    /// `--dev` hooks to keep the full hook lifecycle against an unmigrated
+    /// `inbox-dev.d` without reading production's `inbox.d`).
+    pub(crate) fn with_inbox(mut self, inbox: PathBuf) -> Self {
+        self.inbox_override = Some(inbox);
         self
     }
 
@@ -88,19 +91,15 @@ impl CursorConfig {
         self.home.join(".cursor").join("hooks.json")
     }
 
-    /// The queue this build's hook drains: `inbox.d` for Agent Relay,
-    /// `inbox-dev.d` for Agent Relay Dev.
+    /// The queue hooks drain into the conversation.
     pub fn inbox(&self) -> PathBuf {
-        let name = if self.development {
-            "inbox-dev.d"
-        } else {
-            "inbox.d"
-        };
-        self.home
-            .join(".agentworkforce")
-            .join("desktop")
-            .join("cursor")
-            .join(name)
+        self.inbox_override.clone().unwrap_or_else(|| {
+            self.home
+                .join(".agentworkforce")
+                .join("desktop")
+                .join("cursor")
+                .join("inbox.d")
+        })
     }
 
     /// Cursor CLI has run on this computer (it writes `cli-config.json`),
@@ -537,16 +536,38 @@ pub fn run_hook(
     watch: Option<&wait::Watch<'_>>,
     write: &mut dyn FnMut(&Value) -> bool,
 ) -> bool {
+    run_hook_with(config, table, pid, payload, watch, None, write)
+}
+
+/// The build's turn-end advisory (`TurnEndAdvisories`) for a hook that runs
+/// outside the core: `take` asks the core for the conversation's advisory,
+/// `shown` acknowledges the ids once the answer carrying them is written.
+pub struct TurnEnd<'a> {
+    pub take: &'a dyn Fn(&str) -> Option<crate::relay::daemon::TurnEndAdvisory>,
+    pub shown: &'a dyn Fn(&str, &[String]),
+}
+
+/// [`run_hook`], also handing a completed turn the build's turn-end
+/// advisory through `turn_end`. It is asked for only once the hook is
+/// proven to run under the conversation's holder, and only for a `stop`
+/// whose turn completed. It goes with the answer given at once as the turn
+/// ends (`answer_now`, or the first claim of a waiting `stop`), never with
+/// one a wait gives later, and is acknowledged only once that answer is
+/// written. Its `followup_message` starts a new turn, whose own stop asks
+/// again; the plugin's `take` is one-shot, so that stop finds none.
+pub fn run_hook_with(
+    config: &CursorConfig,
+    table: &dyn ProcessTable,
+    pid: i32,
+    payload: &Value,
+    watch: Option<&wait::Watch<'_>>,
+    turn_end: Option<&TurnEnd<'_>>,
+    write: &mut dyn FnMut(&Value) -> bool,
+) -> bool {
     wait::turn_seen(config, payload);
     let Some(session) = payload_session(payload) else {
         return false;
     };
-    if payload["hook_event_name"] == "beforeSubmitPrompt" {
-        if let Some(HookCaller::Editor { host }) = hook_caller(config, table, pid, session) {
-            let _ = record_editor_hook(config, table, pid, host, payload);
-        }
-        return false;
-    }
     let holder = match hook_caller(config, table, pid, session) {
         None => return false,
         Some(HookCaller::Cli { agent }) => wait::Holder::Cli { agent },
@@ -557,13 +578,49 @@ pub fn run_hook(
             wait::Holder::Editor { host }
         }
     };
-    wait::stop_seen(config, payload);
-    match watch {
-        Some(watch) if wait::waits_after(payload) => {
-            wait::wait(config, table, holder, payload, watch, write) == wait::Ended::Answered
-        }
-        _ => answer_now(config, payload, write),
+    if payload["hook_event_name"] == "beforeSubmitPrompt" {
+        let _ = wait::observe(config, table, pid, holder, payload);
+        return false;
     }
+    wait::stop_seen(config, payload);
+    if wait::stale_stop(config, payload) {
+        return false;
+    }
+    let _ = wait::observe(config, table, pid, holder, payload);
+    let mut advisory = None;
+    let mut ids = None;
+    let mut take = || {
+        let advisory = turn_end
+            .filter(|_| payload["hook_event_name"] == "stop" && payload["status"] == "completed")
+            .and_then(|turn_end| (turn_end.take)(session));
+        ids = advisory.as_ref().map(|advisory| advisory.ids.clone());
+        advisory
+    };
+    let answered = match watch {
+        Some(watch) if wait::waits_after(payload) => {
+            wait::wait_with_take(
+                config,
+                table,
+                holder,
+                payload,
+                watch,
+                (&mut advisory, &mut take),
+                write,
+            ) == wait::Ended::Answered
+        }
+        _ => {
+            advisory = take();
+            !wait::stale_stop(config, payload) && answer_now(config, payload, &mut advisory, write)
+        }
+    };
+    if answered && payload["hook_event_name"] == "stop" {
+        let _ = wait::continued(config, payload);
+    }
+    // Taken out of the option only once an answer carrying it was written.
+    if let (Some(ids), None, Some(turn_end)) = (ids, &advisory, turn_end) {
+        (turn_end.shown)(session, &ids);
+    }
+    answered
 }
 
 /// What the hook prints when it hands nothing over: `beforeSubmitPrompt`
@@ -579,14 +636,17 @@ pub fn no_answer(payload: &Value) -> Value {
 fn answer_now(
     config: &CursorConfig,
     payload: &Value,
+    advisory: &mut Option<crate::relay::daemon::TurnEndAdvisory>,
     write: &mut dyn FnMut(&Value) -> bool,
 ) -> bool {
-    let Some(answer) = hook_answer(config, payload) else {
+    let text = advisory.as_ref().map(|advisory| advisory.text.as_str());
+    let Some(answer) = inbox::hook_answer_with(config, payload, text) else {
         return false;
     };
     let written = write(&answer.output);
     if written {
         drain(&answer.claimed);
+        advisory.take();
     } else {
         unclaim(config, &answer.claimed);
     }
@@ -599,7 +659,8 @@ fn answer_now(
 /// (`editor::claim`), or nobody. A tool naming its conversation vouches for
 /// it as a hook it ran itself would, so a new conversation's first tool
 /// call can put it on the relay before Cursor writes the transcript a hook
-/// that names none needs.
+/// that names none needs. While the window holds another live conversation
+/// (`editor::holds_another`), nobody.
 pub fn editor_caller(
     config: &CursorConfig,
     table: &dyn ProcessTable,
@@ -610,6 +671,18 @@ pub fn editor_caller(
         return None;
     }
     let session_id = editor::tool_conversation(table, pid, host)?;
+    // With several conversations live in this window, the tag picks among
+    // them unproven: the caller is nobody until the others go idle or the
+    // window closes. A window with one conversation is unaffected.
+    if editor::holds_another(
+        config,
+        table,
+        crate::relay::peer::current_uid(),
+        host,
+        &session_id,
+    ) {
+        return None;
+    }
     let workspace = table
         .cwd(pid)
         .map(|path| path.to_string_lossy().into_owned());

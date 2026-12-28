@@ -1,0 +1,25 @@
+{
+  "_source": "Codex app-server 0.180.0 on Linux x64 (2026-12-25), a thread started over app-server (thread/start, turn/start) as Agent Relay's spawns are. Codex 0.180 gives the model request_user_input_async in place of request_user_input: unanswered, it posts the question as an agentMessage item (delivery: async, questions: [{title, options}]), returns {\"accepted\":true} at once and raises no item/tool/requestUserInput request; the answer is the person's next message. Captured live: the PreToolUse hook's stdin, read by a command hook in hooks.json matched to ^request_user_input in a trusted CODEX_HOME, whose deny answer {hookSpecificOutput: {hookEventName: PreToolUse, permissionDecision: deny, permissionDecisionReason}} Codex honoured ('Tool call blocked by PreToolUse hook: <reason> Tool: request_user_input_async', and no async question item was posted). Only cwd and the transcript path's home are replaced.",
+  "input": {
+    "session_id": "01a2ade1-23f0-7de0-9c41-ad6a41ce7719",
+    "turn_id": "01a2ade1-254a-78f0-a401-53db72afa7b9",
+    "transcript_path": "/home/user/.codex/sessions/2026/12/25/rollout-2026-12-25T07-45-43-01a2ade1-23f0-7de0-9c41-ad6a41ce7719.jsonl",
+    "cwd": "/work/project",
+    "hook_event_name": "PreToolUse",
+    "model": "gpt-6.3-astra",
+    "permission_mode": "bypassPermissions",
+    "tool_name": "request_user_input_async",
+    "tool_input": {
+      "questions": [
+        {
+          "title": "Pick a colour?",
+          "options": [
+            "Red",
+            "Blue"
+          ]
+        }
+      ]
+    },
+    "tool_use_id": "call_a6f94018a2cb4e52b3bd67847740280c"
+  }
+}

@@ -169,12 +169,13 @@ describe('fetchSkill', () => {
     await expect(fetchSkill('https://example.com/skill.md')).resolves.toBe('hello skill');
   });
 
-  it('throws a clear error on a non-2xx response', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => new Response('nope', { status: 404 }))
-    );
+  it('cancels a stalled error body and preserves the HTTP status even if cleanup fails', async () => {
+    const cancel = vi.fn().mockRejectedValue(new Error('cleanup failed'));
+    const response = new Response(new ReadableStream({ cancel }), { status: 404 });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+
     await expect(fetchSkill('https://example.com/skill.md')).rejects.toThrow(/HTTP 404/);
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
   it('throws when the skill body is empty', async () => {
@@ -183,6 +184,25 @@ describe('fetchSkill', () => {
       vi.fn(async () => new Response('   ', { status: 200 }))
     );
     await expect(fetchSkill('https://example.com/skill.md')).rejects.toThrow(/empty/);
+  });
+
+  it('keeps the timeout active when headers arrive but the response body stalls', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, { signal }: { signal: AbortSignal }) => ({
+        ok: true,
+        text: () =>
+          new Promise<string>((resolve, reject) => {
+            const timer = setTimeout(() => resolve('late skill'), 50);
+            signal.addEventListener('abort', () => {
+              clearTimeout(timer);
+              reject(signal.reason);
+            });
+          }),
+      }))
+    );
+
+    await expect(fetchSkill('https://example.com/skill.md', 10)).rejects.toThrow(/Timed out/);
   });
 
   it('aborts and reports a timeout when the download stalls', async () => {

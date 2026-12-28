@@ -1,0 +1,10 @@
+{
+  "number": 2535,
+  "title": "fix(relay-node): name the calling Antigravity chat on Windows",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-23T08:49:33Z",
+  "mergeCommit": "9f4ea0036197b8d35086a3ba72106ba937c7b1d1",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -32,12 +32,26 @@ pub(super) struct Unseen {
     text: String,
 }
 
+#[derive(Clone)]
+enum StartupContext {
+    Registered(String),
+    ManualJoin,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Lowercase thread ids already given the one registration command an
     /// unregistered chat gets (context, not a reason to keep a turn open).
     /// Bounded by [`GUIDED_LIMIT`].
     registration_guidance: HashSet<String>,
+    /// Registered address last announced to each thread; manual guidance
+    /// cannot spend this marker, and a new registration can be announced.
+    registered_identity: HashMap<String, String>,
+    /// Startup replies awaiting the same helper's acknowledgement: thread,
+    /// context, kernel peer pid and issue time, keyed by an opaque receipt.
+    startup_receipts: HashMap<String, (String, StartupContext, i32, Instant)>,
+    /// Discovery has already been nudged by a verified hook for this thread.
+    discovery_requested: HashSet<String>,
     /// By lowercase thread id.
     held: HashMap<String, VecDeque<Held>>,
     /// Handed over by the hook, by message id, with when.
@@ -57,9 +71,125 @@ pub struct StopHookInbox {
     ready: AtomicBool,
     state: Mutex<State>,
     turns: TurnInbox,
+    /// The Codex home whose hook drains this inbox: `None` for the
+    /// desktop's default home. Every other shared home has an inbox of its
+    /// own (`super::homes::HomeHooks`), so a claim one home's hook takes
+    /// never settles a message for a thread in another.
+    home: Option<std::path::PathBuf>,
 }
 
 impl StopHookInbox {
+    /// Offering startup context does not prove the helper received it.
+    pub(crate) fn startup_identity_receipt(&self, thread: &str, address: &str, pid: i32) -> String {
+        self.startup_receipt(thread, StartupContext::Registered(address.to_string()), pid)
+    }
+
+    pub(crate) fn startup_join_receipt(&self, thread: &str, pid: i32) -> String {
+        self.startup_receipt(thread, StartupContext::ManualJoin, pid)
+    }
+
+    fn startup_receipt(&self, thread: &str, context: StartupContext, pid: i32) -> String {
+        let mut state = self.state();
+        let thread = thread.to_lowercase();
+        // Resume/compaction starts a new context lifetime. An old receipt
+        // must not acknowledge a later startup whose output was lost.
+        state.registered_identity.remove(&thread);
+        state.registration_guidance.remove(&thread);
+        state.startup_receipts.retain(|_, (owner, _, _, at)| {
+            owner != &thread && at.elapsed() < Duration::from_secs(30)
+        });
+        if state.startup_receipts.len() >= GUIDED_LIMIT {
+            state.startup_receipts.clear();
+        }
+        let receipt = crate::relay::store::random_hex(16);
+        state
+            .startup_receipts
+            .insert(receipt.clone(), (thread, context, pid, Instant::now()));
+        receipt
+    }
+
+    /// Only the original helper can confirm its unexpired startup response.
+    pub(crate) fn acknowledge_startup_identity(
+        &self,
+        thread: &str,
+        pid: i32,
+        receipt: &str,
+    ) -> bool {
+        let mut state = self.state();
+        let Some((owner, context, peer, at)) = state.startup_receipts.get(receipt) else {
+            return false;
+        };
+        if owner != &thread.to_lowercase()
+            || *peer != pid
+            || at.elapsed() >= Duration::from_secs(30)
+        {
+            return false;
+        }
+        let context = context.clone();
+        state.startup_receipts.remove(receipt);
+        // Confirm atomically with receipt validation, so a concurrent
+        // startup cannot clear the marker between validation and storage.
+        match context {
+            StartupContext::Registered(address) => {
+                if state.registered_identity.len() >= GUIDED_LIMIT {
+                    state.registered_identity.clear();
+                }
+                state
+                    .registered_identity
+                    .insert(thread.to_lowercase(), address);
+            }
+            StartupContext::ManualJoin => {
+                if state.registration_guidance.len() >= GUIDED_LIMIT {
+                    state.registration_guidance.clear();
+                }
+                state.registration_guidance.insert(thread.to_lowercase());
+            }
+        }
+        true
+    }
+
+    /// Whether this actual registered address still needs its preamble.
+    pub(crate) fn needs_registered_identity(&self, thread: &str, address: &str) -> bool {
+        self.state()
+            .registered_identity
+            .get(&thread.to_lowercase())
+            .map(String::as_str)
+            != Some(address)
+    }
+
+    /// Consume identity context only after the receiving turn is verified.
+    pub(crate) fn take_registered_identity(&self, thread: &str, address: &str) -> bool {
+        let mut state = self.state();
+        let thread = thread.to_lowercase();
+        if state.registered_identity.get(&thread).map(String::as_str) == Some(address) {
+            return false;
+        }
+        if state.registered_identity.len() >= GUIDED_LIMIT {
+            state.registered_identity.clear();
+        }
+        state
+            .registered_identity
+            .insert(thread, address.to_string());
+        true
+    }
+
+    /// Whether a verified hook may still request its first discovery pass.
+    pub(crate) fn needs_discovery_refresh(&self, thread: &str) -> bool {
+        !self
+            .state()
+            .discovery_requested
+            .contains(&thread.to_lowercase())
+    }
+
+    /// Only a kernel-verified hook may consume this bounded one-time nudge.
+    pub(crate) fn take_discovery_refresh(&self, thread: &str) -> bool {
+        let mut state = self.state();
+        if state.discovery_requested.len() >= GUIDED_LIMIT {
+            state.discovery_requested.clear();
+        }
+        state.discovery_requested.insert(thread.to_lowercase())
+    }
+
     pub(crate) fn needs_registration_guidance(&self, thread: &str) -> bool {
         !self
             .state()
@@ -84,6 +214,21 @@ impl StopHookInbox {
         }
     }
 
+    /// The inbox of another shared Codex home, `home`, whose running-turn
+    /// claims are kept by `turns`.
+    pub fn for_home(home: std::path::PathBuf, turns: TurnInbox) -> StopHookInbox {
+        StopHookInbox {
+            turns,
+            home: Some(home),
+            ..StopHookInbox::default()
+        }
+    }
+
+    /// The Codex home this inbox is for: `None` for the default home.
+    pub fn home(&self) -> Option<&std::path::Path> {
+        self.home.as_deref()
+    }
+
     /// Messages waiting for a running turn's hook (`turn_hook`).
     pub fn turns(&self) -> &TurnInbox {
         &self.turns
@@ -95,6 +240,14 @@ impl StopHookInbox {
 
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
+    }
+
+    /// Whether the hook is ready in one Codex home: `None` is the desktop's
+    /// default home. Each inbox answers for its own home alone, so a router
+    /// handed another home's inbox never holds a message for a hook that
+    /// does not drain it.
+    pub fn ready_for(&self, home: Option<&std::path::Path>) -> bool {
+        self.home.as_deref() == home && self.is_ready()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -306,4 +459,54 @@ pub(super) fn recap(answered: &[(Unseen, String)]) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    /// Missing, forged, expired and replayed receipts cannot spend context.
+    #[test]
+    fn startup_receipts_are_private_bounded_and_replay_safe() {
+        let inbox = StopHookInbox::default();
+        let receipt = inbox.startup_identity_receipt("THREAD", "agent@host", 42);
+        assert!(inbox.needs_registered_identity("thread", "agent@host"));
+        assert!(!inbox.acknowledge_startup_identity("other", 42, &receipt));
+        assert!(!inbox.acknowledge_startup_identity("thread", 99, &receipt));
+        assert!(!inbox.acknowledge_startup_identity("thread", 42, "forged"));
+        assert!(inbox.needs_registered_identity("thread", "agent@host"));
+        assert!(inbox.acknowledge_startup_identity("thread", 42, &receipt));
+        assert!(!inbox.needs_registered_identity("thread", "agent@host"));
+        assert!(!inbox.acknowledge_startup_identity("thread", 42, &receipt));
+        let old = inbox.startup_identity_receipt("thread", "agent@host", 42);
+        let resumed = inbox.startup_identity_receipt("thread", "agent@host", 42);
+        assert!(inbox.needs_registered_identity("thread", "agent@host"));
+        assert!(!inbox.acknowledge_startup_identity("thread", 42, &old));
+        assert!(inbox.acknowledge_startup_identity("thread", 42, &resumed));
+        assert!(!inbox.needs_registered_identity("thread", "agent@host"));
+        let expired = inbox.startup_identity_receipt("other", "new@host", 42);
+        inbox.state().startup_receipts.get_mut(&expired).unwrap().3 =
+            Instant::now() - Duration::from_secs(31);
+        assert!(!inbox.acknowledge_startup_identity("other", 42, &expired));
+        assert!(inbox.needs_registered_identity("other", "new@host"));
+        for n in 0..=GUIDED_LIMIT {
+            inbox.startup_identity_receipt(&n.to_string(), "new@host", 42);
+        }
+        assert!(inbox.state().startup_receipts.len() <= GUIDED_LIMIT);
+    }
+
+    #[test]
+    fn acknowledged_manual_startup_spends_guidance_until_resume() {
+        let inbox = StopHookInbox::default();
+        let receipt = inbox.startup_join_receipt("THREAD", 42);
+        assert!(inbox.needs_registration_guidance("thread"));
+        assert!(!inbox.acknowledge_startup_identity("thread", 99, &receipt));
+        assert!(inbox.acknowledge_startup_identity("thread", 42, &receipt));
+        assert!(!inbox.needs_registration_guidance("thread"));
+        assert!(!inbox.acknowledge_startup_identity("thread", 42, &receipt));
+        let resumed = inbox.startup_join_receipt("thread", 42);
+        assert!(inbox.needs_registration_guidance("thread"));
+        assert!(inbox.acknowledge_startup_identity("thread", 42, &resumed));
+        assert!(!inbox.needs_registration_guidance("thread"));
+    }
 }

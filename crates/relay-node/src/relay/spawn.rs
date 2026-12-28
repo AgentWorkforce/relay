@@ -36,12 +36,15 @@
 //! spawned agent and taking it over) and `claim` (recording the node as the
 //! signed-in person's in Agent Relay).
 
+pub mod account;
 mod actions;
 mod claim;
 mod completions;
 pub(crate) mod control;
+mod credit;
 pub(crate) mod drive;
 mod failed;
+pub mod fork;
 pub mod handover;
 mod host;
 pub mod intents;
@@ -51,6 +54,7 @@ mod ledger;
 pub mod lifecycle;
 pub mod node;
 pub mod observe;
+pub mod orchestrator;
 mod reconcile;
 mod recover;
 mod release;
@@ -59,6 +63,7 @@ pub mod resources;
 mod restore_origin;
 pub mod settings;
 mod unanswered;
+pub mod usage;
 pub mod wire;
 
 pub use claim::OWNED_BY_OTHER;
@@ -69,6 +74,11 @@ pub use settings::{configured_values, ConfiguredChange, SpawnSettings, CONFIGURE
 use crate::relay::daemon::Core;
 use crate::relay::store::{Registration, Target};
 use std::collections::HashSet;
+
+/// How long a spawned session's own registration waits for its spawn to
+/// save the registration it binds to.
+const SPAWN_SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const SPAWN_SAVE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The spawn node's name, distinct from a broker node this computer may
 /// also run: `<machine prefix>-desktop`.
@@ -84,6 +94,7 @@ pub fn first_text(name: &str, address: &str, task: &str, report: &ReportBack) ->
         Some(lines) => format!("{header}\n{lines}"),
         None => header,
     };
+    let header = format!("{header}\n{}", report.owner_rule());
     if task.is_empty() {
         format!("{header}\n\nYou were started by Agent Relay with no task yet. Wait for a message.")
     } else {
@@ -114,16 +125,60 @@ impl Core {
     }
 
     /// The sessions this computer spawned, so discovery never registers
-    /// them a second time.
+    /// them a second time: those with a saved spawn registration, and those
+    /// a spawn in flight has started but not yet saved. A spawned session
+    /// can start (and Codex run its SessionStart hook) before its spawn's
+    /// registration is saved; it is never given an identity of its own in
+    /// that window.
     pub(crate) fn spawned_targets(&self) -> HashSet<Target> {
-        self.store.read(|store| {
+        let mut targets: HashSet<Target> = self.store.read(|store| {
             store
                 .registrations
                 .iter()
                 .filter(|r| r.spawn.is_some())
                 .map(|r| r.target.clone())
                 .collect()
+        });
+        targets.extend(self.spawning_targets());
+        targets
+    }
+
+    /// The spawn registration saved for `target`, if any.
+    pub(crate) fn saved_spawn_registration_now(&self, target: &Target) -> Option<Registration> {
+        self.store.read(|store| {
+            store
+                .registration_for(target)
+                .filter(|registration| registration.spawn.is_some())
+                .cloned()
         })
+    }
+
+    /// The spawn registration saved for `target`, waiting briefly while a
+    /// spawn in flight has started the session and not yet saved it.
+    pub(crate) async fn saved_spawn_registration(&self, target: &Target) -> Option<Registration> {
+        let deadline = tokio::time::Instant::now() + SPAWN_SAVE_WAIT;
+        loop {
+            // In flight first, the registration second: a spawn that saves
+            // and settles between the two reads is then found saved, never
+            // taken for one that is neither saved nor in flight.
+            let spawning = self.spawning_targets().contains(target);
+            if let Some(registration) = self.saved_spawn_registration_now(target) {
+                return Some(registration);
+            }
+            if !spawning || tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(SPAWN_SAVE_POLL).await;
+        }
+    }
+
+    /// The sessions spawns in flight here have started and not yet saved.
+    pub(crate) fn spawning_targets(&self) -> HashSet<Target> {
+        intents::load(&self.config.app_data_dir)
+            .into_iter()
+            .filter(|intent| !intent.ended && !intent.launch_failed)
+            .filter_map(|intent| intent.target)
+            .collect()
     }
 
     /// Saves a spawned agent's receipt before it is taken off the relay
@@ -182,11 +237,12 @@ pub fn owner_of(registration: &Registration) -> Ownership {
 }
 
 /// Whether `delivery` is a direct message from the agent that asked for
-/// `registration`'s spawn, matched by the immutable Relaycast sender id the
-/// spawn recorded (`spawn.requester`), never by name: a name can be taken
-/// again, and a body can claim anything. Such a message is framed as the
-/// owner's (`policy::OWNER_LINE`). An agent not spawned here, or one the
-/// person took over, has no requester.
+/// `registration`'s spawn, matched by an immutable Relaycast sender id the
+/// spawn recorded (`spawn.requester`, or `spawn.launcher` that invoked it
+/// for the requester), never by name: a name can be taken again, and a
+/// body can claim anything. Such a message is framed as the owner's
+/// (`policy::OWNER_LINE`). An agent not spawned here, or one the person
+/// took over, has no requester.
 pub fn from_requester(
     registration: &Registration,
     delivery: &crate::relay::delivery::policy::Delivery,
@@ -195,13 +251,15 @@ pub fn from_requester(
         .spawn
         .as_ref()
         .filter(|spawn| spawn.taken_over_at.is_none())
-        .and_then(|spawn| spawn.requester.as_ref())
-        .map(|requester| requester.agent_id.as_str())
-        .is_some_and(|id| !id.is_empty() && drive::direct_from(delivery, Some(id)))
+        .is_some_and(|spawn| {
+            spawn
+                .asker_ids()
+                .any(|id| drive::direct_from(delivery, Some(id)))
+        })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::host::CoreHost;
     use super::invoke::{register_error, SpawnError};
     use super::launch::{Launch, LaunchError, TaskHandoff};
@@ -217,6 +275,7 @@ mod tests {
     use crate::relay::state::{ProcessLiveness, SpawnSlots, SpawnState, SpawnStatus};
     use crate::relay::store::SessionKind;
     use crate::relay::store::Store;
+    use crate::relay::workspace::{Secret, Workspace};
     use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -229,7 +288,14 @@ mod tests {
     struct FakeSpawner {
         launched: Mutex<Vec<Launch>>,
         stopped: Mutex<Vec<Target>>,
+        /// Every `available` call announces itself when set.
+        available_calls: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        /// The first `available` call waits for this receiver when set.
+        pause_first_available: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         refuse: bool,
+        /// Its refusals say the harness is not here, rather than that it
+        /// did not start.
+        unavailable: bool,
         unconfirmed: bool,
         /// Every session it is asked about has ended.
         dead: bool,
@@ -243,6 +309,15 @@ mod tests {
         pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
         /// Its agents take native user turns.
         native: bool,
+        /// A paused launch starts its session (`THREAD`) before it pauses,
+        /// as Codex starts a thread before its first turn is confirmed.
+        starts_before_pause: bool,
+        /// The `RELAY_LAUNCH_CREDENTIAL` each launch's agent would start
+        /// with (`launch::agent_environment`): never one.
+        credentials: Mutex<Vec<Option<String>>>,
+        /// The Codex homes it watches (`Spawner::accounts`); `None` offers
+        /// no choice of login.
+        accounts: Option<Vec<account::SpawnAccount>>,
     }
 
     /// Answers each agent by name; `Running`/`Idle` for one not set.
@@ -280,7 +355,18 @@ mod tests {
 
     impl Spawner for FakeSpawner {
         fn available(&self) -> Vec<HarnessId> {
+            let pause = self.pause_first_available.lock().unwrap().take();
+            if let Some(calls) = self.available_calls.lock().unwrap().as_ref() {
+                calls.send(()).unwrap();
+            }
+            if let Some(proceed) = pause {
+                proceed.recv().unwrap();
+            }
             vec![codex::ID]
+        }
+
+        fn accounts(&self, _harness: HarnessId) -> Option<Vec<account::SpawnAccount>> {
+            self.accounts.clone()
         }
 
         fn launch(
@@ -288,27 +374,48 @@ mod tests {
             launch: &Launch,
             started_session: super::launch::Started,
         ) -> Result<Launched, LaunchError> {
+            let refused = |reason: &str| {
+                if self.unavailable {
+                    LaunchError::Unavailable(reason.into())
+                } else {
+                    LaunchError::Failed(reason.into())
+                }
+            };
             let mut launched = self.launched.lock().unwrap();
             launched.push(launch.clone());
             drop(launched);
+            let environment = super::launch::agent_environment(&Default::default());
+            self.credentials.lock().unwrap().push(
+                environment
+                    .get(crate::relay::workspace::LAUNCH_CREDENTIAL_ENV)
+                    .cloned(),
+            );
             if self.panics {
                 started_session(&Target::new(SessionKind::Codex, THREAD), None);
                 panic!("the launch worker panicked");
             }
             if self.fails_started {
                 started_session(&Target::new(SessionKind::Codex, THREAD), None);
-                return Err(LaunchError::Failed("Codex refused the first turn".into()));
+                return Err(refused("Codex refused the first turn"));
             }
+            let started_thread = self.starts_before_pause;
             if let Some((started, proceed)) = self.pause.lock().unwrap().take() {
+                if started_thread {
+                    started_session(&Target::new(SessionKind::Codex, THREAD), None);
+                }
                 started.send(()).unwrap();
                 proceed.recv().unwrap();
             }
             let launched = self.launched.lock().unwrap();
             if self.refuse {
-                return Err(LaunchError::Failed("Codex refused the first turn".into()));
+                return Err(refused("Codex refused the first turn"));
             }
             // A thread of its own for each launch.
-            let thread = format!("{}{:012x}", &THREAD[..24], launched.len());
+            let thread = if started_thread {
+                THREAD.to_string()
+            } else {
+                format!("{}{:012x}", &THREAD[..24], launched.len())
+            };
             Ok(Launched {
                 target: Target::new(SessionKind::Codex, thread),
                 process: None,
@@ -341,15 +448,23 @@ mod tests {
         }
     }
 
+    mod delegate_approvals;
+    mod gate_credential;
+    mod launch_gate;
+    mod leader_approvals;
     mod lifecycle_failures;
     mod native_sender;
+    mod owner_credit;
     mod owner_framing;
     mod owner_turns;
+    mod prompt_routing;
     mod release_inventory;
     mod report_back;
     mod requester_approvals;
     mod restart_reasons;
     mod session_end;
+    mod spawn_owner;
+    mod spawned_binding;
     mod unanswered_register;
 
     #[tokio::test]
@@ -403,6 +518,78 @@ mod tests {
         core.stop_spawn_node().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stale_sync_cannot_replace_a_newer_workspace() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock"))
+                .unwrap(),
+            home: home.path().into(),
+            app_data_dir: home.path().join("app-data"),
+            env: Default::default(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: crate::relay::push::PushTiming::default(),
+            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+        };
+        let (calls, called) = std::sync::mpsc::channel();
+        let (proceed, paused) = std::sync::mpsc::channel();
+        let spawner = Arc::new(FakeSpawner {
+            available_calls: Mutex::new(Some(calls)),
+            pause_first_available: Mutex::new(Some(paused)),
+            ..Default::default()
+        });
+        let plugins = crate::relay::daemon::Plugins {
+            spawner,
+            ..crate::relay::daemon::Plugins::default()
+        };
+        let (core, _signals) = Core::with_plugins(config, plugins);
+        core.store
+            .update(|store| store.accept_spawns = Some(true))
+            .unwrap();
+        let workspace = |key: &str| Workspace {
+            key: Secret::new(key),
+            base_url: "http://localhost:9".into(),
+            workspace_id: None,
+            source: Default::default(),
+            control_url: None,
+            gate_url: None,
+        };
+        *core.workspace.lock().unwrap() = Some(workspace("rk_live_before"));
+
+        let stale = tokio::spawn({
+            let core = core.clone();
+            async move { core.sync_spawn_node().await }
+        });
+        called.recv_timeout(Duration::from_secs(1)).unwrap();
+        *core.workspace.lock().unwrap() = Some(workspace("rk_live_after"));
+        let fresh = tokio::spawn({
+            let core = core.clone();
+            async move { core.sync_spawn_node().await }
+        });
+
+        // Before the fix, the fresh pass reaches `available` and starts the
+        // new node while the stale pass is paused. With serialization before
+        // the snapshot, it waits without reading any workspace state.
+        let _ = called.recv_timeout(Duration::from_millis(200));
+        proceed.send(()).unwrap();
+        stale.await.unwrap();
+        fresh.await.unwrap();
+
+        assert_eq!(
+            core.spawn_node
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .config()
+                .workspace_key,
+            Secret::new("rk_live_after")
+        );
+        core.stop_spawn_node().await;
+    }
+
     fn core(home: &std::path::Path, spawner: Arc<FakeSpawner>) -> Arc<Core> {
         // Nothing listens: counting a queue fails at once, offline.
         core_at(home, spawner, "http://localhost:9")
@@ -450,10 +637,25 @@ mod tests {
 
     fn core_built(
         home: &std::path::Path,
-        spawner: Arc<FakeSpawner>,
+        spawner: Arc<dyn Spawner>,
         cloud: Arc<dyn crate::relay::cloud_session::CloudAccess>,
         relaycast: &str,
         account: Option<Arc<dyn crate::relay::daemon::AccountPlugin>>,
+    ) -> Arc<Core> {
+        let plugins = crate::relay::daemon::Plugins {
+            account,
+            spawner,
+            cloud,
+            ..crate::relay::daemon::Plugins::default()
+        };
+        core_from_plugins(home, relaycast, plugins)
+    }
+
+    /// A core built with `plugins`, signed in to Relaycast at `relaycast`.
+    fn core_from_plugins(
+        home: &std::path::Path,
+        relaycast: &str,
+        plugins: crate::relay::daemon::Plugins,
     ) -> Arc<Core> {
         let config = crate::relay::daemon::Config {
             paths: crate::relay::paths::CorePaths::for_socket(home.join("core.sock")).unwrap(),
@@ -465,12 +667,6 @@ mod tests {
             rediscover_every: Duration::from_secs(3600),
             push_timing: crate::relay::push::PushTiming::default(),
             delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
-        };
-        let plugins = crate::relay::daemon::Plugins {
-            account,
-            spawner,
-            cloud,
-            ..crate::relay::daemon::Plugins::default()
         };
         let (core, _signals) = Core::with_plugins(config, plugins);
         core.store
@@ -518,13 +714,32 @@ mod tests {
         }
     }
 
+    /// `output` as a default spawn here answers it: a Codex spawn with no
+    /// profile asked for, run with full access (Codex's default).
+    fn by_default(output: serde_json::Value) -> serde_json::Value {
+        wire::with_approval_profile(
+            output,
+            Some(codex::ID),
+            None,
+            wire::ApprovalProfile::FullAccess,
+            false,
+        )
+    }
+
     fn request(name: &str) -> SpawnRequest {
         SpawnRequest {
+            model_options: Default::default(),
+            owner: None,
+            task_id: None,
             invocation_id: format!("inv_{name}"),
             harness: codex::ID,
             name: name.into(),
             task: "Fix CI".into(),
             directory: None,
+            fork_from: None,
+            approval_profile: None,
+            launch_credential: None,
+            account: None,
         }
     }
 
@@ -816,7 +1031,11 @@ mod tests {
             result,
             wire::action_output(
                 "inv_w1_new",
-                wire::spawned_unconfirmed("w1", Some(&restarted.config.home), "transport_closed")
+                by_default(wire::spawned_unconfirmed(
+                    "w1",
+                    Some(&restarted.config.home),
+                    "transport_closed"
+                ))
             )
         );
         assert_eq!(spawner.launched.lock().unwrap().len(), 2);
@@ -972,7 +1191,10 @@ mod tests {
         let answer = core.clone().answer_spawn(link, request("w1")).await;
         assert_eq!(
             answer,
-            wire::action_output("inv_w1", wire::spawned("w1", Some(&core.config.home)))
+            wire::action_output(
+                "inv_w1",
+                by_default(wire::spawned("w1", Some(&core.config.home)))
+            )
         );
         let frames = frames.await.unwrap();
         assert_eq!(frames[0]["type"], "agent.register");
@@ -985,8 +1207,9 @@ mod tests {
         assert_eq!(
             launched[0].text,
             format!(
-                "[via Agent Relay — spawned as @w1 (w1@test-desk-desktop) · ref {}]\n\nFix CI",
-                crate::relay::delivery::policy::MessageRef::of("spawn-inv_w1")
+                "[via Agent Relay — spawned as @w1 (w1@test-desk-desktop) · ref {}]\n{}\n\nFix CI",
+                crate::relay::delivery::policy::MessageRef::of("spawn-inv_w1"),
+                crate::relay::hosted_mcp::OWNER_RULE_IF_AVAILABLE
             ),
             "no requester when Relaycast cannot be read; no socket when it does not serve"
         );
@@ -1022,7 +1245,10 @@ mod tests {
         let again = core.clone().answer_spawn(link, request("w1")).await;
         assert_eq!(
             again,
-            wire::action_output("inv_w1", wire::spawned("w1", Some(&core.config.home)))
+            wire::action_output(
+                "inv_w1",
+                by_default(wire::spawned("w1", Some(&core.config.home)))
+            )
         );
         assert_eq!(spawner.launched.lock().unwrap().len(), 1);
 
@@ -1057,6 +1283,575 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_spawn_profile_can_keep_prompts_on_but_cannot_elevate_past_the_owner_setting() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.path(), spawner.clone());
+
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let mut interactive = request("interactive");
+        interactive.approval_profile = Some(wire::ApprovalProfile::Interactive);
+        let answer = core.clone().answer_spawn(link, interactive).await;
+        assert_eq!(answer["output"]["ready"], true);
+        let _ = frames.await.unwrap();
+        assert!(!spawner.launched.lock().unwrap()[0].full_access);
+        assert_eq!(
+            core.store.read(|store| store.registrations[0]
+                .spawn
+                .as_ref()
+                .and_then(|spawn| spawn.approval_profile)),
+            Some(wire::ApprovalProfile::Interactive)
+        );
+
+        core.store
+            .update(|store| store.spawn_full_access_codex = Some(false))
+            .unwrap();
+        let (link, _sent) = NodeLink::detached(node());
+        let mut elevated = request("elevated");
+        elevated.approval_profile = Some(wire::ApprovalProfile::FullAccess);
+        let refused = core.clone().answer_spawn(link, elevated).await;
+        assert!(refused["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("spawn_full_access_disabled")));
+        assert_eq!(spawner.launched.lock().unwrap().len(), 1);
+    }
+
+    /// Codex homes beside a home folder: the default and `.codex-work`
+    /// shared, `.codex-private` watched but not shared, and `.codex-other`
+    /// a folder the core does not watch.
+    fn codex_homes(home: &std::path::Path) -> Vec<account::SpawnAccount> {
+        for name in [".codex", ".codex-work", ".codex-private", ".codex-other"] {
+            std::fs::create_dir_all(home.join(name)).unwrap();
+        }
+        vec![
+            account::SpawnAccount::new(home.join(".codex"), true, true),
+            account::SpawnAccount::new(home.join(".codex-work"), false, true),
+            account::SpawnAccount::new(home.join(".codex-private"), false, false),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_spawn_without_an_account_launches_under_the_default_login() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let core = core(home.path(), spawner.clone());
+        assert_eq!(spawn(&core, "w1").await["output"]["ready"], true);
+        assert_eq!(spawner.launched.lock().unwrap()[0].account, None);
+    }
+
+    #[tokio::test]
+    async fn a_spawn_runs_under_the_shared_login_it_names() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let core = core(home.path(), spawner.clone());
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let mut chosen = request("w1");
+        // Named another way: the folder as watched is what it runs under.
+        chosen.account = Some(home.path().join(".codex").join("..").join(".codex-work"));
+        let answer = core.clone().answer_spawn(link, chosen).await;
+        assert_eq!(answer["output"]["ready"], true, "{answer}");
+        let _ = frames.await.unwrap();
+        assert_eq!(
+            spawner.launched.lock().unwrap()[0].account,
+            Some(home.path().join(".codex-work"))
+        );
+    }
+
+    /// A host's account chooser: answers `answer` after `delay`, first
+    /// removing `remove` (a login gone between its listing and its check).
+    #[derive(Default)]
+    struct FakeChooser {
+        answer: Option<String>,
+        delay: Duration,
+        remove: Option<std::path::PathBuf>,
+        asked: Mutex<Vec<(HarnessId, Vec<String>)>>,
+    }
+
+    impl account::AccountChooser for FakeChooser {
+        fn choose(
+            &self,
+            harness: HarnessId,
+            accounts: Vec<account::SpawnAccount>,
+        ) -> futures_util::future::BoxFuture<'static, Option<String>> {
+            self.asked.lock().unwrap().push((
+                harness,
+                accounts
+                    .iter()
+                    .map(|account| account.label.clone())
+                    .collect(),
+            ));
+            let (answer, delay, remove) = (self.answer.clone(), self.delay, self.remove.clone());
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                if let Some(folder) = remove {
+                    std::fs::remove_dir_all(folder).unwrap();
+                }
+                answer
+            })
+        }
+    }
+
+    fn core_choosing(
+        home: &std::path::Path,
+        spawner: Arc<FakeSpawner>,
+        chooser: Arc<FakeChooser>,
+    ) -> Arc<Core> {
+        core_from_plugins(
+            home,
+            "http://localhost:9",
+            crate::relay::daemon::Plugins {
+                spawner,
+                spawn_account_chooser: Some(chooser),
+                ..crate::relay::daemon::Plugins::default()
+            },
+        )
+    }
+
+    /// Spawns `request` on `core`; its answer once Relaycast has it.
+    async fn spawn_request(core: &Arc<Core>, request: SpawnRequest) -> Value {
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let answer = core.clone().answer_spawn(link, request).await;
+        let _ = frames.await;
+        answer
+    }
+
+    #[tokio::test]
+    async fn a_spawn_naming_no_login_runs_under_the_one_the_host_chose_and_says_so() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let chooser = Arc::new(FakeChooser {
+            answer: Some(".codex-work".into()),
+            ..FakeChooser::default()
+        });
+        let core = core_choosing(home.path(), spawner.clone(), chooser.clone());
+        let answer = spawn_request(&core, request("w1")).await;
+        assert_eq!(answer["output"]["ready"], true, "{answer}");
+        assert_eq!(answer["output"]["account"], ".codex-work", "{answer}");
+        // Asked once, with the shared logins only, by their bare names.
+        assert_eq!(
+            chooser.asked.lock().unwrap().as_slice(),
+            [(
+                codex::ID,
+                vec![".codex".to_string(), ".codex-work".to_string()]
+            )]
+        );
+        assert_eq!(
+            spawner.launched.lock().unwrap()[0].account,
+            Some(home.path().join(".codex-work"))
+        );
+        let registration = core
+            .store
+            .read(|store| store.registrations.iter().find(|r| r.name == "w1").cloned())
+            .unwrap();
+        assert_eq!(
+            registration.spawn.as_ref().unwrap().account.as_deref(),
+            Some(".codex-work")
+        );
+        assert_eq!(
+            core.spawned_agent_state(&registration)
+                .unwrap()
+                .account
+                .as_deref(),
+            Some(".codex-work")
+        );
+        assert_eq!(
+            core.session_spawn(&registration)
+                .unwrap()
+                .account
+                .as_deref(),
+            Some(".codex-work")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_host_choosing_the_default_login_runs_it_as_the_default() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let chooser = Arc::new(FakeChooser {
+            answer: Some(".codex".into()),
+            ..FakeChooser::default()
+        });
+        let core = core_choosing(home.path(), spawner.clone(), chooser);
+        let answer = spawn_request(&core, request("w1")).await;
+        assert_eq!(answer["output"]["ready"], true, "{answer}");
+        assert_eq!(answer["output"]["account"], ".codex", "{answer}");
+        assert_eq!(spawner.launched.lock().unwrap()[0].account, None);
+    }
+
+    #[tokio::test]
+    async fn a_named_login_wins_and_a_fork_keeps_its_source_without_asking_the_host() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let chooser = Arc::new(FakeChooser {
+            answer: Some(".codex-work".into()),
+            ..FakeChooser::default()
+        });
+        let core = core_choosing(home.path(), spawner.clone(), chooser.clone());
+        let mut named = request("w1");
+        named.account = Some(home.path().join(".codex"));
+        let answer = spawn_request(&core, named).await;
+        assert_eq!(answer["output"]["ready"], true, "{answer}");
+        assert_eq!(answer["output"]["account"], ".codex", "{answer}");
+        assert_eq!(
+            spawner.launched.lock().unwrap()[0].account,
+            Some(home.path().join(".codex"))
+        );
+        // A fork (of an agent that is not here) is never offered a login.
+        let mut fork = request("w2");
+        fork.fork_from = Some("nobody".into());
+        let _ = spawn_request(&core, fork).await;
+        assert!(chooser.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_late_unknown_or_refused_choice_and_no_single_login_moves_a_spawn_off_the_default() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = codex_homes(home.path());
+        let only_default = vec![homes[0].clone(), homes[2].clone()];
+        for (case, (accounts, chooser)) in [
+            (homes.clone(), FakeChooser::default()),
+            (
+                homes.clone(),
+                FakeChooser {
+                    answer: Some(".codex-other".into()),
+                    ..FakeChooser::default()
+                },
+            ),
+            (
+                homes.clone(),
+                FakeChooser {
+                    answer: Some(".codex-work".into()),
+                    delay: account::CHOOSE_TIMEOUT + Duration::from_secs(1),
+                    ..FakeChooser::default()
+                },
+            ),
+            (
+                homes.clone(),
+                FakeChooser {
+                    answer: Some(".codex-work".into()),
+                    remove: Some(home.path().join(".codex-work")),
+                    ..FakeChooser::default()
+                },
+            ),
+            (
+                only_default,
+                FakeChooser {
+                    answer: Some(".codex".into()),
+                    ..FakeChooser::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::create_dir_all(home.path().join(".codex-work")).unwrap();
+            // The last offers one login only: nothing to choose.
+            let single = case == 4;
+            let spawner = Arc::new(FakeSpawner {
+                accounts: Some(accounts),
+                ..FakeSpawner::default()
+            });
+            let chooser = Arc::new(chooser);
+            let core = core_choosing(home.path(), spawner.clone(), chooser.clone());
+            let answer = spawn_request(&core, request(&format!("w{case}"))).await;
+            assert_eq!(answer["output"]["ready"], true, "{case}: {answer}");
+            assert_eq!(answer["output"].get("account"), None, "{case}: {answer}");
+            assert_eq!(spawner.launched.lock().unwrap()[0].account, None, "{case}");
+            assert_eq!(chooser.asked.lock().unwrap().is_empty(), single, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unwatched_unshared_or_unoffered_login_is_refused_before_anything_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = codex_homes(home.path());
+        for (case, (accounts, folder, reason)) in [
+            (
+                Some(homes.clone()),
+                ".codex-other",
+                "watches on this computer",
+            ),
+            (Some(homes.clone()), ".codex-private", "has not shared"),
+            (
+                Some(homes.clone()),
+                ".codex-missing",
+                "watches on this computer",
+            ),
+            (None, ".codex-work", "has no login to choose"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let spawner = Arc::new(FakeSpawner {
+                accounts,
+                ..FakeSpawner::default()
+            });
+            let core = core(home.path(), spawner.clone());
+            let (link, _sent) = NodeLink::detached(node());
+            let mut chosen = request(&format!("w{case}"));
+            chosen.account = Some(home.path().join(folder));
+            let refused = core.clone().answer_spawn(link, chosen).await;
+            let error = refused["error"].as_str().unwrap_or_default().to_string();
+            assert!(
+                error.starts_with("spawn_account_refused: ") && error.contains(reason),
+                "{folder}: {refused}"
+            );
+            assert!(spawner.launched.lock().unwrap().is_empty(), "{folder}");
+            assert!(
+                core.store.read(|store| store.registrations.is_empty()),
+                "{folder}"
+            );
+        }
+    }
+
+    /// Codex as the core spawns through it, on fixtures: a default home
+    /// `.codex` and a shared `.codex-work`, each with a fixture `auth.json`
+    /// (never a real login), and a managed Codex package in those of
+    /// `usable`. Its runner starts nothing and reaches no app-server.
+    fn codex_spawner(
+        home: &std::path::Path,
+        usable: &[&str],
+    ) -> (
+        Arc<dyn Spawner>,
+        Arc<crate::relay::codex::runner::tests::FakeRunner>,
+    ) {
+        let env = |key: &str| (key == "PATH").then(|| "/usr/bin".to_string());
+        let mut codex = crate::relay::codex::CodexConfig::from_env(&env, home);
+        codex.home = home.join(".codex");
+        codex.sqlite_home = codex.home.clone();
+        codex.executable = Some(home.join("bin/codex"));
+        let package = if cfg!(windows) {
+            "packages/standalone/current/codex.exe"
+        } else {
+            "packages/standalone/current/codex"
+        };
+        for name in [".codex", ".codex-work"] {
+            let folder = home.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("auth.json"), "{}").unwrap();
+            if usable.contains(&name) {
+                let binary = folder.join(package);
+                std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+                std::fs::write(&binary, "").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
+        }
+        let runner = Arc::new(crate::relay::codex::runner::tests::FakeRunner::default());
+        let adapter = crate::relay::harness::codex::CodexAdapter {
+            codex,
+            table: Arc::new(crate::relay::process::FakeProcesses::default()),
+            uid: 501,
+            runner: runner.clone(),
+            systemd_run: None,
+            homes: crate::relay::codex_dirs::CodexHomes::at(
+                Some(home.join("codex-homes.json")),
+                Vec::new(),
+            ),
+            index: crate::relay::local::CodexHomeIndex::default(),
+        };
+        let registry = crate::relay::harness::Registry::new(vec![Arc::new(adapter)]);
+        (Arc::new(super::launch::RegistrySpawner(registry)), runner)
+    }
+
+    /// The error a Codex spawn named `name`, in `account` (if any), is
+    /// answered with on `core`.
+    async fn codex_spawn_error(
+        core: &Arc<Core>,
+        home: &std::path::Path,
+        name: &str,
+        account: Option<std::path::PathBuf>,
+    ) -> String {
+        let (link, sent) = NodeLink::detached(node());
+        let _frames = relaycast(link.clone(), sent);
+        let mut spawn = request(name);
+        spawn.directory = Some(home.to_path_buf());
+        spawn.account = account;
+        let answer = core.clone().answer_spawn(link, spawn).await;
+        answer["error"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_spawn_into_the_only_usable_codex_home_is_admitted() {
+        let home = tempfile::tempdir().unwrap();
+        let (spawner, runner) = codex_spawner(home.path(), &[".codex-work"]);
+        let core = core_built(
+            home.path(),
+            spawner,
+            Arc::new(crate::relay::cloud_session::SignedOut),
+            "http://localhost:9",
+            None,
+        );
+        // The node offers Codex, for the login that can host it.
+        assert_eq!(core.wanted_spawn_node().unwrap().harnesses, [codex::ID]);
+        // Without an account, or in the default login, Codex cannot run.
+        for (name, account) in [("w1", None), ("w2", Some(home.path().join(".codex")))] {
+            let error = codex_spawn_error(&core, home.path(), name, account).await;
+            assert!(
+                error.starts_with("spawn_harness_unavailable: "),
+                "{name}: {error}"
+            );
+        }
+        assert!(runner.runs.lock().unwrap().is_empty());
+        // In `.codex-work`, which can host it, it is admitted and launched
+        // there: its daemon starts in that home, on the account route.
+        let work = home.path().join(".codex-work");
+        let error = codex_spawn_error(&core, home.path(), "w3", Some(work.clone())).await;
+        assert!(
+            error.starts_with("spawn_failed: could not reach Codex's app-server"),
+            "no app-server was scripted: {error}"
+        );
+        assert_eq!(
+            runner.run_homes.lock().unwrap().as_slice(),
+            std::slice::from_ref(&work)
+        );
+        assert_eq!(
+            runner.account_homes.lock().unwrap().as_slice(),
+            [work.clone(), work]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_codex_spawn_is_admitted_when_no_home_has_a_usable_codex() {
+        let home = tempfile::tempdir().unwrap();
+        let (spawner, runner) = codex_spawner(home.path(), &[]);
+        let core = core_built(
+            home.path(),
+            spawner,
+            Arc::new(crate::relay::cloud_session::SignedOut),
+            "http://localhost:9",
+            None,
+        );
+        for (name, account) in [
+            ("w1", None),
+            ("w2", Some(home.path().join(".codex"))),
+            ("w3", Some(home.path().join(".codex-work"))),
+        ] {
+            assert!(core.wanted_spawn_node().is_err(), "nothing is offered");
+            let error = codex_spawn_error(&core, home.path(), name, account).await;
+            assert!(
+                error.starts_with("spawn_harness_unavailable: "),
+                "{name}: {error}"
+            );
+        }
+        assert!(runner.runs.lock().unwrap().is_empty());
+        assert!(core.store.read(|store| store.registrations.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn the_effective_codex_full_access_setting_is_saved_with_the_spawn() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.path(), spawner);
+        core.store
+            .update(|store| store.spawn_full_access_codex = Some(true))
+            .unwrap();
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let request = request("worker");
+        assert_eq!(request.approval_profile, None);
+        assert_eq!(
+            core.clone().answer_spawn(link, request).await["output"]["ready"],
+            true
+        );
+        let _ = frames.await.unwrap();
+        core.store
+            .update(|store| store.spawn_full_access_codex = Some(false))
+            .unwrap();
+        assert!(core.store.read(|store| store.registrations[0]
+            .spawn
+            .as_ref()
+            .is_some_and(|spawn| spawn.codex_full_access)));
+    }
+
+    // An omitted profile never sends prompts to the machine owner: full
+    // access where the owner has it on, else the spawning agent answers.
+    // The answer says which, and says once when full access is off.
+    #[tokio::test]
+    async fn an_omitted_profile_resolves_to_full_access_or_else_the_requester_and_says_so() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.path(), spawner.clone());
+        let saved = |name: &str| {
+            core.store.read(|store| {
+                store
+                    .registrations
+                    .iter()
+                    .find(|r| r.name == name)
+                    .and_then(|r| r.spawn.as_ref())
+                    .and_then(|spawn| spawn.approval_profile)
+            })
+        };
+
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let open = request("open");
+        assert_eq!(open.approval_profile, None);
+        let answer = core.clone().answer_spawn(link, open).await;
+        let _ = frames.await.unwrap();
+        assert_eq!(answer["output"]["ready"], true);
+        assert_eq!(answer["output"]["approval_profile"], "full_access");
+        assert_eq!(answer["output"]["approval_profile_source"], "node_default");
+        assert!(answer["output"].get("full_access_available").is_none());
+        assert!(answer["output"].get("prompts_to").is_none());
+        assert!(spawner.launched.lock().unwrap()[0].full_access);
+        assert_eq!(saved("open"), Some(wire::ApprovalProfile::FullAccess));
+
+        core.store
+            .update(|store| store.spawn_full_access_codex = Some(false))
+            .unwrap();
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let answer = core.clone().answer_spawn(link, request("asks")).await;
+        let _ = frames.await.unwrap();
+        assert_eq!(answer["output"]["ready"], true);
+        assert_eq!(answer["output"]["approval_profile"], "requester");
+        assert_eq!(answer["output"]["approval_profile_source"], "node_default");
+        assert_eq!(answer["output"]["full_access_available"], false);
+        // This core has no account, so no spawning agent may answer here.
+        assert_eq!(answer["output"]["prompts_to"], "machine_owner");
+        assert!(answer["output"]["full_access_note"]
+            .as_str()
+            .is_some_and(|note| note.contains("\"Codex: full access\"")
+                && note.contains("go to the machine owner")));
+        assert!(!spawner.launched.lock().unwrap()[1].full_access);
+        assert_eq!(saved("asks"), Some(wire::ApprovalProfile::Requester));
+
+        // An explicit profile is kept as asked, with no note.
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let mut explicit = request("explicit");
+        explicit.approval_profile = Some(wire::ApprovalProfile::Requester);
+        let answer = core.clone().answer_spawn(link, explicit).await;
+        let _ = frames.await.unwrap();
+        assert_eq!(answer["output"]["approval_profile"], "requester");
+        assert_eq!(answer["output"]["approval_profile_source"], "requested");
+        assert!(answer["output"].get("full_access_note").is_none());
+    }
+
+    #[tokio::test]
     async fn a_spawn_is_refused_when_turned_off_taken_or_failed_to_launch() {
         let home = tempfile::tempdir().unwrap();
         let spawner = Arc::new(FakeSpawner {
@@ -1070,9 +1865,11 @@ mod tests {
         let frames = relaycast(link.clone(), sent);
         let failed = core.clone().answer_spawn(link, request("w2")).await;
         CoreHost(Arc::downgrade(&core)).sent(&failed);
+        // A harness that is here but did not start may start when asked
+        // again: not reported as one this node does not provide.
         assert_eq!(
             failed["error"],
-            "spawn_harness_unavailable: Codex refused the first turn"
+            "spawn_failed: Codex refused the first turn"
         );
         let frames = frames.await.unwrap();
         assert_eq!(frames[1]["type"], "agent.deregister");
@@ -1096,6 +1893,33 @@ mod tests {
         let (link, _sent) = NodeLink::detached(node());
         let off = core.clone().answer_spawn(link, request("w4")).await;
         assert!(off["error"].as_str().unwrap().starts_with("spawn_disabled"));
+    }
+
+    #[tokio::test]
+    async fn only_a_harness_that_is_not_here_is_reported_unavailable() {
+        for (unavailable, error) in [
+            (false, "spawn_failed: Codex refused the first turn"),
+            (
+                true,
+                "spawn_harness_unavailable: Codex refused the first turn",
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let spawner = Arc::new(FakeSpawner {
+                refuse: true,
+                unavailable,
+                ..FakeSpawner::default()
+            });
+            let core = core(home.path(), spawner.clone());
+            let (link, sent) = NodeLink::detached(node());
+            let frames = relaycast(link.clone(), sent);
+            let failed = core.clone().answer_spawn(link, request("w1")).await;
+            CoreHost(Arc::downgrade(&core)).sent(&failed);
+            assert_eq!(failed["error"], error);
+            // Either way the agent is taken back off the node.
+            assert_eq!(frames.await.unwrap()[1]["type"], "agent.deregister");
+            assert!(core.store.read(|store| store.registrations.is_empty()));
+        }
     }
 
     // Windows has no mode bits to make a folder unreadable with.
@@ -1260,7 +2084,10 @@ mod tests {
         };
         assert_eq!(
             first_text("w1", "w1@mac-desktop", "Fix CI", &quiet),
-            "[via Agent Relay — spawned as @w1 (w1@mac-desktop) · ref 0123456789ab]\n\nFix CI"
+            format!(
+                "[via Agent Relay — spawned as @w1 (w1@mac-desktop) · ref 0123456789ab]\n{}\n\nFix CI",
+                crate::relay::hosted_mcp::OWNER_RULE_IF_AVAILABLE
+            )
         );
         assert!(first_text("w1", "w1@mac-desktop", "", &quiet).contains("Wait for a message."));
         // With a requester and the socket serving, how to reach them comes
@@ -1312,7 +2139,10 @@ mod tests {
         set_max(&core, 1);
         assert_eq!(
             spawn(&core, "w1").await,
-            wire::action_output("inv_w1", wire::spawned("w1", Some(&core.config.home)))
+            wire::action_output(
+                "inv_w1",
+                by_default(wire::spawned("w1", Some(&core.config.home)))
+            )
         );
         let refused = spawn(&core, "w2").await;
         assert_eq!(refused["error"], "spawn_capacity_exceeded");
@@ -1476,7 +2306,10 @@ mod tests {
         // its place takes a new spawn.
         assert_eq!(
             spawn(&core, "w2").await,
-            wire::action_output("inv_w2", wire::spawned("w2", Some(&core.config.home)))
+            wire::action_output(
+                "inv_w2",
+                by_default(wire::spawned("w2", Some(&core.config.home)))
+            )
         );
         // Seen running again, it holds a place again: over the maximum, so
         // new spawns are refused until one is released.
@@ -1611,11 +2444,22 @@ mod tests {
         assert!(named(&core, "w1").spawn.is_some());
     }
 
-    fn interrupted(name: &str, registered: bool, target: Option<Target>) -> intents::Intent {
+    pub(crate) fn interrupted(
+        name: &str,
+        registered: bool,
+        target: Option<Target>,
+    ) -> intents::Intent {
         intents::Intent {
+            orchestrator: None,
+            task_id: None,
+            account: None,
             invocation_id: format!("inv_{name}"),
+            gate_launch: false,
             name: name.into(),
             harness: codex::ID,
+            approval_profile: None,
+            approval_profile_defaulted: false,
+            codex_full_access: false,
             node_id: node().node_id,
             node_name: node().node_name,
             title: "Fix CI".into(),
@@ -1634,8 +2478,10 @@ mod tests {
             token: registered
                 .then(|| crate::relay::workspace::Secret::new(format!("at_live_{name}"))),
             requester: None,
+            launcher: None,
             target,
             process: None,
+            control_url: None,
         }
     }
 
@@ -1912,6 +2758,8 @@ mod tests {
             base_url: "http://localhost:9".into(),
             workspace_id: id.map(str::to_string),
             source: Default::default(),
+            control_url: None,
+            gate_url: None,
         };
         let mut intent = interrupted("w1", true, None);
         intent.workspace_id = Some("rw_1".into());
@@ -2044,6 +2892,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn devin_effort_is_published_after_probing_off_the_node_task() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core(home.path(), Arc::new(FakeSpawner::default()));
+        let offered = || {
+            core.spawn_advertisement(&[crate::relay::harness::devin::ID], &[])
+                .configured
+                .harnesses[0]
+                .supports_effort
+        };
+        // This test uses a single-thread runtime. Neither frame may wait for
+        // the probe or schedule a second one before the first completes.
+        assert!(!offered());
+        assert!(!offered());
+        let ledger = core.ledger();
+        assert!(ledger.lock().probing_devin);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !ledger.lock().devin_effort {
+                ledger.changed.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(offered());
+    }
+
+    #[tokio::test]
     async fn configured_settings_are_checked_stored_and_advertised() {
         let home = tempfile::tempdir().unwrap();
         let core = core(home.path(), Arc::new(FakeSpawner::default()));
@@ -2059,6 +2933,12 @@ mod tests {
             assert!(change(bad.clone()).is_err(), "{bad}");
         }
         assert_eq!(core.settings()["spawn_allow_teammates"], false);
+        assert_eq!(
+            core.spawn_advertisement(&[codex::ID], &[])
+                .configured
+                .recent_folders,
+            None
+        );
         let settings = core
             .set_settings(
                 json!({"spawn_max_agents": 3, "spawn_billing_codex": "subscription",
@@ -2086,6 +2966,7 @@ mod tests {
         assert_eq!(advertised.configured.max_agents, 3);
         assert!(advertised.configured.teammates);
         assert_eq!(advertised.configured.repositories, ["AgentWorkforce/relay"]);
+        assert_eq!(advertised.configured.recent_folders, Some(Vec::new()));
         assert_eq!(
             advertised.configured.harnesses[0].billing,
             Billing::Subscription
@@ -2120,6 +3001,111 @@ mod tests {
         });
     }
 
+    /// `spawn_node_name` is checked, stored, read back as `""` when unset,
+    /// and given to the node, which a change restarts (`NodeConfig`).
+    #[tokio::test]
+    async fn a_chosen_node_name_is_checked_stored_and_given_to_the_node() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core(home.path(), Arc::new(FakeSpawner::default()));
+        let change = |value: Value| ConfiguredChange::read(value.as_object().unwrap());
+        for bad in [
+            json!({"spawn_node_name": "Studio-Mac"}),
+            json!({"spawn_node_name": "studio mac"}),
+            json!({"spawn_node_name": "-studio"}),
+            json!({"spawn_node_name": "studio-"}),
+            json!({"spawn_node_name": "studio--mac"}),
+            json!({"spawn_node_name": "studio@mac"}),
+            json!({"spawn_node_name": "a".repeat(64)}),
+            json!({"spawn_node_name": 7}),
+        ] {
+            assert!(change(bad.clone()).is_err(), "{bad}");
+        }
+        assert!(settings::valid_node_name(&"a".repeat(63)));
+        assert_eq!(core.settings()["spawn_node_name"], "");
+        assert_eq!(core.spawn_settings().node_name, None);
+        let settings = core
+            .set_settings(
+                json!({"spawn_node_name": " studio-mac "})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(settings["spawn_node_name"], "studio-mac");
+        assert_eq!(
+            core.spawn_settings().node_name.as_deref(),
+            Some("studio-mac")
+        );
+        core.store.read(|store| {
+            assert_eq!(store.spawn_node_name.as_deref(), Some("studio-mac"));
+        });
+        // Cleared: back to the computer's own, nothing stored.
+        let settings = core
+            .set_settings(json!({"spawn_node_name": ""}).as_object().unwrap())
+            .unwrap();
+        assert_eq!(settings["spawn_node_name"], "");
+        core.store
+            .read(|store| assert_eq!(store.spawn_node_name, None));
+        // A value edited by hand that is not a node name is ignored.
+        core.store
+            .update(|store| store.spawn_node_name = Some("Not A Name".into()))
+            .unwrap();
+        assert_eq!(core.spawn_settings().node_name, None);
+    }
+
+    /// Control's one-time launch credential never reaches the launched
+    /// agent's environment and nothing the node writes keeps it. Without a
+    /// relaygate URL the node has nowhere to present it, so it drops it.
+    #[tokio::test]
+    async fn a_launch_credential_never_reaches_the_agent_and_is_never_written() {
+        const CREDENTIAL: &str = "sh_lt_fixture_one_time_launch";
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.path(), spawner.clone());
+        observed(&core);
+        let frame = json!({"v": 1, "type": "action.invoke", "invocation_id": "inv_lc1",
+            "action": "spawn:codex", "caller_id": "agent_lead",
+            "input": {"name": "lc1", "task": "build it", "launch_credential": CREDENTIAL}});
+        let Some(Ok(Invoke::Spawn(request))) = wire::invoke(&frame) else {
+            panic!("not a spawn")
+        };
+        let (link, sent) = NodeLink::detached(node());
+        let _frames = relaycast(link.clone(), sent);
+        let answer = core.clone().answer_spawn(link, request).await;
+        assert!(!answer.to_string().contains(CREDENTIAL));
+        named(&core, "lc1");
+
+        let frame = json!({"v": 1, "type": "action.invoke", "invocation_id": "inv_lc2",
+            "action": "spawn:codex", "caller_id": "agent_lead",
+            "input": {"name": "lc2", "task": "build it"}});
+        let Some(Ok(Invoke::Spawn(request))) = wire::invoke(&frame) else {
+            panic!("not a spawn")
+        };
+        let (link, sent) = NodeLink::detached(node());
+        let _frames = relaycast(link.clone(), sent);
+        core.clone().answer_spawn(link, request).await;
+        assert_eq!(*spawner.credentials.lock().unwrap(), [None, None]);
+        core.store.flush().unwrap();
+        let mut folders = vec![home.path().to_path_buf()];
+        let mut files = 0;
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    files += 1;
+                    let text = String::from_utf8_lossy(&bytes);
+                    assert!(
+                        !text.contains("sh_lt_") && !text.contains("rg_"),
+                        "{} keeps a launch credential or relaygate token",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(files > 0, "the node wrote nothing to inspect");
+    }
+
     #[tokio::test]
     async fn an_owner_is_never_taken_from_the_spawn_and_a_binding_never_changes() {
         let home = tempfile::tempdir().unwrap();
@@ -2149,7 +3135,10 @@ mod tests {
         let _frames = relaycast(link.clone(), sent);
         assert_eq!(
             core.clone().answer_spawn(link, request.clone()).await,
-            wire::action_output("inv_w1", wire::spawned("w1", Some(&core.config.home)))
+            wire::action_output(
+                "inv_w1",
+                by_default(wire::spawned("w1", Some(&core.config.home)))
+            )
         );
         assert_eq!(spawner.launched.lock().unwrap().len(), 1);
         assert_eq!(named(&core, "w1"), registration);

@@ -145,6 +145,7 @@ impl Core {
             harness: spawn.harness.clone(),
             can_take_over: !taken_over && self.plugins.spawner.hands_over(&registration.target),
             taken_over,
+            account: spawn.account.clone(),
         })
     }
 

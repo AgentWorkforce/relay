@@ -155,6 +155,7 @@ fn the_device_key_is_created_once_and_kept_private() {
 
 fn dm<'a>(sender: &'a str, address: &'a str) -> DeliveryRoute<'a> {
     DeliveryRoute {
+        require_native: false,
         delivery_id: "del_1",
         message_id: "m-1",
         reason: Some("dm"),
@@ -163,6 +164,7 @@ fn dm<'a>(sender: &'a str, address: &'a str) -> DeliveryRoute<'a> {
         sender_id: None,
         sender_address: Some(address),
         native: false,
+        voice_fast_until: None,
     }
 }
 

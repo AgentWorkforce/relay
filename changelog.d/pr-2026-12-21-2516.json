@@ -1,0 +1,10 @@
+{
+  "number": 2516,
+  "title": "feat(relay-node): file harness questions in the owner's inbox with severity and Yes/No choices",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-21T23:00:00Z",
+  "mergeCommit": "cc9c4604a9a597ffdbf81394fc4fb88efb5d5f1c",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

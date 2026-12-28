@@ -17,6 +17,8 @@ const workspacePackages = [
   'config',
   'core-bridge',
   'events',
+  'events-shim',
+  'spawn-placement',
   'gateway',
   'github-primitive',
   'hooks',
@@ -59,7 +61,6 @@ export default defineConfig({
     environment: 'node',
     setupFiles: [path.resolve(__dirname, './vitest.setup.ts')],
     include: [
-      '.agentworkforce/agents/**/*.test.ts',
       'tests/fixtures/**/*.test.ts',
       'packages/**/src/**/*.test.ts',
       'packages/**/src/**/*.test.tsx',

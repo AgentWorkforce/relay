@@ -1,0 +1,35 @@
+{
+  "_source": "Captured 2026-12-21 from a real Pi 1.2.0 (pi -p, isolated PI_CODING_AGENT_DIR) with pi-ask-user 0.17.2 (~6.8k downloads a week): its ask_user tool, options {title, description}, allowMultiple, allowFreeform, and a question at the top level or several in questions. A tool_call handler's {block: true, reason} refused the tool, and the reason reached the model as the tool's error (the model went on). The tool's arguments are what a deterministic loopback model (the only stand-in) gave; the event envelope and the tool's own schema are the CLI's.",
+  "event": {
+    "type": "tool_call",
+    "toolName": "ask_user",
+    "toolCallId": "call_1797881563607",
+    "input": {
+      "question": "Which test framework should we use?",
+      "context": "The repo has no tests yet.",
+      "options": [
+        {
+          "title": "Vitest",
+          "description": "Fast, ESM native"
+        },
+        {
+          "title": "Jest",
+          "description": "Mature"
+        }
+      ],
+      "allowMultiple": false,
+      "allowFreeform": true
+    }
+  },
+  "tools_loaded": [
+    "read",
+    "bash",
+    "powershell",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "ask_user"
+  ]
+}

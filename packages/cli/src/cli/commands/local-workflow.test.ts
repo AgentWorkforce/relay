@@ -97,6 +97,18 @@ describe('registerLocalWorkflowCommands', () => {
     expect(program.commands.map((command) => command.name())).toEqual(['run', 'logs', 'sync']);
   });
 
+  it.each([
+    ['--offset', '0x100'],
+    ['--poll-interval', '1.5'],
+    ['--poll-interval', '0'],
+  ])('rejects invalid log arguments %s %s', async (flag, value) => {
+    const { program } = createHarness();
+
+    await expect(
+      program.parseAsync(['logs', 'local_test123', flag, value], { from: 'user' })
+    ).rejects.toMatchObject({ code: 'commander.invalidArgument' });
+  });
+
   it('prints follow-up hints for the nested `node workflow` group', async () => {
     const { tmpRoot, logs } = createHarness();
     // Register onto a nested `node workflow` subgroup on a fresh root so the
@@ -140,7 +152,9 @@ describe('registerLocalWorkflowCommands', () => {
     expect(logs).toContain('Run created: local_test123');
     await waitForRunStatus(tmpRoot, 'local_test123', 'completed');
 
-    await program.parseAsync(['logs', 'local_test123', '--follow', '--poll-interval', '1'], { from: 'user' });
+    await program.parseAsync(['logs', 'local_test123', '--offset', '0', '--follow', '--poll-interval', '1'], {
+      from: 'user',
+    });
     expect(getStdout()).toContain('workflow started local_test123');
     expect(getStdout()).toContain('workflow finished');
 
@@ -174,6 +188,34 @@ describe('registerLocalWorkflowCommands', () => {
       [path.join(runDir, 'monitor.mjs')],
       expect.objectContaining({ cwd: tmpRoot, detached: true })
     );
+  });
+
+  it('passes the Cloudflare Access token on to the workflow monitor, which may run this CLI again', async () => {
+    const spawnProcess = vi.fn(() => ({
+      pid: 4242,
+      unref: vi.fn(),
+    })) as unknown as LocalWorkflowDependencies['spawnProcess'];
+    const { program, tmpRoot } = createHarness({
+      spawnProcess,
+      env: {
+        PATH: process.env.PATH,
+        AGENT_RELAY_CF_ACCESS_CLIENT_ID: 'synthetic-id.access',
+        AGENT_RELAY_CF_ACCESS_CLIENT_SECRET: 'synthetic-secret',
+        AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE: '/synthetic/secret',
+        AGENT_RELAY_CF_ACCESS_ORIGINS: 'https://api.example.test',
+      },
+    });
+    fs.writeFileSync(path.join(tmpRoot, 'workflow.js'), 'console.log("workflow");\n', 'utf-8');
+
+    await program.parseAsync(['run', 'workflow.js'], { from: 'user' });
+
+    const env = (spawnProcess as unknown as ReturnType<typeof vi.fn>).mock.calls[0]![2]
+      .env as NodeJS.ProcessEnv;
+    expect(env.PATH).toBe(process.env.PATH);
+    expect(env.AGENT_RELAY_CF_ACCESS_ORIGINS).toBe('https://api.example.test');
+    expect(env.AGENT_RELAY_CF_ACCESS_CLIENT_ID).toBe('synthetic-id.access');
+    expect(env.AGENT_RELAY_CF_ACCESS_CLIENT_SECRET).toBe('synthetic-secret');
+    expect(env.AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE).toBe('/synthetic/secret');
   });
 
   it.each([

@@ -42,8 +42,9 @@
 //! submitting a prompt and Cursor running its `beforeSubmitPrompt` hooks is
 //! Cursor's own and cannot be closed from a hook.
 
-use super::inbox::{drain, hook_answer, pending, unclaim};
+use super::inbox::{drain, pending, unclaim};
 use super::{editor, payload_session, CursorConfig};
+use crate::relay::daemon::TurnEndAdvisory;
 use crate::relay::existing_session::platform;
 use crate::relay::process::ProcessTable;
 use serde::{Deserialize, Serialize};
@@ -102,21 +103,11 @@ fn generation(payload: &Value) -> Option<&str> {
 /// lock cannot be taken.
 fn locked<T>(config: &CursorConfig, session: &str, run: impl FnOnce() -> T) -> Option<T> {
     let dir = dir(config);
-    std::fs::create_dir_all(&dir).ok()?;
+    let _ = crate::platform::fs::create_private_dir_all(&dir);
     let _ = platform::set_mode(&config.inbox(), 0o700);
     let _ = platform::set_mode(&dir, 0o700);
-    use platform::OpenOptionsExt;
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(dir.join(format!(".{session}.lock")))
-        .ok()?;
-    fs2::FileExt::lock_exclusive(&lock).ok()?;
-    let result = run();
-    let _ = fs2::FileExt::unlock(&lock);
-    Some(result)
+    let _lock = crate::platform::fs::lock_exclusive(&dir.join(format!(".{session}.lock"))).ok()?;
+    Some(run())
 }
 
 fn read(config: &CursorConfig, session: &str) -> Option<Waiter> {
@@ -316,6 +307,93 @@ pub fn stop_seen(config: &CursorConfig, payload: &Value) {
     });
 }
 
+use crate::relay::{
+    process::ProcessInfo,
+    session_status::hook::{Hook, Phase},
+};
+
+// Activity is optional. A continuation must be able to discard it
+// without rewriting the turn history used for waiting and delivery.
+fn activity_path(config: &CursorConfig, sid: &str) -> PathBuf {
+    dir(config).join(format!("{sid}.activity"))
+}
+
+fn read_activity(config: &CursorConfig, sid: &str, generation: &str) -> Option<Hook> {
+    let (id, hook): (String, Hook) =
+        serde_json::from_slice(&std::fs::read(activity_path(config, sid)).ok()?).ok()?;
+    (id == generation).then_some(hook)
+}
+
+/// Unauthenticated turn_seen is deliberately insufficient. Only a holder
+/// proven by the normal hook route can attach evidence to this generation.
+pub(super) fn observe(
+    config: &CursorConfig,
+    table: &dyn ProcessTable,
+    helper: i32,
+    holder: Holder,
+    payload: &Value,
+) -> Option<()> {
+    let sid = payload_session(payload)?;
+    let generation = generation(payload)?;
+    let stop = payload["hook_event_name"] == "stop";
+    let phase = match payload["hook_event_name"].as_str()? {
+        "beforeSubmitPrompt" | "postToolUse" => Phase::InProgress,
+        "stop" if payload["status"] == "completed" => Phase::Idle,
+        "stop" => Phase::Unknown,
+        _ => return None,
+    };
+    let hook = Hook::capture(
+        table,
+        table.process(holder.pid())?,
+        table.process(helper)?,
+        sid,
+        phase,
+    )?;
+    locked(config, sid, || {
+        let turn = read_turn(config, sid)?;
+        if turn.generation != generation
+            || turn.ended != stop
+            || turn.earlier.iter().any(|s| s == generation)
+        {
+            return None;
+        }
+        let sample = hook.merge(read_activity(config, sid, generation));
+        let bytes = serde_json::to_vec(&(generation, sample)).ok()?;
+        let path = activity_path(config, sid);
+        if !replace(config, &path, &bytes) {
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+        Some(())
+    })?
+}
+
+/// A follow-up has been handed back to Cursor. Its next generation may
+/// have no prompt hook, so stop presenting the previous turn as idle.
+pub(super) fn continued(config: &CursorConfig, payload: &Value) -> Option<()> {
+    let sid = payload_session(payload)?;
+    let generation = generation(payload)?;
+    locked(config, sid, || {
+        let turn = read_turn(config, sid)?;
+        if turn.generation == generation && turn.ended {
+            std::fs::remove_file(activity_path(config, sid)).ok()?;
+        }
+        Some(())
+    })?
+}
+
+pub(crate) fn activity(config: &CursorConfig, sid: &str, p: ProcessInfo) -> Option<(i64, Phase)> {
+    if !super::is_session_id(sid) {
+        return None;
+    }
+    let turn = read_turn(config, sid)?;
+    let (at, phase) = read_activity(config, sid, &turn.generation)?.sample(p, sid)?;
+    if turn.generation.is_empty() || turn.ended == matches!(phase, Phase::InProgress) {
+        return None;
+    }
+    Some((at, phase))
+}
+
 /// Whether `payload` is a turn a hook waits after: a `stop` whose turn
 /// completed, with the turn's id.
 pub fn waits_after(payload: &Value) -> bool {
@@ -323,6 +401,17 @@ pub fn waits_after(payload: &Value) -> bool {
         && payload["status"] == "completed"
         && payload_session(payload).is_some()
         && generation(payload).is_some()
+}
+
+/// A stop naming a turn different from the recorded current one must not
+/// consume that turn's advisory. Missing generation evidence is supported.
+pub(super) fn stale_stop(config: &CursorConfig, payload: &Value) -> bool {
+    payload["hook_event_name"] == "stop"
+        && payload_session(payload)
+            .zip(generation(payload))
+            .is_some_and(|(session, generation)| {
+                current_turn(config, session).is_some_and(|current| current != generation)
+            })
 }
 
 /// What a waiting hook checks besides its conversation's inbox.
@@ -394,14 +483,45 @@ impl Holder {
 /// written in full. It answers at once when messages are pending,
 /// otherwise as soon as one is staged while this hook may still take it
 /// (module docs).
+///
+/// `advisory` (the build's turn-end advisory) goes only with the answer
+/// given at once as the turn ends, never with one the wait gives later; it
+/// is taken out of the option once that answer is written.
 pub fn wait(
     config: &CursorConfig,
     table: &dyn ProcessTable,
     holder: Holder,
     payload: &Value,
     watch: &Watch<'_>,
+    advisory: &mut Option<TurnEndAdvisory>,
     write: &mut dyn FnMut(&Value) -> bool,
 ) -> Ended {
+    wait_with_take(
+        config,
+        table,
+        holder,
+        payload,
+        watch,
+        (advisory, &mut || None),
+        write,
+    )
+}
+
+/// The core hook's lazy take: called only inside the guarded initial claim,
+/// never by the poll loop or a hook that was stopped, retired or removed.
+pub(super) fn wait_with_take(
+    config: &CursorConfig,
+    table: &dyn ProcessTable,
+    holder: Holder,
+    payload: &Value,
+    watch: &Watch<'_>,
+    initial: (
+        &mut Option<TurnEndAdvisory>,
+        &mut dyn FnMut() -> Option<TurnEndAdvisory>,
+    ),
+    write: &mut dyn FnMut(&Value) -> bool,
+) -> Ended {
+    let (advisory, take) = initial;
     let waiting = match Waiting::new(config, table, holder, payload, watch.pid) {
         Ok(waiting) => waiting,
         Err(ended) => return ended,
@@ -419,7 +539,14 @@ pub fn wait(
                 (watch.claiming)(&mut || {
                     (!store(config, waiting.session, &waiting.me))
                         .then_some(Ended::Failed)
-                        .or_else(|| answer(config, payload, write))
+                        .or_else(|| {
+                            if advisory.is_none() {
+                                *advisory = take();
+                            }
+                            // A socket take can block while shutdown or
+                            // cancellation asks this hook to stop.
+                            interrupted(watch).or_else(|| answer(config, payload, advisory, write))
+                        })
                 })
             })
     });
@@ -428,11 +555,13 @@ pub fn wait(
         Some(Some(ended)) => ended,
         Some(None) => waiting.poll(payload, watch, write),
     };
-    locked(config, waiting.session, || {
-        if waiting.mine() {
-            let _ = std::fs::remove_file(waiter_file(config, waiting.session));
-        }
-    });
+    if waiter_file(config, waiting.session).exists() {
+        locked(config, waiting.session, || {
+            if waiting.mine() {
+                let _ = std::fs::remove_file(waiter_file(config, waiting.session));
+            }
+        });
+    }
     ended
 }
 
@@ -442,11 +571,14 @@ pub fn wait(
 fn answer(
     config: &CursorConfig,
     payload: &Value,
+    advisory: &mut Option<TurnEndAdvisory>,
     write: &mut dyn FnMut(&Value) -> bool,
 ) -> Option<Ended> {
-    let answer = hook_answer(config, payload)?;
+    let text = advisory.as_ref().map(|advisory| advisory.text.as_str());
+    let answer = super::inbox::hook_answer_with(config, payload, text)?;
     Some(if write(&answer.output) {
         drain(&answer.claimed);
+        advisory.take();
         Ended::Answered
     } else {
         unclaim(config, &answer.claimed);
@@ -526,9 +658,9 @@ impl<'a> Waiting<'a> {
             }
             if !pending(self.config, self.session).is_empty() {
                 let taken = locked(self.config, self.session, || {
-                    self.gone()
-                        .or_else(|| self.shared())
-                        .or_else(|| (watch.claiming)(&mut || answer(self.config, payload, write)))
+                    self.gone().or_else(|| self.shared()).or_else(|| {
+                        (watch.claiming)(&mut || answer(self.config, payload, &mut None, write))
+                    })
                 });
                 match taken {
                     None => return Ended::Failed,

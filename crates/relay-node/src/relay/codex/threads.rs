@@ -6,7 +6,7 @@
 
 use super::CodexConfig;
 use rusqlite::{Connection, OpenFlags};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -177,10 +177,16 @@ const ORDER: &str = "order by 5 desc";
 /// (`archived` would walk every unarchived thread) instead of the key's.
 const ID_MATCHES: &str = "id in (?1, lower(?1), upper(?1))";
 
-/// [`read_one`]'s statement.
-fn read_one_sql(columns: &HashSet<String>) -> Option<String> {
+/// [`read_one`]'s statement; `any_source` drops its source filter for
+/// [`read_unarchived`].
+fn read_one_sql(columns: &HashSet<String>, any_source: bool) -> Option<String> {
+    let source = if any_source {
+        ""
+    } else {
+        " and +source in ('cli', 'vscode', 'exec')"
+    };
     Some(format!(
-        "select {} from threads where {ID_MATCHES} and +archived = 0 and +source in ('cli', 'vscode', 'exec') limit 1",
+        "select {} from threads where {ID_MATCHES} and +archived = 0{source} limit 1",
         select_list(columns)?
     ))
 }
@@ -199,6 +205,25 @@ fn exists_sql(archived: bool) -> String {
 /// [`rollout_column`]'s statement.
 fn rollout_sql() -> String {
     format!("select rollout_path from threads where {ID_MATCHES} limit 1")
+}
+
+/// Whether Codex has persisted none of these threads. An unreadable database
+/// is `None`, so a caller must not treat the threads as new empty chats.
+pub(crate) fn none_recorded(config: &CodexConfig, threads: &BTreeSet<String>) -> Option<bool> {
+    with_connection(config, Duration::from_millis(250), |connection| {
+        let mut statement = connection
+            .prepare(&format!(
+                "select exists(select 1 from threads where {ID_MATCHES})"
+            ))
+            .ok()?;
+        for thread in threads {
+            let recorded: bool = statement.query_row([thread], |row| row.get(0)).ok()?;
+            if recorded {
+                return Some(false);
+            }
+        }
+        Some(true)
+    })
 }
 
 /// [`read_recent`]'s statement: the newest `?1` of the person's threads.
@@ -321,13 +346,88 @@ pub fn created_since(config: &CodexConfig, since_ms: i64, scan: usize) -> Option
 /// bounded recent list: missing, archived and sub-agent threads are not
 /// found. `codex exec` threads count here.
 pub fn read_one(config: &CodexConfig, id: &str) -> Option<CodexThread> {
+    read_thread(config, id, false)
+}
+
+/// Visible catalog rows matching a bounded set of already verified native IDs.
+pub(super) fn catalog_ids(
+    config: &CodexConfig,
+    ids: impl IntoIterator<Item = String>,
+) -> HashSet<String> {
+    let ids: Vec<_> = ids.into_iter().collect();
+    if ids.is_empty() {
+        return HashSet::new();
+    }
+    with_connection(config, Duration::from_secs(2), |connection| {
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT lower(t.id) FROM json_each(?1) AS requested
+             JOIN threads t ON t.id IN (requested.value, upper(requested.value))
+             WHERE +t.archived = 0 AND +t.source IN ('cli', 'vscode', 'exec')",
+            )
+            .ok()?;
+        let ids = serde_json::to_string(&ids).ok()?;
+        let rows = statement.query_map([ids], |row| row.get(0)).ok()?;
+        rows.collect::<Result<HashSet<_>, _>>().ok()
+    })
+    .unwrap_or_default()
+}
+
+/// The unarchived thread `id` of any source, for forking: a session an app
+/// server created is listed under its own source label, which
+/// [`read_one`] leaves out.
+pub fn read_unarchived(config: &CodexConfig, id: &str) -> Option<CodexThread> {
+    read_thread(config, id, true)
+}
+
+fn read_thread(config: &CodexConfig, id: &str, any_source: bool) -> Option<CodexThread> {
     if !crate::relay::store::is_uuid(id) {
         return None;
     }
     with_connection(config, Duration::from_secs(2), |connection| {
         let columns = columns(connection)?;
-        let sql = read_one_sql(&columns)?;
+        let sql = read_one_sql(&columns, any_source)?;
         let found = connection.query_row(&sql, [id], row).ok()?;
+        Some(thread(found))
+    })
+}
+
+/// A root user chat held by a trusted runtime, outside the recent-history
+/// page. Internal/prewarmed and exec sessions never become automatic agents.
+pub(crate) fn read_runtime_user(
+    config: &CodexConfig,
+    id: &str,
+    native_user_turn: impl FnOnce() -> bool,
+) -> Option<CodexThread> {
+    if !crate::relay::store::is_uuid(id) {
+        return None;
+    }
+    with_connection(config, Duration::from_secs(2), |connection| {
+        let columns = columns(connection)?;
+        let user_event = if columns.contains("has_user_event") {
+            "coalesce(has_user_event, 0)"
+        } else {
+            "0"
+        };
+        let root = if columns.contains("thread_source") {
+            " and +thread_source = 'user'"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "select {}, {user_event} from threads where {ID_MATCHES} and +archived = 0 \
+            and +source in ('cli', 'vscode'){root} limit 1",
+            select_list(&columns)?
+        );
+        let (found, has_user_event) = connection
+            .query_row(&sql, [id], |r| Ok((row(r)?, r.get::<_, i64>(5)? == 1)))
+            .ok()?;
+        if !has_user_event && !native_user_turn() {
+            return None;
+        }
+        if is_relay_spawned_title(found.1.as_deref().unwrap_or_default()) {
+            return None;
+        }
         Some(thread(found))
     })
 }
@@ -354,6 +454,40 @@ pub fn contains_unarchived(config: &CodexConfig, id: &str) -> Option<bool> {
     })
 }
 
+/// Those of `ids` with an unarchived catalog row, read over one connection
+/// ([`contains_unarchived`] for many): `None` when the catalog, or any one
+/// id's row, cannot be read, so a caller proving that a thread is in one
+/// Codex home only is never handed a partial answer.
+pub fn unarchived_ids_checked<'a>(
+    config: &CodexConfig,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Option<HashSet<String>> {
+    let ids: Vec<&str> = ids
+        .into_iter()
+        .filter(|id| crate::relay::store::is_uuid(id))
+        .collect();
+    if ids.is_empty() {
+        return Some(HashSet::new());
+    }
+    with_connection(config, Duration::from_secs(2), |connection| {
+        let columns = columns(connection)?;
+        if !["id", "archived"]
+            .iter()
+            .all(|column| columns.contains(*column))
+        {
+            return None;
+        }
+        let mut statement = connection.prepare_cached(&exists_sql(false)).ok()?;
+        let mut held = HashSet::new();
+        for id in ids {
+            if statement.query_row([id], |row| row.get(0)).ok()? {
+                held.insert(id.to_string());
+            }
+        }
+        Some(held)
+    })
+}
+
 /// Those of `ids` whose catalog row says the thread is archived, read over
 /// one connection. A missing row is not archived, and an unreadable
 /// catalog archives nothing, so neither ever retires an agent.
@@ -361,12 +495,22 @@ pub fn archived_ids<'a>(
     config: &CodexConfig,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> HashSet<String> {
+    archived_ids_checked(config, ids).unwrap_or_default()
+}
+
+/// [`archived_ids`] that keeps a failed read: `None` when the catalog, or
+/// any one id's row, cannot be read, so a caller that needs every home's
+/// answer is never handed a partial one.
+pub fn archived_ids_checked<'a>(
+    config: &CodexConfig,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Option<HashSet<String>> {
     let ids: Vec<&str> = ids
         .into_iter()
         .filter(|id| crate::relay::store::is_uuid(id))
         .collect();
     if ids.is_empty() {
-        return HashSet::new();
+        return Some(HashSet::new());
     }
     with_connection(config, Duration::from_secs(2), |connection| {
         let columns = columns(connection)?;
@@ -377,14 +521,14 @@ pub fn archived_ids<'a>(
             return None;
         }
         let mut statement = connection.prepare_cached(&exists_sql(true)).ok()?;
-        Some(
-            ids.into_iter()
-                .filter(|id| statement.query_row([id], |row| row.get(0)).unwrap_or(false))
-                .map(str::to_string)
-                .collect(),
-        )
+        let mut archived = HashSet::new();
+        for id in ids {
+            if statement.query_row([id], |row| row.get(0)).ok()? {
+                archived.insert(id.to_string());
+            }
+        }
+        Some(archived)
     })
-    .unwrap_or_default()
 }
 
 /// The thread's recorded rollout path.
@@ -611,6 +755,12 @@ pub(crate) mod tests {
         );
         assert!(read_one(&config, "10000000-0000-0000-0000-000000000004").is_some());
         assert_eq!(
+            read_unarchived(&config, "10000000-0000-0000-0000-000000000003").map(|t| t.id),
+            Some("10000000-0000-0000-0000-000000000003".to_string()),
+            "a fork reads a thread of any source"
+        );
+        assert!(read_unarchived(&config, "10000000-0000-0000-0000-000000000002").is_none());
+        assert_eq!(
             contains_unarchived(&config, "10000000-0000-0000-0000-000000000003"),
             Some(true),
             "an exact unarchived row is recognized with any source"
@@ -633,6 +783,23 @@ pub(crate) mod tests {
             ),
             HashSet::from(["10000000-0000-0000-0000-000000000002".to_string()]),
             "only an existing archived row is archived"
+        );
+        assert_eq!(
+            archived_ids_checked(&config, ["10000000-0000-0000-0000-000000000002"]),
+            Some(HashSet::from([
+                "10000000-0000-0000-0000-000000000002".to_string()
+            ])),
+        );
+        // A catalog that cannot be read is no answer, not "none archived".
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::write(unreadable.path().join("state_5.sqlite"), "not a database").unwrap();
+        let unreadable_config = super::tests::config(unreadable.path());
+        assert_eq!(
+            archived_ids_checked(&unreadable_config, ["10000000-0000-0000-0000-000000000002"]),
+            None
+        );
+        assert!(
+            archived_ids(&unreadable_config, ["10000000-0000-0000-0000-000000000002"]).is_empty()
         );
         for missing in [
             "00000000-0000-0000-0000-999999999999",
@@ -752,7 +919,7 @@ pub(crate) mod tests {
             rollout_sql(),
             exists_sql(false),
             exists_sql(true),
-            read_one_sql(&columns).unwrap(),
+            read_one_sql(&columns, false).unwrap(),
         ] {
             let plan = plan(&db, &sql);
             assert!(plan.contains("sqlite_autoindex_threads_1"), "{sql}: {plan}");

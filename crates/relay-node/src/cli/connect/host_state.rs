@@ -2,7 +2,7 @@
 
 use anyhow::{ensure, Result};
 
-use super::{parse_iso_ms, random_id, HostState, SafeError};
+use super::{expired_locally, random_id, HostState, SafeError};
 
 /// Cloud creates and extends rooms for at most 7 days. The parser still
 /// accepts the older 30-day maximum so a host can rejoin a room an earlier CLI
@@ -29,14 +29,8 @@ pub(super) fn for_create(
     minutes: u32,
     name: Option<String>,
 ) -> Result<HostState> {
-    let live = saved.filter(|state| {
-        !state
-            .expires_at
-            .as_deref()
-            .and_then(parse_iso_ms)
-            .is_some_and(|expiry| expiry <= crate::relay::state::now_ms())
-    });
-    let state = match live {
+    let live = saved.filter(|state| !expired_locally(state, crate::relay::state::now_ms()));
+    let mut state = match live {
         Some(state) => state,
         None => HostState {
             session: random_id()?,
@@ -48,10 +42,19 @@ pub(super) fn for_create(
             link: None,
             expires_at: None,
             host_claim: None,
+            ..HostState::default()
         },
     };
     if state.link.is_none() {
         check_new_room_minutes(minutes)?;
+    }
+    if state.name_rejected && state.link.is_none() && state.host_claim.is_none() {
+        // The site refused the last request's name before creating anything:
+        // this create replaces that request.
+        state.task = task.clone();
+        state.minutes = minutes;
+        state.name = name.clone();
+        state.name_rejected = false;
     }
     ensure!(
         state.task == task && state.minutes == minutes && state.name == name,
@@ -103,6 +106,7 @@ mod tests {
             link: link.map(Into::into),
             expires_at: None,
             host_claim: None,
+            ..HostState::default()
         }
     }
 

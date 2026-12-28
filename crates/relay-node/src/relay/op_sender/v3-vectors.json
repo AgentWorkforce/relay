@@ -1,0 +1,62 @@
+{
+  "version": 3,
+  "warning": "PUBLIC TEST KEYS ONLY; never live credentials",
+  "test_private_key_pkcs8": "MC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f",
+  "public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+  "body": "{\"to\":\"worker\",\"text\":\"approved dev canary\"}",
+  "proof": {
+    "v": 3,
+    "workspace_id": "rw_test",
+    "agent_id": "300000000000000001",
+    "incarnation_id": "si_test",
+    "request_key": "request-001",
+    "method": "POST",
+    "path": "/v1/dm",
+    "body_sha256": "379ab2c86898415fd6a1fd03554912646d361fdf119414622a10a1659171cd9f",
+    "signature": "o6B4O4doyGp5rndqAcW_39xOOT9ADynYV5xcCnVzVx5kvlPKIdMcckvXchaQQqWINPUoiCql-YWwporFL-8HBA"
+  },
+  "proof_header": "eyJ2IjozLCJ3b3Jrc3BhY2VfaWQiOiJyd190ZXN0IiwiYWdlbnRfaWQiOiIzMDAwMDAwMDAwMDAwMDAwMDEiLCJpbmNhcm5hdGlvbl9pZCI6InNpX3Rlc3QiLCJyZXF1ZXN0X2tleSI6InJlcXVlc3QtMDAxIiwibWV0aG9kIjoiUE9TVCIsInBhdGgiOiIvdjEvZG0iLCJib2R5X3NoYTI1NiI6IjM3OWFiMmM4Njg5ODQxNWZkNmExZmQwMzU1NDkxMjY0NmQzNjFmZGYxMTk0MTQ2MjJhMTBhMTY1OTE3MWNkOWYiLCJzaWduYXR1cmUiOiJvNkI0TzRkb3lHcDVybmRxQWNXXzM5eE9PVDlBRHluWVY1eGNDblZ6Vng1a3ZsUEtJZE1jY2t2WGNoYVFRcVdJTlBVb2lDcWwtWVd3cG9yRkwtOEhCQSJ9",
+  "intent_transcript": "[\"relaycast.op-sender.intent.v3\",\"rw_test\",\"300000000000000001\",\"si_test\",\"request-001\",\"POST\",\"/v1/dm\",\"379ab2c86898415fd6a1fd03554912646d361fdf119414622a10a1659171cd9f\"]",
+  "original_proof_sha256": "4fffaad04b0ebb8077024448743c494b3f5c785d818b101845de5f5874223e85",
+  "translation_key": "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio",
+  "translation": {
+    "v": 3,
+    "translator_id": "gate-test",
+    "key_id": "key-test",
+    "audience": "https://engine.example",
+    "purpose": "op-sender:attest",
+    "issued_at": "2026-12-01T09:00:00.000Z",
+    "expires_at": "2026-12-01T09:00:30.000Z",
+    "original_proof_sha256": "4fffaad04b0ebb8077024448743c494b3f5c785d818b101845de5f5874223e85",
+    "final_path": "/v1/dm",
+    "final_body_sha256": "379ab2c86898415fd6a1fd03554912646d361fdf119414622a10a1659171cd9f",
+    "target_kind": "agent",
+    "target_id": "300000000000000002",
+    "mapping_revision": "revision-001",
+    "signature": "g2XJgwmtQU2LUZW21I0EhJk-SXvHc0DIAHxN5pj1mTo"
+  },
+  "translation_transcript": "[\"relaycast.op-sender.translation.v3\",\"gate-test\",\"key-test\",\"https://engine.example\",\"op-sender:attest\",\"2026-12-01T09:00:00.000Z\",\"2026-12-01T09:00:30.000Z\",\"rw_test\",\"300000000000000001\",\"si_test\",\"request-001\",\"4fffaad04b0ebb8077024448743c494b3f5c785d818b101845de5f5874223e85\",\"POST\",\"/v1/dm\",\"379ab2c86898415fd6a1fd03554912646d361fdf119414622a10a1659171cd9f\",\"agent\",\"300000000000000002\",\"revision-001\"]",
+  "enrollment": {
+    "operation": "enroll",
+    "enrollment_request_id": "enroll-001",
+    "approved_enrollment_ref": "enrollment-test",
+    "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+    "expected_current_id": null
+  },
+  "challenge_id": "challenge-test",
+  "challenge": "ERERERERERERERERERERERERERERERERERERERERERE",
+  "enrollment_transcript": "[\"relaycast.op-sender.enrollment.v3\",\"enroll\",\"rw_test\",\"300000000000000001\",\"enroll-001\",\"enrollment-test\",\"\",\"A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg\",\"challenge-test\",\"ERERERERERERERERERERERERERERERERERERERERERE\"]",
+  "enrollment_signature": "ymbOs1T674N0Vr4t2cNcc2H6jIqUjOIQjzxEIVl3NjQgp4ki5byngvtCP40-oe7Ho4jptwULQJohKot2ncTbCQ",
+  "negative_cases": [
+    "changed body",
+    "different actor",
+    "different workspace",
+    "different epoch",
+    "different request key",
+    "different parent path",
+    "changed translation target",
+    "wrong purpose/audience/kid",
+    "expired translation",
+    "same actor/key under newer epoch"
+  ]
+}

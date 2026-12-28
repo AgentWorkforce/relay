@@ -529,7 +529,11 @@ export function registerFleetCommands(
         // rejects that pair), matching the spawn path's minted-token client.
         const relay = deps.sdk.createAgentRelay(
           launcherName
-            ? { token, baseUrl: resolveWorkspaceTransport(clientOptions).baseUrl }
+            ? {
+                token,
+                baseUrl: resolveWorkspaceTransport(clientOptions).baseUrl,
+                baseUrlSource: 'minted' as const,
+              }
             : { ...clientOptions, token }
         );
         const invocation = await relay.messaging.commands.getInvocation('spawn', invocationId);
@@ -723,6 +727,7 @@ export function registerFleetCommands(
       let liveRepository: CloudRelayfileRepositoryMaterialization | undefined;
       let sandboxMountPaths: string[] | undefined;
       let workspaceRelay: ReturnType<FleetCommandDependencies['sdk']['createWorkspaceRelay']> | undefined;
+      let workspaceRelayTransport: ReturnType<typeof resolveWorkspaceTransport> | undefined;
       let relaycastClientOptions = clientOptions;
       let legacyWorkspaceClientOptions = clientOptions;
       if (useSandbox) {
@@ -835,6 +840,7 @@ export function registerFleetCommands(
           );
         }
         if (!relayWorkspaceId && sandboxProvider !== undefined && sandboxProvider !== 'agent37') {
+          workspaceRelayTransport = resolveWorkspaceTransport(legacyWorkspaceClientOptions);
           workspaceRelay = deps.sdk.createWorkspaceRelay(legacyWorkspaceClientOptions);
           const workspaceInfo = await workspaceRelay.workspace.info();
           relayWorkspaceId = workspaceInfo.id?.trim();
@@ -1067,6 +1073,7 @@ export function registerFleetCommands(
               workspaceKey: target.relaycastApiKey,
               baseUrl: target.baseUrl,
             };
+            workspaceRelayTransport = resolveWorkspaceTransport(relaycastClientOptions);
             workspaceRelay = deps.sdk.createWorkspaceRelay(relaycastClientOptions);
             const postEnsureWorkspace = await workspaceRelay.workspace.info();
             const postEnsureWorkspaceId = postEnsureWorkspace.id?.trim();
@@ -1191,9 +1198,13 @@ export function registerFleetCommands(
           // not carry enough provenance to prove they belong to that transport.
           let agentToken = sandbox ? undefined : resolveAgentToken(clientOptions);
           if (!agentToken) {
-            workspaceRelay ??= deps.sdk.createWorkspaceRelay(
-              sandbox?.relaycastTarget ? relaycastClientOptions : legacyWorkspaceClientOptions
-            );
+            if (!workspaceRelay) {
+              const launcherOptions = sandbox?.relaycastTarget
+                ? relaycastClientOptions
+                : legacyWorkspaceClientOptions;
+              workspaceRelayTransport = resolveWorkspaceTransport(launcherOptions);
+              workspaceRelay = deps.sdk.createWorkspaceRelay(launcherOptions);
+            }
             const pendingLauncherName = `fleet-spawn-launcher-${randomUUID().slice(0, 8)}`;
             const launcher = await workspaceRelay.workspace.register(
               {
@@ -1215,8 +1226,12 @@ export function registerFleetCommands(
           // passing both authorities to the agent client is rejected by the
           // SDK and would prevent every sandbox placement from dispatching.
           const relay = deps.sdk.createAgentRelay(
-            sandbox
-              ? { token: agentToken, baseUrl: relaycastClientOptions.baseUrl }
+            launcherName
+              ? {
+                  token: agentToken,
+                  baseUrl: workspaceRelayTransport?.baseUrl,
+                  baseUrlSource: 'minted' as const,
+                }
               : { ...relaycastClientOptions, token: agentToken }
           );
           // Placement alone only proves the node accepted the dispatch. A node

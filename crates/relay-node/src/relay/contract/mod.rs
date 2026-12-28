@@ -127,6 +127,7 @@ methods! {
 
     // Agents on this computer.
     SessionsList = "sessions.list", Always, NoParams => LocalSessions;
+    SessionsNavigation = "sessions.navigation", Always, SessionNavigationParams => SessionNavigation;
     SessionsTitleCapability = "sessions.title.capability", Always, SessionTitleIdentity => SessionTitleCapability;
     SessionsTitleSet = "sessions.title.set", Always, SessionTitleSetParams => SessionTitleUpdated;
     SessionsManagedLaunch = "sessions.managed.launch", Always, ManagedLaunchParams => ManagedSessionStarted;
@@ -170,6 +171,8 @@ methods! {
     MessagesConversations = "messages.conversations", Always, NoParams => Conversations;
     MessagesHistory = "messages.history", Always, HistoryParams => History;
     MessagesSend = "messages.send", Always, SendParams => SentMessage;
+    MessagesInbox = "messages.inbox", Always, NoParams => MessageInbox;
+    MessagesMarkRead = "messages.mark_read", Always, MarkReadParams => Done;
     PeopleList = "people.list", Always, NoParams => People;
 
     // Platform services.

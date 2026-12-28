@@ -1,0 +1,10 @@
+{
+  "number": 2507,
+  "title": "feat(core): let the host pick the login for a spawn that names none",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-20T21:21:38Z",
+  "mergeCommit": "e11978d7bb43880011bb78654b30c3d0a0632ac2",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

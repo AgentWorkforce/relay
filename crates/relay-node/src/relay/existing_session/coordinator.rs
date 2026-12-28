@@ -6,6 +6,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The longest a delivery may take. A Muse courier must start an interactive
+/// Muse (up to its 60s readiness window) and run one model turn, so the open
+/// Muse route asks for 120s; other routes ask for 30s or less.
+pub const MAX_INJECT_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub struct Coordinator {
     gate: Gate,
     pub(super) journal: Journal,
@@ -28,6 +33,20 @@ impl Coordinator {
     }
 
     pub fn inject(&self, request: &Request<'_>) -> Outcome {
+        self.inject_inner(request, None)
+    }
+    pub(crate) fn inject_checked(
+        &self,
+        request: &Request<'_>,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Outcome {
+        self.inject_inner(request, Some(admit))
+    }
+    fn inject_inner(
+        &self,
+        request: &Request<'_>,
+        admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
+    ) -> Outcome {
         match self.gate.eligibility(request.binding) {
             Eligibility::Eligible => {}
             Eligibility::Disabled => return Outcome::Refused(Failure::Disabled),
@@ -43,7 +62,7 @@ impl Coordinator {
             || !printable(request.message_id, 256)
             || request.text.is_empty()
             || request.text.len() > 65_536
-            || !(Duration::from_secs(1)..=Duration::from_secs(30)).contains(&request.timeout)
+            || !(Duration::from_secs(1)..=MAX_INJECT_TIMEOUT).contains(&request.timeout)
         {
             return Outcome::Refused(Failure::ProviderRefused);
         }
@@ -58,7 +77,10 @@ impl Coordinator {
                 Ok(Claim::RequestConflict) => Outcome::Refused(Failure::RequestConflict),
                 Ok(Claim::Unclaimed) => Outcome::Retry(Failure::JournalUnavailable),
                 Ok(Claim::Send(command_id)) => {
-                    let outcome = adapter.inject(request, &command_id);
+                    let outcome = match admit {
+                        Some(admit) => adapter.inject_checked(request, &command_id, admit),
+                        None => adapter.inject(request, &command_id),
+                    };
                     if self
                         .journal
                         .settle(request, &command_id, &outcome, false)

@@ -412,7 +412,7 @@ impl Served {
         let ts = now_ms();
         let challenge = json!({ "type": "event", "event": "connect.challenge", "payload": { "nonce": nonce, "ts": ts } });
         if socket
-            .send(tungstenite::Message::Text(challenge.to_string()))
+            .send(tungstenite::Message::Text(challenge.to_string().into()))
             .is_err()
         {
             return true;
@@ -434,7 +434,7 @@ impl Served {
             };
             let Some(response) = response else { break };
             if socket
-                .send(tungstenite::Message::Text(response.to_string()))
+                .send(tungstenite::Message::Text(response.to_string().into()))
                 .is_err()
             {
                 break;
