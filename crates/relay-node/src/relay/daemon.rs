@@ -130,6 +130,13 @@ impl Config {
             .observer
             .then_some(Path::new(crate::relay::observer::DATA_DIR)));
         let app_data_dir = app_store::resolve_data_dir(data_dir, &lookup, &home);
+        if options.observer && !crate::relay::observer::is_data_dir(&app_data_dir) {
+            return Err(SafeError(format!(
+                "An observer's --app-data-dir must be a folder named {}.",
+                crate::relay::observer::DATA_DIR
+            ))
+            .into());
+        }
         Ok(Config {
             paths,
             home,
@@ -816,25 +823,21 @@ pub fn serve_with(options: ServeOptions, build: PluginBuilder) -> Result<()> {
         // Before the socket exists: a client that sees it may signal at once.
         let stop_signals = StopSignals::register();
         let socket = BoundSocket::bind(&config.paths)?;
-        // A CLI-managed core writes into Pi's folder only once relay init
-        // turns `pi_extension` on for a person who chose Pi.
-        let mut local = crate::relay::local::plugins_with_options(
-            &config,
-            None,
-            (build.profile)(&config),
-            !options.cli_managed && !options.observer,
-            if options.observer {
-                Default::default()
-            } else {
-                (build.session_sources)(&config)
-            },
-        );
-        if let Some(relay_send) = &mut local.relay_send {
-            relay_send.agent_led_defaults_at_start = own_defaults(&options).agent_led;
-        }
         let plugins = if options.observer {
-            crate::relay::observer::plugins(local)
+            crate::relay::local::discovery_plugins(&config, (build.profile)(&config))
         } else {
+            // A CLI-managed core writes into Pi's folder only once relay init
+            // turns `pi_extension` on for a person who chose Pi.
+            let mut local = crate::relay::local::plugins_with_options(
+                &config,
+                None,
+                (build.profile)(&config),
+                !options.cli_managed,
+                (build.session_sources)(&config),
+            );
+            if let Some(relay_send) = &mut local.relay_send {
+                relay_send.agent_led_defaults_at_start = own_defaults(&options).agent_led;
+            }
             (build.finish)(local, &config, &options)
         };
         let (core, signals) = Core::with_plugins(config, plugins);
@@ -985,13 +988,14 @@ async fn run_with(
     let listener = socket
         .take_listener()
         .context("the socket is already being served")?;
+    // Before the first client: `sessions.list` must say discovery is under way.
+    let watchers = watchers::start(&core);
     let server = tokio::spawn(server::accept_loop(
         listener,
         core.clone(),
         core.shutdown_requested(),
     ));
     let relay_send = serve_relay_send(&core);
-    let watchers = watchers::start(&core);
 
     tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
     // Questions a managed OpenCode session's question tool asks.

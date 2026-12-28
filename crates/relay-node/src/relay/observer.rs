@@ -12,22 +12,24 @@
 //! - its own data directory ([`DATA_DIR`]), so no registration, setting or
 //!   queued message of another core is opened;
 //! - no session socket or pointer, hooks, settings, workspace, account,
-//!   injector or spawner ([`plugins`]), and no record of the configuration
+//!   injector or spawner (`local::discovery_plugins`), and no record of the configuration
 //!   folders running agents use, which it only reads;
 //! - only [`METHODS`] on the bridge.
 //!
 //! What it cannot see follows from that: evidence kept in another core's own
 //! records (the hooks of Cursor, Devin and Antigravity) leaves a session
-//! `unknown`; remote sessions need an account; and an agent running with a
+//! `unknown`; remote sessions need an account; OpenClaw's
+//! agents are not listed, as asking its Gateway means pairing a device that
+//! may write there; and an agent running with a
 //! configuration folder that is neither beside the default one, set in the
 //! environment nor recorded by another core is not found.
 
 use crate::relay::contract::method;
-use crate::relay::daemon::{self, BoundSocket, Core, Plugins, StopSignals};
+use crate::relay::daemon::{self, BoundSocket, Core, StopSignals};
 use crate::relay::protocol::BRIDGE_VERSION;
 use crate::relay::server;
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,6 +37,12 @@ use std::time::{Duration, Instant};
 /// The observer's data directory, beside the desktop app's. The name makes
 /// it a profile build (`outbound::Build`), which owns no shared integration.
 pub const DATA_DIR: &str = "com.agentrelay.desktop.observer";
+
+/// Whether `path` is an observer's data directory. `serve --observer` takes
+/// no other, so it can never open a messaging core's store.
+pub(crate) fn is_data_dir(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == DATA_DIR)
+}
 
 /// The shared observer's socket, beside the default one. It names the bridge
 /// version so tools on different ones never replace each other's observer.
@@ -56,17 +64,6 @@ pub const METHODS: &[&str] = &[
 /// Whether `core` answers `name`: an observer only [`METHODS`].
 pub(crate) fn admits(core: &Core, name: &str) -> bool {
     !core.observer.load(SeqCst) || METHODS.contains(&name)
-}
-
-/// Of this computer's plugins, only session discovery and the process table
-/// it shares.
-pub(crate) fn plugins(local: Plugins) -> Plugins {
-    crate::relay::config_dirs::leave_running_unrecorded();
-    Plugins {
-        sessions: local.sessions,
-        processes: local.processes,
-        ..Plugins::default()
-    }
 }
 
 /// How long a shared observer waits for another client before it stops.
@@ -137,7 +134,7 @@ impl Drop for OpenConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relay::daemon::Config;
+    use crate::relay::daemon::{Config, Plugins};
     use crate::relay::paths::CorePaths;
 
     fn core(home: &std::path::Path) -> Arc<Core> {

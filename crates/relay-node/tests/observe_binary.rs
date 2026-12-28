@@ -35,7 +35,7 @@ impl Home {
             .env("AGENT_RELAY_CORE_SOCKET", self.socket())
             .args(args);
         if cfg!(windows) {
-            for key in ["SystemRoot", "SystemDrive", "TEMP", "TMP", "PATH"] {
+            for key in ["SystemRoot", "SystemDrive", "PATH"] {
                 if let Some(value) = std::env::var_os(key) {
                     command.env(key, value);
                 }
@@ -44,6 +44,10 @@ impl Home {
                 .env("USERPROFILE", self.0.path())
                 .env("APPDATA", self.0.path().join("roaming"))
                 .env("LOCALAPPDATA", self.0.path().join("local"));
+        }
+        // A killed command cannot remove its private observer's directory.
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            command.env(key, self.0.path());
         }
         command
     }
@@ -285,4 +289,74 @@ fn a_core_too_old_to_report_states_is_left_alone() {
     // Long enough for it to have looked at the old core again.
     std::thread::sleep(Duration::from_secs(6));
     assert!(methods.try_iter().all(|method| method == "hello"));
+}
+
+/// Whatever it is told, an observer never opens another core's data.
+#[test]
+fn an_observer_refuses_another_cores_data_directory() {
+    let home = Home::new();
+    let refused = home
+        .command(&[
+            "serve",
+            "--observer",
+            "--app-data-dir",
+            "com.agentrelay.desktop",
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("must be a folder named"),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read_dir(home.0.path()).unwrap().count(), 0);
+}
+
+/// Hermes is only asked whether its API answers, so an observer lists it.
+#[cfg(unix)]
+#[test]
+fn an_observer_lists_a_running_hermes() {
+    let home = Home::new();
+    let profile = home.0.path().join(".hermes/profiles/relay");
+    std::fs::create_dir_all(&profile).unwrap();
+    let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = api.local_addr().unwrap().port();
+    std::fs::write(
+        profile.join(".env"),
+        format!(
+            "API_SERVER_ENABLED=true\nAPI_SERVER_KEY=test-key-0123456789\nAPI_SERVER_PORT={port}\n"
+        ),
+    )
+    .unwrap();
+    let (asked, requests) = mpsc::channel();
+    std::thread::spawn(move || {
+        for mut stream in api.incoming().map_while(Result::ok) {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            let _ = reader.read_line(&mut request);
+            let mut header = String::from("-");
+            while !header.trim().is_empty() {
+                header.clear();
+                let _ = reader.read_line(&mut header);
+            }
+            let _ = asked.send(request);
+            let body =
+                json!({"features": {"runs_idempotency": {"supported": true, "durable": true}}})
+                    .to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let observe = Observe::start(&home, "private");
+    observe.until("Hermes", |line| {
+        line["sessions"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["target"]["kind"] == "hermes"))
+    });
+    assert!(requests
+        .try_iter()
+        .all(|request| request.starts_with("GET /v1/capabilities ")));
 }

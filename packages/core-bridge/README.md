@@ -30,9 +30,11 @@ watcher.onSessions((sessions) => {
   for (const session of sessions) console.log(session.title, session.work_status?.state ?? 'unknown');
 });
 watcher.onCore((core) => console.log(core.state));
-const where = await watcher.navigation(session.target); // a link to open, or a terminal to focus
-watcher.close();
 ```
+
+`watcher.navigation(session.target)` says how to bring one of those sessions to
+the front: a link to open, or a terminal to focus. Call `watcher.close()` when
+done; until then the watcher keeps the process running.
 
 - `core: 'auto'` (default) reads from the running core when it reports session
   states, else from an observer shared by every tool that needs one, and moves
@@ -45,8 +47,9 @@ watcher.close();
 - It runs `agent-relay-node observe`, from `binary`, `AGENT_RELAY_NODE_PATH`, or
   the one `agent-relay init` installed if it is at least as new as this package.
   Otherwise it downloads this package's release from GitHub, checks its
-  SHA-256 and keeps it in `~/.agentworkforce/relay/observe`, apart from the
-  binary that delivers messages. `install: false` turns the download off.
+  SHA-256 and keeps it in `observe/` under the install root
+  (`~/.agentworkforce/relay`, or `AGENT_RELAY_INSTALL_DIR` or `AGENT_RELAY_HOME`
+  when set), apart from the binary that delivers messages. `install: false` turns the download off.
 
 Other languages can run `agent-relay-node observe` directly: it prints JSON lines.
 See `crates/relay-node/docs/observe.md` in the repository.

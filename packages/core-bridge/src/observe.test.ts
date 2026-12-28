@@ -5,7 +5,12 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CoreClosedError } from './errors.js';
-import { DownloadHttpError, ensureObserveBinary, type ReleasePlatform } from './install.js';
+import {
+  DownloadHttpError,
+  ensureObserveBinary,
+  ensureReleaseBinary,
+  type ReleasePlatform,
+} from './install.js';
 import { Watcher, watchSessions, type CoreState, type SessionWatcher } from './observe.js';
 
 /** An executable that stands in for `agent-relay-node`. */
@@ -113,6 +118,36 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
     );
     const missing = keep(watchSessions({ binary: path.join(dir, 'missing') }));
     await vi.waitFor(() => expect(missing.core).toMatchObject({ reason: 'not_started' }));
+    const invalid = keep(watchSessions({ binary: 'bad\0path' }));
+    await vi.waitFor(() => expect(invalid.core).toMatchObject({ reason: 'not_started' }));
+  });
+
+  it('reports a version check that fails instead of throwing', async () => {
+    const result = await ensureReleaseBinary({
+      version: '2.0.0',
+      target: script(path.join(dir, 'node'), ''),
+      asset: 'a',
+      url: 'https://example.invalid/a',
+      unsupported: '',
+      description: 'a',
+      download: async () => new Uint8Array(),
+      readVersion: async () => {
+        throw new Error('no answer');
+      },
+      progress: () => {},
+    });
+    expect(result).toEqual({ status: 'failed', reason: 'no answer' });
+  });
+
+  it('stops looking for a binary when closed', async () => {
+    let signal: AbortSignal | undefined;
+    const watcher = new Watcher({}, async (input) => {
+      signal = input.signal;
+      return new Promise(() => {});
+    });
+    expect(signal?.aborted).toBe(false);
+    watcher.close();
+    expect(signal?.aborted).toBe(true);
   });
 
   describe('ensureObserveBinary', () => {
@@ -157,6 +192,31 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
       );
       expect(fs.readFileSync(older, 'utf8')).toContain('1.9.0');
       await expect(find()).resolves.toEqual({ binary });
+    });
+
+    it('checks versions with the environment it is given', async () => {
+      const file = path.join(dir, 'bin', 'agent-relay-node');
+      script(file, `if (process.env.NEEDED) console.log('agent-relay-node 2.0.0')`);
+      await expect(find()).resolves.toHaveProperty('reason');
+      const env = { AGENT_RELAY_HOME: dir, NEEDED: '1' };
+      await expect(find({ env })).resolves.toEqual({ binary: file });
+    });
+
+    it('stops a version check and a download when aborted, and installs nothing', async () => {
+      const slow = script(path.join(dir, 'bin', 'agent-relay-node'), 'setTimeout(() => {}, 60_000)');
+      const checking = new AbortController();
+      const checked = find({ install: false, signal: checking.signal });
+      checking.abort();
+      await expect(checked).resolves.toHaveProperty('reason');
+      fs.rmSync(slow);
+
+      const downloading = new AbortController();
+      const download = vi.fn(async () => {
+        downloading.abort();
+        return Buffer.from('0'.repeat(64));
+      });
+      await expect(find({ download, signal: downloading.signal })).resolves.toHaveProperty('reason');
+      expect(fs.existsSync(path.join(dir, 'observe'))).toBe(false);
     });
 
     it('says why it has none, and downloads nothing with install: false', async () => {

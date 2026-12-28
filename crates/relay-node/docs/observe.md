@@ -30,7 +30,8 @@ account, hooks or settings, puts no message into a session, and keeps its
 few files in its own data directory. It stops 30 seconds after its last client
 leaves. It cannot see what only the messaging core records, so a session
 whose state comes from Relay's own hooks (Cursor, Devin, Antigravity) can be
-`unknown`.
+`unknown`. It does not list OpenClaw's agents: its Gateway answers only a paired
+device, and pairing one is a change an observer does not make.
 
 ## Output
 

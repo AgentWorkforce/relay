@@ -149,7 +149,7 @@ type FindBinary = (input: ObserveBinaryInput) => Promise<{ binary: string } | { 
 export class Watcher implements SessionWatcher {
   core: CoreState = { state: 'starting' };
   sessions: readonly Session[] | undefined;
-  #closed = false;
+  readonly #closing = new AbortController();
   #child: ChildProcessWithoutNullStreams | undefined;
   #retry: NodeJS.Timeout | undefined;
   #delay = RETRY_FIRST_MS;
@@ -201,8 +201,8 @@ export class Watcher implements SessionWatcher {
   }
 
   close(): void {
-    if (this.#closed) return;
-    this.#closed = true;
+    if (this.#closing.signal.aborted) return;
+    this.#closing.abort();
     clearTimeout(this.#retry);
     // `observe` stops when its stdin closes.
     this.#child?.stdin.end();
@@ -222,23 +222,34 @@ export class Watcher implements SessionWatcher {
     try {
       found = binary
         ? { binary }
-        : await this.#find({ env, install, onDownload: () => this.#setCore({ state: 'installing' }) });
+        : await this.#find({
+            env,
+            install,
+            signal: this.#closing.signal,
+            onDownload: () => this.#setCore({ state: 'installing' }),
+          });
     } catch (error) {
       found = { reason: error instanceof Error ? error.message : String(error) };
     }
-    if (this.#closed) return;
+    if (this.#closing.signal.aborted) return;
     if ('reason' in found) return this.#unavailable('not_installed', found.reason);
 
     const args = ['observe', '--core', core, ...(socket ? ['--socket', socket] : [])];
     const started = Date.now();
-    const child = spawn(found.binary, args, { env, stdio: 'pipe', windowsHide: true });
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(found.binary, args, { env, stdio: 'pipe', windowsHide: true });
+    } catch (error) {
+      // Some failures, such as a path no system accepts, are thrown at once.
+      return this.#unavailable('not_started', error instanceof Error ? error.message : String(error));
+    }
     this.#child = child;
     let stderr = '';
     let ended = false;
     const end = (message: string) => {
       if (ended) return;
       ended = true;
-      if (this.#closed) return;
+      if (this.#closing.signal.aborted) return;
       this.#child = undefined;
       this.#failPending();
       if (Date.now() - started >= HEALTHY_RUN_MS) this.#delay = RETRY_FIRST_MS;
@@ -252,7 +263,7 @@ export class Watcher implements SessionWatcher {
       stderr = (stderr + text).slice(-500);
     });
     createInterface({ input: child.stdout }).on('line', (line) => {
-      if (!this.#closed && !ended) this.#line(line);
+      if (!this.#closing.signal.aborted && !ended) this.#line(line);
     });
   }
 

@@ -22,10 +22,7 @@ pub(crate) fn initialize(home: &Path, data: &Path) {
 
 fn directory(home: &Path, data: &Path, macos: bool) -> PathBuf {
     // An observer runs beside the core that owns the shared log.
-    let observer = data
-        .file_name()
-        .is_some_and(|name| name == crate::relay::observer::DATA_DIR);
-    if macos && !observer {
+    if macos && !crate::relay::observer::is_data_dir(data) {
         let name = if data
             .file_name()
             .is_some_and(|name| name == "com.agentrelay.desktop.dev")

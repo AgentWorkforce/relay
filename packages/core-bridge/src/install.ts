@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 const RELEASE_BASE = 'https://github.com/AgentWorkforce/relay/releases/download';
 /** The binary is tens of megabytes; bounded so a stalled download cannot hang its caller. */
@@ -25,8 +26,11 @@ export interface ReleasePlatform {
   musl: boolean;
 }
 
-/** Fetch a URL's body, rejecting on a non-2xx status or after `timeoutMs`. */
-export type DownloadFile = (url: string, options: { timeoutMs: number }) => Promise<Uint8Array>;
+/** Fetch a URL's body, rejecting on a non-2xx status, after `timeoutMs` or when `signal` aborts. */
+export type DownloadFile = (
+  url: string,
+  options: { timeoutMs: number; signal?: AbortSignal }
+) => Promise<Uint8Array>;
 
 /** Thrown when a download answers with an HTTP error, e.g. 404 for an unpublished asset. */
 export class DownloadHttpError extends Error {
@@ -72,8 +76,12 @@ export function currentReleasePlatform(): ReleasePlatform {
 }
 
 /** Default {@link DownloadFile}: global fetch with a bounded timeout. */
-export const fetchDownload: DownloadFile = async (url, { timeoutMs }) => {
-  const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
+export const fetchDownload: DownloadFile = async (url, { timeoutMs, signal }) => {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const response = await fetch(url, {
+    redirect: 'follow',
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+  });
   if (!response.ok) throw new DownloadHttpError(url, response.status);
   return new Uint8Array(await response.arrayBuffer());
 };
@@ -125,6 +133,8 @@ export interface EnsureReleaseBinaryInput {
   download: DownloadFile;
   readVersion: (binary: string) => string | undefined | Promise<string | undefined>;
   progress: (line: string) => void;
+  /** Stops the work; nothing is put in place once it aborts. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -138,25 +148,27 @@ export interface EnsureReleaseBinaryInput {
 export async function ensureReleaseBinary(
   input: EnsureReleaseBinaryInput
 ): Promise<EnsureReleaseBinaryResult> {
-  const { version, target, asset, url } = input;
-  if (fs.existsSync(target)) {
-    const installed = await input.readVersion(target);
-    if (installed === version || (installed && versionGreater(installed, version))) {
-      return { status: 'present', version: installed };
-    }
-  }
-  if (!asset || !url) return { status: 'failed', reason: input.unsupported };
-
+  const { version, target, asset, url, signal } = input;
   let temp: string | undefined;
   try {
+    if (fs.existsSync(target)) {
+      const installed = await input.readVersion(target);
+      if (installed === version || (installed && versionGreater(installed, version))) {
+        return { status: 'present', version: installed };
+      }
+    }
+    if (!asset || !url) return { status: 'failed', reason: input.unsupported };
+
+    signal?.throwIfAborted();
     input.progress(`Downloading ${input.description}…`);
     // The small checksum first: an unpublished asset fails fast, before the large download.
-    const sums = await input.download(`${url}.sha256`, { timeoutMs: CHECKSUM_DOWNLOAD_TIMEOUT_MS });
+    const sums = await input.download(`${url}.sha256`, { timeoutMs: CHECKSUM_DOWNLOAD_TIMEOUT_MS, signal });
     const expected = Buffer.from(sums).toString('utf8').trim().split(/\s+/)[0]?.toLowerCase() ?? '';
     if (!/^[0-9a-f]{64}$/.test(expected)) {
       return { status: 'failed', reason: `${asset}.sha256 is not a SHA-256 digest` };
     }
-    const binary = await input.download(url, { timeoutMs: BINARY_DOWNLOAD_TIMEOUT_MS });
+    const binary = await input.download(url, { timeoutMs: BINARY_DOWNLOAD_TIMEOUT_MS, signal });
+    signal?.throwIfAborted();
     const actual = createHash('sha256').update(binary).digest('hex');
     if (actual !== expected) {
       return {
@@ -174,6 +186,7 @@ export async function ensureReleaseBinary(
     // A verified file can still fail to run here (too old an OS, missing libraries);
     // never let it replace a working binary.
     const runs = await input.readVersion(temp);
+    signal?.throwIfAborted();
     if (runs !== version) {
       return { status: 'failed', reason: `the downloaded ${asset} does not run on this machine` };
     }
@@ -253,12 +266,21 @@ function packageVersion(): string {
 }
 
 /** {@link readRelayNodeVersion} without blocking the program this package is loaded into. */
-function relayNodeVersion(binary: string): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    execFile(binary, ['--version'], { encoding: 'utf8', timeout: 10_000, windowsHide: true }, (error, out) =>
-      resolve(error ? undefined : RELAY_NODE_VERSION_LINE.exec(out.trim())?.[1])
-    );
-  });
+async function relayNodeVersion(
+  binary: string,
+  options: { env: Env; signal?: AbortSignal }
+): Promise<string | undefined> {
+  try {
+    const { stdout } = await promisify(execFile)(binary, ['--version'], {
+      ...options,
+      encoding: 'utf8',
+      timeout: 10_000,
+      windowsHide: true,
+    });
+    return RELAY_NODE_VERSION_LINE.exec(stdout.trim())?.[1];
+  } catch {
+    return undefined;
+  }
 }
 
 /** Where {@link ensureObserveBinary} looks and what it may do. */
@@ -272,6 +294,8 @@ export interface ObserveBinaryInput {
   download?: DownloadFile;
   /** Called once, when a download starts. */
   onDownload?: () => void;
+  /** Stops looking and downloading. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -297,8 +321,10 @@ export async function ensureObserveBinary(
   const name = platform.platform === 'win32' ? 'agent-relay-node.exe' : 'agent-relay-node';
   const version = input.version ?? packageVersion();
   const own = path.join(root, 'observe', name);
+  const { signal } = input;
+  const readVersion = (binary: string) => relayNodeVersion(binary, { env, signal });
   for (const binary of [path.join(root, 'bin', name), own]) {
-    const installed = fs.existsSync(binary) ? await relayNodeVersion(binary) : undefined;
+    const installed = fs.existsSync(binary) ? await readVersion(binary) : undefined;
     if (installed && !versionGreater(version, installed)) return { binary };
   }
   if (input.install === false) return { reason: `agent-relay-node ${version} or newer is not installed` };
@@ -313,8 +339,9 @@ export async function ensureObserveBinary(
     }`,
     description: `agent-relay-node v${version}`,
     download: input.download ?? fetchDownload,
-    readVersion: relayNodeVersion,
+    readVersion,
     progress: () => input.onDownload?.(),
+    signal,
   });
   return result.status === 'failed' ? { reason: result.reason } : { binary: own };
 }

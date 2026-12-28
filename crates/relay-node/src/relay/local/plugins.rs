@@ -489,6 +489,44 @@ pub fn plugins_with_options(
     }
 }
 
+/// Only what finds sessions on this computer, for `serve --observer`: it
+/// reads what the agents keep, and constructs nothing that installs,
+/// refreshes or delivers.
+pub fn discovery_plugins(config: &Config, profile: Option<ClientProfile>) -> Plugins {
+    crate::relay::config_dirs::leave_running_unrecorded();
+    if profile.as_ref().is_some_and(|profile| !profile.safe) {
+        return Plugins::default();
+    }
+    let (home, env) = profile
+        .as_ref()
+        .map_or((&config.home, &config.env), |profile| {
+            (&profile.home, &profile.env)
+        });
+    let lookup = |key: &str| env.get(key).cloned();
+    let mut local = local_config(config, home, &lookup);
+    local.existing_grok = enablement::Paths::from_env(&lookup, &config.app_data_dir);
+    local
+        .antigravity
+        .set_build(outbound::Build::of(&config.app_data_dir));
+    // Whether its API answers, only read. Named by the production core's
+    // directory, where turning Hermes off is kept. OpenClaw's Gateway lists
+    // nothing before it pairs a device that may write, so it is left out.
+    local.hermes = (lookup("AGENT_RELAY_ENABLE_HERMES").as_deref() != Some("0")).then(|| {
+        crate::relay::hermes::HermesConfig::new(
+            env,
+            home,
+            &crate::relay::app_store::default_data_dir(&lookup, home),
+        )
+    });
+    let table: Arc<dyn ProcessTable> = Arc::new(SystemProcesses::default());
+    let scans: Arc<dyn ProcessTable> = Arc::new(ProcessSnapshot::new(table.clone()));
+    Plugins {
+        sessions: Arc::new(LocalSessions::new(local, table).with_scans(scans.clone())),
+        processes: scans,
+        ..Plugins::default()
+    }
+}
+
 /// One-time Dev-only upgrade migration: moves pending messages and consumed-message
 /// records (`drained/`, `claimed/`) from a pre-upgrade `inbox-dev.d` queue into
 /// `inbox.d`. Production never calls this. When running outside an isolated

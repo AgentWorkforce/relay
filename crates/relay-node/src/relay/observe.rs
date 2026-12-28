@@ -15,7 +15,7 @@ use crate::relay::observer;
 use crate::relay::paths::{self, CorePaths};
 use crate::relay::peer::current_uid;
 use crate::relay::protocol::{BRIDGE_VERSION, MAX_FRAME_BYTES, MAX_REPLY_BYTES};
-use crate::relay::transport::{CoreStream, CoreWriteHalf};
+use crate::relay::transport::CoreStream;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -154,9 +154,13 @@ fn stdin_lines() -> mpsc::Receiver<String> {
 struct Link {
     source: Source,
     hello: HelloResult,
-    write: CoreWriteHalf,
+    /// Lines for the core, which a task of their own writes: a core that
+    /// stops reading must not hold up this command.
+    write: mpsc::Sender<String>,
     /// Lines from the core; closed when the connection ends.
     lines: mpsc::Receiver<Value>,
+    /// Hold the connection's halves: a Windows pipe is open while either is.
+    _tasks: [AbortOnDrop; 2],
     next_id: u64,
     waiting: HashMap<u64, Waiting>,
 }
@@ -182,9 +186,17 @@ impl Link {
         if stream.peer_credentials().map(|peer| peer.uid).ok() != Some(current_uid()) {
             return Err(Missing::Untrusted);
         }
-        let (read, write) = stream.into_split();
+        let (read, mut write_half) = stream.into_split();
+        let (write, mut unsent) = mpsc::channel::<String>(64);
+        let writer = AbortOnDrop(tokio::spawn(async move {
+            while let Some(line) = unsent.recv().await {
+                if write_half.write_all(line.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        }));
         let (sender, lines) = mpsc::channel(64);
-        tokio::spawn(async move {
+        let reader = AbortOnDrop(tokio::spawn(async move {
             let mut read = BufReader::new(read);
             loop {
                 let mut line = Vec::new();
@@ -200,7 +212,7 @@ impl Link {
                     return;
                 }
             }
-        });
+        }));
         let mut link = Link {
             source,
             hello: HelloResult {
@@ -212,6 +224,7 @@ impl Link {
             },
             write,
             lines,
+            _tasks: [reader, writer],
             next_id: 0,
             waiting: HashMap::new(),
         };
@@ -237,13 +250,12 @@ impl Link {
         Ok(link)
     }
 
-    async fn send(&mut self, method: &str, params: Value) -> std::result::Result<u64, Missing> {
+    fn send(&mut self, method: &str, params: Value) -> std::result::Result<u64, Missing> {
         self.next_id += 1;
         let id = self.next_id;
         let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.write
-            .write_all(format!("{line}\n").as_bytes())
-            .await
+            .try_send(format!("{line}\n"))
             .map_err(|_| Missing::Lost)?;
         Ok(id)
     }
@@ -251,7 +263,7 @@ impl Link {
     /// One request whose answer is awaited here, before the link is streamed
     /// from. Events meanwhile are dropped: the list is read right after.
     async fn ask(&mut self, method: &str, params: Value) -> std::result::Result<Value, Missing> {
-        let id = self.send(method, params).await?;
+        let id = self.send(method, params)?;
         while let Some(line) = self.lines.recv().await {
             if line["id"] == json!(id) {
                 return Ok(line);
@@ -262,7 +274,7 @@ impl Link {
 
     /// Reads the list, unless a read is already waiting: its answer may be
     /// older than the change, so `stale` asks for another after it.
-    async fn read_list(&mut self) -> std::result::Result<bool, Missing> {
+    fn read_list(&mut self) -> std::result::Result<bool, Missing> {
         if self
             .waiting
             .values()
@@ -270,7 +282,7 @@ impl Link {
         {
             return Ok(false);
         }
-        let id = self.send(method::SessionsList::NAME, json!({})).await?;
+        let id = self.send(method::SessionsList::NAME, json!({}))?;
         self.waiting.insert(
             id,
             Waiting {
@@ -516,7 +528,7 @@ impl<W: std::io::Write> Observe<W> {
         self.connected(&link)?;
         self.sessions(list)?;
         // A change can land between the first list and here.
-        let mut stale = !matches!(link.read_list().await, Ok(true));
+        let mut stale = !matches!(link.read_list(), Ok(true));
         let mut reread = tokio::time::interval(REREAD_EVERY);
         reread.reset();
         let (moved, mut better) = mpsc::channel::<(Link, Value)>(1);
@@ -547,7 +559,7 @@ impl<W: std::io::Write> Observe<W> {
                     if line["method"] == "event" {
                         let event = &line["params"];
                         if event["topic"] == "invalidated" && event["data"]["what"] == "sessions" {
-                            match link.read_list().await {
+                            match link.read_list() {
                                 Ok(asked) => stale |= !asked,
                                 Err(missing) => break missing,
                             }
@@ -564,7 +576,7 @@ impl<W: std::io::Write> Observe<W> {
                             if result["discovering"] != true {
                                 self.sessions(result["sessions"].clone())?;
                             }
-                            if std::mem::take(&mut stale) && link.read_list().await.is_err() {
+                            if std::mem::take(&mut stale) && link.read_list().is_err() {
                                 break Missing::Lost;
                             }
                         }
@@ -575,8 +587,7 @@ impl<W: std::io::Write> Observe<W> {
                     match navigation(&request) {
                         Ok((id, target)) => {
                             let asked = link
-                                .send(method::SessionsNavigation::NAME, json!({"target": target}))
-                                .await;
+                                .send(method::SessionsNavigation::NAME, json!({"target": target}));
                             let Ok(asked) = asked else {
                                 self.write(&unavailable(id)).map_err(|_| Done)?;
                                 break Missing::Lost;
@@ -592,12 +603,12 @@ impl<W: std::io::Write> Observe<W> {
                     link = next;
                     self.connected(&link)?;
                     self.sessions(list)?;
-                    stale = !matches!(link.read_list().await, Ok(true));
+                    stale = !matches!(link.read_list(), Ok(true));
                 }
                 _ = reread.tick() => {
                     let overdue = link.waiting.values()
                         .any(|waiting| waiting.since.elapsed() > ANSWER_WITHIN);
-                    if overdue || link.read_list().await.is_err() { break Missing::Lost }
+                    if overdue || link.read_list().is_err() { break Missing::Lost }
                 }
             }
         };
@@ -694,4 +705,82 @@ fn unavailable(id: Value) -> Value {
 
 fn failure(id: Value, kind: &str, message: &str) -> Value {
     json!({"id": id, "error": {"kind": kind, "message": message}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay::transport::CoreListener;
+
+    /// A core that is refused is asked again and again, so each refusal must
+    /// close its connection, both halves, though the core stays silent.
+    #[tokio::test]
+    async fn a_refused_core_is_disconnected() {
+        let home = tempfile::tempdir().unwrap();
+        let socket = home.path().join("core.sock");
+        let mut listener = CoreListener::bind(&socket).unwrap();
+        let core = tokio::spawn(async move {
+            let (read, mut write) = listener.accept().await.unwrap().into_split();
+            let mut read = BufReader::new(read);
+            read.read_line(&mut String::new()).await.unwrap();
+            let hello = json!({"id": 1, "result": {"bridge_version": BRIDGE_VERSION,
+                "daemon_version": "1.0.0", "pid": 1, "methods": ["hello"], "topics": []}});
+            write
+                .write_all(format!("{hello}\n").as_bytes())
+                .await
+                .unwrap();
+            // Never a whole line, which would end a reader left behind.
+            while write.write_all(b" ").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let refused = Link::connect(&socket, Source::Shared).await.err();
+        assert_eq!(refused, Some(Missing::Unsupported));
+        tokio::time::timeout(Duration::from_secs(5), core)
+            .await
+            .expect("the connection closes")
+            .unwrap();
+    }
+
+    /// Else a core that stops reading would keep `observe` from noticing its
+    /// caller has gone.
+    #[tokio::test]
+    async fn sending_never_waits_for_the_core() {
+        let home = tempfile::tempdir().unwrap();
+        let socket = home.path().join("core.sock");
+        let mut listener = CoreListener::bind(&socket).unwrap();
+        let core = tokio::spawn(async move {
+            let (read, mut write) = listener.accept().await.unwrap().into_split();
+            let mut read = BufReader::new(read);
+            for result in [
+                json!({"bridge_version": BRIDGE_VERSION, "daemon_version": "1.0.0", "pid": 1,
+                    "methods": NEEDS, "topics": []}),
+                json!({}),
+            ] {
+                let mut line = String::new();
+                read.read_line(&mut line).await.unwrap();
+                let id = serde_json::from_str::<Value>(&line).unwrap()["id"].clone();
+                let answer = json!({"id": id, "result": result});
+                write
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            // Reads no more, and stays connected.
+            std::future::pending::<()>().await;
+            drop((read, write));
+        });
+        let mut link = Link::connect(&socket, Source::Shared).await.ok().unwrap();
+        let target = json!({"target": "x".repeat(64 * 1024)});
+        let mut lost = None;
+        for _ in 0..200 {
+            lost = link.send("sessions.navigation", target.clone()).err();
+            if lost.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(lost, Some(Missing::Lost));
+        core.abort();
+    }
 }

@@ -273,6 +273,11 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
     let harness = core.harness_work();
     let store = core.store.snapshot();
     let questions = crate::relay::question::pending_for_status(&store);
+    // Read before the rows: once it is false, every provider's are in them.
+    let discovering = core
+        .session_snapshot
+        .discovering
+        .load(std::sync::atomic::Ordering::SeqCst);
     let (found, work) = {
         let snapshot = core
             .session_snapshot
@@ -428,10 +433,7 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
     }
     LocalSessions {
         sessions: rows,
-        discovering: core
-            .session_snapshot
-            .discovering
-            .load(std::sync::atomic::Ordering::SeqCst),
+        discovering,
     }
 }
 
