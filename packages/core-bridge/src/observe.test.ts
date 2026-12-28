@@ -1,0 +1,173 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { CoreClosedError } from './errors.js';
+import { DownloadHttpError, ensureObserveBinary, type ReleasePlatform } from './install.js';
+import { Watcher, watchSessions, type CoreState, type SessionWatcher } from './observe.js';
+
+/** An executable that stands in for `agent-relay-node`. */
+function script(file: string, body: string): string {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `#!${process.execPath}\n${body}`, { mode: 0o755 });
+  return file;
+}
+
+describe.skipIf(process.platform === 'win32')('observe', () => {
+  let dir: string;
+  const watchers: SessionWatcher[] = [];
+  const keep = <T extends SessionWatcher>(watcher: T): T => {
+    watchers.push(watcher);
+    return watcher;
+  };
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ob-'));
+  });
+
+  afterEach(() => {
+    for (const watcher of watchers.splice(0)) watcher.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const streaming = `
+    const fs = require('node:fs');
+    const say = (value) => console.log(JSON.stringify(value));
+    fs.writeFileSync(process.env.ARGS_FILE, JSON.stringify(process.argv.slice(2)));
+    say({ event: 'core', state: 'connected', source: 'observer', version: '1.0.0', pid: process.pid });
+    say({ event: 'later', anything: true });
+    say({ event: 'sessions', sessions: [{ target: { kind: 'codex', id: 'a' }, title: 'One' }] });
+    require('node:readline').createInterface({ input: process.stdin })
+      .on('line', (line) => {
+        const { id, method, target } = JSON.parse(line);
+        if (target.id === 'crash') process.exit(3);
+        if (target.id === 'gone') say({ id, error: { kind: 'not_found', message: 'No such session.' } });
+        else say({ id, result: { action: 'open_link', url: method + ':' + target.kind + ':' + target.id } });
+      })
+      .on('close', () => { fs.writeFileSync(process.env.ARGS_FILE + '.closed', ''); process.exit(0); });
+  `;
+
+  const watchStreaming = (core?: 'existing') => {
+    const argsFile = path.join(dir, 'args');
+    const binary = script(path.join(dir, 'node'), streaming);
+    const env = { ...process.env, ARGS_FILE: argsFile };
+    return { argsFile, watcher: keep(watchSessions({ binary, env, core, socket: '/s' })) };
+  };
+
+  it('reports the core and sessions, answers navigation and stops on close', async () => {
+    const { watcher, argsFile } = watchStreaming('existing');
+    expect(watcher.sessions).toBeUndefined();
+    const titles: string[][] = [];
+    watcher.onSessions(() => {
+      throw new Error('a broken listener');
+    });
+    watcher.onSessions((sessions) => titles.push(sessions.map((session) => session.title)));
+    await vi.waitFor(() => expect(titles).toEqual([['One']]));
+    expect(watcher.core).toMatchObject({ state: 'connected', source: 'observer' });
+    expect(JSON.parse(fs.readFileSync(argsFile, 'utf8'))).toEqual([
+      'observe',
+      '--core',
+      'existing',
+      '--socket',
+      '/s',
+    ]);
+
+    const late: number[] = [];
+    watcher.onSessions((sessions) => late.push(sessions.length));
+    expect(late).toEqual([1]);
+
+    await expect(watcher.navigation({ kind: 'codex', id: 'a' })).resolves.toMatchObject({
+      url: 'navigation:codex:a',
+    });
+    await expect(watcher.navigation({ kind: 'codex', id: 'gone' })).rejects.toMatchObject({
+      code: 'not_found',
+    });
+
+    watcher.close();
+    await vi.waitFor(() => expect(fs.existsSync(`${argsFile}.closed`)).toBe(true));
+    await expect(watcher.navigation({ kind: 'codex', id: 'a' })).rejects.toBeInstanceOf(CoreClosedError);
+  });
+
+  it('keeps the last sessions and restarts when the command dies', async () => {
+    const { watcher } = watchStreaming();
+    const states: string[] = [];
+    watcher.onCore((core) => states.push(core.state));
+    await vi.waitFor(() => expect(watcher.sessions).toHaveLength(1));
+    await expect(watcher.navigation({ kind: 'codex', id: 'crash' })).rejects.toBeInstanceOf(CoreClosedError);
+    await vi.waitFor(() => expect(watcher.core.state).toBe('unavailable'));
+    expect(watcher.sessions).toHaveLength(1);
+    await vi.waitFor(() => expect(watcher.core.state).toBe('connected'), { timeout: 5_000 });
+    expect(states).toEqual(['starting', 'connected', 'unavailable', 'connected']);
+  });
+
+  it('reports why there is no binary instead of throwing', async () => {
+    const watcher = keep(new Watcher({}, async () => ({ reason: 'offline' })));
+    await vi.waitFor(() =>
+      expect(watcher.core).toEqual<CoreState>({
+        state: 'unavailable',
+        reason: 'not_installed',
+        message: 'offline',
+      })
+    );
+    const missing = keep(watchSessions({ binary: path.join(dir, 'missing') }));
+    await vi.waitFor(() => expect(missing.core).toMatchObject({ reason: 'not_started' }));
+  });
+
+  describe('ensureObserveBinary', () => {
+    const platform: ReleasePlatform = { platform: 'linux', arch: 'x64', musl: false };
+    const node = (file: string, version: string) =>
+      script(file, `console.log('agent-relay-node ${version}')`);
+    const offline = async (url: string): Promise<Uint8Array> => {
+      throw new DownloadHttpError(url, 404);
+    };
+    const find = (extra: object = {}) =>
+      ensureObserveBinary({
+        env: { AGENT_RELAY_HOME: dir },
+        version: '2.0.0',
+        platform,
+        download: offline,
+        ...extra,
+      });
+
+    it('uses AGENT_RELAY_NODE_PATH, then an installed binary that is new enough', async () => {
+      await expect(find({ env: { AGENT_RELAY_NODE_PATH: '/x' } })).resolves.toEqual({ binary: '/x' });
+      const binary = node(path.join(dir, 'bin', 'agent-relay-node'), '2.1.0');
+      await expect(find()).resolves.toEqual({ binary });
+    });
+
+    it('downloads beside an older installed binary and leaves that one alone', async () => {
+      const older = node(path.join(dir, 'bin', 'agent-relay-node'), '1.9.0');
+      const release = fs.readFileSync(node(path.join(dir, 'release'), '2.0.0'));
+      const { createHash } = await import('node:crypto');
+      const urls: string[] = [];
+      const download = async (url: string) => {
+        urls.push(url);
+        return url.endsWith('.sha256')
+          ? Buffer.from(createHash('sha256').update(release).digest('hex'))
+          : release;
+      };
+      const onDownload = vi.fn();
+      const binary = path.join(dir, 'observe', 'agent-relay-node');
+      await expect(find({ download, onDownload })).resolves.toEqual({ binary });
+      expect(onDownload).toHaveBeenCalledOnce();
+      expect(urls[1]).toBe(
+        'https://github.com/AgentWorkforce/relay/releases/download/v2.0.0/agent-relay-node-2.0.0-linux-x64'
+      );
+      expect(fs.readFileSync(older, 'utf8')).toContain('1.9.0');
+      await expect(find()).resolves.toEqual({ binary });
+    });
+
+    it('says why it has none, and downloads nothing with install: false', async () => {
+      await expect(find()).resolves.toEqual({
+        reason: 'no release asset agent-relay-node-2.0.0-linux-x64.sha256',
+      });
+      const download = vi.fn(offline);
+      await expect(find({ install: false, download })).resolves.toMatchObject({
+        reason: expect.stringContaining('not installed'),
+      });
+      expect(download).not.toHaveBeenCalled();
+    });
+  });
+});

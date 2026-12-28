@@ -2540,23 +2540,32 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
 
 /// `sessions.list`'s result.
 public struct LocalSessions: Codable, Equatable, Hashable, Sendable {
+    /// True until every provider was looked at once since this core started:
+    /// a session missing meanwhile may only not have been found yet. A
+    /// `sessions` invalidation follows when it ends. Absent otherwise, and
+    /// in older cores.
+    public let discovering: Bool?
     public let sessions: [LocalSession]
 
-    public init(sessions: [LocalSession]) {
+    public init(discovering: Bool? = nil, sessions: [LocalSession]) {
+        self.discovering = discovering
         self.sessions = sessions
     }
 
     enum CodingKeys: String, CodingKey {
+        case discovering
         case sessions
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.discovering = try c.decodeIfPresent(Bool.self, forKey: .discovering)
         self.sessions = try c.decode([LocalSession].self, forKey: .sessions)
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.discovering, forKey: .discovering)
         try c.encode(self.sessions, forKey: .sessions)
     }
 }

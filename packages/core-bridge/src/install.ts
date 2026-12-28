@@ -1,0 +1,320 @@
+/**
+ * Finding and installing release binaries: the download the CLI uses for
+ * `agent-relay-node` and `relaycast-engine`, and {@link ensureObserveBinary}
+ * for `watchSessions`.
+ */
+
+import { execFile, execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+
+const RELEASE_BASE = 'https://github.com/AgentWorkforce/relay/releases/download';
+/** The binary is tens of megabytes; bounded so a stalled download cannot hang its caller. */
+export const BINARY_DOWNLOAD_TIMEOUT_MS = 300_000;
+/** Short: the checksum is tiny, and a stalled GitHub should not hold up every restart for long. */
+export const CHECKSUM_DOWNLOAD_TIMEOUT_MS = 15_000;
+
+/** The platform facts that pick a release asset. */
+export interface ReleasePlatform {
+  platform: NodeJS.Platform;
+  arch: string;
+  /** Linux with musl libc (Alpine), which needs the `linux-musl-*` build. */
+  musl: boolean;
+}
+
+/** Fetch a URL's body, rejecting on a non-2xx status or after `timeoutMs`. */
+export type DownloadFile = (url: string, options: { timeoutMs: number }) => Promise<Uint8Array>;
+
+/** Thrown when a download answers with an HTTP error, e.g. 404 for an unpublished asset. */
+export class DownloadHttpError extends Error {
+  constructor(
+    public readonly url: string,
+    public readonly status: number
+  ) {
+    super(`HTTP ${status} for ${url}`);
+  }
+}
+
+/**
+ * Whether this Linux system uses musl libc. Reads the `ldd` script first (as
+ * detect-libc does), then looks for the musl loader, then asks Node's report.
+ * @returns true on musl-based Linux, false everywhere else
+ */
+export function detectMusl(): boolean {
+  if (process.platform !== 'linux') return false;
+  try {
+    const ldd = fs.readFileSync('/usr/bin/ldd', 'utf8');
+    if (ldd.includes('musl')) return true;
+    if (ldd.includes('GNU C Library') || ldd.includes('GLIBC')) return false;
+  } catch {
+    // No ldd script; try the next signal.
+  }
+  try {
+    if (fs.readdirSync('/lib').some((name) => name.startsWith('ld-musl-'))) return true;
+  } catch {
+    // Unreadable /lib.
+  }
+  try {
+    const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
+    if (report?.header) return !report.header.glibcVersionRuntime;
+  } catch {
+    // Reports unsupported in this runtime.
+  }
+  return false;
+}
+
+/** This machine's platform facts. */
+export function currentReleasePlatform(): ReleasePlatform {
+  return { platform: process.platform, arch: process.arch, musl: detectMusl() };
+}
+
+/** Default {@link DownloadFile}: global fetch with a bounded timeout. */
+export const fetchDownload: DownloadFile = async (url, { timeoutMs }) => {
+  const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
+  if (!response.ok) throw new DownloadHttpError(url, response.status);
+  return new Uint8Array(await response.arrayBuffer());
+};
+
+/** `a > b` comparing major.minor.patch numerically, ignoring prerelease tags (as install.sh). */
+function versionGreater(a: string, b: string): boolean {
+  const parse = (v: string) =>
+    v
+      .split('-')[0]
+      .split('.')
+      .map((part) => Number.parseInt(part, 10) || 0);
+  const [x, y] = [parse(a), parse(b)];
+  for (let i = 0; i < 3; i += 1) {
+    if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0);
+  }
+  return false;
+}
+
+/** A short, human reason for a failed download. */
+function failureReason(error: unknown): string {
+  if (error instanceof DownloadHttpError) {
+    return error.status === 404
+      ? `no release asset ${error.url.slice(error.url.lastIndexOf('/') + 1)}`
+      : error.message;
+  }
+  if (!(error instanceof Error)) return String(error);
+  if (error.name === 'TimeoutError') return 'the download timed out';
+  return (error.cause as Error | undefined)?.message ?? error.message;
+}
+
+export type EnsureReleaseBinaryResult =
+  | { status: 'present'; version: string }
+  | { status: 'installed'; asset: string }
+  | { status: 'failed'; reason: string };
+
+/** One release binary to put in place: where it comes from and what it is called. */
+export interface EnsureReleaseBinaryInput {
+  version: string;
+  /** Final path in the bin slot. */
+  target: string;
+  /** The release asset name, or undefined when none is published for this platform. */
+  asset: string | undefined;
+  /** The asset's download URL; its checksum is at `${url}.sha256`. */
+  url: string | undefined;
+  /** Why there is no asset, when `asset` is undefined. */
+  unsupported: string;
+  /** What is being downloaded, for the progress line. */
+  description: string;
+  download: DownloadFile;
+  readVersion: (binary: string) => string | undefined | Promise<string | undefined>;
+  progress: (line: string) => void;
+}
+
+/**
+ * Make sure a GitHub release binary of at least `version` is at `target`:
+ * download the asset and its `.sha256` sidecar, verify the digest, check the
+ * downloaded file runs and reports `version`, then rename it into place
+ * atomically. Never throws; a failure leaves `target` untouched.
+ * @param input - Version, asset, destination and injected effects
+ * @returns What happened, with a reason on failure
+ */
+export async function ensureReleaseBinary(
+  input: EnsureReleaseBinaryInput
+): Promise<EnsureReleaseBinaryResult> {
+  const { version, target, asset, url } = input;
+  if (fs.existsSync(target)) {
+    const installed = await input.readVersion(target);
+    if (installed === version || (installed && versionGreater(installed, version))) {
+      return { status: 'present', version: installed };
+    }
+  }
+  if (!asset || !url) return { status: 'failed', reason: input.unsupported };
+
+  let temp: string | undefined;
+  try {
+    input.progress(`Downloading ${input.description}…`);
+    // The small checksum first: an unpublished asset fails fast, before the large download.
+    const sums = await input.download(`${url}.sha256`, { timeoutMs: CHECKSUM_DOWNLOAD_TIMEOUT_MS });
+    const expected = Buffer.from(sums).toString('utf8').trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+    if (!/^[0-9a-f]{64}$/.test(expected)) {
+      return { status: 'failed', reason: `${asset}.sha256 is not a SHA-256 digest` };
+    }
+    const binary = await input.download(url, { timeoutMs: BINARY_DOWNLOAD_TIMEOUT_MS });
+    const actual = createHash('sha256').update(binary).digest('hex');
+    if (actual !== expected) {
+      return {
+        status: 'failed',
+        reason: `SHA-256 mismatch for ${asset} (expected ${expected}, got ${actual})`,
+      };
+    }
+
+    // Same directory as the target, so the rename is atomic and never crosses filesystems.
+    const dir = path.dirname(target);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+    temp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+    fs.writeFileSync(temp, binary, { mode: 0o755, flag: 'wx' });
+    fs.chmodSync(temp, 0o755);
+    // A verified file can still fail to run here (too old an OS, missing libraries);
+    // never let it replace a working binary.
+    const runs = await input.readVersion(temp);
+    if (runs !== version) {
+      return { status: 'failed', reason: `the downloaded ${asset} does not run on this machine` };
+    }
+    fs.renameSync(temp, target);
+    temp = undefined;
+    return { status: 'installed', asset };
+  } catch (error) {
+    return { status: 'failed', reason: failureReason(error) };
+  } finally {
+    if (temp) fs.rmSync(temp, { force: true });
+  }
+}
+
+/**
+ * The release asset of the core for a platform, or undefined when none is published.
+ * @param version - Core version, e.g. `15.0.0`
+ * @param target - Platform, architecture and libc
+ * @returns e.g. `agent-relay-node-15.0.0-linux-x64`
+ */
+export function relayNodeAssetName(version: string, target: ReleasePlatform): string | undefined {
+  const arch = target.arch === 'x64' || target.arch === 'arm64' ? target.arch : undefined;
+  if (!arch) return undefined;
+  switch (target.platform) {
+    case 'darwin':
+      return `agent-relay-node-${version}-darwin-${arch}`;
+    case 'linux':
+      // Built against glibc; there is no musl build.
+      return target.musl ? undefined : `agent-relay-node-${version}-linux-${arch}`;
+    case 'win32':
+      return arch === 'x64' ? `agent-relay-node-${version}-windows-x64.exe` : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Where a release asset of the core downloads from.
+ * @param version - Core version
+ * @param asset - Asset name from {@link relayNodeAssetName}
+ * @returns The GitHub release download URL; the checksum is at `<url>.sha256`
+ */
+export function relayNodeAssetUrl(version: string, asset: string): string {
+  return `${RELEASE_BASE}/v${version}/${asset}`;
+}
+
+/** `agent-relay-node --version` prints exactly this: clap's `<name> <version>`. */
+const RELAY_NODE_VERSION_LINE = /^agent-relay-node (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
+
+/**
+ * The version an `agent-relay-node` binary reports for `--version`. Only
+ * the core's own one-line answer counts, so another program that happens to
+ * print a version is not taken for the core.
+ * @param binary - Path to the binary
+ * @returns e.g. `15.0.0`, or undefined when it is not the core or does not run
+ */
+export function readRelayNodeVersion(binary: string): string | undefined {
+  try {
+    const out = execFileSync(binary, ['--version'], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return RELAY_NODE_VERSION_LINE.exec(out.trim())?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+type Env = Record<string, string | undefined>;
+
+/** Explicit path to an `agent-relay-node` binary, used instead of any other. */
+const RELAY_NODE_PATH_ENV = 'AGENT_RELAY_NODE_PATH';
+
+/** This package's version: the release whose `agent-relay-node` has `observe` as described here. */
+function packageVersion(): string {
+  return (createRequire(import.meta.url)('../package.json') as { version: string }).version;
+}
+
+/** {@link readRelayNodeVersion} without blocking the program this package is loaded into. */
+function relayNodeVersion(binary: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    execFile(binary, ['--version'], { encoding: 'utf8', timeout: 10_000, windowsHide: true }, (error, out) =>
+      resolve(error ? undefined : RELAY_NODE_VERSION_LINE.exec(out.trim())?.[1])
+    );
+  });
+}
+
+/** Where {@link ensureObserveBinary} looks and what it may do. */
+export interface ObserveBinaryInput {
+  env?: Env;
+  home?: string;
+  /** Download the binary when none is installed (default true). */
+  install?: boolean;
+  version?: string;
+  platform?: ReleasePlatform;
+  download?: DownloadFile;
+  /** Called once, when a download starts. */
+  onDownload?: () => void;
+}
+
+/**
+ * An `agent-relay-node` at least as new as this package: `AGENT_RELAY_NODE_PATH`,
+ * else the one `relay init` installed, else this package's own copy, downloaded
+ * and checksum-verified when missing or older. The copy has its own folder
+ * (`<install root>/observe`), so the binary that delivers messages is never replaced.
+ * @param input - Environment, version and injected effects
+ * @returns The binary's path, or why there is none
+ */
+export async function ensureObserveBinary(
+  input: ObserveBinaryInput = {}
+): Promise<{ binary: string } | { reason: string }> {
+  const env = input.env ?? process.env;
+  const explicit = env[RELAY_NODE_PATH_ENV]?.trim();
+  if (explicit) return { binary: explicit };
+  // The same install root as the CLI's install-paths.ts and install.sh.
+  const configured = env.AGENT_RELAY_INSTALL_DIR?.trim() || env.AGENT_RELAY_HOME?.trim();
+  const root = configured
+    ? path.resolve(configured)
+    : path.join(input.home ?? os.homedir(), '.agentworkforce', 'relay');
+  const platform = input.platform ?? currentReleasePlatform();
+  const name = platform.platform === 'win32' ? 'agent-relay-node.exe' : 'agent-relay-node';
+  const version = input.version ?? packageVersion();
+  const own = path.join(root, 'observe', name);
+  for (const binary of [path.join(root, 'bin', name), own]) {
+    const installed = fs.existsSync(binary) ? await relayNodeVersion(binary) : undefined;
+    if (installed && !versionGreater(version, installed)) return { binary };
+  }
+  if (input.install === false) return { reason: `agent-relay-node ${version} or newer is not installed` };
+  const asset = relayNodeAssetName(version, platform);
+  const result = await ensureReleaseBinary({
+    version,
+    target: own,
+    asset,
+    url: asset ? relayNodeAssetUrl(version, asset) : undefined,
+    unsupported: `no agent-relay-node is published for ${platform.platform}-${platform.arch}${
+      platform.musl ? ' (musl)' : ''
+    }`,
+    description: `agent-relay-node v${version}`,
+    download: input.download ?? fetchDownload,
+    readVersion: relayNodeVersion,
+    progress: () => input.onDownload?.(),
+  });
+  return result.status === 'failed' ? { reason: result.reason } : { binary: own };
+}

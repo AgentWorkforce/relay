@@ -104,6 +104,7 @@ async fn connection(
     mut stop: watch::Receiver<bool>,
     context: CallContext,
 ) {
+    let _open = crate::relay::observer::OpenConnection::new(core.clone());
     let (read, mut write) = stream.into_split();
     let (lines, mut outgoing) = mpsc::channel::<String>(OUTGOING_LINES);
     let writer = tokio::spawn(async move {
@@ -431,6 +432,9 @@ async fn dispatch(
             "Agent Relay core is stopping.",
         ));
     }
+    if !crate::relay::observer::admits(core, name) {
+        return Err(no_such_method());
+    }
     if session.closed && is_extension_method(core, name) {
         return Err(RpcError::new(
             ErrorKind::InvalidRequest,
@@ -549,6 +553,7 @@ pub(crate) fn all_method_names(core: &Core) -> Vec<&'static str> {
     let with_account = core.plugins.account.is_some();
     let mut names = contract::method_names(with_account);
     names.extend(core.plugins.extension_method_names(with_account));
+    names.retain(|name| crate::relay::observer::admits(core, name));
     names
 }
 

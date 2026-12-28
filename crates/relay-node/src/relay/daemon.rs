@@ -81,6 +81,9 @@ pub struct ServeOptions {
     /// are applied, because the CLI turns on exactly the settings the person
     /// chose (and turns them off again on `relay init --uninstall`).
     pub cli_managed: bool,
+    /// Only discover sessions and report on them (`relay::observer`), beside
+    /// whichever core owns messaging here.
+    pub observer: bool,
 }
 
 /// Everything the core reads from its surroundings, fixed at start. Its
@@ -122,8 +125,11 @@ impl Config {
         let lookup = |key: &str| env.get(key).cloned();
         let paths = CorePaths::resolve(options.socket.as_deref(), lookup, &home)
             .map_err(|error| SafeError(error.to_string()))?;
-        let app_data_dir =
-            app_store::resolve_data_dir(options.app_data_dir.as_deref(), &lookup, &home);
+        // An observer never opens the store of a core that owns messaging.
+        let data_dir = options.app_data_dir.as_deref().or(options
+            .observer
+            .then_some(Path::new(crate::relay::observer::DATA_DIR)));
+        let app_data_dir = app_store::resolve_data_dir(data_dir, &lookup, &home);
         Ok(Config {
             paths,
             home,
@@ -250,6 +256,11 @@ pub struct Core {
     /// (`apply_integration_defaults`). Off for a core the relay CLI manages
     /// (`--cli-managed`): it turns on only the tools the person chose.
     pub(crate) integration_defaults: std::sync::atomic::AtomicBool,
+    /// This core only observes (`--observer`): the bridge answers
+    /// `observer::METHODS` and nothing shared with other cores is written.
+    pub(crate) observer: std::sync::atomic::AtomicBool,
+    /// Bridge connections open now; an observer stops once it has none.
+    pub(crate) bridge_clients: std::sync::atomic::AtomicUsize,
     /// The spawn node, while spawns are on (`relay::spawn`).
     pub(crate) spawn_node: tokio::sync::Mutex<Option<crate::relay::spawn::node::SpawnNode>>,
     /// The workspace's leaders, read on first need (`relay::leaders`).
@@ -388,6 +399,8 @@ impl Core {
             messaging: Mutex::default(),
             integration_lock: tokio::sync::Mutex::new(()),
             integration_defaults: std::sync::atomic::AtomicBool::new(true),
+            observer: Default::default(),
+            bridge_clients: Default::default(),
             spawn_node: tokio::sync::Mutex::new(None),
             leaders: Default::default(),
             delegation_keys: Default::default(),
@@ -809,14 +822,24 @@ pub fn serve_with(options: ServeOptions, build: PluginBuilder) -> Result<()> {
             &config,
             None,
             (build.profile)(&config),
-            !options.cli_managed,
-            (build.session_sources)(&config),
+            !options.cli_managed && !options.observer,
+            if options.observer {
+                Default::default()
+            } else {
+                (build.session_sources)(&config)
+            },
         );
         if let Some(relay_send) = &mut local.relay_send {
             relay_send.agent_led_defaults_at_start = own_defaults(&options).agent_led;
         }
-        let plugins = (build.finish)(local, &config, &options);
+        let plugins = if options.observer {
+            crate::relay::observer::plugins(local)
+        } else {
+            (build.finish)(local, &config, &options)
+        };
         let (core, signals) = Core::with_plugins(config, plugins);
+        core.observer
+            .store(options.observer, std::sync::atomic::Ordering::SeqCst);
         core.integration_defaults.store(
             own_defaults(&options).integration,
             std::sync::atomic::Ordering::SeqCst,
@@ -833,6 +856,15 @@ pub fn serve_with(options: ServeOptions, build: PluginBuilder) -> Result<()> {
         }
         if options.exit_on_stdin_eof {
             watch_stdin(core.clone());
+        }
+        if options.observer {
+            return crate::relay::observer::run(
+                core,
+                socket,
+                stop_signals,
+                !options.exit_on_stdin_eof,
+            )
+            .await;
         }
         run_with(core, socket, signals, stop_signals).await
     });
@@ -1093,7 +1125,7 @@ impl StopSignals {
     }
 }
 
-async fn stop_on_signals(core: Arc<Core>, signals: Option<StopSignals>) {
+pub(crate) async fn stop_on_signals(core: Arc<Core>, signals: Option<StopSignals>) {
     let Some(mut signals) = signals else { return };
     signals.recv().await;
     core.request_shutdown();
@@ -1151,7 +1183,7 @@ struct OwnDefaults {
 fn own_defaults(options: &ServeOptions) -> OwnDefaults {
     OwnDefaults {
         agent_led: options.headless && !options.cli_managed && !options.connect_ephemeral,
-        integration: !options.cli_managed && !options.connect_ephemeral,
+        integration: !options.cli_managed && !options.connect_ephemeral && !options.observer,
     }
 }
 
@@ -1168,6 +1200,7 @@ mod connect_startup_tests {
             headless: true,
             connect_ephemeral: true,
             cli_managed: false,
+            observer: false,
         };
         assert_eq!(
             own_defaults(&options),
@@ -1187,6 +1220,7 @@ mod connect_startup_tests {
             headless,
             connect_ephemeral: false,
             cli_managed,
+            observer: false,
         };
         assert_eq!(
             own_defaults(&options(true, true)),

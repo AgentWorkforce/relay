@@ -112,6 +112,13 @@ reach the same daemon. One transport serves every case.
   agent-led defaults at start nor the integration defaults of each refresh
   pass); the CLI turns on the delivery settings the person chose through
   `settings.set` and turns them off again on `relay init --uninstall`.
+- **Observers.** `serve --observer` only finds sessions and says what each is
+  doing, for tools that show them. It runs beside the core that owns
+  messaging, on its own socket (`core.observer.v<bridge version>.sock`) and data
+  directory, answers only `hello`, `subscribe`, `unsubscribe`, `status.get`,
+  `sessions.list`, `sessions.navigation` and `daemon.shutdown`, and stops 30
+  seconds after its last client leaves. `agent-relay-node observe` starts it
+  when needed; see [observe.md](observe.md).
 - **Shutdown.** SIGTERM, SIGINT, `daemon.shutdown`, or stdin closing (with
   `--exit-on-stdin-eof`). The daemon publishes the `shutdown` event to every
   greeted client, stops push channels, closes connections, and removes its
@@ -1328,6 +1335,7 @@ agent and restarts one whose origin, token or machine address changed.
 | `relay::claude`                                            | Claude Code's session registry, peer inbox, Claude app sessions and `claude --print --cloud`, transcripts                                                                                                                 |
 | `relay::local`                                             | `LocalSessions`, `LocalInjector` and the plugins `serve` runs with                                                                                                                                                  |
 | `relay::local_methods`                                     | `sessions.list`, `fleet.list`, `fleet.release`, the sessions/fleet watcher                                                                                                                                                |
+| `relay::observer` / `relay::observe`                       | `serve --observer`, the core that only reports sessions; `observe`, which picks a core for a tool and streams from it                                                                                                     |
 | `relay::outbound`                                          | The relay-send socket and its routes                                                                                                                                                                                      |
 | `relay::setup`                                             | Agent-led setup routes and defaults                                                                                                                                                                                       |
 | `relay::fleet`                                             | Broker discovery and `/api/spawned`                                                                                                                                                                                       |
