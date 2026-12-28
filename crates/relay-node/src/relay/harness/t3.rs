@@ -756,6 +756,7 @@ pub struct T3Adapter {
     pub timeout: Duration,
     owned: Owned,
     ui_threads: Mutex<ui::UiThreads>,
+    ui_directories: Mutex<ui::UiDirectories>,
     /// The last gate verdict, by MCP address and sign-in: the environment
     /// id, or why T3 Code there is unusable.
     gate: Mutex<Option<Gate>>,
@@ -809,6 +810,7 @@ impl T3Adapter {
             timeout: REQUEST_TIMEOUT,
             owned: Owned::load(owned_path(app_data_dir)),
             ui_threads: Mutex::new(ui::UiThreads::default()),
+            ui_directories: Mutex::new(ui::UiDirectories::default()),
             gate: Mutex::new(None),
             signed_out: Mutex::new(None),
             windows: cfg!(windows),

@@ -394,6 +394,12 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// for one chat and needs to preserve its existing address.
     fn registered_targets_from(&self, _source: RegisteredTargets) {}
 
+    /// Another target for the same runtime, when a provider offers two
+    /// routes into one local chat. May read fresh provider evidence.
+    fn registration_alias(&self, _target: &Target) -> Option<Target> {
+        None
+    }
+
     fn archived(&self, _targets: &[Target]) -> HashSet<Target> {
         HashSet::new()
     }

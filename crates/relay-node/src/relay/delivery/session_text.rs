@@ -12,9 +12,57 @@ use crate::relay::daemon::Core;
 use crate::relay::spawn::drive::OwnerReply;
 use crate::relay::store::{Registration, SessionKind};
 use crate::relay::workspace::Secret;
+use std::collections::VecDeque;
 use std::sync::{Arc, MutexGuard, PoisonError};
-#[cfg(test)]
 use std::time::{Duration, Instant};
+
+const T3_PAIR_WINDOW: Duration = Duration::from_secs(10 * 60);
+const T3_PAIR_TURNS: usize = 20;
+const T3_RECENT_TURNS: usize = 4096;
+
+struct T3PeerTurn {
+    pair: (String, String),
+    message_id: String,
+    at: Instant,
+}
+
+/// Bound T3-to-T3 wakes at the receiving core, including peers that do not
+/// enforce their own limit. Human input and regular Relay routes bypass it.
+#[derive(Default)]
+pub(super) struct T3PeerTurns(VecDeque<T3PeerTurn>);
+
+impl T3PeerTurns {
+    fn allow(&mut self, a: &str, b: &str, message_id: &str, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|turn| now.duration_since(turn.at) >= T3_PAIR_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        let mut recent = 0;
+        for turn in self
+            .0
+            .iter()
+            .filter(|turn| (turn.pair.0.as_str(), turn.pair.1.as_str()) == pair)
+        {
+            if turn.message_id == message_id {
+                return true;
+            }
+            recent += 1;
+        }
+        if recent >= T3_PAIR_TURNS || self.0.len() >= T3_RECENT_TURNS {
+            return false;
+        }
+        self.0.push_back(T3PeerTurn {
+            pair: (pair.0.into(), pair.1.into()),
+            message_id: message_id.into(),
+            at: now,
+        });
+        true
+    }
+}
 
 fn t3_sender_target<'a>(agent: &'a serde_json::Value, sender_id: &str) -> Option<&'a str> {
     let metadata = &agent["metadata"];
@@ -471,7 +519,7 @@ impl Core {
     /// T3 Code assigns native message provenance from the authenticated MCP
     /// caller. An external Relay client can't assert a T3 sender in the tool
     /// schema, so give the receiving chat the verified Relay sender in its
-    /// prompt. Relay's ordinary pair loop guard still governs both directions.
+    /// prompt.
     async fn t3_ui_delivery_text(
         &self,
         registration: &Registration,
@@ -499,14 +547,27 @@ impl Core {
             delivery.reason.as_deref(),
             Some("dm" | "mention" | "thread-reply")
         ) {
-            tokio::time::timeout(std::time::Duration::from_secs(3), sender_thread)
+            tokio::time::timeout(Duration::from_secs(3), sender_thread)
                 .await
                 .ok()
                 .flatten()
         } else {
             None
         };
-        t3_message_text(&registration.target.id, sender.as_deref(), delivery, text)
+        let text = t3_message_text(&registration.target.id, sender.as_deref(), delivery, text)?;
+        if let Some(sender) = sender {
+            if !self.receipt_state().t3_peer_turns.allow(
+                &registration.target.id,
+                &sender,
+                &delivery.message_id,
+                Instant::now(),
+            ) {
+                return Err(crate::relay::inject::InjectOutcome::Refused(
+                    "These T3 Code threads have exchanged too many Relay messages recently.".into(),
+                ));
+            }
+        }
+        Ok(text)
     }
 
     /// The pointer a native turn shows for relayed `text`, with the text
@@ -941,6 +1002,19 @@ mod tests {
     use crate::relay::inject::InjectOutcome;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn t3_peer_turns_count_both_directions_once_and_expire() {
+        let mut turns = T3PeerTurns::default();
+        let now = Instant::now();
+        for index in 0..T3_PAIR_TURNS {
+            assert!(turns.allow("env-a/thread", "env-b/thread", &index.to_string(), now));
+        }
+        assert!(turns.allow("env-b/thread", "env-a/thread", "0", now));
+        assert!(!turns.allow("env-b/thread", "env-a/thread", "new", now));
+        assert!(turns.allow("env-a/thread", "env-c/thread", "new", now));
+        assert!(turns.allow("env-b/thread", "env-a/thread", "new", now + T3_PAIR_WINDOW));
+    }
 
     // #2290 review: a delivery the session's own queue settled is read again
     // at once and is the session's: never held behind an earlier message,

@@ -17,6 +17,14 @@ pub(super) struct UiThreads {
     pairing: String,
     environment: String,
     ids: BTreeSet<String>,
+    project_roots: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+pub(super) struct UiDirectories {
+    pairing: String,
+    checked: BTreeMap<Target, (Option<i64>, Option<String>)>,
+    after: Option<Target>,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +146,7 @@ impl T3Adapter {
             pairing: Self::gate_key(&credential),
             environment,
             ids,
+            project_roots: projects,
         };
         Some(sessions)
     }
@@ -180,17 +189,24 @@ impl T3Adapter {
         &self,
         table: &dyn crate::relay::process::ProcessTable,
         pid: i32,
+        refresh_if_unread: bool,
     ) -> Option<Target> {
         let credential = self.credential()?;
-        let known = self.ui_threads.lock().unwrap_or_else(|e| e.into_inner());
-        if known.pairing != Self::gate_key(&credential) || known.ids.is_empty() {
-            return None;
-        }
         let tag = table.environment_var(pid, THREAD_ENV)?;
         let thread = tag.trim();
-        known
-            .ids
-            .contains(thread)
+        let pairing = Self::gate_key(&credential);
+        if refresh_if_unread
+            && self
+                .ui_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pairing
+                != pairing
+        {
+            self.ui_sessions()?;
+        }
+        let known = self.ui_threads.lock().unwrap_or_else(|e| e.into_inner());
+        (known.pairing == pairing && known.ids.contains(thread))
             .then(|| Target::new(SessionKind::T3, target_id(&known.environment, thread)))
     }
 
@@ -248,34 +264,98 @@ impl T3Adapter {
     /// Resolve actual worktrees before the ordinary directory policy sees
     /// candidates. Use one MCP connection for the pass.
     pub(crate) fn resolve_ui_directories(&self, rows: &mut [DiscoveredSession]) {
-        let mut ui_rows = rows
+        let rows: Vec<_> = rows
             .iter_mut()
             .filter(|row| row.target.kind == SessionKind::T3)
-            .peekable();
-        if ui_rows.peek().is_none() {
+            .collect();
+        if rows.is_empty() {
             return;
         }
         let Some(credential) = self.credential() else {
-            ui_rows.for_each(|row| row.live = false);
+            rows.into_iter().for_each(|row| row.live = false);
             return;
         };
+        let pairing = Self::gate_key(&credential);
+        let mut directories = self
+            .ui_directories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if directories.pairing != pairing {
+            *directories = UiDirectories {
+                pairing,
+                ..Default::default()
+            };
+        }
+        let listed: HashSet<_> = rows.iter().map(|row| row.target.clone()).collect();
+        directories
+            .checked
+            .retain(|target, _| listed.contains(target));
+
+        // A worktree read can be slow. Reuse successful reads while the
+        // catalog revision matches, and continue after the last attempted
+        // target so the same slow thread cannot starve the end of the list.
+        let mut pending = Vec::new();
+        for row in rows {
+            match directories.checked.get(&row.target) {
+                Some((at, path)) if row.updated_at_ms.is_some() && row.updated_at_ms == *at => {
+                    if let Some(path) = path {
+                        row.directory = Some(path.clone());
+                    }
+                }
+                _ => {
+                    row.live = false;
+                    pending.push(row);
+                }
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        pending.sort_unstable_by(|a, b| a.target.cmp(&b.target));
+        if let Some(after) = &directories.after {
+            let next = pending.partition_point(|row| row.target <= *after);
+            pending.rotate_left(next);
+        }
+        drop(directories);
+
         let Ok((mut connection, environment)) = self.connect(&credential) else {
-            ui_rows.for_each(|row| row.live = false);
             return;
         };
         let deadline = Instant::now() + self.timeout;
-        ui_rows.for_each(|row| {
-            let Some((_, thread)) = split_target(&row.target.id).filter(|(env, _)| {
-                *env == environment && Instant::now() < deadline && !self.held_back(&credential)
-            }) else {
-                row.live = false;
-                return;
-            };
-            match self.read_ui_thread(&mut connection, &credential, thread) {
-                Ok(detail) if self.same_pairing(&credential) => set_worktree(row, detail),
-                _ => row.live = false,
+        let mut checked = Vec::new();
+        let mut after = None;
+        for row in pending {
+            if Instant::now() >= deadline || self.held_back(&credential) {
+                break;
             }
-        });
+            let Some((_, thread)) =
+                split_target(&row.target.id).filter(|(env, _)| *env == environment)
+            else {
+                continue;
+            };
+            after = Some(row.target.clone());
+            if let Ok(detail) = self.read_ui_thread(&mut connection, &credential, thread) {
+                if !self.same_pairing(&credential) {
+                    break;
+                }
+                let path = worktree(detail);
+                checked.push((row.target.clone(), (row.updated_at_ms, path.clone())));
+                if let Some(path) = path {
+                    row.directory = Some(path);
+                }
+                row.live = true;
+            }
+        }
+        if self.same_pairing(&credential) {
+            let mut directories = self
+                .ui_directories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if directories.pairing == Self::gate_key(&credential) {
+                directories.checked.extend(checked);
+                directories.after = after;
+            }
+        }
     }
 
     /// Only a positive archive from the paired environment releases the
@@ -337,6 +417,10 @@ impl T3Adapter {
             return None;
         }
         let mut session = candidate.clone();
+        let catalog = self.ui_threads.lock().unwrap_or_else(|e| e.into_inner());
+        if catalog.pairing == Self::gate_key(&credential) {
+            session.directory = catalog.project_roots.get(&thread.project_id).cloned();
+        }
         set_worktree(&mut session, thread);
         Some(session)
     }
@@ -374,12 +458,15 @@ impl T3Adapter {
 }
 
 fn set_worktree(session: &mut DiscoveredSession, thread: Thread) {
-    if let Some(path) = thread
-        .worktree_path
-        .filter(|path| Path::new(path).is_absolute())
-    {
+    if let Some(path) = worktree(thread) {
         session.directory = Some(path);
     }
+}
+
+fn worktree(thread: Thread) -> Option<String> {
+    thread
+        .worktree_path
+        .filter(|path| Path::new(path).is_absolute())
 }
 
 pub(crate) struct UiMessaging(pub Arc<T3Adapter>);

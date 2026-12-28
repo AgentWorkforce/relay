@@ -101,6 +101,7 @@ impl LocalSessions {
             codex_hook: None,
             managed: None,
             t3: None,
+            t3_aliases: Default::default(),
             openclaw: Default::default(),
             hermes: Default::default(),
         }
@@ -360,15 +361,20 @@ impl LocalSessions {
             SessionPartition::T3 => match &self.t3 {
                 Some(t3) => {
                     let mut sessions = t3.ui_sessions()?;
-                    if !sessions.is_empty() {
+                    let aliases = if sessions.is_empty() {
+                        HashMap::new()
+                    } else {
+                        self.read_t3_claude_aliases(None)
+                    };
+                    if !aliases.is_empty() {
                         let registered = self.registered_targets();
-                        let claimed: HashSet<Target> = self
-                            .t3_claude_aliases()
-                            .into_iter()
-                            .filter_map(|(claude, t3)| registered.contains(&claude).then_some(t3))
+                        let claimed: HashSet<_> = aliases
+                            .iter()
+                            .filter_map(|(claude, t3)| registered.contains(claude).then_some(t3))
                             .collect();
                         sessions.retain(|row| !claimed.contains(&row.target));
                     }
+                    *self.t3_aliases.lock().unwrap_or_else(|e| e.into_inner()) = aliases;
                     sessions
                 }
                 None => Vec::new(),
@@ -385,7 +391,7 @@ impl LocalSessions {
             return rows;
         }
         let registered = self.registered_targets();
-        let aliases = self.t3_claude_aliases();
+        let aliases = self.t3_aliases.lock().unwrap_or_else(|e| e.into_inner());
         let t3_rows: HashSet<_> = rows
             .iter()
             .filter(|row| row.target.kind == SessionKind::T3)
@@ -405,7 +411,7 @@ impl LocalSessions {
         rows
     }
 
-    fn registered_targets(&self) -> HashSet<Target> {
+    pub(super) fn registered_targets(&self) -> HashSet<Target> {
         let source = self
             .registered_targets
             .lock()
@@ -416,7 +422,10 @@ impl LocalSessions {
 
     /// Preserve a registered Claude route when pairing uncovers another
     /// route into the same chat. A new chat uses its T3 route.
-    fn t3_claude_aliases(&self) -> HashMap<Target, Target> {
+    pub(super) fn read_t3_claude_aliases(
+        &self,
+        wanted: Option<&Target>,
+    ) -> HashMap<Target, Target> {
         let Some(t3) = &self.t3 else {
             return HashMap::new();
         };
@@ -424,11 +433,20 @@ impl LocalSessions {
         registry
             .sessions
             .iter()
-            .filter(|session| claude::app::is_t3_chat(&*self.scans, session, &registry))
             .filter_map(|session| {
+                if wanted.is_some_and(|target| {
+                    target.kind == SessionKind::ClaudeTerminal && target.id != session.session_id
+                }) || !claude::app::is_t3_chat(&*self.scans, session, &registry)
+                {
+                    return None;
+                }
+                let t3 = t3.ui_target_for_process(&*self.scans, session.pid, wanted.is_some())?;
+                if wanted.is_some_and(|target| target.kind == SessionKind::T3 && *target != t3) {
+                    return None;
+                }
                 Some((
                     Target::new(SessionKind::ClaudeTerminal, &session.session_id),
-                    t3.ui_target_for_process(&*self.scans, session.pid)?,
+                    t3,
                 ))
             })
             .collect()

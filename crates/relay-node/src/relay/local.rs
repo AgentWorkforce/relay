@@ -210,6 +210,7 @@ pub struct LocalSessions {
     codex_hook: Option<Arc<codex::stop_hook::StopHookInbox>>,
     managed: Option<Arc<ManagedSessions>>,
     t3: Option<Arc<crate::relay::harness::t3::T3Adapter>>,
+    t3_aliases: Mutex<HashMap<Target, Target>>,
     /// The Gateway's agents as last listed.
     openclaw: crate::relay::openclaw::Listing,
     /// Whether the Hermes API answered, as last checked.

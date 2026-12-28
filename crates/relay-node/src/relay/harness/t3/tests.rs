@@ -1189,7 +1189,6 @@ async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_
     use crate::relay::delivery::{policy::Delivery, DeliveryTiming};
     use crate::relay::local::{LocalConfig, LocalInjector, LocalSessions};
     use crate::relay::paths::CorePaths;
-    use crate::relay::process::FakeProcesses;
     use crate::relay::push::PushTiming;
 
     let world = world();
@@ -1199,7 +1198,7 @@ async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_
     world.fake.script().ui_threads = vec![local];
     let mut config = LocalConfig::from_env(&|_| None, home);
     config.auto_activate_excluded_dirs = vec![world.project.clone()];
-    let table = Arc::new(FakeProcesses::default());
+    let (table, claude_target) = t3_claude_process(&config, "ui-local", &world.project);
     let adapter = Arc::new(world.adapter);
     let sessions = LocalSessions::new(config.clone(), table.clone()).with_t3(Some(adapter.clone()));
     let router = CodexRouter::new(Arc::new(SystemCodexRoutes::new(
@@ -1247,6 +1246,13 @@ async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_
         .read(|store| store.registration_for(&target).cloned())
         .unwrap();
     assert!(registration.spawn.is_none());
+    let same = core
+        .register_target(&claude_target, None, None)
+        .await
+        .unwrap();
+    assert!(same.already_registered);
+    assert_eq!(same.name, registration.name);
+
     assert_eq!(relay.calls("POST", "/v1/agents").len(), 1);
 
     relay.seed_agent(
@@ -1281,6 +1287,18 @@ async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_
     core.handle_native_fixture(&delivery, &registration).await;
     assert_eq!(world.fake.tool_calls("t3_thread_send").len(), 1);
 
+    for _ in 1..20 {
+        let (id, _) = relay.send_dm("t3-peer", &registration.name, "A peer turn");
+        let delivery = Delivery::from_queue_item(&relay.delivery_state(&id).unwrap().item).unwrap();
+        core.handle_native_fixture(&delivery, &registration).await;
+        assert_eq!(relay.delivery_state(&id).unwrap().state, "acked");
+    }
+    let (id, _) = relay.send_dm("t3-peer", &registration.name, "One turn too many");
+    let delivery = Delivery::from_queue_item(&relay.delivery_state(&id).unwrap().item).unwrap();
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(world.fake.tool_calls("t3_thread_send").len(), 20);
+    assert_eq!(relay.delivery_state(&id).unwrap().state, "failed");
+
     let manual_target = Target::new(SessionKind::T3, "env-1/manual");
     world
         .fake
@@ -1309,16 +1327,12 @@ async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_
     assert!(relay.agent(&manual.name).is_none());
 }
 
-#[test]
-fn pairing_prefers_an_already_registered_claude_route_for_the_same_t3_chat() {
-    use crate::relay::local::{LocalConfig, LocalSessions};
+fn t3_claude_process(
+    config: &crate::relay::local::LocalConfig,
+    thread: &str,
+    project: &Path,
+) -> (Arc<crate::relay::process::FakeProcesses>, Target) {
     use crate::relay::process::{FakeProcess, FakeProcesses, StartClock};
-    use crate::relay::sessions::{SessionDirectory, SessionPartition};
-
-    let world = world();
-    world.fake.script().ui_threads = vec![ui_thread("ui-claude", "user", "web")];
-    let home = world._root.path();
-    let config = LocalConfig::from_env(&|_| None, home);
     let table = Arc::new(FakeProcesses {
         clock: Some(StartClock::Ticks),
         ..Default::default()
@@ -1344,7 +1358,7 @@ fn pairing_prefers_an_already_registered_claude_route_for_the_same_t3_chat() {
                 "--input-format=stream-json".into(),
                 "--output-format=stream-json".into(),
             ],
-            environment: [(THREAD_ENV.into(), "ui-claude".into())].into(),
+            environment: [(THREAD_ENV.into(), thread.into())].into(),
             ..Default::default()
         },
     );
@@ -1352,7 +1366,8 @@ fn pairing_prefers_an_already_registered_claude_route_for_the_same_t3_chat() {
         SessionKind::ClaudeTerminal,
         "11111111-2222-3333-4444-555555555555",
     );
-    let registry = config.claude.home.join("sessions");
+    let home = &config.claude.home;
+    let registry = home.join("sessions");
     std::fs::create_dir_all(&registry).unwrap();
     std::fs::write(
         registry.join("21.json"),
@@ -1361,13 +1376,26 @@ fn pairing_prefers_an_already_registered_claude_route_for_the_same_t3_chat() {
             "pid": 21,
             "procStart": "100",
             "kind": "interactive",
-            "cwd": world.project,
+            "cwd": project,
             "peerProtocol": 1,
             "messagingSocketPath": home.join("peer.sock"),
         })
         .to_string(),
     )
     .unwrap();
+    (table, claude)
+}
+
+#[test]
+fn pairing_prefers_an_already_registered_claude_route_for_the_same_t3_chat() {
+    use crate::relay::local::{LocalConfig, LocalSessions};
+    use crate::relay::sessions::{SessionDirectory, SessionPartition};
+
+    let world = world();
+    world.fake.script().ui_threads = vec![ui_thread("ui-claude", "user", "web")];
+    let home = world._root.path();
+    let config = LocalConfig::from_env(&|_| None, home);
+    let (table, claude) = t3_claude_process(&config, "ui-claude", &world.project);
     let directory = LocalSessions::new(config, table).with_t3(Some(Arc::new(world.adapter)));
     let registered = claude.clone();
     directory.registered_targets_from(Arc::new(move || HashSet::from([registered.clone()])));
@@ -1386,4 +1414,32 @@ fn pairing_prefers_an_already_registered_claude_route_for_the_same_t3_chat() {
     let rows = directory.filter_presentation(rows);
     assert!(rows.iter().any(|row| row.live && row.target == t3));
     assert!(!rows.iter().any(|row| row.target == claude));
+}
+
+#[test]
+fn a_timed_out_directory_read_does_not_starve_later_ui_threads() {
+    let world = world();
+    world.fake.script().ui_threads = vec![
+        ui_thread("slow", "user", "web"),
+        ui_thread("z-next", "user", "web"),
+    ];
+    world
+        .fake
+        .queue("t3_thread_read", &[Behavior::Hang(Duration::from_secs(2))]);
+    let mut rows = world.adapter.ui_sessions().unwrap();
+    world.adapter.resolve_ui_directories(&mut rows);
+    assert!(!rows[0].live);
+    assert!(!rows[1].live);
+
+    let mut rows = world.adapter.ui_sessions().unwrap();
+    world.adapter.resolve_ui_directories(&mut rows);
+    assert!(rows[1].live);
+    let reads = world.fake.tool_calls("t3_thread_read");
+    assert_eq!(reads[0].arguments["threadId"], "slow");
+    assert_eq!(reads[1].arguments["threadId"], "z-next");
+
+    let mut rows = world.adapter.ui_sessions().unwrap();
+    world.adapter.resolve_ui_directories(&mut rows);
+    assert!(rows.iter().all(|row| row.live));
+    assert_eq!(world.fake.tool_calls("t3_thread_read").len(), 3);
 }

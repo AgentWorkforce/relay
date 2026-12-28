@@ -436,6 +436,24 @@ impl SessionDirectory for LocalSessions {
         self.session_activity(sessions)
     }
 
+    fn registration_alias(&self, target: &Target) -> Option<Target> {
+        if self.t3.is_none()
+            || !matches!(target.kind, SessionKind::T3 | SessionKind::ClaudeTerminal)
+        {
+            return None;
+        }
+        let aliases = self.read_t3_claude_aliases(Some(target));
+        if target.kind == SessionKind::ClaudeTerminal {
+            return aliases.get(target).cloned();
+        }
+        let registered = self.registered_targets();
+        aliases
+            .keys()
+            .find(|target| registered.contains(*target))
+            .or_else(|| aliases.keys().next())
+            .cloned()
+    }
+
     fn archived(&self, targets: &[Target]) -> HashSet<Target> {
         let of_kind = |kinds: &[SessionKind]| {
             targets
