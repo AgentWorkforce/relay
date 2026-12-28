@@ -76,7 +76,7 @@ The `agent` command, formerly `cursor-agent`, from Cursor's own installer, on ma
 | Live work status | 🟡      | Turn generation and hooks. Turns without a prompt hook can be missed       |
 | Approval waits   | ❌      |                                                                            |
 | Questions        | ❌      | The CLI asks through Cursor's servers, where hooks cannot see the question |
-| Focus session    | ✅      | Terminal                                                                   |
+| Focus session    | 🟡      | Terminal, only when the CLI process holds one conversation                 |
 
 ## OpenCode
 
@@ -144,7 +144,7 @@ See [Copilot desktop and VS Code](harnesses/copilot-vscode.md) for setup.
 | Live work status | ✅ Invocation and stop hooks                                    | ✅ Invocation and stop hooks               |
 | Approval waits   | ❌                                                              | ❌                                         |
 | Questions        | 🟡 [Not yet proven in a live session](harnesses/antigravity.md) | ❌ The app may not run the hook this needs |
-| Focus session    | ✅ Terminal                                                     | ❌                                         |
+| Focus session    | 🟡 Terminal, only when the CLI process holds one conversation   | ❌                                         |
 
 ## OpenClaw and Hermes
 
