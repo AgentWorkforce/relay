@@ -522,6 +522,10 @@ fn choose_leader(
     preferred_socket: Option<&Path>,
 ) -> Result<Binding, String> {
     let mut candidates = candidates;
+    candidates.retain(|candidate| {
+        crate::relay::process::unified_grok_version(&candidate.executable).is_none()
+            || preferred_socket == Some(candidate.socket_path.as_path())
+    });
     if candidates.len() > 1 {
         if let Some(preferred) = preferred_socket {
             candidates.retain(|candidate| candidate.socket_path == preferred);
@@ -530,7 +534,7 @@ fn choose_leader(
     match candidates.len() {
         1 => Ok(candidates.remove(0)),
         0 => Err(
-            "No Grok leader is running for this session. Turn on Grok leader mode in Settings, then restart Grok."
+            "No Grok leader is running for this session. Turn on Grok leader mode in Settings, then restart Grok with grok --leader."
                 .into(),
         ),
         _ => Err("More than one Grok leader is open; this session cannot be bound to one.".into()),
@@ -605,44 +609,38 @@ pub fn register_open_leader_preferring(
         {
             continue;
         }
-        // A leader spawned by `grok --leader` names no socket in argv; it
-        // listens on its own home's `leader.sock`, read from its environment.
-        let default_socket = grok::default_leader_socket(&*processes, pid);
-        let Some(socket_path) =
-            grok::leader_socket(&processes.arguments(pid), default_socket.as_deref())
-        else {
+        let Some(executable) = processes.executable(pid) else {
             continue;
         };
-        let (Some(executable), Ok(socket)) = (
-            processes.executable(pid),
-            fs::symlink_metadata(&socket_path),
-        ) else {
-            continue;
-        };
-        let mut candidate = Binding {
-            provider: Provider::Grok,
-            transport: Transport::Acp,
-            workspace_id: request.workspace_id.clone(),
-            session_id: request.session_id.clone(),
-            endpoint_id: String::new(),
-            owner_id: request.owner_id.clone(),
-            credential_reference: String::new(),
-            owner_uid: request.owner_uid,
-            auth_id: String::new(),
-            protocol_id: String::new(),
-            cwd: directory.clone(),
-            model_id: "pending-readback".into(),
-            agent_version: "pending-readback".into(),
-            executable,
-            leader_pid: process.pid,
-            leader_start: process.start,
-            socket_path,
-            socket_device: socket.dev(),
-            socket_inode: socket.ino(),
-        };
-        candidate.credential_reference = grok::existing_reference(&candidate);
-        if authority.verify(&candidate) {
-            candidates.push(candidate);
+        for socket_path in grok::leader_socket_paths(&*processes, pid, true) {
+            let Ok(socket) = fs::symlink_metadata(&socket_path) else {
+                continue;
+            };
+            let mut candidate = Binding {
+                provider: Provider::Grok,
+                transport: Transport::Acp,
+                workspace_id: request.workspace_id.clone(),
+                session_id: request.session_id.clone(),
+                endpoint_id: String::new(),
+                owner_id: request.owner_id.clone(),
+                credential_reference: String::new(),
+                owner_uid: request.owner_uid,
+                auth_id: String::new(),
+                protocol_id: String::new(),
+                cwd: directory.clone(),
+                model_id: "pending-readback".into(),
+                agent_version: "pending-readback".into(),
+                executable: executable.clone(),
+                leader_pid: process.pid,
+                leader_start: process.start,
+                socket_path,
+                socket_device: socket.dev(),
+                socket_inode: socket.ino(),
+            };
+            candidate.credential_reference = grok::existing_reference(&candidate);
+            if authority.verify(&candidate) {
+                candidates.push(candidate);
+            }
         }
     }
     let candidate = choose_leader(candidates, preferred_socket)?;

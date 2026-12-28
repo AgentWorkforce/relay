@@ -660,6 +660,7 @@ impl FakeRelaycast {
         for delivery in shared.world.deliveries.values_mut().flatten() {
             if delivery.item["id"] == id {
                 delivery.state = state.into();
+                delivery.item["status"] = json!(state);
             }
         }
     }

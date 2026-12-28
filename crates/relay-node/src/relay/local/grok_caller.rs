@@ -24,7 +24,6 @@ impl LocalSessions {
         let caller = table.process(pid)?;
         let leader = nearest_leader(table, pid, uid)?;
         let leader_process = table.process(leader)?;
-        let served = served_socket(table, leader)?;
         let belongs = crate::relay::grok::open_sessions(&self.config.grok, table, uid)
             .iter()
             .any(|session| {
@@ -33,8 +32,8 @@ impl LocalSessions {
                 let client = table.process(session.pid);
                 session.session_id == session_id
                     && client.is_some()
-                    && crate::relay::grok::attached_leader_socket(table, session.pid).as_ref()
-                        == Some(&served)
+                    && crate::relay::grok::attached_leader_socket(table, session.pid)
+                        .is_some_and(|socket| leader_serves(table, leader, &socket))
                     && table.process(session.pid) == client
             });
         (belongs
@@ -44,12 +43,11 @@ impl LocalSessions {
     }
 }
 
-/// The socket the leader `pid` serves: the one its argv names, else
-/// `leader.sock` in its own Grok home.
-fn served_socket(table: &dyn ProcessTable, pid: i32) -> Option<PathBuf> {
-    use crate::relay::existing_session::grok::{default_leader_socket, leader_socket};
-    let default = default_leader_socket(table, pid);
-    leader_socket(&table.arguments(pid), default.as_deref())
+/// The socket the verified leader serves for this client's session.
+fn leader_serves(table: &dyn ProcessTable, pid: i32, socket: &Path) -> bool {
+    crate::relay::existing_session::grok::leader_socket_paths(table, pid, true)
+        .iter()
+        .any(|candidate| candidate == socket)
 }
 
 /// Whether `pid` is a `grok agent leader` whose kernel executable is a

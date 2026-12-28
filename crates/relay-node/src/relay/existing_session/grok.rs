@@ -8,9 +8,11 @@
 
 mod proof;
 mod rpc;
+mod sockets;
 use proof::leader_proves;
 pub(crate) use proof::verify_title_binding;
 use rpc::{recv_event, request_id, response, write_request};
+pub(crate) use sockets::{leader_socket_paths, socket_for_client};
 
 #[cfg(unix)]
 use super::platform::UnixStream;
@@ -134,14 +136,9 @@ pub(crate) fn leader_socket(
     if !is_leader(arguments) {
         return None;
     }
-    let mut sockets = arguments
-        .windows(2)
-        .filter(|pair| pair[0] == "--leader-socket")
-        .map(|pair| std::path::PathBuf::from(&pair[1]));
-    let Some(socket) = sockets.next() else {
-        return default.map(Path::to_path_buf);
-    };
-    sockets.next().is_none().then_some(socket)
+    sockets::explicit_socket(arguments)
+        .ok()?
+        .or_else(|| default.map(Path::to_path_buf))
 }
 
 /// Grok's home for `pid`: its `GROK_HOME`, else `~/.grok` of its own `HOME`.
@@ -192,16 +189,6 @@ pub(crate) fn carries_managed_marker(processes: &dyn ProcessTable, pid: i32) -> 
     processes
         .environment_readable(pid)
         .then(|| processes.environment_var(pid, MANAGED_MARKER).is_some())
-}
-
-/// Whether a leader's argv binds it to `socket_path`: it names that socket,
-/// or names none while `default` is that socket.
-fn leader_arguments_match(
-    arguments: &[String],
-    socket_path: &Path,
-    default: Option<&Path>,
-) -> bool {
-    leader_socket(arguments, default).is_some_and(|socket| socket == socket_path)
 }
 
 pub(crate) const MANAGED_MARKER: &str = "AGENT_RELAY_MANAGED_SESSION_MARKER";
@@ -257,8 +244,8 @@ fn identity_reference(prefix: &str, binding: &Binding, marker: &str) -> String {
 /// Verify the connected socket peer, not only the pathname's metadata. A
 /// replacement listener must not inherit an otherwise valid leader binding.
 #[cfg(unix)]
-fn socket_peer_matches(binding: &Binding) -> bool {
-    let Ok(peer) = UnixStream::connect(&binding.socket_path) else {
+fn socket_peer_matches(socket: &Path, uid: u32, pid: i32) -> bool {
+    let Ok(peer) = UnixStream::connect(socket) else {
         return false;
     };
     let fd = peer.as_raw_fd();
@@ -281,37 +268,37 @@ fn socket_peer_matches(binding: &Binding) -> bool {
         };
         status == 0
             && length as usize == std::mem::size_of::<libc::ucred>()
-            && credentials.uid == binding.owner_uid
-            && credentials.pid == binding.leader_pid
+            && credentials.uid == uid
+            && credentials.pid == pid
     }
     #[cfg(target_os = "macos")]
     {
-        let mut uid = 0;
+        let mut peer_uid = 0;
         let mut gid = 0;
-        let status = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+        let status = unsafe { libc::getpeereid(fd, &mut peer_uid, &mut gid) };
         // The pid that holds the listening end. Several leaders of one Grok
         // home can share a socket path, as an old leader keeps running after
         // a new one replaced its socket file; only this pid answers on it.
-        let mut pid: libc::pid_t = 0;
+        let mut peer_pid: libc::pid_t = 0;
         let mut length = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
         let pid_status = unsafe {
             libc::getsockopt(
                 fd,
                 libc::SOL_LOCAL,
                 libc::LOCAL_PEERPID,
-                &mut pid as *mut _ as *mut libc::c_void,
+                &mut peer_pid as *mut _ as *mut libc::c_void,
                 &mut length,
             )
         };
         status == 0
-            && uid == binding.owner_uid
+            && peer_uid == uid
             && pid_status == 0
             && length as usize == std::mem::size_of::<libc::pid_t>()
-            && pid == binding.leader_pid
+            && peer_pid == pid
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (fd, binding);
+        let _ = (fd, uid, pid);
         false
     }
 }
@@ -319,7 +306,7 @@ fn socket_peer_matches(binding: &Binding) -> bool {
 /// Grok's leader listens on a Unix socket, which Windows has none of: no
 /// binding is ever proved here, and the route is reported unavailable.
 #[cfg(windows)]
-fn socket_peer_matches(_binding: &Binding) -> bool {
+fn socket_peer_matches(_socket: &Path, _uid: u32, _pid: i32) -> bool {
     false
 }
 
@@ -1235,6 +1222,68 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         assert!(!ExistingLeaderAuthority::new(table).verify(&launched));
     }
 
+    fn leader_arguments_match(arguments: &[String], socket: &Path, default: Option<&Path>) -> bool {
+        leader_socket(arguments, default).as_deref() == Some(socket)
+    }
+
+    #[test]
+    fn a_unified_leader_proves_the_daemon_socket_and_its_connected_client() {
+        use crate::relay::process::UnixSocketPaths;
+
+        let (directory, _legacy_listener, table, mut binding) = real_leader(None);
+        let home = directory.path();
+        let executable = home.join("downloads/agent-host-2.0.25-linux-x86_64");
+        fs::create_dir(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, []).unwrap();
+        let socket = home.join("daemon.sock.leader.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let metadata = fs::symlink_metadata(&socket).unwrap();
+        binding.executable = executable.clone();
+        binding.socket_path = socket.clone();
+        binding.socket_device = metadata.dev();
+        binding.socket_inode = metadata.ino();
+        binding.credential_reference = existing_reference(&binding);
+        let environment =
+            HashMap::from([("GROK_HOME".to_string(), home.to_str().unwrap().to_string())]);
+        table.insert(
+            binding.leader_pid,
+            FakeProcess {
+                parent: 1,
+                uid: binding.owner_uid,
+                start: binding.leader_start,
+                executable: Some(executable.clone()),
+                arguments: ["agent-host", "agent", "leader"].map(String::from).to_vec(),
+                environment: environment.clone(),
+                unix_sockets: UnixSocketPaths {
+                    listening: vec![socket.clone()],
+                    ..UnixSocketPaths::default()
+                },
+                ..FakeProcess::default()
+            },
+        );
+        let client_pid = binding.leader_pid + 1;
+        let mut client = FakeProcess {
+            uid: binding.owner_uid,
+            start: 901,
+            executable: Some(executable),
+            arguments: ["agent", "--leader"].map(String::from).to_vec(),
+            environment,
+            unix_sockets: UnixSocketPaths {
+                connected_to: vec![home.join("daemon.sock")],
+                ..UnixSocketPaths::default()
+            },
+            ..FakeProcess::default()
+        };
+        table.insert(client_pid, client.clone());
+        assert!(ExistingLeaderAuthority::new(table.clone()).verify(&binding));
+        assert_eq!(socket_for_client(&*table, client_pid), Some(socket));
+
+        // The window fell back to a private daemon despite passing --leader.
+        client.unix_sockets.connected_to = vec![home.join("private.sock")];
+        table.insert(client_pid, client);
+        assert_eq!(socket_for_client(&*table, client_pid), None);
+    }
+
     #[test]
     fn only_one_leader_socket_names_a_candidate() {
         let leader = |extra: &[&str]| {
@@ -1357,14 +1406,26 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         bound.socket_path = path;
         bound.owner_uid = current_uid();
         bound.leader_pid = std::process::id() as i32;
-        assert!(socket_peer_matches(&bound));
+        assert!(socket_peer_matches(
+            &bound.socket_path,
+            bound.owner_uid,
+            bound.leader_pid
+        ));
         bound.owner_uid = bound.owner_uid.saturating_add(1);
-        assert!(!socket_peer_matches(&bound));
+        assert!(!socket_peer_matches(
+            &bound.socket_path,
+            bound.owner_uid,
+            bound.leader_pid
+        ));
         #[cfg(target_os = "linux")]
         {
             bound.owner_uid = current_uid();
             bound.leader_pid += 1;
-            assert!(!socket_peer_matches(&bound));
+            assert!(!socket_peer_matches(
+                &bound.socket_path,
+                bound.owner_uid,
+                bound.leader_pid
+            ));
         }
     }
 
