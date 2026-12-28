@@ -239,6 +239,46 @@ impl Core {
             return Recovery::Pending;
         }
 
+        // Never downgrade a refused or unavailable service verification to
+        // the historical workspace-key route. Only an explicit rollout cohort
+        // uses this path until the product has independent history.
+        match std::env::var("RELAY_DESKTOP_OWNER_RECOVERY").as_deref() {
+            Ok("service") => {
+                let Some(source_id) = self.store.read(|store| store.desktop_sync_source_id.clone())
+                else {
+                    return Recovery::Pending;
+                };
+                let path = format!(
+                    "/workspaces/{}/messaging/desktop-identities",
+                    crate::relay::cloud_session::segment(&account.workspace_id)
+                );
+                let body = recovery_request(
+                    registration,
+                    &published_target,
+                    &token,
+                    &source_id,
+                    workspace_id,
+                    &address,
+                );
+                let cloud = &self.plugins.cloud;
+                let Ok(answer) = cloud
+                    .request_for_account(&account, generation, "PUT", path, body)
+                    .await
+                else {
+                    return Recovery::Pending;
+                };
+                if cloud.account().as_ref() != Some(&account)
+                    || cloud.identity_sync_generation() != generation
+                    || !cloud.may_sync_identities()
+                {
+                    return Recovery::Pending;
+                }
+                return service_outcome(answer.status, answer.inner(), &registration.agent_id);
+            }
+            Ok("legacy") | Err(std::env::VarError::NotPresent) => {}
+            _ => return Recovery::Settled,
+        }
+
         let Ok(client) = sdk_gaps::workspace_http(&workspace) else {
             return Recovery::Settled;
         };
@@ -283,6 +323,41 @@ impl Core {
             Some(false) => Recovery::Recovered,
             _ => Recovery::Settled,
         }
+    }
+}
+
+fn recovery_request(
+    registration: &Registration,
+    published_target: &Target,
+    token: &Secret,
+    source_id: &str,
+    workspace_id: &str,
+    address: &str,
+) -> Value {
+    json!({
+        "source_id": source_id,
+        "owner_recovery": {
+            "agent_id": registration.agent_id,
+            "name": registration.name,
+            "address": address,
+            "session_id": published_target.id,
+            "session_kind": published_target.kind.as_str(),
+            "relay_workspace_id": workspace_id,
+            "credential_hash": crate::relay::people::identity_hash(token.expose()),
+        },
+    })
+}
+
+fn service_outcome(status: u16, receipt: &Value, agent_id: &str) -> Recovery {
+    match status {
+        200 if receipt["agent_id"].as_str() == Some(agent_id)
+            && receipt["recovered"].is_boolean()
+            && receipt["audit_id"].as_str().is_some_and(|id| !id.is_empty()) =>
+        {
+            Recovery::Recovered
+        }
+        400..=499 if !matches!(status, 408 | 425 | 429) => Recovery::Settled,
+        _ => Recovery::Pending,
     }
 }
 
@@ -372,6 +447,71 @@ mod tests {
     use super::*;
     use crate::relay::store::{CloudWorkspace, SessionKind};
     use crate::relay::workspace::WorkspaceSource;
+
+    #[test]
+    fn service_recovery_requires_a_matching_receipt_even_for_a_retry() {
+        let mut receipt = json!({"agent_id": "a", "recovered": false, "audit_id": "receipt"});
+        assert!(matches!(
+            service_outcome(200, &receipt, "a"),
+            Recovery::Recovered
+        ));
+        assert!(matches!(
+            service_outcome(200, &receipt, "other"),
+            Recovery::Pending
+        ));
+        receipt["audit_id"] = Value::Null;
+        assert!(matches!(
+            service_outcome(200, &receipt, "a"),
+            Recovery::Pending
+        ));
+        assert!(matches!(
+            service_outcome(409, &receipt, "a"),
+            Recovery::Settled
+        ));
+        for status in [408, 425, 429, 500, 503] {
+            assert!(matches!(
+                service_outcome(status, &receipt, "a"),
+                Recovery::Pending
+            ));
+        }
+    }
+
+    #[test]
+    fn service_recovery_sends_the_original_session_and_no_account_or_token() {
+        let row: Registration = serde_json::from_value(json!({
+            "name": "claude-chat",
+            "agentID": "agent",
+            "target": {"kind": "claude-terminal", "id": "replacement"},
+            "baseURL": "https://cast.test",
+            "registeredAt": "2026-12-26T00:00:00Z",
+            "workspaceKey": "rk_live_here",
+            "machinePrefix": "test-desk"
+        }))
+        .unwrap();
+        let body = recovery_request(
+            &row,
+            &Target::new(SessionKind::ClaudeTerminal, "original"),
+            &Secret::new("agent-secret"),
+            "source",
+            "relay-workspace",
+            "claude-chat@host",
+        );
+        assert_eq!(
+            body,
+            json!({
+                "source_id": "source",
+                "owner_recovery": {
+                    "agent_id": "agent",
+                    "name": "claude-chat",
+                    "address": "claude-chat@host",
+                    "session_id": "original",
+                    "session_kind": "claude-terminal",
+                    "relay_workspace_id": "relay-workspace",
+                    "credential_hash": crate::relay::people::identity_hash("agent-secret"),
+                }
+            })
+        );
+    }
 
     #[test]
     fn an_older_settled_attempt_does_not_erase_a_newer_pending_retry() {
