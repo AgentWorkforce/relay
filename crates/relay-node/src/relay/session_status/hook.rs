@@ -14,7 +14,7 @@ pub(crate) enum Phase {
     Unknown,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Hook {
     session: String,
     pid: i32,
@@ -68,6 +68,17 @@ impl Hook {
             && self.helper_start >= owner.start
             && fresh(self.at, now_ms()))
         .then_some((self.at, self.phase))
+    }
+
+    /// Hold back Idle until a stop is known not to continue. Never
+    /// downgrade a newer event when handling a delayed poll.
+    pub(crate) fn defer_idle(&mut self, helper: ProcessInfo) -> Option<Self> {
+        if self.helper_start != helper.start || self.phase != Phase::Idle {
+            return None;
+        }
+        let idle = self.clone();
+        self.phase = Phase::Unknown;
+        Some(idle)
     }
 
     // A delayed stop poll cannot end a newer invocation. Two different events

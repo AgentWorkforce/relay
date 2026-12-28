@@ -307,7 +307,11 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
                 .filter_map(|session| session.directory.as_deref()),
         )
         .await;
-    let row = |session: &DiscoveredSession, running: bool| {
+    let row = |session: &DiscoveredSession, discovered: bool| {
+        // A report supplies a dated claim, never local process evidence.
+        let running = discovered
+            && crate::relay::sessions::SessionPartition::for_target(&session.target)
+                != crate::relay::sessions::SessionPartition::Reports;
         let registration = store
             .registration_for(&session.target)
             .map(|r| SessionRegistration {
@@ -335,7 +339,7 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
                 .then(|| {
                     "Registered; waiting for a verified turn hook or desktop owner.".to_string()
                 }),
-            work_status: if running {
+            work_status: if discovered {
                 work.get(&session.target).copied()
             } else {
                 None

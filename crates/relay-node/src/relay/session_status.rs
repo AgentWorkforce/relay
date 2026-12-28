@@ -116,6 +116,8 @@ impl Requests {
 /// One incarnation of a discovered target. An old worker cannot update a
 /// disappeared/reappeared session. Samples are ordered by launch, never wall time.
 struct Entry {
+    holder: Option<crate::relay::contract::agents::SessionHolder>,
+    owner: Option<(i32, Option<String>)>,
     epoch: u64,
     verified: Option<(Instant, i64)>,
     sample: Option<(Instant, i64, WorkObservation)>,
@@ -145,29 +147,52 @@ impl Batch {
 
 impl WorkBook {
     /// Called under the presentation lock after filtering scope and fleet ownership.
+    #[cfg(test)]
     pub fn reconcile(
         &mut self,
         rows: &[DiscoveredSession],
         partition: SessionPartition,
         ok: bool,
     ) -> Option<Batch> {
+        self.reconcile_with_owners(rows, partition, ok, &HashMap::new())
+    }
+
+    pub fn reconcile_with_owners(
+        &mut self,
+        rows: &[DiscoveredSession],
+        partition: SessionPartition,
+        ok: bool,
+        owners: &super::sessions::SessionOwners,
+    ) -> Option<Batch> {
         let started = Instant::now();
         let at_ms = super::state::now_ms();
         let mut targets = Vec::new();
         // A provider can observe local execution independently of messaging.
         // Exclude only rows that have fallen out of discovery (including hidden ones).
-        let eligible: std::collections::HashSet<_> = rows.iter().map(|r| &r.target).collect();
-        self.entries.retain(|t, _| eligible.contains(t));
-        for t in eligible.into_iter().filter(|t| partition.contains(t)) {
-            let entry = self.entries.entry(t.clone()).or_insert_with(|| {
+        let eligible: HashMap<_, _> = rows.iter().map(|r| (&r.target, r.holder)).collect();
+        self.entries.retain(|t, _| eligible.contains_key(t));
+        for (t, holder) in eligible.into_iter().filter(|(t, _)| partition.contains(t)) {
+            let owner = owners.get(t);
+            if self
+                .entries
+                .get(t)
+                .is_none_or(|entry| entry.holder != holder || entry.owner.as_ref() != owner)
+            {
+                // Revoking the epoch also invalidates any read still in flight.
                 self.revision += 1;
-                Entry {
-                    epoch: self.revision,
-                    verified: None,
-                    sample: None,
-                    last: None,
-                }
-            });
+                self.entries.insert(
+                    t.clone(),
+                    Entry {
+                        holder,
+                        owner: owner.cloned(),
+                        epoch: self.revision,
+                        verified: None,
+                        sample: None,
+                        last: None,
+                    },
+                );
+            }
+            let entry = self.entries.get_mut(t).expect("entry inserted above");
             if ok {
                 entry.verified = Some((started, at_ms));
                 targets.push((t.clone(), entry.epoch));

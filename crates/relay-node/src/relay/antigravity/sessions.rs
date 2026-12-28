@@ -581,14 +581,15 @@ pub(crate) fn activity(
         .sample(runtime, sid)
 }
 
+// The caller holds record_lock from preparation through the inbox claim.
 fn observe(
     activity: Option<Hook>,
+    pending: Option<ProcessInfo>,
     config: &AntigravityConfig,
     sid: &str,
     runtime: ProcessInfo,
     payload: &Value,
-) -> Option<()> {
-    let _lock = record_lock(config, sid).ok()?;
+) -> Option<Option<Record>> {
     let old = fresh_record(config, sid, runtime);
     let cwd = payload["cwd"]
         .as_str()
@@ -614,14 +615,31 @@ fn observe(
                 .map(|name| format!("Antigravity ({name})"))
                 .unwrap_or_else(|| "Antigravity session".into())
         });
-    let record = Record {
+    let mut record = Record {
         activity: activity.map(|h| h.merge(old.and_then(|r| r.activity))),
         pid: runtime.pid,
         start: runtime.start,
         title,
         cwd,
     };
-    let bytes = serde_json::to_vec(&record).ok()?;
+    // Only a confirmed empty stop may publish Idle. Keep the helper
+    // timestamp as a barrier to late polls even when a message is claimed.
+    let idle = if let Some(helper) = pending {
+        record.activity.as_mut().and_then(|h| h.defer_idle(helper))
+    } else {
+        None
+    };
+    save_record(config, sid, &record)?;
+    if let Some(idle) = idle {
+        record.activity = Some(idle);
+        Some(Some(record))
+    } else {
+        Some(None)
+    }
+}
+
+fn save_record(config: &AntigravityConfig, sid: &str, record: &Record) -> Option<()> {
+    let bytes = serde_json::to_vec(record).ok()?;
     crate::platform::fs::write_atomic(&config.state().join(format!("{sid}.json")), &bytes).ok()
 }
 
@@ -707,7 +725,15 @@ pub fn hook_answer(
         _ => Phase::Unknown,
     };
     let activity = Hook::capture(table, runtime, hook, sid, phase);
-    observe(activity, config, sid, runtime, payload)?;
+    let _lock = record_lock(config, sid).ok()?;
+    let idle = observe(
+        activity,
+        (phase == Phase::Idle).then_some(hook),
+        config,
+        sid,
+        runtime,
+        payload,
+    )?;
     let claim_deadline_ms = payload["relayClaimDeadlineMs"].as_u64();
     let still_waiting = || {
         still_current()
@@ -722,11 +748,9 @@ pub fn hook_answer(
             })
     };
     let answer = take_answer(config, payload, sid, event, still_current, &still_waiting)?;
-    if event == "stop" && answer["decision"] == "continue" {
-        // Same helper timestamp. Merge invalidates this idle sample without
-        // clearing an intervening invocation or claiming a new turn began.
-        if let Some(h) = Hook::capture(table, runtime, hook, sid, Phase::Unknown) {
-            let _ = observe(Some(h), config, sid, runtime, payload);
+    if answer["decision"] != "continue" && payload["relayAdvisoryPending"] != true {
+        if let Some(record) = idle {
+            let _ = save_record(config, sid, &record);
         }
     }
     Some(answer)

@@ -133,6 +133,8 @@ impl Outbound {
             })
             .map(|sid| Target::new(SessionKind::Antigravity, sid))
             .filter(|target| self.core.has_turn_end_advisory(target));
+        // Only the core can append this continuation after inbox delivery.
+        payload["relayAdvisoryPending"] = json!(advisory_target.is_some());
         let core = self.core.clone();
         let expected_workspace = workspace.clone();
         let still_current = move || {

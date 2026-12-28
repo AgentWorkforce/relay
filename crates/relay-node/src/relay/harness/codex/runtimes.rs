@@ -137,8 +137,10 @@ fn resolve(
     table: &dyn ProcessTable,
     uid: u32,
     target: &Target,
+    config: Option<crate::relay::codex::CodexConfig>,
 ) -> Option<(&'static Adapter, ProcessInfo)> {
-    let records = processes::process_sessions(table, uid, &[target.id.to_lowercase()].into());
+    let records =
+        processes::sessions_in_homes(table, uid, &[(target.id.to_lowercase(), config?)].into());
     owner(table, uid, &records)
 }
 
@@ -166,12 +168,25 @@ pub(crate) fn message_runtime(
         }
     }
     let (config, table) = local.runtime_context();
-    Some(resolve(table, config.uid, target).map_or(&SHARED, |(adapter, _)| adapter))
+    Some(
+        resolve(
+            table,
+            config.uid,
+            target,
+            local.runtime_codex_home(&target.id),
+        )
+        .map_or(&SHARED, |(adapter, _)| adapter),
+    )
 }
 
 pub(super) fn navigate(local: &LocalSessions, target: &Target) -> SessionNavigation {
     let table = local.processes();
-    if let Some((adapter, p)) = resolve(table, local.configuration().uid, target) {
+    if let Some((adapter, p)) = resolve(
+        table,
+        local.configuration().uid,
+        target,
+        local.rollout_homes()(&target.id),
+    ) {
         if table.process(p.pid).as_ref() == Some(&p) {
             return adapter.plan(local, target, &p);
         }

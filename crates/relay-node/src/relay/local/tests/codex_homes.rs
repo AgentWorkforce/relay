@@ -326,18 +326,33 @@ fn work_needs_a_live_holder_and_reads_only_the_shared_threads_home() {
         .with_codex_home_index(injector.home_index.clone());
     let read = || sessions.work_observations(std::slice::from_ref(&target));
     assert!(read().is_empty());
-    world.table.insert(
-        500,
-        FakeProcess {
-            executable: Some(codex_exe()),
-            arguments: vec!["codex".into(), "app-server".into()],
-            open_files: vec![second
-                .join("thread-writer-locks")
-                .join(format!("{THREAD}.lock"))],
-            ..process(1, 500)
-        },
-    );
+    let unshared = world._temp.path().join("private-home");
+    let terminal = |home: &Path| FakeProcess {
+        executable: Some(codex_exe()),
+        arguments: vec!["codex".into(), "resume".into(), THREAD.into()],
+        has_terminal: true,
+        terminal_path: Some("/dev/ttys035".into()),
+        open_files: vec![crate::relay::codex::processes::tests::writer(home, THREAD)],
+        ..process(1, 500)
+    };
+    world.table.insert(500, terminal(&unshared));
+    assert!(read().is_empty());
+    assert!(sessions.navigation(&target).pid.is_none());
+    world.table.insert(501, terminal(&second));
     assert_eq!(read()[&target].state, State::InProgress);
+    assert_eq!(sessions.navigation(&target).pid, Some(501));
+    world.table.remove(500);
+    let legacy = |home: &Path| FakeProcess {
+        open_files: vec![],
+        environment: [("CODEX_HOME".into(), home.display().to_string())].into(),
+        ..terminal(home)
+    };
+    world.table.insert(501, legacy(&unshared));
+    assert!(read().is_empty());
+    assert!(sessions.navigation(&target).pid.is_none());
+    world.table.insert(501, legacy(&second));
+    assert_eq!(read()[&target].state, State::InProgress);
+    assert_eq!(sessions.navigation(&target).pid, Some(501));
 }
 
 #[test]
@@ -587,6 +602,23 @@ fn a_catalog_that_cannot_be_looked_at_is_not_absence() {
         CodexRoute::Unavailable(reason) if reason == HOMES_UNREADABLE
     ));
     assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn disabling_the_default_home_revokes_cached_and_implicit_runtime_hints() {
+    let world = world();
+    let (default, _, _) = homes(&world);
+    let config = with_choices(&world);
+    seed_codex_thread(&default, THREAD);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    assert!(sessions.codex_home_index.record(THREAD, HomeKey::Default));
+    assert!(sessions.rollout_homes()(THREAD).is_some());
+    config
+        .codex_homes
+        .set_shared(default.to_str().unwrap(), false, &default)
+        .unwrap();
+    assert!(sessions.rollout_homes()(THREAD).is_none());
+    assert!(sessions.rollout_homes()("uncached").is_none());
 }
 
 #[test]

@@ -52,6 +52,10 @@ impl Core {
                     return None;
                 }
                 let record = state.agents.get(&r.name)?;
+                let (target, agent, since) = record.observed_for.as_ref()?;
+                if target != &r.target || agent != &r.agent_id || since != &r.registered_at {
+                    return None;
+                }
                 let process = record.process?;
                 if process.current(now, lifecycle::EVIDENCE_TTL)? != ProcessLiveness::Running {
                     return None;
@@ -199,14 +203,38 @@ impl Core {
             let mut state = ledger.lock();
             state.observing = false;
             state.observed = Some(Instant::now());
+            // A blocking observation may have outlived a release and
+            // replacement under the same name.
+            let current = self.spawned_registrations();
             if observed.len() == registrations.len() {
                 for ((registration, observation), sample) in
                     registrations.iter().zip(observed).zip(idle_samples)
                 {
+                    if !current.iter().any(|r| {
+                        r.name == registration.name
+                            && r.target == registration.target
+                            && r.agent_id == registration.agent_id
+                            && r.registered_at == registration.registered_at
+                    }) {
+                        continue;
+                    }
                     // The record borrow ends with this block. The match
                     // below borrows `state` again to record a reclaimed place.
                     let (transition, unfinished) = {
                         let record = state.agents.entry(registration.name.clone()).or_default();
+                        let identity = (
+                            registration.target.clone(),
+                            registration.agent_id.clone(),
+                            registration.registered_at.clone(),
+                        );
+                        if record
+                            .observed_for
+                            .as_ref()
+                            .is_some_and(|id| id != &identity)
+                        {
+                            *record = Default::default();
+                        }
+                        record.observed_for = Some(identity);
                         let before = (
                             record.process.map(|p| p.state),
                             record.work.map(|w| w.state),
@@ -274,7 +302,7 @@ impl Core {
                     }
                 }
             }
-            let names: HashSet<&str> = registrations.iter().map(|r| r.name.as_str()).collect();
+            let names: HashSet<&str> = current.iter().map(|r| r.name.as_str()).collect();
             state.agents.retain(|name, _| names.contains(name.as_str()));
         }
         if places {

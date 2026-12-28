@@ -4001,7 +4001,7 @@ fn agy_status_is_hook_dated_not_renewed_by_stop_polls_or_presence() {
                 .get(&t)
                 .map(|(at, w)| (*at, w.state))
         };
-        let send = |sid: &str, event: &str, at: i64| {
+        let send_with_advisory = |sid: &str, event: &str, at: i64, advisory: bool| {
             table.insert(
                 310,
                 FakeProcess {
@@ -4024,7 +4024,7 @@ fn agy_status_is_hook_dated_not_renewed_by_stop_polls_or_presence() {
                 &*table,
                 501,
                 310,
-                &json!({"conversationId":sid,"relayEvent":event,"terminationReason":"NO_TOOL_CALL"}),
+                &json!({"conversationId":sid,"relayEvent":event,"terminationReason":"NO_TOOL_CALL","relayAdvisoryPending":advisory}),
                 &|| true,
             )
         };
@@ -4033,6 +4033,7 @@ fn agy_status_is_hook_dated_not_renewed_by_stop_polls_or_presence() {
             (host == Host::Cli).then_some("/dev/ttys045")
         );
         assert_eq!(state(), None);
+        let send = |sid: &str, event: &str, at: i64| send_with_advisory(sid, event, at, false);
         assert!(send(SID_B, "pre", now - 4000).is_none());
         assert_eq!(state(), None);
         send(SID_A, "pre", now - 3000).unwrap();
@@ -4043,6 +4044,8 @@ fn agy_status_is_hook_dated_not_renewed_by_stop_polls_or_presence() {
         send(SID_A, "pre", now - 1000).unwrap();
         send(SID_A, "stop", now - 2000).unwrap();
         assert_eq!(state(), Some((now - 1000, State::InProgress)));
+        send_with_advisory(SID_A, "stop", now - 500, true).unwrap();
+        assert_ne!(state().map(|(_, s)| s), Some(State::Idle));
         if host == Host::Desktop {
             table.remove(agy);
         } else {

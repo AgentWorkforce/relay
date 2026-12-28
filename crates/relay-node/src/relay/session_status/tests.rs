@@ -330,3 +330,38 @@ fn rediscovery_does_not_extend_the_lifetime_of_event_or_heartbeat_evidence() {
         }
     }
 }
+
+#[test]
+fn changed_holder_or_process_revokes_cached_and_outstanding_work() {
+    use crate::relay::contract::agents::SessionHolder::{Background, Interactive};
+    let mut r = row(SessionKind::ClaudeTerminal, "changed-owner");
+    let mut book = WorkBook::default();
+    for (holder, pid, token) in [
+        (Interactive, 1, "a"),
+        (Background, 1, "a"),
+        (Background, 2, "b"),
+        (Background, 2, "c"),
+    ] {
+        r.holder = Some(holder);
+        let owners = HashMap::from([(r.target.clone(), (pid, Some(token.to_owned())))]);
+        let next = |book: &mut WorkBook| {
+            book.reconcile_with_owners(
+                std::slice::from_ref(&r),
+                SessionPartition::All,
+                true,
+                &owners,
+            )
+            .unwrap()
+        };
+        let b = next(&mut book);
+        assert_eq!(status(&mut book, &r).state, State::Unknown);
+        apply(&mut book, b, &r, State::InProgress);
+        let old = next(&mut book);
+        assert_eq!(status(&mut book, &r).state, State::InProgress);
+        if token == "c" {
+            sample(&mut book, &r);
+            apply(&mut book, old, &r, State::Idle);
+            assert_eq!(status(&mut book, &r).state, State::Unknown);
+        }
+    }
+}

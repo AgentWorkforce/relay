@@ -223,6 +223,8 @@ async fn exercise() {
     }
     paths::socket_directory(config.paths.directory()).unwrap();
     let bound = BoundSocket::bind(&config.paths).unwrap();
+    let stock = data.join("injectable-agents.json");
+    std::fs::write(&stock, b"{}").unwrap();
     let (core, signals) = Core::with_plugins(
         config,
         Plugins {
@@ -232,6 +234,8 @@ async fn exercise() {
             ..Plugins::default()
         },
     );
+    assert!(data.join("injectable-agents.linked.json").is_file());
+    assert_eq!(std::fs::read(&stock).unwrap(), b"{}");
     let task = tokio::spawn(daemon::run(core.clone(), bound, signals));
     let state = |rows: &Value, id: &str| {
         rows.as_array()

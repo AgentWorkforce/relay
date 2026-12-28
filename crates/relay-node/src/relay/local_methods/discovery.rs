@@ -35,6 +35,7 @@ struct Completed {
     generation: u64,
     found: Option<Vec<DiscoveredSession>>,
     inline: Option<Samples>,
+    owners: crate::relay::sessions::SessionOwners,
 }
 
 pub(super) async fn watch(core: Arc<Core>) {
@@ -136,15 +137,22 @@ fn start_due(
             .0;
         let reports = reports.clone();
         jobs.spawn(async move {
-            let (found, inline) = tokio::task::spawn_blocking(move || match partition {
+            let (found, inline, owners) = tokio::task::spawn_blocking(move || match partition {
                 Some(SessionPartition::Reports) => {
                     let (rows, work) = reports.read();
-                    (Some(rows), Some(work))
+                    (Some(rows), Some(work), Default::default())
                 }
-                Some(partition) => (directory.discover_partition(partition), None),
+                Some(partition) => {
+                    let mut owners = Default::default();
+                    (
+                        directory.discover_with_owners(partition, &mut owners),
+                        None,
+                        owners,
+                    )
+                }
                 None => {
                     directory.refresh_presentation_authority();
-                    (None, None)
+                    (None, None, Default::default())
                 }
             })
             .await
@@ -154,6 +162,7 @@ fn start_due(
                 generation,
                 found,
                 inline,
+                owners,
             }
         });
     }
@@ -219,7 +228,7 @@ fn publish(
         .work
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let batch = work.reconcile(&snapshot.1, partition, verified)?;
+    let batch = work.reconcile_with_owners(&snapshot.1, partition, verified, &done.owners)?;
     if let Some(samples) = done.inline {
         // Rows and evidence from one report are committed together.
         work.apply_timed(batch, |target| samples.get(target).copied());

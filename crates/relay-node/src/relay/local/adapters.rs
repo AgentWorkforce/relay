@@ -38,14 +38,17 @@ fn journal_tail(path: &Path) -> Option<(Vec<u8>, i64)> {
             .as_millis(),
     )
     .ok()?;
-    let offset = meta.len().saturating_sub(128 * 1024);
+    // Include the preceding byte so a newline exactly before the
+    // requested window preserves its first complete record.
+    let window = meta.len().saturating_sub(128 * 1024);
+    let offset = window.saturating_sub(1);
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut tail = Vec::new();
     (&mut file)
         .take(meta.len() - offset)
         .read_to_end(&mut tail)
         .ok()?;
-    let start = if offset == 0 {
+    let start = if window == 0 {
         0
     } else {
         tail.iter().position(|b| *b == b'\n')? + 1

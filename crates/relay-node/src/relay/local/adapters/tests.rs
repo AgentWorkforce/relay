@@ -359,3 +359,17 @@ fn devin_hook_and_navigation_require_a_single_live_local_session() {
     assert!(state().is_empty());
     assert!(local.navigation(&t).pid.is_none());
 }
+
+#[test]
+fn journal_window_discards_only_a_split_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    for prefix in ["old\n", "old:"] {
+        let mut text = format!("{prefix}started\n");
+        text.push_str(&"x".repeat(128 * 1024 - "started\n".len()));
+        std::fs::write(&path, text).unwrap();
+        let (tail, _) = super::journal_tail(&path).unwrap();
+        assert_eq!(tail.starts_with(b"started\n"), prefix.ends_with('\n'));
+        assert!(tail.ends_with(b"xxxx"));
+    }
+}

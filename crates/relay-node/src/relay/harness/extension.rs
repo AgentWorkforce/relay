@@ -36,7 +36,7 @@ impl Extension {
 
 static EXTENSIONS: OnceLock<&'static [Extension]> = OnceLock::new();
 
-pub(super) fn installed() -> &'static [Extension] {
+pub(crate) fn installed() -> &'static [Extension] {
     EXTENSIONS.get().copied().unwrap_or_default()
 }
 

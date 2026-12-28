@@ -47,6 +47,7 @@ fn complete(core: &Arc<Core>, generation: u64, found: Option<Vec<DiscoveredSessi
             generation,
             found,
             inline: None,
+            owners: Default::default(),
         },
     );
 }
@@ -325,7 +326,7 @@ async fn navigation_rechecks_the_exact_visible_claude_process_and_desktop_identi
 async fn navigation_distinguishes_codex_cli_app_and_shared_or_ambiguous_owners() {
     use crate::relay::{
         codex::processes::tests::{
-            codex_process, lock, process, trusted_table, OTHER, SESSION, UID,
+            codex_process, process, trusted_table, writer, OTHER, SESSION, UID,
         },
         local::{LocalConfig, LocalSessions},
         process::FakeProcess,
@@ -333,6 +334,7 @@ async fn navigation_distinguishes_codex_cli_app_and_shared_or_ambiguous_owners()
     let home = tempfile::tempdir().unwrap();
     let mut config = LocalConfig::from_env(&|_| None, home.path());
     config.uid = UID;
+    let lock = |id: &str| writer(&home.path().join(".codex"), id);
     let table = Arc::new(trusted_table());
     let core = with_plugins(
         home.path(),

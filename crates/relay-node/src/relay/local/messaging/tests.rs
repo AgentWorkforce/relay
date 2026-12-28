@@ -213,6 +213,20 @@ fn claude_runtime_selection_distinguishes_desktop_local_and_terminal() {
         Some("claude-desktop-local")
     );
 
+    // A second legacy row can survive PID reuse. It must not turn an
+    // otherwise routable message into a permanent refusal.
+    table.insert(
+        502,
+        FakeProcess {
+            uid: injector.config.uid,
+            ..Default::default()
+        },
+    );
+    std::fs::write(sessions_dir.join("502.json"), json!({
+        "sessionId":session_id, "pid":502, "messagingSocketPath":home.path().join("old.sock"), "peerProtocol":1
+    }).to_string()).unwrap();
+    assert!(injector.messaging().harness_for(&target).is_some());
+
     // When a daemon-owned spawn FIFO exists, `claude-spawned` takes highest priority
     // and advertises native non-peer wake/queue.
     #[cfg(unix)]
@@ -530,9 +544,10 @@ fn codex_harness_routes_fleet_targets_through_fleet_router() {
 #[test]
 fn codex_runtime_follows_the_verified_owner_and_refuses_foreign_context() {
     use crate::relay::codex::processes::tests::{
-        codex_process, lock, process, trusted_table, OTHER, SESSION,
+        codex_process, process, trusted_table, writer, OTHER, SESSION,
     };
     let home = tempfile::tempdir().unwrap();
+    let lock = |id: &str| writer(&home.path().join(".codex"), id);
     let table = Arc::new(trusted_table());
     let injector = test_injector(home.path(), table.clone());
     let uid = injector.config.uid;

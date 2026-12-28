@@ -99,6 +99,15 @@ async fn session_status_only_uses_current_spawn_evidence_before_takeover() {
     let core = core(home.path(), Arc::new(FakeSpawner::default()));
     let observer = observed(&core);
     spawn(&core, "w1").await;
+    core.store
+        .update(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.name == "w1")
+                .unwrap()
+                .registered_at = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+        })
+        .unwrap();
     let target = named(&core, "w1").target;
     observer.set("w1", ProcessLiveness::Running, WorkState::Working, true);
     core.observe_spawned().await;
@@ -113,6 +122,27 @@ async fn session_status_only_uses_current_spawn_evidence_before_takeover() {
 
     observer.set("w1", ProcessLiveness::Running, WorkState::Idle, false);
     core.observe_spawned().await;
+    assert_eq!(core.harness_work()[&target].0, State::Idle);
+    let replacement = Target::new(target.kind, "replacement");
+    core.store
+        .update(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.name == "w1")
+                .unwrap()
+                .target = replacement.clone();
+        })
+        .unwrap();
+    assert!(!core.harness_work().contains_key(&replacement));
+    core.store
+        .update(|s| {
+            s.registrations
+                .iter_mut()
+                .find(|r| r.name == "w1")
+                .unwrap()
+                .target = target.clone();
+        })
+        .unwrap();
     assert_eq!(core.harness_work()[&target].0, State::Idle);
     core.store
         .update(|store| {

@@ -553,9 +553,9 @@ impl<'a> HomeSet<'a> {
     /// is still shared, else proven now.
     pub(super) fn hinted(&self, index: &CodexHomeIndex, thread: &str) -> Option<CodexConfig> {
         match index.get(thread) {
-            Some(HomeKey::Default) => Some(self.default.clone()),
+            Some(HomeKey::Default) => self.default_shared.then(|| self.default.clone()),
             Some(HomeKey::Home(home)) => self.other(&home).cloned(),
-            None if self.others.is_empty() => Some(self.default.clone()),
+            None if self.others.is_empty() => self.default_shared.then(|| self.default.clone()),
             None => self.prove(index, thread).config(self.default),
         }
     }
@@ -1072,6 +1072,10 @@ impl LocalSessions {
 }
 
 impl LocalInjector {
+    pub(crate) fn runtime_codex_home(&self, thread: &str) -> Option<CodexConfig> {
+        HomeSet::read(&self.config).hinted(&self.home_index, thread)
+    }
+
     /// Shares `index` with the session directory, keeping it beside this
     /// config's Codex home choices.
     pub fn with_codex_home_index(mut self, index: CodexHomeIndex) -> Self {

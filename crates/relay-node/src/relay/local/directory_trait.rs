@@ -220,6 +220,14 @@ impl SessionDirectory for LocalSessions {
         self.provider_sessions(partition)
     }
 
+    fn discover_with_owners(
+        &self,
+        partition: SessionPartition,
+        owners: &mut crate::relay::sessions::SessionOwners,
+    ) -> Option<Vec<DiscoveredSession>> {
+        self.provider_sessions_with_owners(partition, owners)
+    }
+
     fn refresh_presentation_authority(&self) {
         self.refresh_fleet_ownership();
     }

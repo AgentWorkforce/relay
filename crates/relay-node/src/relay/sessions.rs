@@ -52,6 +52,10 @@ pub struct DiscoveredSession {
     pub holder: Option<SessionHolder>,
 }
 
+/// Private-to-discovery process identity. Never sent to session clients.
+/// The start token is provider-native and compared only for equality.
+pub type SessionOwners = std::collections::HashMap<Target, (i32, Option<String>)>;
+
 impl DiscoveredSession {
     /// The directory's last component, retained for names and Cloud records
     /// whose meaning predates the desktop's filesystem-aware presentation.
@@ -357,6 +361,15 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// `None` means unavailable, never an authoritative empty listing.
     fn discover_partition(&self, _partition: SessionPartition) -> Option<Vec<DiscoveredSession>> {
         Some(self.sessions())
+    }
+
+    /// Capture owner changes in the same pass as the displayed rows.
+    fn discover_with_owners(
+        &self,
+        partition: SessionPartition,
+        _owners: &mut SessionOwners,
+    ) -> Option<Vec<DiscoveredSession>> {
+        self.discover_partition(partition)
     }
 
     /// Shared fleet ownership refresh, once per cadence rather than per domain.

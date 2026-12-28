@@ -84,8 +84,16 @@ pub(super) fn registry(status: Option<&str>) -> State {
 
 impl SessionFacet for Sessions {
     fn discover(&self, local: &LocalSessions) -> Option<Vec<DiscoveredSession>> {
+        self.discover_with_owners(local, &mut Default::default())
+    }
+
+    fn discover_with_owners(
+        &self,
+        local: &LocalSessions,
+        owners: &mut crate::relay::sessions::SessionOwners,
+    ) -> Option<Vec<DiscoveredSession>> {
         let config = local.configuration();
-        let mut found = claude::discover(&config.claude, local.scan());
+        let mut found = claude::discover_with_owners(&config.claude, local.scan(), owners);
         crate::relay::claude_web::extend(config, &mut found);
         Some(found)
     }
@@ -108,6 +116,9 @@ impl SessionFacet for Sessions {
         let records = claude::registry(&config.claude, table);
         let mut statuses = HashMap::new();
         for session in &records.sessions {
+            if runtimes::current(config, table, session).is_none() {
+                continue;
+            }
             let adapter = runtimes::classify(config, table, &records, session);
             if let Some(observe) = adapter.status {
                 statuses

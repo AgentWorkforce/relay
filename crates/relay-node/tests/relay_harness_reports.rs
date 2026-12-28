@@ -95,6 +95,15 @@ async fn a_report_coexists_with_a_legacy_directory_and_has_no_authority() {
         .iter()
         .find(|row| row.target.kind == SessionKind::External)
         .unwrap();
+    assert_eq!(foo.running, Some(false));
+    assert!(rows
+        .iter()
+        .filter(|row| row.target.kind != SessionKind::External)
+        .all(|row| row.running == Some(true)));
+    assert_eq!(
+        foo.work_status.unwrap().state,
+        agent_relay_node::relay::session_status::SessionWorkState::InProgress
+    );
     assert_eq!(foo.target.id, "report:foo:same");
     assert!(!foo.target.is_valid() && !foo.live && foo.registration.is_none());
     assert!(core.plugins.sessions.find_session(&foo.target).is_none());

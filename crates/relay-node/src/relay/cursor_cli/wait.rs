@@ -366,7 +366,12 @@ pub(super) fn continued(config: &CursorConfig, payload: &Value) -> Option<()> {
     locked(config, sid, || {
         let mut turn = read_turn(config, sid)?;
         if turn.generation == generation && turn.ended && turn.activity.take().is_some() {
-            write_turn(config, sid, &turn);
+            if !write_turn(config, sid, &turn) {
+                // As in start_turn, discard the obsolete generation under
+                // its lock if the atomic replacement could not be published.
+                let _ = std::fs::remove_file(turn_file(config, sid));
+                return None;
+            }
         }
         Some(())
     })?

@@ -2963,6 +2963,17 @@ mod tests {
         }
         world.table.insert(300, process(1, 200));
         assert!(read().is_empty());
+        record.as_object_mut().unwrap().remove("procStart");
+        record["status"] = "busy".into();
+        std::fs::write(&path, record.to_string()).unwrap();
+        assert!(
+            claude::registry(&world.sessions.config.claude, &*world.table)
+                .sessions
+                .iter()
+                .any(|s| s.session_id == target.id)
+        );
+        assert!(read().is_empty());
+        assert!(world.sessions.navigation(&target).pid.is_none());
     }
 
     /// A Claude Code session (pid 300, started at tick 100) with a shell

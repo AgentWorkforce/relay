@@ -117,20 +117,34 @@ pub(crate) fn message_runtime(
                 return Some(&MANAGED);
             }
             let registry = claude::registry(&config.claude, table);
-            let mut matches = registry
+            // Messaging still proves the peer at delivery. Prefer a verified
+            // process but retain the legacy route even with duplicate rows.
+            let Some(session) = registry
                 .sessions
                 .iter()
-                .filter(|s| s.session_id == target.id);
-            let Some(session) = matches.next() else {
+                .filter(|s| s.session_id == target.id)
+                .min_by_key(|s| current(config, table, s).is_none())
+            else {
                 return Some(&TERMINAL);
             };
-            if matches.next().is_some() {
-                return None;
-            }
             Some(classify(config, table, &registry, session))
         }
         _ => None,
     }
+}
+
+/// Legacy records without a process start are discoverable, but a reused
+/// PID must never refresh stale work or become a focus target.
+pub(super) fn current(
+    config: &LocalConfig,
+    table: &dyn ProcessTable,
+    session: &TerminalSession,
+) -> Option<crate::relay::process::ProcessInfo> {
+    let p = table.process(session.pid)?;
+    (p.uid == config.uid
+        && !table.zombie(p.pid)
+        && claude_start_matches(table.start_clock(), session.proc_start.as_deref()?, &p))
+    .then_some(p)
 }
 
 pub(super) fn navigate(local: &LocalSessions, target: &Target) -> SessionNavigation {
@@ -145,14 +159,10 @@ pub(super) fn navigate(local: &LocalSessions, target: &Target) -> SessionNavigat
             .iter()
             .filter(|s| s.session_id == target.id);
         let session = matches.next()?;
-        let p = table.process(session.pid)?;
-        if matches.next().is_some()
-            || p.uid != config.uid
-            || table.zombie(p.pid)
-            || !claude_start_matches(table.start_clock(), session.proc_start.as_deref()?, &p)
-        {
+        if matches.next().is_some() {
             return None;
         }
+        let p = current(config, table, session)?;
         let adapter = classify(config, table, &registry, session);
         // A peer-inbox fallback, or a different app using stream-json, is
         // insufficient proof of a navigable TTY or Claude Desktop identity.

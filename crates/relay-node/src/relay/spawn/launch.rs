@@ -398,6 +398,9 @@ impl Spawner for RegistrySpawner {
                     if launch.harness.allows(&result.target) {
                         Ok(result)
                     } else {
+                        // Only the launching facet owns cleanup. Dispatching
+                        // via the rejected target could stop a different agent.
+                        facet.stop(&result.target, result.process.as_ref());
                         Err(LaunchError::Failed(
                             "session outside harness namespace".into(),
                         ))

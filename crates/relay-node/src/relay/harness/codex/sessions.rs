@@ -113,23 +113,42 @@ impl SessionFacet for Sessions {
 
     fn work(&self, local: &LocalSessions, targets: &[&Target]) -> HashMap<Target, WorkObservation> {
         // A recent database row or a window alone is insufficient.
-        let ids = targets.iter().map(|t| t.id.to_lowercase()).collect();
+        let home = local.rollout_homes();
+        let homes = targets
+            .iter()
+            .filter_map(|t| Some((t.id.to_lowercase(), home(&t.id)?)))
+            .collect();
         let (table, uid) = (local.scan(), local.configuration().uid);
         let mut held = HashMap::<_, Vec<_>>::new();
-        for record in codex::processes::process_sessions(table, uid, &ids) {
-            held.entry(record.thread.clone()).or_default().push(record);
+        for record in codex::processes::sessions_in_homes(table, uid, &homes) {
+            if table
+                .process(record.pid)
+                .is_some_and(|p| p.start == record.start && p.uid == uid && !table.zombie(p.pid))
+            {
+                held.entry(record.thread.clone()).or_default().push(record);
+            }
         }
-        let path = paths(local);
         let mut result = HashMap::new();
         for &target in targets {
-            let Some(records) = held.get(&target.id.to_lowercase()) else {
+            let id = target.id.to_lowercase();
+            let Some(records) = held.get(&id) else {
                 continue;
             };
             let adapter = runtimes::observing(table, uid, records, &target.id);
-            if let (Some(observe), Some(summary)) = (
-                adapter.status,
-                path(target).and_then(|p| RolloutSummary::read(&p)),
-            ) {
+            let config = &homes[&id];
+            let path = remembered_rollout(&config.home, target, || {
+                rollout::rollout_path(config, &target.id)
+            })
+            .and_then(|p| p.canonicalize().ok())
+            .filter(|p| {
+                config
+                    .home
+                    .canonicalize()
+                    .is_ok_and(|root| p.starts_with(root))
+            });
+            if let (Some(observe), Some(summary)) =
+                (adapter.status, path.and_then(|p| RolloutSummary::read(&p)))
+            {
                 result.insert(target.clone(), observe(&summary));
             }
         }
