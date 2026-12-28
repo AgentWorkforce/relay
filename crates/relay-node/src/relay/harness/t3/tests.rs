@@ -555,16 +555,27 @@ fn a_launch_lost_twice_is_in_doubt_and_never_tried_a_third_time() {
 fn a_lost_launch_answer_is_not_asked_again_under_a_new_sign_in() {
     let world = world();
     world.fake.queue("t3_thread_launch", &[Behavior::Drop]);
-    // The person signs in again while the first answer is lost (the launch
-    // reads the credential once to start): T3 Code would not know the
+    // The person signs in again after the initial credential lookup and
+    // the check just before the first launch. T3 Code would not know the
     // clientRequestId under the new sign-in.
-    *world.access.1.lock().unwrap() = Some((1, "sign-in-2".into()));
+    *world.access.1.lock().unwrap() = Some((2, "sign-in-2".into()));
     let error = launch(&world).unwrap_err();
     assert!(
         matches!(&error, LaunchError::Failed(reason) if reason.contains("in doubt")),
         "{error:?}"
     );
     assert_eq!(world.fake.tool_calls("t3_thread_launch").len(), 1);
+}
+
+#[test]
+fn a_changed_pairing_prevents_the_first_launch() {
+    let world = world();
+    *world.access.1.lock().unwrap() = Some((1, "sign-in-2".into()));
+    assert!(matches!(
+        launch(&world),
+        Err(LaunchError::Unavailable(reason)) if reason.contains("changed before launch")
+    ));
+    assert!(world.fake.tool_calls("t3_thread_launch").is_empty());
 }
 
 #[test]
