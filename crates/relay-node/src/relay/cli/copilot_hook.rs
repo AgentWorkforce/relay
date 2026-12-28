@@ -1,5 +1,6 @@
 use super::socket_response;
 use crate::relay::copilot::{stop_wait, CopilotConfig};
+use crate::relay::outbound::Build;
 use anyhow::Result;
 use serde::{
     de::{DeserializeOwned, IgnoredAny},
@@ -21,6 +22,12 @@ pub fn copilot_hook(development: bool, event: &str) -> Result<()> {
         return Ok(());
     };
     let Some(socket) = target.socket.as_deref() else {
+        if matches!(target.build, Build::Profile(_)) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[copilot-hook] The selected profile's session socket pointer is unavailable. Start or restart that Agent Relay profile, then retry."
+            );
+        }
         return Ok(());
     };
     if value["relayEvent"] == "stop" && value["stopReason"] == "end_turn" {

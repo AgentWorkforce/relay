@@ -231,6 +231,58 @@ fn the_released_core_has_relay_cli() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn copilot_missing_profile_pointer_reports_recovery_without_contacting_production() {
+    use std::io::Write;
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    let home = tempfile::tempdir().unwrap();
+    let alias = home.path().join("agent-relay-probe-acme");
+    symlink(env!("CARGO_BIN_EXE_agent-relay-node"), &alias).unwrap();
+    let socket = home.path().join("stock.sock");
+    let production = UnixListener::bind(&socket).unwrap();
+    production.set_nonblocking(true).unwrap();
+    let pointers = home.path().join(".agentworkforce/desktop");
+    std::fs::create_dir_all(&pointers).unwrap();
+    std::fs::write(
+        pointers.join("relay-socket"),
+        format!("{}\n", socket.display()),
+    )
+    .unwrap();
+
+    let mut child = Command::new(alias)
+        .args(["copilot-hook", "--event", "before"])
+        .env_clear()
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"sessionId":"fixture-chat","toolName":"agentrelay-list_relay_agents","toolArgs":{}}"#,
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        production.accept().err().map(|err| err.kind()),
+        Some(std::io::ErrorKind::WouldBlock),
+        "a missing profile pointer must not contact production"
+    );
+    assert_eq!(
+        output.stderr,
+        b"[copilot-hook] The selected profile's session socket pointer is unavailable. Start or restart that Agent Relay profile, then retry.\n"
+    );
+}
+
 /// Run through a profile build's alias link, with no `--socket`, a bare
 /// session command asks that build's socket (named by the link's name,
 /// which Linux's `current_exe` resolves away) and, with that build not

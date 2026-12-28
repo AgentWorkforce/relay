@@ -51,6 +51,7 @@ const ALIAS_PREFIX: &str = "agent-relay-probe-";
 pub(crate) struct ProviderHookTarget {
     pub home: PathBuf,
     pub socket: Option<PathBuf>,
+    pub build: Build,
     private: bool,
 }
 
@@ -104,6 +105,7 @@ fn provider_hook_target_at(
     Some(ProviderHookTarget {
         home: client_home,
         socket: pointed_socket(home, &build).ok(),
+        build,
         private,
     })
 }
