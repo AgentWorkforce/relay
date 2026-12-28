@@ -8131,12 +8131,6 @@ async fn an_aside_bridge_reply_is_allowed_mid_turn_and_replaces_the_automatic_an
         h.injector.injected().len() == 1
     })
     .await;
-    h.injector
-        .answers
-        .lock()
-        .unwrap()
-        .insert(reference(&message), "Automatic.".into());
-
     let mut request = Request {
         method: "POST".into(),
         path: "/send".into(),
@@ -8154,6 +8148,13 @@ async fn an_aside_bridge_reply_is_allowed_mid_turn_and_replaces_the_automatic_an
     let uid = agent_relay_node::relay::peer::current_uid();
     let sent = h.outbound.handle(4900, uid, &request).await.unwrap();
     assert_eq!(sent["from"], "trip");
+    // The turn ends only now: a final answer never exists while it runs, and
+    // the core's own reply pass would send one it could read earlier.
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(reference(&message), "Automatic.".into());
 
     eventually_for("the message settles", Duration::from_secs(30), || {
         h.fake
