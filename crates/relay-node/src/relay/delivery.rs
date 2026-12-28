@@ -1428,10 +1428,12 @@ impl Core {
                 self.set_queue_error(name, None);
                 // What left the queue (settled, expired) is not tried again.
                 let queued: HashSet<&str> = raw_ids.iter().map(String::as_str).collect();
-                match self
-                    .claude_delivery
-                    .reconcile_queue(&held_before_read, &queued, complete_ids)
-                {
+                match if complete_ids {
+                    self.claude_delivery
+                        .reconcile_queue(&held_before_read, &queued)
+                } else {
+                    Ok(false)
+                } {
                     Ok(true) => self.hub.invalidated(Listing::Activity),
                     Ok(false) => {}
                     Err(error) => self.set_queue_error(
