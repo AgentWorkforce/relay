@@ -1,4 +1,4 @@
-Harness icons used in the README. Each logo is drawn on a white tile so it
+Harness icons used in the README. Each logo is drawn on a solid tile so it
 stays visible on light and dark backgrounds. The logos are trademarks of their
 owners, used only to identify each integration. No endorsement is implied.
 
