@@ -1393,8 +1393,9 @@ dependencies = [
 
 [[package]]
 name = "relaycast"
-version = "12.1.0"
-source = "git+https://github.com/AgentWorkforce/relaycast.git?rev=8e39f4f43478a32cd72e3be7e6a6b61853101f08#8e39f4f43478a32cd72e3be7e6a6b61853101f08"
+version = "13.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75a0f357482122b87ad2066d3fa9896949bdeb70219918e9f388beaf946e1633"
 dependencies = [
  "futures-util",
  "reqwest",
