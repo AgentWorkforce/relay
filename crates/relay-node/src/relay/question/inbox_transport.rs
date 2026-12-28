@@ -412,6 +412,7 @@ impl Core {
         &self,
         registration: &Registration,
         asked: &Asked<'_>,
+        source_tool: Option<&str>,
         token: &Secret,
         base_key: &str,
         input_hash: &str,
@@ -505,7 +506,9 @@ impl Core {
         let source = Source {
             harness: owner_inbox::harness(registration.target.kind).to_string(),
             session_id: registration.target.id.clone(),
-            tool: tool(registration.target.kind, &asked.via).to_string(),
+            tool: source_tool
+                .unwrap_or_else(|| tool(registration.target.kind, &asked.via))
+                .to_string(),
             place: place(asked.cwd),
         };
         let bodies: Vec<Value> = asked

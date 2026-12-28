@@ -125,7 +125,7 @@ impl Outbound {
         };
         Ok(self
             .core
-            .escalate_question_within_as(&registration, held, asked, limit)
+            .escalate_question_within_as(&registration, held, asked, None, limit)
             .await
             .response())
     }

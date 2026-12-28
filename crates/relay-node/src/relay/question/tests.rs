@@ -2552,6 +2552,31 @@ fn codex_async_question_with_id_keeps_its_title_and_choices() {
     assert!(text::codex_tool_questions("request_user_input_async", &sync).is_none());
 }
 
+#[tokio::test]
+async fn the_sync_codex_hook_keeps_its_own_inbox_tool_name() {
+    let (base, _hits) = relaycast(false);
+    let fixture = codex_hook_fixture();
+    let input = &fixture["input"];
+    let asker = registration(
+        "asker-codex-sync",
+        Target::new(SessionKind::Codex, "codex-sync-inbox-source"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "expired"})]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &Scripted::new([]));
+    core.escalate_codex_hook_question(
+        &asker,
+        input["tool_name"].as_str().unwrap(),
+        &input["tool_input"],
+        "/work/project",
+    )
+    .await
+    .expect("filed");
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 1);
+    assert_eq!(filed[0]["source"]["tool"], "request_user_input");
+}
+
 /// Codex 0.180's async question, with nobody named, is filed in the owner's
 /// inbox with a severity and its options as choices, and the tapped choice
 /// is typed into the session as the person's next message.
@@ -2587,6 +2612,11 @@ async fn a_codex_0_180_async_question_is_filed_in_the_owners_inbox() {
     let filed = cloud.calls("file");
     assert_eq!(filed.len(), 1, "{filed:?}");
     let body = &filed[0];
+    assert_eq!(body["source"]["tool"], input["tool_name"]);
+    assert!(body["question"]
+        .as_str()
+        .unwrap()
+        .starts_with("Pick a colour?"));
     assert_eq!(body["severity"], "blocking");
     assert_eq!(body["choices"][0]["label"], "Red");
     assert_eq!(body["choices"][1]["label"], "Blue");

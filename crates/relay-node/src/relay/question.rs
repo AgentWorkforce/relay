@@ -791,7 +791,7 @@ impl Core {
         asked: Asked<'_>,
         limit: Duration,
     ) -> Escalation {
-        self.escalate_question_within_as(registration, None, asked, limit)
+        self.escalate_question_within_as(registration, None, asked, None, limit)
             .await
     }
 
@@ -803,10 +803,14 @@ impl Core {
         registration: &Registration,
         held: Option<Secret>,
         asked: Asked<'_>,
+        source_tool: Option<&str>,
         limit: Duration,
     ) -> Escalation {
-        match tokio::time::timeout(limit, self.escalate_question_as(registration, held, asked))
-            .await
+        match tokio::time::timeout(
+            limit,
+            self.escalate_question_as(registration, held, asked, source_tool),
+        )
+        .await
         {
             Ok(escalation) => escalation,
             Err(_) => {
@@ -829,7 +833,8 @@ impl Core {
         registration: &Registration,
         asked: Asked<'_>,
     ) -> Escalation {
-        self.escalate_question_as(registration, None, asked).await
+        self.escalate_question_as(registration, None, asked, None)
+            .await
     }
 
     async fn escalate_question_as(
@@ -837,6 +842,7 @@ impl Core {
         registration: &Registration,
         held: Option<Secret>,
         asked: Asked<'_>,
+        source_tool: Option<&str>,
     ) -> Escalation {
         if !self.store.read(settings::on) || asked.questions.is_empty() {
             return Escalation::Off;
@@ -868,7 +874,14 @@ impl Core {
         // where it is not served, a direct message as before.
         if self.store.read(settings::inbox).is_none() {
             if let Some(escalation) = self
-                .escalate_to_owner_inbox(registration, &asked, &token, &base_key, &input_hash)
+                .escalate_to_owner_inbox(
+                    registration,
+                    &asked,
+                    source_tool,
+                    &token,
+                    &base_key,
+                    &input_hash,
+                )
                 .await
             {
                 return escalation;
@@ -1145,8 +1158,10 @@ impl Core {
             cwd,
             via: Via::Session,
         };
+        // Both hook tools answer through the session. Keep the validated
+        // tool name for the inbox without changing the delivery route.
         match self
-            .escalate_question_within(registration, asked, limit)
+            .escalate_question_within_as(registration, None, asked, Some(tool), limit)
             .await
         {
             Escalation::Sent { reference, inbox } => Some(reason(&inbox, &reference)),
