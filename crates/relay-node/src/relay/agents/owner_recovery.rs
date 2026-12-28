@@ -244,7 +244,9 @@ impl Core {
         // uses this path until the product has independent history.
         match std::env::var("RELAY_DESKTOP_OWNER_RECOVERY").as_deref() {
             Ok("service") => {
-                let Some(source_id) = self.store.read(|store| store.desktop_sync_source_id.clone())
+                let Some(source_id) = self
+                    .store
+                    .read(|store| store.desktop_sync_source_id.clone())
                 else {
                     return Recovery::Pending;
                 };
@@ -352,7 +354,9 @@ fn service_outcome(status: u16, receipt: &Value, agent_id: &str) -> Recovery {
     match status {
         200 if receipt["agent_id"].as_str() == Some(agent_id)
             && receipt["recovered"].is_boolean()
-            && receipt["audit_id"].as_str().is_some_and(|id| !id.is_empty()) =>
+            && receipt["audit_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()) =>
         {
             Recovery::Recovered
         }
