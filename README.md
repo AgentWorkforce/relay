@@ -42,6 +42,35 @@ Define multi-step workflows in TypeScript with deterministic checks, required st
 
 [Learn how write a flow](https://github.com/agentworkforce/flows) (or lets be honest, show your agent how)
 
+## Supported session capabilities
+
+Relay can deliver messages, report what a session is doing, and tell a client how to focus an existing session. Support depends on the runtime and its enabled hooks or extensions. A dash means Relay has no verified route for that capability.
+
+| Harness and runtime                     | Messaging               | Live work status             | Approval waits           | Questions                   | Focus existing session           |
+| --------------------------------------- | ----------------------- | ---------------------------- | ------------------------ | --------------------------- | -------------------------------- |
+| Claude Code · terminal                  | Peer inbox              | Local registry               | Explicit registry signal | Hook                        | Terminal                         |
+| Claude Code · local desktop             | Peer inbox              | Local registry               | Explicit registry signal | Local hook where available  | Exact Claude session link        |
+| Claude Code · Relay-managed             | Native channel or inbox | Registry and managed process | Detect and answer        | Hook                        | Separate handover                |
+| Claude Code · cloud                     | Cloud                   | —                            | —                        | —                           | —                                |
+| Codex · terminal or desktop             | Thread router           | Live thread and turn log     | —                        | Partial, desktop unverified | Terminal or exact thread link    |
+| Codex · Relay-managed                   | Managed router          | Thread or managed process    | Detect and answer        | Partial                     | Only with a verified local owner |
+| Grok                                    | ACP                     | Turn events                  | Detect only              | Partial                     | Interactive terminal only        |
+| OpenCode                                | Server or plugin        | Server or plugin status      | —                        | Server or plugin            | —                                |
+| Pi and Oh My Pi                         | Extension               | Extension heartbeat          | —                        | Extension                   | Terminal                         |
+| Muse                                    | Courier or Paseo        | Run events                   | —                        | —                           | Interactive terminal only        |
+| Cursor · CLI or editor                  | Hooks                   | Turn generation and hooks    | —                        | —                           | CLI terminal only                |
+| Devin                                   | Hooks or cloud          | Local hooks only             | —                        | Partial, local only         | CLI terminal only                |
+| Copilot · VS Code or GitHub Copilot app | Hooks                   | Native turn journal          | —                        | Partial                     | —                                |
+| Antigravity · CLI or desktop            | Hooks                   | Invocation and stop hooks    | —                        | Partial, CLI only           | CLI terminal only                |
+| OpenClaw and Hermes                     | Local gateway           | —                            | —                        | —                           | —                                |
+| Factory Droid                           | Disabled                | —                            | —                        | —                           | —                                |
+
+Use `sessions.list` to read `work_status`. **In progress** can include an unseen approval wait. When evidence expires or is ambiguous, the status falls back to **Unknown** unless another fresh source is available. A pending question can coexist with ongoing work. Only authorized callers can answer managed approval requests.
+
+Use `sessions.navigation` to request a focus plan. The client must verify the exact terminal or app target before opening it. Relay never starts or resumes a session to satisfy a focus request.
+
+See [runtime capabilities and setup requirements](crates/relay-node/docs/harness-adapters.md) for platform limits, status freshness, and the distinction between linked adapters and optional status-only reports.
+
 ## Getting Started
 
 In a project folder, with Node.js 22 or newer:

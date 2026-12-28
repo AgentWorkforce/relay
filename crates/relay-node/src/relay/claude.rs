@@ -527,7 +527,8 @@ pub fn terminal_session(
 ) -> Option<TerminalSession> {
     terminal_sessions(config, table)
         .into_iter()
-        .find(|s| s.session_id == session_id)
+        .filter(|s| s.session_id == session_id)
+        .min_by_key(|s| s.proc_start.is_none())
 }
 
 /// What holds a terminal session's transcript. A registry entry is read
@@ -1202,7 +1203,22 @@ pub fn send_to_cloud_with(
 /// Claude terminal and Claude app (cloud) sessions. A terminal session is
 /// as recent as Claude Code's last write to its registry entry.
 pub fn discover(config: &ClaudeConfig, table: &dyn ProcessTable) -> Vec<DiscoveredSession> {
+    discover_with_owners(config, table, &mut Default::default())
+}
+
+pub(crate) fn discover_with_owners(
+    config: &ClaudeConfig,
+    table: &dyn ProcessTable,
+    owners: &mut crate::relay::sessions::SessionOwners,
+) -> Vec<DiscoveredSession> {
     let sessions = terminal_sessions(config, table);
+    for session in &sessions {
+        let target = Target::new(SessionKind::ClaudeTerminal, session.session_id.clone());
+        // A legacy duplicate must not hide a new, verified incarnation.
+        if session.proc_start.is_some() || !owners.contains_key(&target) {
+            owners.insert(target, (session.pid, session.proc_start.clone()));
+        }
+    }
     let terminal = sessions.iter().map(|session| DiscoveredSession {
         target: Target::new(SessionKind::ClaudeTerminal, session.session_id.clone()),
         title: crate::relay::session_titles::claude::display_title(config, session),

@@ -568,12 +568,6 @@ pub fn run_hook_with(
     let Some(session) = payload_session(payload) else {
         return false;
     };
-    if payload["hook_event_name"] == "beforeSubmitPrompt" {
-        if let Some(HookCaller::Editor { host }) = hook_caller(config, table, pid, session) {
-            let _ = record_editor_hook(config, table, pid, host, payload);
-        }
-        return false;
-    }
     let holder = match hook_caller(config, table, pid, session) {
         None => return false,
         Some(HookCaller::Cli { agent }) => wait::Holder::Cli { agent },
@@ -584,10 +578,15 @@ pub fn run_hook_with(
             wait::Holder::Editor { host }
         }
     };
+    if payload["hook_event_name"] == "beforeSubmitPrompt" {
+        let _ = wait::observe(config, table, pid, holder, payload);
+        return false;
+    }
     wait::stop_seen(config, payload);
     if wait::stale_stop(config, payload) {
         return false;
     }
+    let _ = wait::observe(config, table, pid, holder, payload);
     let mut advisory = None;
     let mut ids = None;
     let mut take = || {
@@ -614,6 +613,9 @@ pub fn run_hook_with(
             !wait::stale_stop(config, payload) && answer_now(config, payload, &mut advisory, write)
         }
     };
+    if answered && payload["hook_event_name"] == "stop" {
+        let _ = wait::continued(config, payload);
+    }
     // Taken out of the option only once an answer carrying it was written.
     if let (Some(ids), None, Some(turn_end)) = (ids, &advisory, turn_end) {
         (turn_end.shown)(session, &ids);

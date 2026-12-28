@@ -252,6 +252,41 @@ pub fn held(config: &CopilotConfig, table: &dyn ProcessTable, pid: i32, uid: u32
     }
 }
 
+/// Bound a status read to the requested session's lock candidates. The
+/// names only narrow the search. Every holder must pass the usual proof.
+pub(crate) fn sole_holder(
+    config: &CopilotConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    sid: &str,
+) -> Option<ProcessInfo> {
+    if !SUPPORTED || !is_uuid(sid) {
+        return None;
+    }
+    let mut found = None;
+    for entry in std::fs::read_dir(config.sessions().join(sid)).ok()? {
+        let name = entry.ok()?.file_name();
+        let Some(pid) = name.to_str().and_then(|n| {
+            n.strip_prefix("inuse.")?
+                .strip_suffix(".hold")?
+                .parse::<i32>()
+                .ok()
+        }) else {
+            continue;
+        };
+        let Some(process) = table.process(pid) else {
+            continue;
+        };
+        if held(config, table, pid, uid).iter().any(|s| s == sid) {
+            if found.is_some() || table.process(pid) != Some(process) {
+                return None;
+            }
+            found = Some(process);
+        }
+    }
+    found
+}
+
 /// The hook executable must be the runtime's direct child. Ordinary tool shells
 /// and an MCP process multiplexing several sessions cannot name a caller.
 pub fn hook_holds(

@@ -134,13 +134,32 @@ impl Outbound {
             .map(|sid| Target::new(SessionKind::Antigravity, sid))
             .filter(|target| self.core.has_turn_end_advisory(target));
         let core = self.core.clone();
+        let advisory_core = self.core.clone();
         let expected_workspace = workspace.clone();
         let still_current = move || {
             core.workspace() == expected_workspace
                 && core.plugins.cloud.identity_sync_generation() == generation
         };
-        let answer = tokio::task::spawn_blocking(move || {
-            directory.antigravity_hook(pid, &payload, &still_current)
+        let (answer, advisory) = tokio::task::spawn_blocking(move || {
+            let mut advisory = None;
+            let answer = directory.antigravity_hook_with_advisory(
+                pid,
+                &payload,
+                &still_current,
+                &mut || {
+                    advisory = advisory_target
+                        .as_ref()
+                        .filter(|_| still_current())
+                        .and_then(|target| {
+                            Some((
+                                advisory_core.take_turn_end_advisory(target)?,
+                                target.clone(),
+                            ))
+                        });
+                    advisory.is_some()
+                },
+            )?;
+            Some((answer, advisory))
         })
         .await
         .ok()
@@ -174,10 +193,7 @@ impl Outbound {
             let target = Target::new(SessionKind::Antigravity, sid);
             return Ok(self.antigravity_question(&target, fields, limit).await);
         }
-        let answer = match advisory_target
-            .filter(|_| unchanged)
-            .and_then(|target| Some((self.core.take_turn_end_advisory(&target)?, target)))
-        {
+        let answer = match advisory.filter(|_| unchanged) {
             Some((advisory, target)) => {
                 let reason = match answer["reason"].as_str().filter(|s| !s.is_empty()) {
                     Some(existing) => format!("{existing}\n\n{}", advisory.text),

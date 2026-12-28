@@ -279,6 +279,30 @@ impl ProcessTable for SystemProcesses {
         linux_has_terminal(stdin.as_deref(), fields.get(4).copied())
     }
 
+    fn terminal_path(&self, pid: i32) -> Option<PathBuf> {
+        use std::os::unix::fs::FileTypeExt;
+        // A controlling tty can survive stdin redirection. Only a concrete
+        // slave device visible as the same inode in our namespace is usable.
+        let fd = proc(pid).join("fd/0");
+        let path = fs::read_link(&fd).ok()?;
+        let text = path.to_str()?;
+        let number = text
+            .strip_prefix("/dev/pts/")
+            .or_else(|| text.strip_prefix("/dev/tty"))?;
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) || text == "/dev/tty0" {
+            return None;
+        }
+        let named = fs::symlink_metadata(&path).ok()?;
+        let held = fs::metadata(&fd).ok()?;
+        if !named.file_type().is_char_device()
+            || (named.dev(), named.ino(), named.rdev()) != (held.dev(), held.ino(), held.rdev())
+            || fs::read_link(fd).ok()? != path
+        {
+            return None;
+        }
+        Some(path)
+    }
+
     fn start_clock(&self) -> StartClock {
         StartClock::Ticks
     }
@@ -565,6 +589,47 @@ fn unescape_mount(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_path_requires_the_actual_stdin_device() {
+        use std::{
+            os::fd::FromRawFd,
+            process::{Command, Stdio},
+        };
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: both outputs are valid and the optional settings are null.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: openpty returned two fresh descriptors, each adopted once.
+        let (_master, slave) =
+            unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+        let expected = fs::read_link(proc(std::process::id() as i32).join(format!(
+            "fd/{slave_fd}",
+            slave_fd = std::os::fd::AsRawFd::as_raw_fd(&slave)
+        )))
+        .unwrap();
+        let query = |stdin: Stdio| {
+            let mut child = Command::new("/bin/cat")
+                .stdin(stdin)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let result = SystemProcesses::default().terminal_path(child.id() as i32);
+            let _ = child.kill();
+            child.wait().unwrap();
+            result
+        };
+        assert_eq!(query(slave.into()), Some(expected));
+        assert_eq!(query(Stdio::piped()), None);
+    }
 
     #[test]
     fn incomplete_descriptor_reads_are_distinct_from_an_empty_scan() {

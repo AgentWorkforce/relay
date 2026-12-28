@@ -254,6 +254,7 @@ fn record(registration: &Registration, base_key: &str) -> Record {
         sending: false,
         notified: false,
         answered_in_session: false,
+        confirmed: None,
         items: Vec::new(),
     }
 }
@@ -3534,6 +3535,7 @@ async fn an_opencode_question_is_answered_from_the_inbox_once() {
     let (core, _temp) = opencode_core(&base, &asker, &server);
     server.ask(Some(vec![opencode_request(session, "que_oc_1")]));
     core.poll_opencode_questions().await;
+    assert!(pending_for_status(&core.store.snapshot())[&asker.target].blocking);
     core.poll_opencode_questions().await;
     assert_eq!(dm_count(&hits), 1, "once");
     let reference = reference_for(session);
@@ -3556,6 +3558,7 @@ async fn an_opencode_question_is_answered_from_the_inbox_once() {
     else {
         panic!("answered");
     };
+    assert!(!pending_for_status(&core.store.snapshot()).contains_key(&asker.target));
     assert_eq!(
         server.replies.lock().unwrap().as_slice(),
         [("que_oc_1".to_string(), json!([["pnpm"]]))]
@@ -3993,6 +3996,7 @@ async fn a_spawned_opencode_question_goes_to_the_inbox_or_gets_no_answer() {
     else {
         panic!("answered");
     };
+    assert!(!pending_for_status(&core.store.snapshot()).contains_key(&asker.target));
     assert_eq!(
         server.replies.lock().unwrap().as_slice(),
         [("que_sp_1".to_string(), json!([["npm"]]))]
@@ -4990,4 +4994,49 @@ fn a_choice_only_answer_with_long_labels_gives_way_to_a_later_condition() {
     assert!(!line.ends_with(text::CUT_NOTE));
     assert!(line.starts_with("[Answer to question q0123abcd] First: options 1, 2, 3"));
     assert!(line.ends_with("only after a backup"));
+}
+
+#[test]
+fn status_only_exposes_open_unexpired_questions_for_the_exact_registration() {
+    use crate::relay::store::Store;
+    let target = Target::new(SessionKind::OpenCode, "ses_statusProof");
+    let mut store = Store::default();
+    let asker = registration("status-proof", target.clone(), "https://cast.test");
+    store.registrations.push(asker.clone());
+    let (reference, _) = reserved(&asker, "question-status-proof");
+    assert!(!pending_for_status(&store)[&target].blocking);
+    store.registrations[0].agent_id.push('2');
+    assert!(pending_for_status(&store).is_empty());
+    store.registrations[0] = asker.clone();
+    store.registrations[0].target.kind = SessionKind::OpenCodeOpen;
+    assert!(pending_for_status(&store).is_empty());
+    store.registrations[0] = asker;
+    records().get_mut(&reference).unwrap().via = Via::OpenCode {
+        request: "req".into(),
+    };
+    let agent = &store.registrations[0].agent_id;
+    let ids = vec!["req".to_string()];
+    let now = crate::relay::state::now_ms();
+    assert!(!pending_for_status(&store)[&target].blocking);
+    close_answered_in_session(&target, Some((agent, &ids, (Instant::now(), now - 60_000))));
+    assert!(!pending_for_status(&store)[&target].blocking);
+    close_answered_in_session(&target, Some((agent, &ids, (Instant::now(), now))));
+    assert!(pending_for_status(&store)[&target].blocking);
+    for state in [
+        State::Delivering,
+        State::Answered,
+        State::Unsent,
+        State::Expired,
+    ] {
+        records().get_mut(&reference).unwrap().state = state;
+        assert!(pending_for_status(&store).is_empty());
+    }
+    {
+        let mut records = records();
+        let item = records.get_mut(&reference).unwrap();
+        item.state = State::Open;
+        item.expires = Instant::now();
+    }
+    assert!(pending_for_status(&store).is_empty());
+    records().remove(&reference);
 }

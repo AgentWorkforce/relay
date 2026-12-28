@@ -8,7 +8,7 @@
 
 use crate::relay::claude::{self, ClaudeConfig};
 use crate::relay::claude_settings::ClaudeSettings;
-use crate::relay::codex::rollout::{self, RolloutSummary};
+use crate::relay::codex::rollout;
 use crate::relay::codex::{self, CodexConfig, CodexRouter, SystemCodexRoutes};
 use crate::relay::cursor_cli::{self, CursorConfig};
 use crate::relay::daemon::{Config, Plugins};
@@ -45,6 +45,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub(crate) mod adapters;
 mod codex_homes;
 pub(crate) use codex_homes::proven_config as proven_codex_config;
 pub use codex_homes::CodexHomeIndex;
@@ -54,7 +55,7 @@ pub(crate) use codex_homes::{
 use codex_homes::{CodexRoute, HomeCodexRouter, HomeRoutes};
 mod codex_router;
 mod directory_trait;
-mod messaging;
+pub(crate) mod messaging;
 mod native_continuation;
 mod native_read;
 mod paths;
@@ -1615,7 +1616,7 @@ impl LocalInjector {
                 claude::terminal_session(&self.config.claude, &*self.table, &target.id)
                     .is_some_and(|session| session.can_reply())
             }
-            SessionKind::ClaudeCloud | SessionKind::Copilot => false,
+            SessionKind::External | SessionKind::ClaudeCloud | SessionKind::Copilot => false,
             SessionKind::Antigravity => crate::relay::antigravity::session(
                 &self.config.antigravity,
                 &*self.table,
@@ -2935,6 +2936,44 @@ mod tests {
         } else {
             assert!(matches!(found, Err(CallerMiss::Unattributed)));
         }
+    }
+
+    #[test]
+    fn registry_work_requires_the_same_claude_process() {
+        use crate::relay::session_status::SessionWorkState as State;
+        let world = world();
+        let path = world._temp.path().join(".claude/sessions/300.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let target = Target::new(SessionKind::ClaudeTerminal, CLAUDE);
+        let read = || {
+            world
+                .sessions
+                .work_observations(std::slice::from_ref(&target))
+        };
+        for (status, expected) in [
+            ("busy", State::Working),
+            ("waiting_for_approval", State::WaitingForApproval),
+            ("waiting", State::Unknown),
+            ("idle", State::Idle),
+        ] {
+            record["status"] = status.into();
+            std::fs::write(&path, record.to_string()).unwrap();
+            assert_eq!(read()[&target].state, expected);
+        }
+        world.table.insert(300, process(1, 200));
+        assert!(read().is_empty());
+        record.as_object_mut().unwrap().remove("procStart");
+        record["status"] = "busy".into();
+        std::fs::write(&path, record.to_string()).unwrap();
+        assert!(
+            claude::registry(&world.sessions.config.claude, &*world.table)
+                .sessions
+                .iter()
+                .any(|s| s.session_id == target.id)
+        );
+        assert!(read().is_empty());
+        assert!(world.sessions.navigation(&target).pid.is_none());
     }
 
     /// A Claude Code session (pid 300, started at tick 100) with a shell

@@ -415,6 +415,15 @@ impl HttpTransport for V2Http<'_> {
         let segments: Vec<&str> = parsed.path().trim_matches('/').split('/').collect();
         let api = |path: &str| format!("{base}/api{path}");
         match (method, segments.as_slice()) {
+            // Status consumers need the original active map. The delivery
+            // adapter below deliberately coalesces unrecognized states to idle.
+            ("GET", ["session", "observed-status"]) => self.read(
+                &api("/session/active"),
+                authorization,
+                directory,
+                timeout,
+                &|active| active.as_object().map(|_| active.clone()),
+            ),
             ("GET", ["session", "status"]) => self.read(
                 &api("/session/active"),
                 authorization,

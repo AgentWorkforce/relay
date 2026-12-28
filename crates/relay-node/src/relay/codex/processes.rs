@@ -57,6 +57,25 @@ pub fn process_sessions(
     uid: u32,
     threads: &BTreeSet<String>,
 ) -> Vec<CodexProcessSession> {
+    scan_sessions(table, uid, threads, None)
+}
+
+/// Status and focus need the writer in the selected home. A child tag or a
+/// matching thread ID from another store cannot establish that relationship.
+pub(crate) fn sessions_in_homes(
+    table: &dyn ProcessTable,
+    uid: u32,
+    homes: &HashMap<String, super::CodexConfig>,
+) -> Vec<CodexProcessSession> {
+    scan_sessions(table, uid, &homes.keys().cloned().collect(), Some(homes))
+}
+
+fn scan_sessions(
+    table: &dyn ProcessTable,
+    uid: u32,
+    threads: &BTreeSet<String>,
+    homes: Option<&HashMap<String, super::CodexConfig>>,
+) -> Vec<CodexProcessSession> {
     let mut found = Vec::new();
     if threads.is_empty() {
         return found;
@@ -72,8 +91,10 @@ pub fn process_sessions(
             start: process.start,
             authorizes_callers,
         };
-        if let Some(thread) = table
-            .environment_var(pid, "CODEX_THREAD_ID")
+        if let Some(thread) = homes
+            .is_none()
+            .then(|| table.environment_var(pid, "CODEX_THREAD_ID"))
+            .flatten()
             .map(|id| id.to_lowercase())
             .filter(|id| threads.contains(id))
         {
@@ -88,11 +109,34 @@ pub fn process_sessions(
         if !trust.trusted(table, &executable) {
             continue;
         }
-        let Ok(locked) = scan_codex_locked_threads(table, pid) else {
+        let Ok(files) = table.scan_open_files(pid) else {
             continue;
         };
+        let mut locked = BTreeSet::new();
+        let mut outside = BTreeSet::new();
+        for file in &files {
+            let Some(thread) = crate::relay::process::codex_thread_of_lock(file) else {
+                continue;
+            };
+            if let Some(config) = homes.and_then(|h| h.get(&thread)) {
+                if !config
+                    .home
+                    .canonicalize()
+                    .is_ok_and(|home| crate::relay::process::lock_in_home(file, &home))
+                {
+                    outside.insert(thread.clone());
+                }
+            }
+            locked.insert(thread);
+        }
         for thread in locked.intersection(threads) {
-            found.push(session(thread, false));
+            if !outside.contains(thread) {
+                found.push(session(thread, false));
+            }
+        }
+        // Never let an argv match override a writer in another home.
+        if homes.is_some() && !locked.is_empty() {
+            continue;
         }
         // A completed empty scan allows the legacy argv route. With locks,
         // the resumed thread must be one the process actually vouches for.
@@ -101,6 +145,13 @@ pub fn process_sessions(
             .map(str::to_lowercase)
             .filter(|id| {
                 threads.contains(id)
+                    && homes.is_none_or(|homes| {
+                        homes[id].home.canonicalize().is_ok_and(|home| {
+                            super::stop_hook::trust::live::terminal_home_matches(
+                                table, pid, &home, None,
+                            )
+                        })
+                    })
                     && (locked.is_empty()
                         || (locked.contains(id)
                             && codex_process_vouches_for_thread(table, pid, id)))
@@ -926,6 +977,14 @@ pub(crate) mod tests {
 
     pub fn codex() -> PathBuf {
         PathBuf::from("/opt/codex/bin/codex")
+    }
+
+    pub fn writer(home: &Path, thread: &str) -> PathBuf {
+        let dir = home.join("thread-writer-locks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{thread}.lock"));
+        std::fs::write(&path, b"").unwrap();
+        path
     }
 
     pub fn lock(thread: &str) -> PathBuf {

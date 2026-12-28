@@ -92,6 +92,20 @@ fn session_v2() -> Value {
 }
 
 #[test]
+fn observed_status_keeps_exact_active_entries_and_unknown_types() {
+    let rows = json!({"ses_exact":{"type":"running"},"ses_unknown":{"type":"future"}});
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/active",
+        200,
+        json!({"data":rows}),
+    )]);
+    let status = ask(&server, "GET", "/session/observed-status", None);
+    assert_eq!(status.status, 200);
+    assert_eq!(json_of(&status), rows);
+}
+
+#[test]
 fn running_sessions_read_as_busy_and_others_are_absent() {
     let server = Server::with(vec![(
         "GET",

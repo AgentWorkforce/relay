@@ -388,7 +388,25 @@ impl Spawner for RegistrySpawner {
             .get(launch.harness)
             .and_then(|adapter| adapter.spawn())
         {
-            Some(facet) => facet.launch(launch, started),
+            Some(facet) => {
+                let notify = |target: &Target, process| {
+                    if launch.harness.allows(target) {
+                        started(target, process);
+                    }
+                };
+                facet.launch(launch, &notify).and_then(|result| {
+                    if launch.harness.allows(&result.target) {
+                        Ok(result)
+                    } else {
+                        // Only the launching facet owns cleanup. Dispatching
+                        // via the rejected target could stop a different agent.
+                        facet.stop(&result.target, result.process.as_ref());
+                        Err(LaunchError::Failed(
+                            "session outside harness namespace".into(),
+                        ))
+                    }
+                })
+            }
             None => Err(LaunchError::Unavailable(format!(
                 "this computer cannot spawn {} yet",
                 launch.harness.label()
@@ -405,6 +423,9 @@ impl Spawner for RegistrySpawner {
     }
 
     fn fork_directory(&self, harness: HarnessId, target: &Target) -> Option<PathBuf> {
+        if !harness.allows(target) {
+            return None;
+        }
         self.0.get(harness)?.spawn()?.fork_directory(target)
     }
 
@@ -443,7 +464,11 @@ impl Spawner for RegistrySpawner {
     }
 
     fn find(&self, intent: &super::intents::Intent) -> Option<(Target, Option<SpawnedProcess>)> {
-        self.0.get(intent.harness)?.spawn()?.find(intent)
+        self.0
+            .get(intent.harness)?
+            .spawn()?
+            .find(intent)
+            .filter(|(target, _)| intent.harness.allows(target))
     }
 
     fn alive(&self, target: &Target, process: Option<&SpawnedProcess>) -> bool {

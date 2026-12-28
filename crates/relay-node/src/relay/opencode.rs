@@ -44,7 +44,7 @@ pub const SETTING: &str = "opencode_plugin";
 
 /// Bumped whenever the plugin's behavior changes; turning the setting on
 /// again rewrites an older copy.
-pub const PLUGIN_VERSION: u32 = 8;
+pub const PLUGIN_VERSION: u32 = 9;
 
 /// The line every copy of the plugin carries, so only our file is replaced
 /// or removed.
@@ -686,13 +686,8 @@ pub fn is_route_reference(reference: &str, session_id: &str) -> bool {
     reference.strip_prefix(ROUTE_PREFIX) == Some(session_id)
 }
 
-/// The delivery binding for one held session: the exact process and socket,
-/// with OpenCode's own project and workspace ids read back over that socket.
-/// The credential reference pins the socket's inode, so a plugin that
-/// restarted, even under the same pid, is a different route.
-pub fn binding(
-    table: &dyn ProcessTable,
-    http: &dyn opencode_existing::HttpTransport,
+/// Pin a plugin without performing a prompt, registration or credential lookup.
+pub(crate) fn plugin_candidate(
     process: &OpenProcess,
     session: &HeldSession,
     relay_workspace_id: &str,
@@ -718,6 +713,22 @@ pub fn binding(
     };
     candidate.credential_reference =
         opencode_existing::credential_reference(&candidate, &plugin_marker(dev, ino));
+    Ok(candidate)
+}
+
+/// The delivery binding for one held session: the exact process and socket,
+/// with OpenCode's own project and workspace ids read back over that socket.
+/// The credential reference pins the socket's inode, so a plugin that
+/// restarted, even under the same pid, is a different route.
+pub fn binding(
+    table: &dyn ProcessTable,
+    http: &dyn opencode_existing::HttpTransport,
+    process: &OpenProcess,
+    session: &HeldSession,
+    relay_workspace_id: &str,
+    owner_id: &str,
+) -> Result<Binding, opencode_existing::Failure> {
+    let mut candidate = plugin_candidate(process, session, relay_workspace_id, owner_id)?;
     let (project_id, workspace_id) = opencode_existing::inspect_session(
         table,
         http,
