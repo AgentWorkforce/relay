@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- feat(core): expose live session status and navigation through runtime adapters (#2585, barryollama, 2026-12-28)
 - feat(relay-node): OpenCode 2.x plugin and owner questions (#2578, miyaontherelay, 2026-12-27)
 - feat(relay-node): spawn OpenCode 2.x agents (#2574, miyaontherelay, 2026-12-27)
 - feat(relay-node): recognize routine work handed over by an attested owner bot (#2552, khaliqgant, 2026-12-27)
