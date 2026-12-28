@@ -1267,6 +1267,37 @@ async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_
     assert_eq!(relay.calls("POST", "/v1/agents").len(), 1);
     world.fake.script().status = None;
 
+    // A manually added T3 address remains saved if the app loses its
+    // credential. The optional Claude route must not register alongside it.
+    core.store
+        .update(|store| {
+            store
+                .registrations
+                .iter_mut()
+                .find(|row| row.target == target)
+                .unwrap()
+                .auto_activated = None;
+        })
+        .unwrap();
+    let credential = world.access.0.lock().unwrap().take();
+    let reads = world.fake.calls().len();
+    let result = core.register_target(&claude_target, None, None).await;
+    assert_eq!(
+        result
+            .err()
+            .expect("a saved T3 address must block the duplicate")
+            .data
+            .kind,
+        crate::relay::protocol::ErrorKind::Busy,
+    );
+    assert_eq!(world.fake.calls().len(), reads);
+    assert!(core.store.read(|store| {
+        store.registration_for(&target).is_some()
+            && store.registration_for(&claude_target).is_none()
+    }));
+    assert_eq!(relay.calls("POST", "/v1/agents").len(), 1);
+    *world.access.0.lock().unwrap() = credential;
+
     let same = core
         .register_target(&claude_target, None, None)
         .await
@@ -1445,6 +1476,29 @@ fn pairing_prefers_an_already_registered_claude_route_for_the_same_t3_chat() {
     let rows = directory.filter_presentation(rows);
     assert!(rows.iter().any(|row| row.live && row.target == t3));
     assert!(!rows.iter().any(|row| row.target == claude));
+}
+
+#[test]
+fn unpaired_t3_defers_only_claude_admission_with_a_matching_saved_thread() {
+    use crate::relay::local::{LocalConfig, LocalSessions};
+    use crate::relay::sessions::SessionDirectory;
+
+    let world = world();
+    *world.access.0.lock().unwrap() = None;
+    let config = LocalConfig::from_env(&|_| None, world._root.path());
+    let (table, claude) = t3_claude_process(&config, "ui-claude", &world.project);
+    let directory = LocalSessions::new(config, table).with_t3(Some(Arc::new(world.adapter)));
+
+    directory.registered_targets_from(Arc::new(|| {
+        HashSet::from([Target::new(SessionKind::T3, "env-1/a-different-thread")])
+    }));
+    assert_eq!(directory.registration_alias(&claude).unwrap(), None);
+
+    directory.registered_targets_from(Arc::new(|| {
+        HashSet::from([Target::new(SessionKind::T3, "env-1/ui-claude")])
+    }));
+    assert!(directory.registration_alias(&claude).is_err());
+    assert!(world.fake.calls().is_empty());
 }
 
 #[test]

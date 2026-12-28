@@ -430,6 +430,12 @@ impl LocalSessions {
             return Ok(HashMap::new());
         };
         let registry = claude::registry(&self.config.claude, &*self.scans);
+        // Only a new Claude admission needs to check for a saved T3 address
+        // during a disconnect. Presentation can keep showing legacy chats.
+        let registered = wanted
+            .filter(|target| target.kind == SessionKind::ClaudeTerminal)
+            .map(|_| self.registered_targets())
+            .unwrap_or_default();
         let mut aliases = HashMap::new();
         for session in &registry.sessions {
             if wanted.is_some_and(|target| {
@@ -439,7 +445,7 @@ impl LocalSessions {
                 continue;
             }
             let Some(t3_target) =
-                t3.ui_target_for_process(&*self.scans, session.pid, wanted.is_some())?
+                t3.ui_target_for_process(&*self.scans, session.pid, wanted.is_some(), &registered)?
             else {
                 continue;
             };

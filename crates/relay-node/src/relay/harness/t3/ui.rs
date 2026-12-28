@@ -190,14 +190,30 @@ impl T3Adapter {
         table: &dyn crate::relay::process::ProcessTable,
         pid: i32,
         refresh_if_unread: bool,
+        registered: &HashSet<Target>,
     ) -> Result<Option<Target>, String> {
-        let Some(credential) = self.credential() else {
+        let credential = self.credential();
+        if credential.is_none() && registered.is_empty() {
             return Ok(None);
-        };
+        }
         let Some(tag) = table.environment_var(pid, THREAD_ENV) else {
             return Ok(None);
         };
         let thread = tag.trim();
+        let Some(credential) = credential else {
+            // A thread tag alone cannot prove the environment of a saved
+            // registration. It can identify a possible duplicate while the
+            // paired environment is unavailable.
+            if registered.iter().any(|target| {
+                target.kind == SessionKind::T3
+                    && split_target(&target.id).is_some_and(|(_, id)| id == thread)
+            }) {
+                return Err(
+                    "Reconnect T3 Code to check this chat's existing Relay address.".into(),
+                );
+            }
+            return Ok(None);
+        };
         let pairing = Self::gate_key(&credential);
         let catalog_unavailable = || {
             "Could not check for an existing Relay address in the paired T3 Code catalog. Try again when T3 Code is reachable.".to_string()
