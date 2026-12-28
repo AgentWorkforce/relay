@@ -46,6 +46,7 @@ fn complete(core: &Arc<Core>, generation: u64, found: Option<Vec<DiscoveredSessi
             slot: 0,
             generation,
             found,
+            inline: None,
         },
     );
 }

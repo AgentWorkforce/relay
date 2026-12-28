@@ -1,4 +1,5 @@
 use super::*;
+use crate::relay::store::SessionKind;
 use crate::relay::{
     codex::{app_server::drive, rollout::RolloutSummary},
     harness::claude::requests,
@@ -136,15 +137,6 @@ fn timeouts_failed_scans_and_reappearances_do_not_restore_old_work() {
 
 #[test]
 fn no_guesses_from_generic_wait_or_unreadable_rollout() {
-    assert_eq!(State::registry(Some("waiting")), State::Unknown);
-    assert_eq!(State::registry(Some("running")), State::Unknown);
-    assert_eq!(
-        State::registry(Some("waiting_for_approval")),
-        State::WaitingForApproval
-    );
-    assert_eq!(State::registry(Some("shell")), State::Idle);
-    assert_eq!(State::registry(Some("busy")), State::Working);
-    assert_eq!(State::registry(None), State::Unknown);
     assert_eq!(State::harness(WorkState::Waiting), State::Unknown);
     assert_eq!(State::harness(WorkState::Working), State::InProgress);
     assert_eq!(RolloutSummary::parse(b"junk").work_state(), State::Unknown);

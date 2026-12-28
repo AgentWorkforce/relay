@@ -646,6 +646,12 @@ impl OtherHomeThreads {
 }
 
 impl LocalSessions {
+    /// Resolve only against this directory's currently shared homes.
+    pub(crate) fn rollout_homes(&self) -> impl Fn(&str) -> Option<CodexConfig> + '_ {
+        let homes = HomeSet::read(&self.config);
+        move |thread| homes.hinted(&self.codex_home_index, thread)
+    }
+
     /// One discovery pass over every shared Codex home
     /// (`docs/design/codex-multiple-homes.md`, section 2), given the
     /// default home's rows as `codex::try_discover` read them (`None` when

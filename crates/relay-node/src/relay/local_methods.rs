@@ -325,9 +325,17 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
         .filter(|r| r.archived_at.is_some())
         .map(|r| &r.target)
         .collect();
+    let now = crate::relay::state::now_ms();
     let mut rows: Vec<LocalSession> = found
         .iter()
         .filter(|session| !archived.contains(&&session.target))
+        .filter(|session| {
+            use crate::relay::sessions::SessionPartition;
+            SessionPartition::for_target(&session.target) != SessionPartition::Reports
+                || session
+                    .updated_at_ms
+                    .is_some_and(|at| crate::relay::harness::reports::fresh(at, now))
+        })
         .map(|session| row(session, true))
         .collect();
     // Only Devin sessions are hidden this way (automation sessions), so the

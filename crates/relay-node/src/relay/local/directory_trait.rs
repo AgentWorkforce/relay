@@ -1,7 +1,7 @@
 //! Session discovery and kernel-authenticated caller operations.
 use super::*;
 mod mobile_claude_roots;
-mod session_activity;
+use crate::relay::harness::sessions as facets;
 
 impl SessionDirectory for LocalSessions {
     fn native_read_turn(
@@ -213,21 +213,22 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn presentation_partitions(&self) -> Vec<SessionPartition> {
-        vec![
-            SessionPartition::Codex,
-            SessionPartition::Claude,
-            SessionPartition::Grok,
-            SessionPartition::Muse,
-            SessionPartition::Pi,
-            SessionPartition::OpenCode,
-            SessionPartition::Devin,
-            SessionPartition::Droid,
-            SessionPartition::CursorCli,
-            SessionPartition::Copilot,
-            SessionPartition::Antigravity,
-            SessionPartition::OpenClaw,
-            SessionPartition::Hermes,
-        ]
+        facets::registered()
+            .map(|(partition, _)| partition)
+            .chain([
+                SessionPartition::Grok,
+                SessionPartition::Muse,
+                SessionPartition::Pi,
+                SessionPartition::OpenCode,
+                SessionPartition::Devin,
+                SessionPartition::Droid,
+                SessionPartition::CursorCli,
+                SessionPartition::Copilot,
+                SessionPartition::Antigravity,
+                SessionPartition::OpenClaw,
+                SessionPartition::Hermes,
+            ])
+            .collect()
     }
 
     fn discover_partition(&self, partition: SessionPartition) -> Option<Vec<DiscoveredSession>> {
@@ -407,14 +408,14 @@ impl SessionDirectory for LocalSessions {
         &self,
         targets: &[Target],
     ) -> HashMap<Target, crate::relay::session_status::WorkObservation> {
-        self.local_work(targets)
+        facets::work(self, targets)
     }
 
     fn activity(
         &self,
         sessions: &[(Target, Option<String>)],
     ) -> HashMap<Target, crate::relay::activity::SessionActivity> {
-        self.session_activity(sessions)
+        facets::activity(self, sessions)
     }
 
     fn archived(&self, targets: &[Target]) -> HashSet<Target> {
@@ -656,6 +657,7 @@ impl SessionDirectory for LocalSessions {
 /// A caller's title when its session's own state names none.
 fn fallback_title(kind: SessionKind) -> &'static str {
     match kind {
+        SessionKind::External => "External session",
         SessionKind::Droid => "Factory Droid session",
         SessionKind::Codex => "Codex session",
         SessionKind::ClaudeTerminal | SessionKind::ClaudeCloud => "Claude Code session",
@@ -691,6 +693,7 @@ impl LocalSessions {
         // Named from the session's own state, never by scanning every
         // process: identifying a caller reads only its ancestry.
         let found = match target.kind {
+            SessionKind::External => None,
             SessionKind::Droid => crate::relay::droid::discover(
                 &crate::relay::droid::DroidConfig::from_local(&self.config),
                 &*self.table,
@@ -924,7 +927,7 @@ impl LocalSessions {
                         })
                 }
                 SessionKind::Codex => true,
-                SessionKind::ClaudeCloud => false,
+                SessionKind::External | SessionKind::ClaudeCloud => false,
                 // A Grok TUI session is live only while a leader of this
                 // user is running, the one route into it; registering it
                 // binds and proves that leader first, and a binding that

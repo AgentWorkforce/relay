@@ -8,7 +8,7 @@
 
 use crate::relay::claude::{self, ClaudeConfig};
 use crate::relay::claude_settings::ClaudeSettings;
-use crate::relay::codex::rollout::{self, RolloutSummary};
+use crate::relay::codex::rollout;
 use crate::relay::codex::{self, CodexConfig, CodexRouter, SystemCodexRoutes};
 use crate::relay::cursor_cli::{self, CursorConfig};
 use crate::relay::daemon::{Config, Plugins};
@@ -54,7 +54,7 @@ pub(crate) use codex_homes::{
 use codex_homes::{CodexRoute, HomeCodexRouter, HomeRoutes};
 mod codex_router;
 mod directory_trait;
-mod messaging;
+pub(crate) mod messaging;
 mod native_continuation;
 mod native_read;
 mod paths;
@@ -1615,7 +1615,7 @@ impl LocalInjector {
                 claude::terminal_session(&self.config.claude, &*self.table, &target.id)
                     .is_some_and(|session| session.can_reply())
             }
-            SessionKind::ClaudeCloud | SessionKind::Copilot => false,
+            SessionKind::External | SessionKind::ClaudeCloud | SessionKind::Copilot => false,
             SessionKind::Antigravity => crate::relay::antigravity::session(
                 &self.config.antigravity,
                 &*self.table,

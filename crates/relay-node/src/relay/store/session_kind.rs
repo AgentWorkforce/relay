@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
     schemars::JsonSchema,
 )]
 pub enum SessionKind {
+    /// Namespaced session from a linked extension or a read-only status report.
+    #[serde(rename = "external")]
+    External,
     /// A persistent Relay-owned Factory Droid JSON-RPC session.
     #[serde(rename = "droid")]
     Droid,
@@ -98,6 +101,7 @@ pub enum SessionKind {
 impl SessionKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            SessionKind::External => "external",
             SessionKind::Droid => "droid",
             SessionKind::Codex => "codex",
             SessionKind::ClaudeTerminal => "claude-terminal",
@@ -141,7 +145,7 @@ impl Target {
     pub fn upload_key(&self) -> Option<String> {
         match self.kind {
             SessionKind::ClaudeCloud | SessionKind::OpenClaw | SessionKind::Hermes => None,
-            SessionKind::Pi | SessionKind::Omp => None,
+            SessionKind::External | SessionKind::Pi | SessionKind::Omp => None,
             kind => Some(format!("{}:{}", kind.source(), self.id)),
         }
     }

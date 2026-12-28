@@ -85,6 +85,25 @@ impl CodexDiscoveryCache {
 }
 
 impl LocalSessions {
+    pub(crate) fn configuration(&self) -> &LocalConfig {
+        &self.config
+    }
+    pub(crate) fn processes(&self) -> &dyn ProcessTable {
+        &*self.table
+    }
+    pub(crate) fn scan(&self) -> &dyn ProcessTable {
+        &*self.scans
+    }
+
+    pub(crate) fn retained_codex(&self) -> Vec<DiscoveredSession> {
+        let retained = self
+            .codex_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained();
+        self.retained_codex_sessions(retained)
+    }
+
     pub fn new(config: LocalConfig, table: Arc<dyn ProcessTable>) -> LocalSessions {
         let codex_home_index = CodexHomeIndex::for_config(&config);
         LocalSessions {
@@ -118,15 +137,15 @@ impl LocalSessions {
     fn all(&self) -> Vec<DiscoveredSession> {
         self.collect_partitions(|partition| {
             self.provider_sessions(partition).unwrap_or_else(|| {
-                if partition != SessionPartition::Codex {
-                    return Vec::new();
-                }
-                let retained = self
-                    .codex_threads
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .retained();
-                self.retained_codex_sessions(retained)
+                crate::relay::harness::sessions::facet(partition)
+                    .map(|provider| {
+                        provider
+                            .retained(self)
+                            .into_iter()
+                            .filter(|r| partition.contains(&r.target))
+                            .collect()
+                    })
+                    .unwrap_or_default()
             })
         })
     }
@@ -307,19 +326,17 @@ impl LocalSessions {
         &self,
         partition: SessionPartition,
     ) -> Option<Vec<DiscoveredSession>> {
+        if let Some(provider) = crate::relay::harness::sessions::facet(partition) {
+            let mut rows = provider.discover(self)?;
+            rows.retain(|row| partition.contains(&row.target));
+            return Some(rows);
+        }
         let found = match partition {
             SessionPartition::Droid => crate::relay::droid::discover(
                 &crate::relay::droid::DroidConfig::from_local(&self.config),
                 &*self.scans,
             ),
             SessionPartition::All => self.all(),
-            SessionPartition::Codex => self.codex_sessions()?,
-            SessionPartition::Claude => {
-                let mut found = claude::discover(&self.config.claude, &*self.scans);
-                // Claude Code on the web sessions the remote sources list.
-                crate::relay::claude_web::extend(&self.config, &mut found);
-                found
-            }
             SessionPartition::Grok => self.grok_sessions(),
             SessionPartition::Muse => self.muse_sessions(),
             SessionPartition::Pi => self.pi_sessions(),
@@ -352,6 +369,8 @@ impl LocalSessions {
                 .filter(|c| c.enabled())
                 .map(|config| self.hermes.sessions(config))
                 .unwrap_or_default(),
+            // No registered capability. Never probe another harness.
+            _ => return None,
         };
         Some(found)
     }
@@ -360,7 +379,7 @@ impl LocalSessions {
     /// pass is also the background look at running Codex processes that
     /// remembers a home known only from one's `CODEX_HOME`: it is listed in
     /// Settings, unshared until the person turns it on.
-    fn codex_sessions(&self) -> Option<Vec<DiscoveredSession>> {
+    pub(crate) fn codex_sessions(&self) -> Option<Vec<DiscoveredSession>> {
         self.config
             .codex_homes
             .remember_running(&*self.scans, &self.config.codex.home);

@@ -1728,6 +1728,11 @@ impl Core {
         let Some((decision, reference)) = parse_reply(text) else {
             return OwnerReply::NotOne;
         };
+        if registration.target.kind == crate::relay::store::SessionKind::External {
+            return self
+                .extension_permission(registration, delivery, decision, reference)
+                .await;
+        }
         let Some(approver) = self.approver(registration, delivery, reference).await else {
             return OwnerReply::NotOne;
         };
@@ -1772,6 +1777,67 @@ impl Core {
         OwnerReply::Settled(format!(
             "{harness} approval reply from {}: {result:?}",
             approver.describe()
+        ))
+    }
+
+    // Third-party permissions are opt-in and owner-only. Never let an external
+    // registration fall through to either built-in's request store.
+    async fn extension_permission(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        decision: ReplyDecision,
+        reference: &str,
+    ) -> OwnerReply {
+        use crate::relay::{
+            harness::{extension, sessions},
+            sessions::SessionPartition,
+        };
+        let target = &registration.target;
+        let Some(id) = extension::owner(target) else {
+            return OwnerReply::NotOne;
+        };
+        let Some(adapter) = sessions::facet(SessionPartition::Extension(id)) else {
+            return OwnerReply::NotOne;
+        };
+        if matches!(decision, ReplyDecision::Choose(_))
+            || !registration
+                .spawn
+                .as_ref()
+                .is_some_and(|s| s.harness == id.name() && s.taken_over_at.is_none())
+            || registration.archived_at.is_some()
+            || !direct_from(delivery, delivery.sender_id.as_deref())
+            || !self.organization_admits(registration, delivery)
+            || !adapter.permission_open(target, reference)
+        {
+            return OwnerReply::NotOne;
+        }
+        let Some((_, owner)) = self.verified_owner(registration).await else {
+            return OwnerReply::NotOne;
+        };
+        if !direct_from(delivery, Some(&owner))
+            || !self
+                .store
+                .read(|store| store.registration_for(target) == Some(registration))
+            || !adapter.permission_open(target, reference)
+        {
+            return OwnerReply::NotOne;
+        }
+        if self
+            .store
+            .remember(|store| store.record_injected(&delivery.id))
+            .is_err()
+        {
+            return OwnerReply::Unsaved;
+        }
+        let answered = adapter.decide_permission(
+            target,
+            reference,
+            matches!(decision, ReplyDecision::Approve),
+        );
+        OwnerReply::Settled(format!(
+            "{} owner permission reply accepted: {answered}",
+            id.label()
         ))
     }
 }

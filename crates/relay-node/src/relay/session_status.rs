@@ -3,13 +3,13 @@
 //! cross the bridge. Never infer execution from registration or message traffic.
 use super::sessions::{DiscoveredSession, SessionPartition};
 use super::state::WorkState;
-use super::store::{SessionKind, Target};
+use super::store::Target;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-const TTL: Duration = Duration::from_secs(30);
+pub(crate) const TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +31,7 @@ pub enum SessionWorkState {
 #[serde(rename_all = "snake_case")]
 #[schemars(extend("x-fallback" = "unknown"))]
 pub enum SessionWorkSource {
+    External,
     ClaudeRegistry,
     CodexRollout,
     Harness,
@@ -53,17 +54,6 @@ use SessionWorkSource as Source;
 use SessionWorkState as State;
 
 impl State {
-    pub(crate) fn registry(status: Option<&str>) -> Self {
-        match status {
-            Some("busy" | "working") => Self::Working,
-            Some("idle" | "shell") => Self::Idle,
-            Some("waiting_for_permission" | "waiting_for_approval") => Self::WaitingForApproval,
-            Some("waiting_for_input" | "waiting_for_user_input") => Self::NeedsInput,
-            Some("failed") => Self::Failed,
-            _ => Self::Unknown,
-        }
-    }
-
     pub(crate) fn harness(work: WorkState) -> Self {
         match work {
             WorkState::Working => Self::InProgress,
@@ -83,7 +73,7 @@ pub struct WorkObservation {
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Requests {
+pub struct Requests {
     pub approval: bool,
     pub input: bool,
 }
@@ -98,13 +88,9 @@ impl Requests {
     }
 
     fn for_target(target: &Target) -> Self {
-        match target.kind {
-            SessionKind::ClaudeTerminal => {
-                super::harness::claude::requests::work_requests(&target.id)
-            }
-            SessionKind::Codex => super::codex::app_server::drive::work_requests(&target.id),
-            _ => Self::default(),
-        }
+        super::harness::sessions::facet(SessionPartition::for_target(target))
+            .map(|provider| provider.pending(target))
+            .unwrap_or_default()
     }
 
     fn state(self) -> Option<State> {
@@ -189,6 +175,17 @@ impl WorkBook {
     }
 
     pub fn apply(&mut self, batch: Batch, observations: HashMap<Target, WorkObservation>) {
+        let at = batch.at_ms;
+        self.apply_timed(batch, |target| {
+            observations.get(target).copied().map(|v| (at, v))
+        });
+    }
+
+    pub fn apply_timed(
+        &mut self,
+        batch: Batch,
+        read: impl Fn(&Target) -> Option<(i64, WorkObservation)>,
+    ) {
         for (target, epoch) in batch.targets {
             let Some(entry) = self.entries.get_mut(&target) else {
                 continue;
@@ -200,14 +197,14 @@ impl WorkBook {
             {
                 continue;
             }
-            let observation = observations
-                .get(&target)
-                .copied()
-                .unwrap_or(WorkObservation {
+            let (at, observation) = read(&target).unwrap_or((
+                batch.at_ms,
+                WorkObservation {
                     state: State::Unknown,
                     source: Source::Unknown,
-                });
-            entry.sample = Some((batch.started, batch.at_ms, observation));
+                },
+            ));
+            entry.sample = Some((batch.started, at, observation));
         }
     }
 

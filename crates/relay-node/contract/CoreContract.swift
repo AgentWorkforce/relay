@@ -4168,6 +4168,8 @@ public enum SessionHolder: RawRepresentable, Codable, CaseIterable, Hashable, Se
 /// Which kind of local session an agent stands for, and so which route a
 /// message takes into it.
 public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Sendable {
+    /// Namespaced session from a linked extension or a read-only status report.
+    case external
     /// A persistent Relay-owned Factory Droid JSON-RPC session.
     case droid
     /// An existing Pi session connected through the bundled extension.
@@ -4228,10 +4230,11 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
     /// A value this build does not know, as the core sent it.
     case unknown(String)
 
-    public static let allCases: [SessionKind] = [.droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity]
+    public static let allCases: [SessionKind] = [.external, .droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity]
 
     public init(rawValue: String) {
         switch rawValue {
+        case "external": self = .external
         case "droid": self = .droid
         case "pi": self = .pi
         case "omp": self = .omp
@@ -4255,6 +4258,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
 
     public var rawValue: String {
         switch self {
+        case .external: return "external"
         case .droid: return "droid"
         case .pi: return "pi"
         case .omp: return "omp"
@@ -4509,6 +4513,7 @@ public struct SessionTitleUpdated: Codable, Equatable, Hashable, Sendable {
 }
 
 public enum SessionWorkSource: String, Codable, CaseIterable, Hashable, Sendable {
+    case external
     case claudeRegistry = "claude_registry"
     case codexRollout = "codex_rollout"
     case harness

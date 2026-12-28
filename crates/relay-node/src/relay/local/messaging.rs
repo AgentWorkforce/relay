@@ -16,6 +16,21 @@ mod sessions;
 #[cfg(test)]
 mod tests;
 
+use crate::relay::harness::sessions as facets;
+use crate::relay::sessions::SessionPartition;
+
+pub(crate) fn claude_routes(shared: Arc<LocalInjector>) -> MessagingRegistry {
+    MessagingRegistry::new()
+        .with_harness(claude::ClaudeSpawnedHarness::new(shared.clone()))
+        .with_harness(claude::ClaudeDesktopLocalHarness::new(shared.clone()))
+        .with_harness(claude::ClaudeTerminalHarness::new(shared.clone()))
+        .with_harness(claude::ClaudeCloudHarness::new(shared))
+}
+
+pub(crate) fn codex_routes(shared: Arc<LocalInjector>) -> MessagingRegistry {
+    MessagingRegistry::new().with_harness(sessions::CodexHarness::new(shared))
+}
+
 impl LocalInjector {
     /// Builds the ordered [`MessagingRegistry`] covering every supported
     /// runtime on this computer, sharing a single `Arc<LocalInjector>` across
@@ -25,12 +40,13 @@ impl LocalInjector {
     /// registered ahead of broader fallbacks (`claude-terminal`).
     pub fn messaging(&self) -> MessagingRegistry {
         let shared = Arc::new(self.clone());
-        MessagingRegistry::new()
-            .with_harness(claude::ClaudeSpawnedHarness::new(shared.clone()))
-            .with_harness(claude::ClaudeDesktopLocalHarness::new(shared.clone()))
-            .with_harness(claude::ClaudeTerminalHarness::new(shared.clone()))
-            .with_harness(claude::ClaudeCloudHarness::new(shared.clone()))
-            .with_harness(sessions::CodexHarness::new(shared.clone()))
+        let mut routes = MessagingRegistry::new();
+        // Preserve the existing runtime order (Claude before Codex). Only
+        // a matching partition can claim the message, regardless of order.
+        for (partition, provider) in facets::registered().rev() {
+            routes.extend_partition(partition, provider.messaging(shared.clone()));
+        }
+        routes
             .with_harness(sessions::DevinHarness::new(shared.clone()))
             .with_harness(sessions::CursorCliHarness::new(shared.clone()))
             .with_harness(sessions::DroidHarness::new(shared.clone()))
@@ -77,22 +93,11 @@ impl LocalInjector {
             intent: MessageIntent::Wake { framing },
         };
         let shared = Arc::new(self.clone());
+        let partition = SessionPartition::for_target(target);
+        if let Some(provider) = facets::facet(partition) {
+            return provider.messaging(shared).deliver(target, &message);
+        }
         match target.kind {
-            SessionKind::ClaudeTerminal => {
-                let spawned = claude::ClaudeSpawnedHarness::new(shared.clone());
-                if spawned.matches(target) {
-                    return spawned.deliver(target, &message);
-                }
-                let desktop = claude::ClaudeDesktopLocalHarness::new(shared.clone());
-                if desktop.matches(target) {
-                    return desktop.deliver(target, &message);
-                }
-                claude::ClaudeTerminalHarness::new(shared).deliver(target, &message)
-            }
-            SessionKind::ClaudeCloud => {
-                claude::ClaudeCloudHarness::new(shared).deliver(target, &message)
-            }
-            SessionKind::Codex => sessions::CodexHarness::new(shared).deliver(target, &message),
             SessionKind::Devin => sessions::DevinHarness::new(shared).deliver(target, &message),
             SessionKind::CursorCli => {
                 sessions::CursorCliHarness::new(shared).deliver(target, &message)
@@ -122,6 +127,7 @@ impl LocalInjector {
                 managed::OpenClawHarness::new(shared).deliver(target, &message)
             }
             SessionKind::Hermes => managed::HermesHarness::new(shared).deliver(target, &message),
+            _ => InjectOutcome::Refused("No messaging adapter for this target.".into()),
         }
     }
 }

@@ -2,6 +2,7 @@
 //! wait for a provider or start one, and a held provider owns only its own
 //! single task.
 use super::*;
+use crate::relay::harness::reports::{Reports, Samples};
 use crate::relay::sessions::SessionPartition;
 use std::sync::{LockResult, Mutex, MutexGuard};
 use std::time::Duration;
@@ -32,15 +33,18 @@ struct Completed {
     slot: usize,
     generation: u64,
     found: Option<Vec<DiscoveredSession>>,
+    inline: Option<Samples>,
 }
 
 pub(super) async fn watch(core: Arc<Core>) {
     let mut stopping = core.shutdown_requested();
+    let reports = Arc::new(Reports::configured(core.config()));
     let mut slots: Vec<_> = core
         .plugins
         .sessions
         .presentation_partitions()
         .into_iter()
+        .chain(reports.enabled().then_some(SessionPartition::Reports))
         .map(|partition| Slot {
             partition: Some(partition),
             due: Deadline::now(),
@@ -65,7 +69,7 @@ pub(super) async fn watch(core: Arc<Core>) {
         if core.stopping() {
             break;
         }
-        start_due(&core, &mut slots, &mut jobs, authority_ready);
+        start_due(&core, &mut slots, &mut jobs, authority_ready, &reports);
         let next = slots
             .iter()
             .filter(|slot| !slot.busy && (authority_ready || slot.partition.is_none()))
@@ -113,6 +117,7 @@ fn start_due(
     slots: &mut [Slot],
     jobs: &mut JoinSet<Completed>,
     authority_ready: bool,
+    reports: &Arc<Reports>,
 ) {
     for (index, slot) in slots.iter_mut().enumerate() {
         if slot.busy || slot.due > Deadline::now() || (!authority_ready && slot.partition.is_some())
@@ -127,20 +132,26 @@ fn start_due(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .0;
+        let reports = reports.clone();
         jobs.spawn(async move {
-            let found = tokio::task::spawn_blocking(move || match partition {
-                Some(partition) => directory.discover_partition(partition),
+            let (found, inline) = tokio::task::spawn_blocking(move || match partition {
+                Some(SessionPartition::Reports) => {
+                    let (rows, work) = reports.read();
+                    (Some(rows), Some(work))
+                }
+                Some(partition) => (directory.discover_partition(partition), None),
                 None => {
                     directory.refresh_presentation_authority();
-                    None
+                    (None, None)
                 }
             })
             .await
-            .unwrap_or(None);
+            .unwrap_or_default();
             Completed {
                 slot: index,
                 generation,
                 found,
+                inline,
             }
         });
     }
@@ -201,11 +212,19 @@ fn publish(
         core.hub.invalidated(Listing::Sessions);
     }
     let partition = partition?;
-    core.session_snapshot
+    let mut work = core
+        .session_snapshot
         .work
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .reconcile(&snapshot.1, partition, verified)
+        .unwrap_or_else(|e| e.into_inner());
+    let batch = work.reconcile(&snapshot.1, partition, verified)?;
+    if let Some(samples) = done.inline {
+        // Rows and evidence from one report are committed together.
+        work.apply_timed(batch, |target| samples.get(target).copied());
+        None
+    } else {
+        Some(batch)
+    }
 }
 
 fn same_presentation(left: &DiscoveredSession, right: &DiscoveredSession) -> bool {
@@ -219,6 +238,8 @@ fn same_presentation(left: &DiscoveredSession, right: &DiscoveredSession) -> boo
 
 fn partition_order(partition: SessionPartition) -> u8 {
     match partition {
+        SessionPartition::Extension(_) => 14,
+        SessionPartition::Reports => 15,
         SessionPartition::Droid => 12,
         SessionPartition::All => 0,
         SessionPartition::Codex => 1,

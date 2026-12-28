@@ -120,6 +120,7 @@ pub enum Reach {
 pub fn reach(kind: SessionKind) -> Reach {
     use Reach::{Available, Unavailable};
     match kind {
+        SessionKind::External => Unavailable("External status reports have no hook"),
         SessionKind::Codex => Available("codex_stop_hook (Stop)"),
         SessionKind::Copilot => Available("copilot chat delivery hooks (stop, end_turn)"),
         SessionKind::Antigravity => Available("antigravity lifecycle hooks (Stop, NO_TOOL_CALL)"),

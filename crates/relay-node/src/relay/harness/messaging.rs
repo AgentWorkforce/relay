@@ -256,7 +256,10 @@ impl<T: MessagingHarness + ?Sized> MessagingHarness for Arc<T> {
 /// `claude-desktop-local`) ahead of broader fallbacks (`claude-terminal`).
 #[derive(Clone, Default)]
 pub struct MessagingRegistry {
-    harnesses: Vec<Arc<dyn MessagingHarness>>,
+    harnesses: Vec<(
+        Option<crate::relay::sessions::SessionPartition>,
+        Arc<dyn MessagingHarness>,
+    )>,
     scheduler: Option<Arc<dyn MessageScheduler>>,
 }
 
@@ -266,8 +269,21 @@ impl MessagingRegistry {
     }
 
     pub fn with_harness(mut self, harness: impl MessagingHarness + 'static) -> Self {
-        self.harnesses.push(Arc::new(harness));
+        self.harnesses.push((None, Arc::new(harness)));
         self
+    }
+
+    pub(crate) fn extend_partition(
+        &mut self,
+        partition: crate::relay::sessions::SessionPartition,
+        routes: Self,
+    ) {
+        self.harnesses.extend(
+            routes
+                .harnesses
+                .into_iter()
+                .map(|(_, route)| (Some(partition), route)),
+        );
     }
 
     pub fn with_scheduler(mut self, scheduler: impl MessageScheduler + 'static) -> Self {
@@ -276,7 +292,7 @@ impl MessagingRegistry {
     }
 
     pub fn harnesses(&self) -> impl Iterator<Item = &dyn MessagingHarness> {
-        self.harnesses.iter().map(|harness| harness.as_ref())
+        self.harnesses.iter().map(|(_, harness)| harness.as_ref())
     }
 
     pub fn get(&self, runtime_id: &str) -> Option<&dyn MessagingHarness> {
@@ -285,7 +301,12 @@ impl MessagingRegistry {
     }
 
     pub fn harness_for(&self, target: &Target) -> Option<&dyn MessagingHarness> {
-        self.harnesses().find(|harness| harness.matches(target))
+        self.harnesses
+            .iter()
+            .find(|(scope, harness)| {
+                scope.is_none_or(|p| p.contains(target)) && harness.matches(target)
+            })
+            .map(|(_, h)| h.as_ref())
     }
 
     /// Capabilities for `target`, reflecting the registry's daemon scheduler

@@ -12,8 +12,11 @@
 //! `spawn::observe::RegistryObserver`). Per-runtime message delivery lives
 //! behind `messaging::MessagingHarness`.
 //!
-//! Adding a harness is one module here and one line in `BUILTINS`; nothing
-//! else names harnesses. The one exception is `HarnessContext::antigravity`:
+//! Built-ins pair their descriptor and spawn factory with optional local
+//! session facets in `BUILTINS`. Hosts can link trusted additional harnesses
+//! through `extension::install` before building their core. Snapshot reports
+//! are a separate presentation-only input.
+//! One special case is `HarnessContext::antigravity`:
 //! a spawned `agy` shares the core's Antigravity hook inbox with the
 //! Antigravity hooks, so the core hands it to the context. The apps render the per-harness settings from the
 //! descriptors the core publishes (`SpawnStatus::harness_descriptors`).
@@ -24,6 +27,7 @@ pub mod codex;
 pub mod devin;
 pub(crate) mod diagnostics;
 pub mod droid;
+pub mod extension;
 #[cfg(test)]
 pub mod fake;
 pub mod grok;
@@ -31,6 +35,8 @@ pub mod messaging;
 pub mod muse;
 pub mod opencode;
 pub mod relay_mcp;
+pub(crate) mod reports;
+pub mod sessions;
 
 use crate::relay::claude::AgentEnvironment;
 use crate::relay::contract::transcript::{LocalTranscriptCursor, LocalTranscriptPage};
@@ -51,30 +57,59 @@ use std::sync::Arc;
 
 /// Every harness this core knows, in the order the apps list them. Adding
 /// a harness adds its module's `BUILTIN` here.
-static BUILTINS: &[Builtin] = &[
-    codex::BUILTIN,
-    claude::BUILTIN,
-    opencode::BUILTIN,
-    grok::BUILTIN,
-    muse::BUILTIN,
-    devin::BUILTIN,
-    droid::BUILTIN,
-    agy::BUILTIN,
+static BUILTINS: &[Registration] = &[
+    codex::REGISTRATION,
+    claude::REGISTRATION,
+    Registration::spawn_only(opencode::BUILTIN),
+    Registration::spawn_only(grok::BUILTIN),
+    Registration::spawn_only(muse::BUILTIN),
+    Registration::spawn_only(devin::BUILTIN),
+    Registration::spawn_only(droid::BUILTIN),
+    Registration::spawn_only(agy::BUILTIN),
 ];
 
+/// Keep the public Builtin constructor compatible. Local session facets are
+/// stateless and need no spawn context, even when spawning is disabled.
+struct Registration {
+    builtin: Builtin,
+    sessions: Option<(
+        crate::relay::sessions::SessionPartition,
+        &'static dyn sessions::SessionFacet,
+    )>,
+}
+
+impl Registration {
+    const fn spawn_only(builtin: Builtin) -> Self {
+        Self {
+            builtin,
+            sessions: None,
+        }
+    }
+    const fn with_sessions(
+        builtin: Builtin,
+        partition: crate::relay::sessions::SessionPartition,
+        sessions: &'static dyn sessions::SessionFacet,
+    ) -> Self {
+        Self {
+            builtin,
+            sessions: Some((partition, sessions)),
+        }
+    }
+}
+
+fn builtins() -> impl Iterator<Item = &'static Builtin> {
+    BUILTINS.iter().map(|entry| &entry.builtin)
+}
+
 /// A harness by its stable id, as Relaycast and the settings name it: only
-/// ids of known harnesses exist, so a `HarnessId` is always one of
-/// `BUILTINS`.
+/// ids of built-ins or explicitly installed host extensions exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HarnessId(&'static str);
 
 impl HarnessId {
     /// The known harness named `name`.
     pub fn from_name(name: &str) -> Option<HarnessId> {
-        BUILTINS
-            .iter()
-            .map(|builtin| builtin.descriptor.id)
-            .find(|id| id.0 == name)
+        descriptors().map(|d| d.id).find(|id| id.0 == name)
     }
 
     pub fn name(self) -> &'static str {
@@ -88,9 +123,7 @@ impl HarnessId {
 
     /// Its descriptor.
     pub fn descriptor(self) -> &'static Descriptor {
-        BUILTINS
-            .iter()
-            .map(|builtin| builtin.descriptor)
+        descriptors()
             .find(|descriptor| descriptor.id == self)
             .unwrap_or(&UNKNOWN)
     }
@@ -101,7 +134,7 @@ impl HarnessId {
     }
 }
 
-/// Never reached: every `HarnessId` is one of `BUILTINS`.
+/// Defensive fallback for an invalid internal descriptor.
 const UNKNOWN: Descriptor = Descriptor {
     id: HarnessId("unknown"),
     label: "Unknown",
@@ -396,7 +429,11 @@ pub struct Builtin {
 
 /// Every known harness's descriptor, in order.
 pub fn descriptors() -> impl Iterator<Item = &'static Descriptor> {
-    BUILTINS.iter().map(|builtin| builtin.descriptor)
+    builtins().map(|builtin| builtin.descriptor).chain(
+        extension::installed()
+            .iter()
+            .map(extension::Extension::descriptor),
+    )
 }
 
 /// Every known harness, in order.
@@ -429,12 +466,20 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Every known harness, built for `cx`.
+    /// Every built-in and linked harness, built for `cx`.
     pub fn builtin(cx: &HarnessContext) -> Registry {
         Registry::new(
-            BUILTINS
-                .iter()
+            builtins()
                 .map(|builtin| (builtin.adapter)(cx))
+                .chain(extension::installed().iter().map(|e| {
+                    let adapter = (e.build)(cx, e.descriptor());
+                    assert_eq!(
+                        adapter.descriptor(),
+                        e.descriptor(),
+                        "adapter changed its registered descriptor"
+                    );
+                    adapter
+                }))
                 .collect(),
         )
     }
@@ -462,8 +507,8 @@ impl Registry {
     /// The spawn facet that owns `target`.
     pub fn spawner_of(&self, target: &Target) -> Option<&dyn SpawnFacet> {
         self.spawners()
+            .find(|(id, facet)| id.allows(target) && facet.owns(target))
             .map(|(_, facet)| facet)
-            .find(|facet| facet.owns(target))
     }
 }
 

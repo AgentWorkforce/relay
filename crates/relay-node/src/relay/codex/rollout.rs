@@ -195,21 +195,10 @@ impl RolloutSummary {
             .map(String::as_str)
     }
 
-    pub(crate) fn work_state(&self) -> crate::relay::session_status::SessionWorkState {
-        use crate::relay::session_status::SessionWorkState as State;
-        if self.active_turn.is_some() {
-            return State::InProgress;
-        }
-        match self
-            .latest_turn
+    pub(crate) fn latest_outcome(&self) -> Option<&TurnOutcome> {
+        self.latest_turn
             .as_ref()
             .and_then(|turn| self.outcomes.get(turn))
-        {
-            Some(TurnOutcome::Aborted { .. }) => State::Interrupted,
-            // Ending a turn is not proof that the assignment is done.
-            Some(TurnOutcome::Completed { .. }) => State::Idle,
-            None => State::Unknown,
-        }
     }
 
     pub fn is_idle(&self) -> bool {

@@ -183,6 +183,8 @@ pub struct Contest {
 /// its own rows; an unavailable domain keeps its previous rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionPartition {
+    Extension(crate::relay::harness::HarnessId),
+    Reports,
     Droid,
     All,
     Codex,
@@ -202,6 +204,9 @@ pub enum SessionPartition {
 impl SessionPartition {
     pub fn for_target(target: &Target) -> Self {
         match target.kind {
+            SessionKind::External => crate::relay::harness::extension::owner(target)
+                .map(Self::Extension)
+                .unwrap_or(Self::Reports),
             SessionKind::Droid => Self::Droid,
             SessionKind::Codex => Self::Codex,
             SessionKind::ClaudeTerminal | SessionKind::ClaudeCloud => Self::Claude,
@@ -219,7 +224,8 @@ impl SessionPartition {
     }
 
     pub fn contains(self, target: &Target) -> bool {
-        self == Self::All || self == Self::for_target(target)
+        let owner = Self::for_target(target);
+        self == owner || (self == Self::All && owner != Self::Reports)
     }
 }
 
