@@ -1299,6 +1299,16 @@ async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_
     assert_eq!(world.fake.tool_calls("t3_thread_send").len(), 20);
     assert_eq!(relay.delivery_state(&id).unwrap().state, "failed");
 
+    let renamed = core
+        .register_target(&claude_target, Some("renamed-t3"), None)
+        .await
+        .unwrap();
+    assert!(renamed.already_registered);
+    assert_eq!(renamed.name, "renamed-t3");
+    assert!(core
+        .store
+        .read(|store| store.registration_for(&claude_target).is_none()));
+
     let manual_target = Target::new(SessionKind::T3, "env-1/manual");
     world
         .fake

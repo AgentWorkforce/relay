@@ -753,7 +753,7 @@ impl Core {
         let other_lock = other_target
             .as_ref()
             .map(|target| self.target_locks.get(&target.key()));
-        let (_changing, alias_changing) = match (other_target.as_ref(), other_lock.as_ref()) {
+        let (_changing, mut alias_changing) = match (other_target.as_ref(), other_lock.as_ref()) {
             (Some(other), Some(other_lock)) if other < target => {
                 let other = other_lock.lock().await;
                 (lock.lock().await, Some(other))
@@ -770,11 +770,15 @@ impl Core {
             drop(alias_changing);
             return self.answer_registered(existing, raw_name, _changing).await;
         }
-        if let Some(existing) = other_target.as_ref().and_then(|other| {
+        let existing_alias = other_target.as_ref().and_then(|other| {
             self.store
                 .read(|store| store.registration_for(other).cloned())
-        }) {
-            return Ok(already_registered(&existing, &self.machine_prefix));
+        });
+        if let Some((existing, changing)) = existing_alias
+            .and_then(|existing| alias_changing.take().map(|changing| (existing, changing)))
+        {
+            drop(_changing);
+            return self.answer_registered(existing, raw_name, changing).await;
         }
         // A session a spawn here has started is that spawn's agent: its own
         // connection (its SessionStart hook, an activation pass, its own
