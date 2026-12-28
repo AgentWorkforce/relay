@@ -436,22 +436,22 @@ impl SessionDirectory for LocalSessions {
         self.session_activity(sessions)
     }
 
-    fn registration_alias(&self, target: &Target) -> Option<Target> {
+    fn registration_alias(&self, target: &Target) -> Result<Option<Target>, String> {
         if self.t3.is_none()
             || !matches!(target.kind, SessionKind::T3 | SessionKind::ClaudeTerminal)
         {
-            return None;
+            return Ok(None);
         }
-        let aliases = self.read_t3_claude_aliases(Some(target));
+        let aliases = self.read_t3_claude_aliases(Some(target))?;
         if target.kind == SessionKind::ClaudeTerminal {
-            return aliases.get(target).cloned();
+            return Ok(aliases.get(target).cloned());
         }
         let registered = self.registered_targets();
-        aliases
+        Ok(aliases
             .keys()
             .find(|target| registered.contains(*target))
             .or_else(|| aliases.keys().next())
-            .cloned()
+            .cloned())
     }
 
     fn archived(&self, targets: &[Target]) -> HashSet<Target> {

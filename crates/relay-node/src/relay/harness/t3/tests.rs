@@ -1206,8 +1206,8 @@ async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_
         table.clone(),
         config.uid,
     )));
-    let injector =
-        LocalInjector::new(config, table, router, Default::default()).with_t3(Some(adapter));
+    let injector = LocalInjector::new(config, table, router, Default::default())
+        .with_t3(Some(adapter.clone()));
     let relay = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     fake_relaycast::sign_in_store(
         &world.app_data,
@@ -1246,6 +1246,27 @@ async fn relay_registers_a_paired_ui_thread_and_delivers_a_cross_environment_dm_
         .read(|store| store.registration_for(&target).cloned())
         .unwrap();
     assert!(registration.spawn.is_none());
+
+    // The store retains the T3 registration across a core restart even
+    // though the adapter has to fetch its catalog again.
+    *adapter.ui_threads.lock().unwrap() = ui::UiThreads::default();
+    world.fake.script().status = Some(503);
+    let result = core.register_target(&claude_target, None, None).await;
+    assert_eq!(
+        result
+            .err()
+            .expect("an unchecked Claude address must not register")
+            .data
+            .kind,
+        crate::relay::protocol::ErrorKind::Busy,
+    );
+    assert!(core.store.read(|store| {
+        store.registration_for(&target).is_some()
+            && store.registration_for(&claude_target).is_none()
+    }));
+    assert_eq!(relay.calls("POST", "/v1/agents").len(), 1);
+    world.fake.script().status = None;
+
     let same = core
         .register_target(&claude_target, None, None)
         .await
@@ -1452,4 +1473,34 @@ fn a_timed_out_directory_read_does_not_starve_later_ui_threads() {
     world.adapter.resolve_ui_directories(&mut rows);
     assert!(rows.iter().all(|row| row.live));
     assert_eq!(world.fake.tool_calls("t3_thread_read").len(), 3);
+}
+
+#[test]
+fn archive_scans_resume_after_a_thread_read_times_out() {
+    let world = world();
+    let slow = Target::new(SessionKind::T3, "env-1/slow");
+    let next = Target::new(SessionKind::T3, "env-1/z-next");
+    let targets = [slow, next.clone()];
+    let mut archived_thread = ui_thread("z-next", "user", "web");
+    archived_thread["archived"] = json!(true);
+    world.fake.queue(
+        "t3_thread_read",
+        &[
+            Behavior::Hang(Duration::from_secs(2)),
+            Behavior::Answer(json!({"thread": archived_thread})),
+            Behavior::Hang(Duration::from_secs(2)),
+        ],
+    );
+    assert!(world.adapter.archived_ui_targets(&targets).is_empty());
+    assert_eq!(
+        world.adapter.archived_ui_targets(&targets),
+        HashSet::from([next])
+    );
+
+    let reads = world.fake.tool_calls("t3_thread_read");
+    let order: Vec<_> = reads
+        .iter()
+        .map(|call| call.arguments["threadId"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, ["slow", "z-next", "slow"]);
 }

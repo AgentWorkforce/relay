@@ -395,9 +395,10 @@ pub trait SessionDirectory: Send + Sync + 'static {
     fn registered_targets_from(&self, _source: RegisteredTargets) {}
 
     /// Another target for the same runtime, when a provider offers two
-    /// routes into one local chat. May read fresh provider evidence.
-    fn registration_alias(&self, _target: &Target) -> Option<Target> {
-        None
+    /// routes into one local chat. An unavailable lookup defers a new
+    /// registration. May read fresh provider evidence.
+    fn registration_alias(&self, _target: &Target) -> Result<Option<Target>, String> {
+        Ok(None)
     }
 
     fn archived(&self, _targets: &[Target]) -> HashSet<Target> {

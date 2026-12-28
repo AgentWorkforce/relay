@@ -190,24 +190,39 @@ impl T3Adapter {
         table: &dyn crate::relay::process::ProcessTable,
         pid: i32,
         refresh_if_unread: bool,
-    ) -> Option<Target> {
-        let credential = self.credential()?;
-        let tag = table.environment_var(pid, THREAD_ENV)?;
+    ) -> Result<Option<Target>, String> {
+        let Some(credential) = self.credential() else {
+            return Ok(None);
+        };
+        let Some(tag) = table.environment_var(pid, THREAD_ENV) else {
+            return Ok(None);
+        };
         let thread = tag.trim();
         let pairing = Self::gate_key(&credential);
-        if refresh_if_unread
-            && self
-                .ui_threads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pairing
-                != pairing
-        {
-            self.ui_sessions()?;
+        let catalog_unavailable = || {
+            "Could not check for an existing Relay address in the paired T3 Code catalog. Try again when T3 Code is reachable.".to_string()
+        };
+        let catalog_is_cold = self
+            .ui_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pairing
+            != pairing;
+        if refresh_if_unread && catalog_is_cold {
+            self.ui_sessions().ok_or_else(catalog_unavailable)?;
         }
         let known = self.ui_threads.lock().unwrap_or_else(|e| e.into_inner());
-        (known.pairing == pairing && known.ids.contains(thread))
-            .then(|| Target::new(SessionKind::T3, target_id(&known.environment, thread)))
+        if known.pairing != pairing {
+            return if refresh_if_unread {
+                Err(catalog_unavailable())
+            } else {
+                Ok(None)
+            };
+        }
+        Ok(known
+            .ids
+            .contains(thread)
+            .then(|| Target::new(SessionKind::T3, target_id(&known.environment, thread))))
     }
 
     fn same_pairing(&self, credential: &T3Credential) -> bool {
@@ -365,7 +380,7 @@ impl T3Adapter {
             return HashSet::new();
         };
         let catalog = self.ui_threads.lock().unwrap_or_else(|e| e.into_inner());
-        let pending: Vec<_> = targets
+        let mut pending: Vec<_> = targets
             .iter()
             .filter(|target| target.kind == SessionKind::T3 && !self.owned.contains(&target.id))
             .filter_map(|target| {
@@ -383,19 +398,39 @@ impl T3Adapter {
         let Ok((mut connection, environment)) = self.connect(&credential) else {
             return HashSet::new();
         };
+        pending.retain(|(_, env, _)| *env == environment);
+        pending.sort_unstable_by(|(a, _, _), (b, _, _)| a.cmp(b));
+        {
+            let after = self
+                .ui_archive_after
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(after) = after.as_ref() {
+                let next = pending.partition_point(|(target, _, _)| *target <= after);
+                pending.rotate_left(next);
+            }
+        }
         let deadline = Instant::now() + self.timeout;
         let mut archived = HashSet::new();
-        for (target, env, thread) in pending {
+        let mut last_attempt = None;
+        for (target, _, thread) in pending {
             if Instant::now() >= deadline || self.held_back(&credential) {
                 break;
             }
-            if env == environment
-                && self
-                    .read_thread(&mut connection, &credential, thread)
-                    .is_ok_and(|detail| detail.archived == Some(true))
+            last_attempt = Some(target.clone());
+            if self
+                .read_thread(&mut connection, &credential, thread)
+                .is_ok_and(|detail| detail.archived == Some(true))
             {
                 archived.insert(target.clone());
             }
+        }
+        // A timed-out read advances the cursor just as a success does.
+        if let Some(target) = last_attempt {
+            *self
+                .ui_archive_after
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(target);
         }
         if self.same_pairing(&credential) {
             archived

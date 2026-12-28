@@ -735,25 +735,28 @@ impl Core {
         candidate: Option<&AutomaticCandidate>,
     ) -> Result<Registered, RpcError> {
         let target = &session.target;
-        let other_target = if matches!(target.kind, SessionKind::T3 | SessionKind::ClaudeTerminal) {
+        let alias = if matches!(target.kind, SessionKind::T3 | SessionKind::ClaudeTerminal) {
             let directory = self.plugins.sessions.clone();
             let wanted = target.clone();
             tokio::task::spawn_blocking(move || directory.registration_alias(&wanted))
                 .await
-                .ok()
-                .flatten()
-                .filter(|other| other != target)
+                .unwrap_or_else(|_| {
+                    Err("Could not check the session's other registration routes.".into())
+                })
         } else {
-            None
+            Ok(None)
         };
+        let other_target = alias
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .filter(|other| *other != target);
         // An already-open T3 chat can also have a Claude target. Take
         // both target locks in a stable order so neither route can claim
         // an address while the other is registering the same chat.
         let lock = self.target_locks.get(&target.key());
-        let other_lock = other_target
-            .as_ref()
-            .map(|target| self.target_locks.get(&target.key()));
-        let (_changing, mut alias_changing) = match (other_target.as_ref(), other_lock.as_ref()) {
+        let other_lock = other_target.map(|target| self.target_locks.get(&target.key()));
+        let (_changing, mut alias_changing) = match (other_target, other_lock.as_ref()) {
             (Some(other), Some(other_lock)) if other < target => {
                 let other = other_lock.lock().await;
                 (lock.lock().await, Some(other))
@@ -770,7 +773,10 @@ impl Core {
             drop(alias_changing);
             return self.answer_registered(existing, raw_name, _changing).await;
         }
-        let existing_alias = other_target.as_ref().and_then(|other| {
+        if let Err(reason) = &alias {
+            return Err(RpcError::new(ErrorKind::Busy, reason));
+        }
+        let existing_alias = other_target.and_then(|other| {
             self.store
                 .read(|store| store.registration_for(other).cloned())
         });

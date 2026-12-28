@@ -364,7 +364,7 @@ impl LocalSessions {
                     let aliases = if sessions.is_empty() {
                         HashMap::new()
                     } else {
-                        self.read_t3_claude_aliases(None)
+                        self.read_t3_claude_aliases(None).unwrap_or_default()
                     };
                     if !aliases.is_empty() {
                         let registered = self.registered_targets();
@@ -425,31 +425,33 @@ impl LocalSessions {
     pub(super) fn read_t3_claude_aliases(
         &self,
         wanted: Option<&Target>,
-    ) -> HashMap<Target, Target> {
+    ) -> Result<HashMap<Target, Target>, String> {
         let Some(t3) = &self.t3 else {
-            return HashMap::new();
+            return Ok(HashMap::new());
         };
         let registry = claude::registry(&self.config.claude, &*self.scans);
-        registry
-            .sessions
-            .iter()
-            .filter_map(|session| {
-                if wanted.is_some_and(|target| {
-                    target.kind == SessionKind::ClaudeTerminal && target.id != session.session_id
-                }) || !claude::app::is_t3_chat(&*self.scans, session, &registry)
-                {
-                    return None;
-                }
-                let t3 = t3.ui_target_for_process(&*self.scans, session.pid, wanted.is_some())?;
-                if wanted.is_some_and(|target| target.kind == SessionKind::T3 && *target != t3) {
-                    return None;
-                }
-                Some((
-                    Target::new(SessionKind::ClaudeTerminal, &session.session_id),
-                    t3,
-                ))
-            })
-            .collect()
+        let mut aliases = HashMap::new();
+        for session in &registry.sessions {
+            if wanted.is_some_and(|target| {
+                target.kind == SessionKind::ClaudeTerminal && target.id != session.session_id
+            }) || !claude::app::is_t3_chat(&*self.scans, session, &registry)
+            {
+                continue;
+            }
+            let Some(t3_target) =
+                t3.ui_target_for_process(&*self.scans, session.pid, wanted.is_some())?
+            else {
+                continue;
+            };
+            if wanted.is_some_and(|target| target.kind == SessionKind::T3 && *target != t3_target) {
+                continue;
+            }
+            aliases.insert(
+                Target::new(SessionKind::ClaudeTerminal, &session.session_id),
+                t3_target,
+            );
+        }
+        Ok(aliases)
     }
 
     /// Every shared Codex home's threads (`codex_homes_sessions`). Each

@@ -757,6 +757,8 @@ pub struct T3Adapter {
     owned: Owned,
     ui_threads: Mutex<ui::UiThreads>,
     ui_directories: Mutex<ui::UiDirectories>,
+    /// The last target attempted by the bounded UI archive scan.
+    ui_archive_after: Mutex<Option<Target>>,
     /// The last gate verdict, by MCP address and sign-in: the environment
     /// id, or why T3 Code there is unusable.
     gate: Mutex<Option<Gate>>,
@@ -811,6 +813,7 @@ impl T3Adapter {
             owned: Owned::load(owned_path(app_data_dir)),
             ui_threads: Mutex::new(ui::UiThreads::default()),
             ui_directories: Mutex::new(ui::UiDirectories::default()),
+            ui_archive_after: Mutex::new(None),
             gate: Mutex::new(None),
             signed_out: Mutex::new(None),
             windows: cfg!(windows),
