@@ -183,3 +183,218 @@ async fn session_status_reaches_the_existing_wire_without_registration_or_provid
     core.request_shutdown();
     watch.await.unwrap();
 }
+
+#[tokio::test]
+async fn navigation_rechecks_the_exact_visible_claude_process_and_desktop_identity() {
+    use crate::relay::{
+        local::{LocalConfig, LocalSessions},
+        process::{FakeProcess, FakeProcesses},
+        session_status::SessionWorkState,
+        sessions::SessionDirectory,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut config = LocalConfig::from_env(&|_| None, home.path());
+    config.claude.app_sessions = Some(home.path().join("local-agent-mode-sessions"));
+    let folder = home.path().join("claude-code-sessions/org/account");
+    std::fs::create_dir_all(&folder).unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let uid = config.uid;
+    let session = row(
+        SessionKind::ClaudeTerminal,
+        "11111111-2222-3333-4444-555555555555",
+    );
+    let id = &session.target.id;
+    let records = config.claude.registry();
+    std::fs::create_dir_all(&records).unwrap();
+    let record = |pid, entry| {
+        std::fs::write(
+            records.join(format!("{pid}.json")),
+            json!({
+                "sessionId":id,"pid":pid,"procStart":42,"kind":"interactive",
+                "entrypoint":entry,"status":"busy","messagingSocketPath":"/tmp/test.sock"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    record(501, "cli");
+    let terminal = FakeProcess {
+        uid,
+        start: 42,
+        arguments: vec!["claude".into()],
+        has_terminal: true,
+        terminal_path: Some("/dev/ttys007".into()),
+        ..Default::default()
+    };
+    table.insert(501, terminal.clone());
+    let local = Arc::new(LocalSessions::new(config, table.clone()));
+    let core = with_plugins(
+        home.path(),
+        Plugins {
+            sessions: local.clone(),
+            ..Default::default()
+        },
+    );
+    let lookup = || {
+        super::super::call(
+            &core,
+            "sessions.navigation",
+            json!({"target":session.target}),
+        )
+    };
+    assert_eq!(lookup().await.unwrap().unwrap()["action"], "unavailable");
+    core.session_snapshot.lock().unwrap().1 = vec![session.clone()];
+    let plan = lookup().await.unwrap().unwrap();
+    assert_eq!(plan["action"], "focus_terminal");
+    assert_eq!(plan["runtime"], "claude-terminal");
+    assert_eq!(plan["process_start"], 42);
+    assert_eq!(plan["pid"], 501);
+    assert_eq!(plan["tty"], "/dev/ttys007");
+    assert!(plan["url"].is_null());
+    table.insert(
+        501,
+        FakeProcess {
+            start: 43,
+            ..terminal.clone()
+        },
+    );
+    assert_eq!(lookup().await.unwrap().unwrap()["action"], "unavailable");
+    table.insert(
+        500,
+        FakeProcess {
+            uid,
+            parent: 1,
+            executable: Some("/Applications/Claude.app/Contents/MacOS/Claude".into()),
+            ..Default::default()
+        },
+    );
+    table.insert(
+        501,
+        FakeProcess {
+            uid,
+            parent: 500,
+            start: 42,
+            arguments: vec![
+                "claude".into(),
+                "--input-format".into(),
+                "stream-json".into(),
+            ],
+            ..Default::default()
+        },
+    );
+    record(501, "claude-desktop");
+    assert_eq!(lookup().await.unwrap().unwrap()["action"], "unavailable");
+    let metadata = |key: &str, archived: bool| {
+        std::fs::write(
+            folder.join(format!("{key}.json")),
+            json!({"cliSessionId":id,"sessionId":key,"isArchived":archived}).to_string(),
+        )
+        .unwrap();
+    };
+    metadata("local_exact", false);
+    metadata("local_other", true);
+    let plan = lookup().await.unwrap().unwrap();
+    assert_eq!(plan["runtime"], "claude-desktop-local");
+    assert!(plan["tty"].is_null());
+    assert_eq!(plan["url"], "claude://code/continue?session=local_exact");
+    assert_eq!(
+        local.work_observations(std::slice::from_ref(&session.target))[&session.target].state,
+        SessionWorkState::Working
+    );
+    metadata("local_other", false);
+    assert_eq!(lookup().await.unwrap().unwrap()["action"], "unavailable");
+    record(502, "cli");
+    table.insert(502, terminal);
+    assert_eq!(lookup().await.unwrap().unwrap()["action"], "unavailable");
+    assert_eq!(
+        local.work_observations(std::slice::from_ref(&session.target))[&session.target].state,
+        SessionWorkState::Unknown
+    );
+    let foreign = super::super::call(
+        &core,
+        "sessions.navigation",
+        json!({"target":Target::new(SessionKind::Codex,id)}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(foreign["action"], "unavailable");
+}
+
+#[tokio::test]
+async fn navigation_distinguishes_codex_cli_app_and_shared_or_ambiguous_owners() {
+    use crate::relay::{
+        codex::processes::tests::{
+            codex_process, lock, process, trusted_table, OTHER, SESSION, UID,
+        },
+        local::{LocalConfig, LocalSessions},
+        process::FakeProcess,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut config = LocalConfig::from_env(&|_| None, home.path());
+    config.uid = UID;
+    let table = Arc::new(trusted_table());
+    let core = with_plugins(
+        home.path(),
+        Plugins {
+            sessions: Arc::new(LocalSessions::new(config, table.clone())),
+            ..Default::default()
+        },
+    );
+    let session = row(SessionKind::Codex, SESSION);
+    core.session_snapshot.lock().unwrap().1 = vec![session.clone()];
+    let lookup = || {
+        super::super::call(
+            &core,
+            "sessions.navigation",
+            json!({"target":session.target}),
+        )
+    };
+    let terminal = FakeProcess {
+        open_files: vec![lock(SESSION)],
+        has_terminal: true,
+        ..codex_process(5, &["codex"])
+    };
+    table.insert(501, terminal.clone());
+    let plan = lookup().await.unwrap().unwrap();
+    assert_eq!(plan["action"], "focus_terminal");
+    assert_eq!(plan["runtime"], "codex-terminal");
+    table.insert(
+        501,
+        FakeProcess {
+            open_files: vec![lock(SESSION)],
+            ..codex_process(6, &["codex", "app-server"])
+        },
+    );
+    assert_eq!(lookup().await.unwrap().unwrap()["action"], "unavailable");
+    let executable = std::path::PathBuf::from("/Applications/Codex.app/Contents/Resources/codex");
+    table.trust(executable.clone());
+    table.insert(
+        500,
+        FakeProcess {
+            executable: Some("/Applications/Codex.app/Contents/MacOS/Codex".into()),
+            ..process(1, 2)
+        },
+    );
+    let server = FakeProcess {
+        parent: 500,
+        executable: Some(executable),
+        open_files: vec![lock(SESSION), lock(OTHER)],
+        ..codex_process(7, &["codex", "app-server"])
+    };
+    table.insert(501, server.clone());
+    let plan = lookup().await.unwrap().unwrap();
+    assert_eq!(plan["runtime"], "codex-desktop");
+    assert_eq!(plan["url"], format!("codex://threads/{SESSION}"));
+    table.insert(502, terminal);
+    assert_eq!(lookup().await.unwrap().unwrap()["action"], "unavailable");
+    table.insert(502, FakeProcess::default());
+    table.insert(
+        501,
+        FakeProcess {
+            open_files: vec![lock(OTHER)],
+            ..server
+        },
+    );
+    assert_eq!(lookup().await.unwrap().unwrap()["action"], "unavailable");
+}

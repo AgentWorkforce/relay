@@ -1,6 +1,7 @@
 //! Live Antigravity session discovery and hook-authenticated state updates.
 use super::{proof, AntigravityConfig, Host};
 use crate::relay::process::{ProcessInfo, ProcessTable};
+use crate::relay::session_status::hook::{Hook, Phase};
 use crate::relay::sessions::DiscoveredSession;
 use crate::relay::store::{is_uuid, SessionKind, Target};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -13,6 +14,12 @@ use std::time::Duration;
 
 #[derive(Serialize, Deserialize, Default)]
 struct Record {
+    #[serde(
+        default,
+        deserialize_with = "Hook::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    activity: Option<Hook>,
     pid: i32,
     start: u64,
     title: String,
@@ -360,6 +367,15 @@ fn recorded_sids(config: &AntigravityConfig) -> Option<Vec<String>> {
 /// `None` when the hook records or a conversation database cannot be read,
 /// so callers fail closed and keep what they had.
 fn live_entries(config: &AntigravityConfig, table: &dyn ProcessTable, uid: u32) -> Option<Live> {
+    scan_entries(config, table, uid, &mut HashSet::new())
+}
+
+fn scan_entries(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    ambiguous: &mut HashSet<String>,
+) -> Option<Live> {
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
     let mut withheld = Vec::new();
@@ -378,6 +394,8 @@ fn live_entries(config: &AntigravityConfig, table: &dyn ProcessTable, uid: u32) 
             }
             if seen.insert(sid.clone()) {
                 entries.push((runtime, host, sid));
+            } else {
+                ambiguous.insert(sid);
             }
         }
     }
@@ -450,7 +468,41 @@ pub fn discover(
     if !proof::SUPPORTED {
         return Some(Vec::new());
     }
-    let live = live_entries(config, table, uid)?;
+    classified(
+        config,
+        live_entries(config, table, uid)?,
+        |runtime, host, sid, summary| {
+            let record = fresh_record(config, sid, runtime);
+            build_row(host, sid, summary, record.as_ref())
+        },
+    )
+}
+
+/// Same host/subagent exclusions as discovery, preserving the exact owner.
+/// Discovery deduplicates rows, but conflicting owners cannot carry status.
+pub(crate) fn owners(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> Option<HashMap<String, (ProcessInfo, Host)>> {
+    if !proof::SUPPORTED {
+        return None;
+    }
+    let mut conflicts = HashSet::new();
+    let live = scan_entries(config, table, uid, &mut conflicts)?;
+    Some(
+        classified(config, live, |p, host, sid, _| (sid.to_owned(), (p, host)))?
+            .into_iter()
+            .filter(|(sid, _)| !conflicts.contains(sid))
+            .collect(),
+    )
+}
+
+fn classified<T>(
+    config: &AntigravityConfig,
+    live: Live,
+    mut project: impl FnMut(ProcessInfo, Host, &str, Option<&Summary>) -> T,
+) -> Option<Vec<T>> {
     let mut classified = HashMap::new();
     let mut failed = false;
     for host in [Host::Desktop, Host::Cli] {
@@ -479,8 +531,7 @@ pub fn discover(
         if summary.is_some_and(|s| s.is_subagent) {
             continue;
         }
-        let record = fresh_record(config, &sid, runtime);
-        sessions.push(build_row(host, &sid, summary, record.as_ref()));
+        sessions.push(project(runtime, host, &sid, summary));
     }
     Some(sessions)
 }
@@ -520,7 +571,18 @@ fn record_lock(config: &AntigravityConfig, sid: &str) -> io::Result<std::fs::Fil
     )
 }
 
+pub(crate) fn activity(
+    config: &AntigravityConfig,
+    sid: &str,
+    runtime: ProcessInfo,
+) -> Option<(i64, Phase)> {
+    fresh_record(config, sid, runtime)?
+        .activity?
+        .sample(runtime, sid)
+}
+
 fn observe(
+    activity: Option<Hook>,
     config: &AntigravityConfig,
     sid: &str,
     runtime: ProcessInfo,
@@ -553,6 +615,7 @@ fn observe(
                 .unwrap_or_else(|| "Antigravity session".into())
         });
     let record = Record {
+        activity: activity.map(|h| h.merge(old.and_then(|r| r.activity))),
         pid: runtime.pid,
         start: runtime.start,
         title,
@@ -638,7 +701,13 @@ pub fn hook_answer(
     if table.process(pid) != Some(hook) || table.process(runtime.pid) != Some(runtime) {
         return None;
     }
-    observe(config, sid, runtime, payload)?;
+    let phase = match event {
+        "pre" | "post" => Phase::InProgress,
+        "stop" if payload["terminationReason"] == "NO_TOOL_CALL" => Phase::Idle,
+        _ => Phase::Unknown,
+    };
+    let activity = Hook::capture(table, runtime, hook, sid, phase);
+    observe(activity, config, sid, runtime, payload)?;
     let claim_deadline_ms = payload["relayClaimDeadlineMs"].as_u64();
     let still_waiting = || {
         still_current()
@@ -652,7 +721,15 @@ pub fn hook_answer(
                     .is_ok_and(|now| now.as_millis() <= u128::from(deadline))
             })
     };
-    take_answer(config, payload, sid, event, still_current, &still_waiting)
+    let answer = take_answer(config, payload, sid, event, still_current, &still_waiting)?;
+    if event == "stop" && answer["decision"] == "continue" {
+        // Same helper timestamp. Merge invalidates this idle sample without
+        // clearing an intervening invocation or claiming a new turn began.
+        if let Some(h) = Hook::capture(table, runtime, hook, sid, Phase::Unknown) {
+            let _ = observe(Some(h), config, sid, runtime, payload);
+        }
+    }
+    Some(answer)
 }
 
 fn take_answer(

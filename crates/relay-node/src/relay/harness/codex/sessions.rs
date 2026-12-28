@@ -10,9 +10,7 @@ use crate::relay::{
         sessions::{ActivityRow, SessionFacet},
     },
     local::{LocalInjector, LocalSessions},
-    session_status::{
-        Requests, SessionWorkSource as Source, SessionWorkState as State, WorkObservation,
-    },
+    session_status::{Requests, SessionWorkState as State, WorkObservation},
     sessions::DiscoveredSession,
     store::Target,
 };
@@ -22,7 +20,37 @@ use std::{
     sync::Arc,
 };
 
+use super::runtimes;
+use crate::relay::{
+    contract::agents::SessionNavigation,
+    harness::runtime::{self, ApprovalChannel, BuiltinSessions},
+};
+
 pub(super) struct Sessions;
+impl BuiltinSessions for Sessions {
+    fn partition(&self) -> crate::relay::sessions::SessionPartition {
+        crate::relay::sessions::SessionPartition::Codex
+    }
+
+    fn mobile_reply<'a>(
+        &self,
+        core: &'a crate::relay::daemon::Core,
+        registration: &'a crate::relay::store::Registration,
+        delivery: &'a crate::relay::delivery::policy::Delivery,
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::relay::spawn::drive::OwnerReply>> {
+        Box::pin(core.codex_mobile_reply(registration, delivery))
+    }
+
+    fn channel(&self, target: &Target) -> Option<&'static ApprovalChannel> {
+        (target.kind == crate::relay::store::SessionKind::Codex)
+            .then_some(runtimes::MANAGED.approvals)
+            .flatten()
+    }
+    fn navigate(&self, local: &LocalSessions, target: &Target) -> SessionNavigation {
+        runtimes::navigate(local, target)
+    }
+}
+
 /// Codex rollouts found before, by the Codex home they were found in and
 /// the thread: a home turned off, or a thread proven in another home, never
 /// reaches a path found in the old one.
@@ -78,31 +106,31 @@ impl SessionFacet for Sessions {
         local.retained_codex()
     }
     fn pending(&self, target: &Target) -> Requests {
-        codex::app_server::drive::work_requests(&target.id)
+        self.channel(target)
+            .map(|c| (c.pending)(&target.id))
+            .unwrap_or_default()
     }
 
     fn work(&self, local: &LocalSessions, targets: &[&Target]) -> HashMap<Target, WorkObservation> {
         // A recent database row or a window alone is insufficient.
         let ids = targets.iter().map(|t| t.id.to_lowercase()).collect();
-        let held: std::collections::HashSet<_> =
-            codex::processes::process_sessions(local.scan(), local.configuration().uid, &ids)
-                .into_iter()
-                .map(|p| p.thread)
-                .collect();
+        let (table, uid) = (local.scan(), local.configuration().uid);
+        let mut held = HashMap::<_, Vec<_>>::new();
+        for record in codex::processes::process_sessions(table, uid, &ids) {
+            held.entry(record.thread.clone()).or_default().push(record);
+        }
         let path = paths(local);
         let mut result = HashMap::new();
         for &target in targets {
-            if !held.contains(&target.id.to_lowercase()) {
+            let Some(records) = held.get(&target.id.to_lowercase()) else {
                 continue;
-            }
-            if let Some(summary) = path(target).and_then(|p| RolloutSummary::read(&p)) {
-                result.insert(
-                    target.clone(),
-                    WorkObservation {
-                        state: summary.work_state(),
-                        source: Source::CodexRollout,
-                    },
-                );
+            };
+            let adapter = runtimes::observing(table, uid, records, &target.id);
+            if let (Some(observe), Some(summary)) = (
+                adapter.status,
+                path(target).and_then(|p| RolloutSummary::read(&p)),
+            ) {
+                result.insert(target.clone(), observe(&summary));
             }
         }
         result
@@ -125,6 +153,11 @@ impl SessionFacet for Sessions {
     }
 
     fn messaging(&self, injector: Arc<LocalInjector>) -> MessagingRegistry {
-        crate::relay::local::messaging::codex_routes(injector)
+        runtime::routes(
+            runtimes::ALL,
+            self.partition(),
+            injector,
+            runtimes::message_runtime,
+        )
     }
 }

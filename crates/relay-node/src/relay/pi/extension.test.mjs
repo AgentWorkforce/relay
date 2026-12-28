@@ -477,3 +477,29 @@ test('Pi with no question extension gets an ask tool of its own; omp and a Pi wi
   const headless = await tool.execute('c3', input, undefined, undefined, { hasUI: false });
   assert.match(headless.content[0].text, /No one can be asked here/);
 });
+
+for (const harness of ['pi', 'omp']) {
+  test(harness + ' publishes private work for the active instance without sending input', async t => {
+    const f = await fixture(t, { harness });
+    const work = () => JSON.parse(fs.readFileSync(join(f.dir, 'work.json'), 'utf8'));
+    const registry = JSON.parse(fs.readFileSync(join(f.dir, 'session.json'), 'utf8'));
+    assert.equal(work().instance, registry.instance);
+    assert.equal(work().sessionId, id);
+    assert.equal(work().harness, harness);
+    assert.equal(work().idle, true);
+    assert.equal(fs.statSync(join(f.dir, 'work.json')).mode & 0o077, 0);
+    f.setIdle(false);
+    f.handlers.get('message_end')();
+    assert.equal(work().idle, false);
+    f.setIdle(true);
+    f.handlers.get('agent_end')();
+    assert.equal(work().idle, true);
+    const prior = work();
+    f.switchTo('11111111-1111-4111-8111-111111111111');
+    f.handlers.get('session_switch')({}, f.ctx);
+    f.setIdle(false);
+    f.handlers.get('message_end')();
+    assert.deepEqual(work(), prior);
+    assert.deepEqual(f.sent, []);
+  });
+}

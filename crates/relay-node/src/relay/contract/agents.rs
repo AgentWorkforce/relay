@@ -357,6 +357,62 @@ pub struct ActivityLog {
     pub activity: Vec<DeliveryActivity>,
 }
 
+/// Request a fresh focus target. No client-supplied path, pid or URL.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionNavigationParams {
+    pub target: Target,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(extend("x-fallback" = "unavailable"))]
+pub enum SessionNavigationAction {
+    Unavailable,
+    FocusTerminal,
+    OpenLink,
+}
+
+/// A point-in-time hint for the native client, never a launch instruction.
+/// Recheck the process incarnation and unique pane before focusing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionNavigation {
+    pub action: SessionNavigationAction,
+    pub runtime: Option<String>,
+    pub pid: Option<i32>,
+    pub process_start: Option<u64>,
+    pub tty: Option<String>,
+    pub url: Option<String>,
+}
+
+impl SessionNavigation {
+    pub fn unavailable() -> Self {
+        Self {
+            action: SessionNavigationAction::Unavailable,
+            runtime: None,
+            pid: None,
+            process_start: None,
+            tty: None,
+            url: None,
+        }
+    }
+    pub(crate) fn terminal(p: &crate::relay::process::ProcessInfo) -> Self {
+        Self {
+            action: SessionNavigationAction::FocusTerminal,
+            pid: Some(p.pid),
+            process_start: Some(p.start),
+            ..Self::unavailable()
+        }
+    }
+    pub(crate) fn link(p: &crate::relay::process::ProcessInfo, url: String) -> Self {
+        Self {
+            action: SessionNavigationAction::OpenLink,
+            url: Some(url),
+            ..Self::terminal(p)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

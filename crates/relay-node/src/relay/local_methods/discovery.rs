@@ -3,6 +3,7 @@
 //! single task.
 use super::*;
 use crate::relay::harness::reports::{Reports, Samples};
+use crate::relay::harness::sessions::display_order as partition_order;
 use crate::relay::sessions::SessionPartition;
 use std::sync::{LockResult, Mutex, MutexGuard};
 use std::time::Duration;
@@ -82,7 +83,7 @@ pub(super) async fn watch(core: Arc<Core>) {
             Some(Ok((partition, batch, observations))) = work_jobs.join_next(), if !work_jobs.is_empty() => {
                 sampling.remove(&partition);
                 core.session_snapshot.work.lock().unwrap_or_else(|e| e.into_inner())
-                    .apply(batch, observations);
+                    .apply_samples(batch,observations);
             },
             Some(result) = jobs.join_next(), if !jobs.is_empty() => {
                 if let Ok(done) = result {
@@ -96,8 +97,9 @@ pub(super) async fn watch(core: Arc<Core>) {
                             let partition = slot.partition;
                             work_jobs.spawn(async move {
                                 let targets = batch.targets();
+                                let started = batch.started_ms();
                                 let values = tokio::task::spawn_blocking(move || {
-                                    provider.work_observations(&targets)
+                                    provider.timed_work_observations(&targets, started)
                                 }).await.unwrap_or_default();
                                 (partition, batch, values)
                             });
@@ -234,27 +236,6 @@ fn same_presentation(left: &DiscoveredSession, right: &DiscoveredSession) -> boo
         && left.host == right.host
         && left.live == right.live
         && left.holder == right.holder
-}
-
-fn partition_order(partition: SessionPartition) -> u8 {
-    match partition {
-        SessionPartition::Extension(_) => 14,
-        SessionPartition::Reports => 15,
-        SessionPartition::Droid => 12,
-        SessionPartition::All => 0,
-        SessionPartition::Codex => 1,
-        SessionPartition::Claude => 2,
-        SessionPartition::Grok => 3,
-        SessionPartition::Muse => 4,
-        SessionPartition::Pi => 5,
-        SessionPartition::OpenCode => 6,
-        SessionPartition::Devin => 7,
-        SessionPartition::CursorCli => 8,
-        SessionPartition::OpenClaw => 10,
-        SessionPartition::Hermes => 11,
-        SessionPartition::Copilot => 9,
-        SessionPartition::Antigravity => 13,
-    }
 }
 
 async fn maintain(core: Arc<Core>) {

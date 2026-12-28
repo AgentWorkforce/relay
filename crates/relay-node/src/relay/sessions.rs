@@ -337,6 +337,11 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// already owns. May block; called on a blocking thread.
     fn sessions(&self) -> Vec<DiscoveredSession>;
 
+    /// Blocking. Re-resolve an exact live owner, never start a process.
+    fn navigation(&self, _target: &Target) -> crate::relay::contract::agents::SessionNavigation {
+        crate::relay::contract::agents::SessionNavigation::unavailable()
+    }
+
     /// Sessions intentionally hidden even when a stored registration exists.
     /// May block; called on a blocking thread.
     fn hidden_sessions(&self) -> std::collections::HashSet<Target> {
@@ -442,6 +447,18 @@ pub trait SessionDirectory: Send + Sync + 'static {
         _targets: &[Target],
     ) -> std::collections::HashMap<Target, crate::relay::session_status::WorkObservation> {
         Default::default()
+    }
+    /// Called on a bounded discovery worker, outside presentation locks.
+    fn timed_work_observations(
+        &self,
+        targets: &[Target],
+        started: i64,
+    ) -> std::collections::HashMap<Target, (i64, crate::relay::session_status::WorkObservation)>
+    {
+        self.work_observations(targets)
+            .into_iter()
+            .map(|(t, v)| (t, (started, v)))
+            .collect()
     }
 
     /// What each of `sessions` (with its working directory, when known) is

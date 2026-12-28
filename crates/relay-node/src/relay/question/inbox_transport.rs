@@ -453,6 +453,7 @@ impl Core {
             notified: false,
             items: Vec::new(),
             answered_in_session: false,
+            confirmed: None,
         };
         let fell =
             || fell_back().contains_key(&(base_key.to_string(), registration.agent_id.clone()));
@@ -1174,6 +1175,7 @@ mod tests {
                 sending: false,
                 notified: false,
                 answered_in_session: false,
+                confirmed: None,
                 items: Vec::new(),
             };
             match reserve(record).unwrap() {

@@ -79,6 +79,39 @@ pub async fn call_from(
             })
             .await,
         ),
+        method::SessionsNavigation::NAME => Some(
+            answer::<method::SessionsNavigation, _>(raw, |params| async move {
+                use crate::relay::contract::agents::SessionNavigation;
+                let target = params.target;
+                let visible = || {
+                    discovered_sessions(core)
+                        .iter()
+                        .filter(|s| s.target == target)
+                        .count()
+                        == 1
+                        && !core.store.read(|store| {
+                            store
+                                .registrations
+                                .iter()
+                                .any(|r| r.target == target && r.archived_at.is_some())
+                        })
+                };
+                if !target.is_valid() || !visible() {
+                    return Ok(SessionNavigation::unavailable());
+                }
+                let directory = core.plugins.sessions.clone();
+                let requested = target.clone();
+                let plan = tokio::task::spawn_blocking(move || directory.navigation(&requested))
+                    .await
+                    .unwrap_or_else(|_| SessionNavigation::unavailable());
+                Ok(if visible() {
+                    plan
+                } else {
+                    SessionNavigation::unavailable()
+                })
+            })
+            .await,
+        ),
         method::SessionsList::NAME => Some(
             answer::<method::SessionsList, _>(raw, |_| async { Ok(sessions_list(core).await) })
                 .await,
@@ -238,6 +271,8 @@ pub fn discovered_sessions(core: &Core) -> Vec<DiscoveredSession> {
 /// Present completed discovery and unexpired presence without provider I/O.
 async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
     let harness = core.harness_work();
+    let store = core.store.snapshot();
+    let questions = crate::relay::question::pending_for_status(&store);
     let (found, work) = {
         let snapshot = core
             .session_snapshot
@@ -248,10 +283,9 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
             .work
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .snapshot(&harness);
+            .snapshot_with_questions(&harness, &questions);
         (snapshot.1.clone(), work)
     };
-    let store = core.store.snapshot();
     // Runtime checks belong to background discovery, not an RPC read. If
     // discovery stalls, an expired snapshot must not promise a waiting route.
     let present = core

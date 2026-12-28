@@ -55,12 +55,9 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     billing: true,
 };
 
+pub(crate) mod runtimes;
 mod sessions;
-pub(super) const REGISTRATION: super::Registration = super::Registration::with_sessions(
-    BUILTIN,
-    crate::relay::sessions::SessionPartition::Claude,
-    &sessions::Sessions,
-);
+pub(super) const SESSIONS: &dyn super::runtime::BuiltinSessions = &sessions::Sessions;
 
 pub const BUILTIN: Builtin = Builtin {
     descriptor: &DESCRIPTOR,

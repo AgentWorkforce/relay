@@ -6,9 +6,7 @@ use crate::relay::{
         sessions::{ActivityRow, SessionFacet},
     },
     local::{LocalInjector, LocalSessions},
-    session_status::{
-        Requests, SessionWorkSource as Source, SessionWorkState as State, WorkObservation,
-    },
+    session_status::{Requests, SessionWorkState as State, WorkObservation},
     sessions::DiscoveredSession,
     store::Target,
 };
@@ -19,7 +17,37 @@ use std::{
     sync::Arc,
 };
 
+use super::runtimes;
+use crate::relay::{
+    contract::agents::SessionNavigation,
+    harness::runtime::{self, ApprovalChannel, BuiltinSessions},
+};
+
 pub(super) struct Sessions;
+impl BuiltinSessions for Sessions {
+    fn partition(&self) -> crate::relay::sessions::SessionPartition {
+        crate::relay::sessions::SessionPartition::Claude
+    }
+
+    fn mobile_reply<'a>(
+        &self,
+        core: &'a crate::relay::daemon::Core,
+        registration: &'a crate::relay::store::Registration,
+        delivery: &'a crate::relay::delivery::policy::Delivery,
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::relay::spawn::drive::OwnerReply>> {
+        Box::pin(core.mobile_permission_reply(registration, delivery))
+    }
+
+    fn channel(&self, target: &Target) -> Option<&'static ApprovalChannel> {
+        (target.kind == crate::relay::store::SessionKind::ClaudeTerminal)
+            .then_some(runtimes::MANAGED.approvals)
+            .flatten()
+    }
+    fn navigate(&self, local: &LocalSessions, target: &Target) -> SessionNavigation {
+        runtimes::navigate(local, target)
+    }
+}
+
 /// Transcripts found before, by session: finding one can scan every
 /// project folder, and a session's transcript does not move.
 static TRANSCRIPTS: std::sync::LazyLock<std::sync::Mutex<HashMap<(PathBuf, Target), PathBuf>>> =
@@ -43,7 +71,7 @@ fn remembered(
     Some(path)
 }
 
-fn registry(status: Option<&str>) -> State {
+pub(super) fn registry(status: Option<&str>) -> State {
     match status {
         Some("busy" | "working") => State::Working,
         Some("idle" | "shell") => State::Idle,
@@ -63,11 +91,9 @@ impl SessionFacet for Sessions {
     }
 
     fn pending(&self, target: &Target) -> Requests {
-        if target.kind == SessionKind::ClaudeTerminal {
-            super::requests::work_requests(&target.id)
-        } else {
-            Requests::default()
-        }
+        self.channel(target)
+            .map(|c| (c.pending)(&target.id))
+            .unwrap_or_default()
     }
 
     fn work(&self, local: &LocalSessions, targets: &[&Target]) -> HashMap<Target, WorkObservation> {
@@ -78,23 +104,22 @@ impl SessionFacet for Sessions {
         {
             return result;
         }
+        let (config, table) = (local.configuration(), local.processes());
+        let records = claude::registry(&config.claude, table);
         let mut statuses = HashMap::new();
-        for session in claude::terminal_sessions(&local.configuration().claude, local.processes()) {
-            statuses
-                .entry(session.session_id)
-                .and_modify(|old| *old = State::Unknown)
-                .or_insert_with(|| registry(session.status.as_deref()));
+        for session in &records.sessions {
+            let adapter = runtimes::classify(config, table, &records, session);
+            if let Some(observe) = adapter.status {
+                statuses
+                    .entry(&session.session_id)
+                    .and_modify(|old: &mut WorkObservation| old.state = State::Unknown)
+                    .or_insert_with(|| observe(session));
+            }
         }
         for &target in targets {
             if target.kind == SessionKind::ClaudeTerminal {
-                if let Some(state) = statuses.get(&target.id) {
-                    result.insert(
-                        target.clone(),
-                        WorkObservation {
-                            state: *state,
-                            source: Source::ClaudeRegistry,
-                        },
-                    );
+                if let Some(sample) = statuses.get(&target.id) {
+                    result.insert(target.clone(), *sample);
                 }
             }
         }
@@ -144,7 +169,12 @@ impl SessionFacet for Sessions {
     }
 
     fn messaging(&self, injector: Arc<LocalInjector>) -> MessagingRegistry {
-        crate::relay::local::messaging::claude_routes(injector)
+        runtime::routes(
+            runtimes::ALL,
+            self.partition(),
+            injector,
+            runtimes::message_runtime,
+        )
     }
 }
 

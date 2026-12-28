@@ -15,7 +15,7 @@
 //! never any other. The first answer counts. One not answered within five minutes is denied; when Claude's
 //! input goes, so do its references, and a later reply finds nothing.
 
-use crate::relay::codex::app_server::drive::ReplyResult;
+use crate::relay::harness::runtime::ReplyResult;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};

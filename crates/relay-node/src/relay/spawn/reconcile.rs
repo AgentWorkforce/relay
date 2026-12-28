@@ -155,12 +155,16 @@ impl Core {
     /// reclaimed before it.
     pub(crate) async fn observe_spawned(&self) {
         let registrations = self.spawned_registrations();
-        // A core that started again takes up a spawned Claude's pending
-        // requests, which its own output still holds.
+        // Recover requests only on channels with durable provider output.
         // And credits to the node's owner any agent not credited yet: one
         // spawned before, or before the claim settled.
         for registration in &registrations {
-            self.watch_spawned_claude(registration);
+            if let Some(channel) =
+                crate::relay::harness::runtime::ApprovalChannel::for_spawn(registration)
+                    .filter(|channel| channel.recover_on_restart)
+            {
+                (channel.watch)(self, registration);
+            }
             self.credit_spawned_soon(registration);
         }
         let spawner = self.plugins.spawner.clone();

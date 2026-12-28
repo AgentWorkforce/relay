@@ -59,12 +59,12 @@ fn peer_inbox_capabilities(interrupt_reason: &'static str) -> MessagingCapabilit
 ///   no FIFO reader is available.
 /// - `Any`: preserves peer-framed delivery via the session's peer inbox socket
 ///   (keeping cross-session consent rules for ordinary agent messages).
-pub(super) struct ClaudeSpawnedHarness {
+pub(crate) struct ClaudeSpawnedHarness {
     injector: Arc<LocalInjector>,
 }
 
 impl ClaudeSpawnedHarness {
-    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+    pub(crate) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 
@@ -155,12 +155,12 @@ impl MessagingHarness for ClaudeSpawnedHarness {
 ///
 /// The host app owns `stream-json` input, so `$.prompt.submit` is unavailable
 /// and messages arrive over the local peer inbox socket.
-pub(super) struct ClaudeDesktopLocalHarness {
+pub(crate) struct ClaudeDesktopLocalHarness {
     injector: Arc<LocalInjector>,
 }
 
 impl ClaudeDesktopLocalHarness {
-    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+    pub(crate) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 }
@@ -171,24 +171,8 @@ impl MessagingHarness for ClaudeDesktopLocalHarness {
     }
 
     fn matches(&self, target: &Target) -> bool {
-        if target.kind != SessionKind::ClaudeTerminal {
-            return false;
-        }
-        let registry = claude::registry(&self.injector.config.claude, &*self.injector.table);
-        let Some(session) = registry
-            .sessions
-            .iter()
-            .find(|session| session.session_id == target.id)
-        else {
-            return false;
-        };
-        claude::is_app_hosted_chat(&*self.injector.table, session, &registry)
-            || claude::is_conductor_chat(
-                &*self.injector.table,
-                self.injector.config.uid,
-                session,
-                &registry.sessions,
-            )
+        claude_harness::runtimes::message_runtime(&self.injector, target, None)
+            .is_some_and(|r| r.id == self.runtime_id())
     }
 
     fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
@@ -217,12 +201,12 @@ impl MessagingHarness for ClaudeDesktopLocalHarness {
 }
 
 /// Interactive terminal Claude Code session (fallback for `SessionKind::ClaudeTerminal`).
-pub(super) struct ClaudeTerminalHarness {
+pub(crate) struct ClaudeTerminalHarness {
     injector: Arc<LocalInjector>,
 }
 
 impl ClaudeTerminalHarness {
-    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+    pub(crate) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
 }
@@ -262,12 +246,12 @@ impl MessagingHarness for ClaudeTerminalHarness {
 }
 
 /// Anthropic-hosted Claude Desktop cloud / `claude.ai/code` session.
-pub(super) struct ClaudeCloudHarness {
+pub(crate) struct ClaudeCloudHarness {
     injector: Arc<LocalInjector>,
 }
 
 impl ClaudeCloudHarness {
-    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+    pub(crate) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
     fn deliver_cloud(&self, target: &Target, text: &str) -> InjectOutcome {

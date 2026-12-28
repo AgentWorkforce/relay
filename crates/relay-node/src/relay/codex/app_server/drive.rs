@@ -491,13 +491,7 @@ pub(crate) fn expire(reference: &str) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplyResult {
-    Answered,
-    Unauthorized,
-    Unknown,
-    InvalidChoice,
-}
+pub use crate::relay::harness::runtime::ReplyResult;
 
 /// Records `answer` for the open request `reference` of `thread` when the
 /// sender is the one allowed to answer (`owner_id`: the verified owner, or

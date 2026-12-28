@@ -1,4 +1,97 @@
-# Adding a harness to Relay
+# Runtime adapters in Relay
+
+A harness ID still identifies the product for spawn settings and recovery. A session keeps its existing wire target (kind and native ID) when its owner changes. A runtime identifies the environment handling a particular operation. Never persist it as the session's identity.
+
+## Built-in capabilities
+
+[The built-in registry](../src/relay/harness.rs) registers each session catalog with an optional spawn factory. Only products with a factory appear in spawn settings and recovery. [Runtime](../src/relay/harness/runtime.rs) groups a messaging transport factory, a typed work mapper, an optional managed approval channel and optional live navigation. Each catalog batches discovery and evidence collection across runtimes sharing a store. The core owns target scoping, freshness, request precedence and authorization. Only a matching active spawn can grant control of managed requests. Native mobile tickets use their existing process-bound checks.
+
+| Runtime | Messages | Work evidence | Managed approvals | Live navigation |
+| --- | --- | --- | --- | --- |
+| claude-terminal | Peer inbox | Local registry | No | Interactive process and TTY |
+| claude-desktop-local | Peer inbox | Local registry | No | Claude Desktop only, with an exact metadata match |
+| claude-spawned | Native channel or authorized peer inbox | Local registry and spawn observations | Claude control requests | Separate explicit handover |
+| claude-cloud | Cloud transport | No local sample | No | Unavailable |
+| codex-terminal | Codex router | Held thread and rollout | No | Interactive process and TTY |
+| codex-desktop | Codex router | Held thread and rollout | No | Verified app owner and thread link |
+| codex-spawned | Managed Codex router | Held thread and rollout or spawn observations | App-server requests | Requires an independently verified navigable owner |
+| codex | Shared Codex router | Live thread evidence and rollout | No | Unavailable |
+
+An open Codex turn means `in_progress` and can include an unseen wait. Pending request evidence can distinguish approval from input. A displayed wait never authorizes a reply. Cloud discovery, a fallback transport, a title and a recent database row are insufficient evidence for focus.
+
+### Runtimes selected by session kind
+
+[Local adapters](../src/relay/local/adapters.rs) reuse the existing discovery and transport implementations. For each row the wire kind selects exactly one runtime. Multiple kinds can share discovery. For example, one Pi catalog scans both extension configurations, but an OMP registration cannot deliver to Pi, even when the native IDs match.
+
+| Runtime ID | Existing wake route | Queue next message | Product spawn ID |
+| --- | --- | --- | --- |
+| grok | Managed ACP | Yes | grok |
+| grok-open | Pinned ACP binding | Yes | — |
+| opencode | Managed server | Yes | opencode |
+| opencode-open | Plugin socket | Yes | — |
+| muse-open | Peer-framed courier | Yes | muse |
+| devin | Inbox hooks or remote fallback | No | devin |
+| droid | Persistent JSON-RPC session | Yes | droid |
+| cursor-cli | Cursor CLI or editor hooks | No | — |
+| copilot | Registered chat hooks | No | — |
+| antigravity | Registered conversation hooks | No | agy |
+| pi | Pi extension inbox | Yes | — |
+| omp | Oh My Pi extension inbox | Yes | — |
+| openclaw | Enabled loopback gateway, per sender | Yes | — |
+| hermes | Enabled loopback gateway, per sender | Yes | — |
+
+Spawn IDs identify the existing product launchers. They confer no control over independently opened sessions. The [hook and extension](../src/relay/local/messaging/sessions.rs) and [managed and gateway](../src/relay/local/messaging/managed.rs) handlers still enforce delivery prerequisites. A hook that can drain during a turn cannot promise next-turn queueing. None of these 14 routes offers a direct interrupt, pre-tool steering or native scheduled delivery. The daemon scheduler remains separate.
+
+### Live evidence in kind-based catalogs
+
+| Runtime | Source of work evidence | Existing-session navigation |
+| --- | --- | --- |
+| grok-open | Unique Grok TUI owner, opening time and dated turn events | Verified TUI and TTY only |
+| grok | Verified managed binding, leader process and dated events in that leader's store | Unavailable for headless leaders |
+| opencode | Authenticated server status, matched by session ID, with V2 active-map translation | Unavailable |
+| opencode-open | One proven plugin process per session, with explicit V1 status or dated V2 events | Unavailable because one process can hold multiple chats |
+| pi, omp | Private heartbeats matched to each extension's open file, instance, harness and session | Unique holder and TTY only |
+| muse-open | Dated run events in the current TUI or Paseo store, matched by stream and run | Unique registry TUI and TTY only |
+| cursor-cli | Verified CLI or editor hook with the conversation's current generation | Single CLI store and TTY only |
+| devin | Local hooks under a Devin process holding exactly one verified session lock | Single CLI terminal, including an ACP child with a verified Devin parent on the same TTY |
+| copilot | Hook-registered VS Code or Copilot app session with a unique native holder and a dated turn journal | Unavailable |
+| antigravity | Verified desktop or CLI invocation and stop hooks for a classified conversation | Interactive CLI with one held conversation and a TTY only |
+
+[Grok](../src/relay/local/adapters/grok_status.rs) maps explicit permission requests and the permission-prompt phase to `waiting_for_approval`. Resolution and other recognized turn activity map to `in_progress`, and a turn end maps to `idle`. An event must belong to the current session incarnation. The file modification time is used only for an undated final event. Permission visibility grants no ability to answer.
+
+[OpenCode](../src/relay/local/adapters/opencode_status.rs) requires an explicit matching entry. The bundled plugin (version 9) adds a read-only `GET /session/observed-status` on its existing private socket. The delivery route's default idle value and pending outbound prompts are excluded. A missing row or unsupported plugin gives no observation. The [Pi and OMP extension](../src/relay/pi/agent-relay.mjs) (version 5) checks `isIdle()` in the existing pump and publishes a private `work.json` on changes and every five seconds. Older running extensions continue to deliver messages without publishing work. Updated extension code must be loaded in a session before it can report.
+
+[Muse](../src/relay/local/adapters/muse_status.rs) uses the last 128 KiB of the current session log. A run must have a visible start in the owner's lifetime. The parent stream and matching run ID control completion. Child streams, bookkeeping and old terminals cannot end a newer run. [Copilot](../src/relay/local/adapters/copilot_status.rs) reuses the stop journal's bounded 64 KiB read and the delivery receipt's final-answer test. A tool turn ending by itself gives no idle signal. A matching final answer and turn end yield idle. Abort and session errors can report interruption or failure. Copilot CLI has no route here. Missing turn boundaries or unsupported journal versions can leave status unknown.
+
+[Hook-backed adapters](../src/relay/local/adapters/lifecycle.rs) date events at the hook process start. A poll of the same helper cannot renew a sample. The existing Cursor turn and Antigravity conversation records have an optional local activity field. Devin's production hook saves one private record per local ID under `<Devin data>/relay/activity/<id>.json`. Only the session ID, process identity, helper start, observation time and phase are stored. Legacy records without activity remain usable for delivery. Existing hooks must run the updated helper before these signals become available.
+
+* Cursor uses a proven prompt hook or post-tool event and a completed stop for the same generation. Generations without a prompt hook can have incomplete coverage.
+* Devin reports prompt submission, post-tool activity and stop. Cloud-only sessions, shared lock holders and legacy development hooks provide no such evidence.
+* Antigravity uses pre/post invocation and a normal `NO_TOOL_CALL` stop. Presence alone and a shared language server supply no turn state. A stop handing off a continuation cannot prove idle.
+
+These five integrations have no native approval channel or reliable approval-wait signal here. An observed open turn is `in_progress` and may include an unseen wait. Missing hooks, long quiet turns and expired observations revert to unknown in the absence of another fresh source. The same 30-second lifetime applies to event and hook evidence. Terminal plans require a unique current owner and a verified device. There is no desktop chat selector, Paseo focus or generic app activation fallback.
+
+[Shared question escalation](../src/relay/question.rs) exposes only `work_status.has_pending_question: true` for open, unexpired questions belonging to the exact registration. A hook can continue after escalation. Only a confirmed native wait overrides work. Managed OpenCode confirmations use its existing question poll and expire independently of the inbox deadline. No new question or permission route is enabled. [Question coverage](../src/relay/question/coverage.rs) remains platform-specific.
+
+Droid, OpenClaw and Hermes retain their existing discovery and delivery paths. [Spawn reconciliation](../src/relay/spawn/reconcile.rs) can supply fallback work from fresh process and work observations for a running registration before takeover. Generic working maps to `in_progress` and an unspecified wait maps to `unknown`. This does not change which sessions appear in discovery.
+
+### Adding a built-in
+
+Register one catalog per discovery domain in `BUILTINS`. Preserve the independent spawn, discovery, display and messaging orders. For kinds with a single transport use `KindSessions` and `Runtime::transport`. Supply `KindEvidence` for batched observations and optional owner verification, then enable only the supported operations with `observing` and `terminal`. For evidence-dependent selection or additional capabilities, implement a typed catalog like [Claude](../src/relay/harness/claude/runtimes.rs) or [Codex](../src/relay/harness/codex/runtimes.rs). Keep shared stores and transports shared. Preserve unavailable discovery (`None`) separately from a successful empty scan. Test conflicting owners, stale evidence, same-ID targets and unsupported capabilities. This internal interface has no external loading contract.
+
+## Focusing an existing session
+
+Call `sessions.navigation` with `{"target":<target from sessions.list>}` on a core advertising the method. The lookup checks visibility and asks the provider for a current process binding. The result is a plan only.
+
+* `focus_terminal` identifies the PID and kernel start time. The optional `tty` is the observed terminal device. A native client must revalidate the binding and require a unique tab or pane before focusing.
+* `open_link` supplies the provider URL and process identity. Dispatch alone cannot confirm the app selected the session.
+* `unavailable` means no verified route. An unknown action also decodes as unavailable in the generated Swift client.
+
+Request a fresh plan at click time. Refuse changes in the target, runtime, process or location. Never use a focus failure to trigger a resume, spawn or takeover. This operation is independent of Relay App's existing `sessions.open_plan` extension. The native UI still owns execution.
+
+## Existing external mechanisms
+
+The earlier linked example and optional reports are retained for compatibility. Extending or distributing third-party plugins is deferred. Neither mechanism grants access to built-in navigation.
 
 A host can link an independently maintained Rust crate for discovery, communication and lifecycle control. A separate process can also supply status to a stock build that includes this feature. Choose the linked path when Relay must be able to act on a session.
 

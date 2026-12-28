@@ -3,19 +3,6 @@
 use super::*;
 
 impl LocalSessions {
-    /// The agents of the person's OpenClaw Gateway, one relay agent each,
-    /// and the person's Hermes while its API answers.
-    pub(super) fn gateway_sessions(&self) -> Vec<DiscoveredSession> {
-        let mut found = Vec::new();
-        if let Some(openclaw) = self.config.openclaw.as_ref().filter(|c| c.enabled()) {
-            found.extend(self.openclaw.sessions(openclaw));
-        }
-        if let Some(hermes) = self.config.hermes.as_ref().filter(|c| c.enabled()) {
-            found.extend(self.hermes.sessions(hermes));
-        }
-        found
-    }
-
     /// Whether automatic activation admits a gateway agent: listed only
     /// while its gateway answers this user's loopback credentials, which is
     /// its proof, with no working tree to exclude. `None` for other kinds.

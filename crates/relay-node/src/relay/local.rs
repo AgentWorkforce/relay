@@ -45,6 +45,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub(crate) mod adapters;
 mod codex_homes;
 pub(crate) use codex_homes::proven_config as proven_codex_config;
 pub use codex_homes::CodexHomeIndex;

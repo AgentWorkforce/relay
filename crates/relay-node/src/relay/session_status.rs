@@ -1,6 +1,7 @@
 //! Local execution evidence for sessions.list. Independent of roster sharing,
 //! transport admission and delivery. No prompts, request ids or input values
 //! cross the bridge. Never infer execution from registration or message traffic.
+pub(crate) mod hook;
 use super::sessions::{DiscoveredSession, SessionPartition};
 use super::state::WorkState;
 use super::store::Target;
@@ -10,6 +11,10 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub(crate) const TTL: Duration = Duration::from_secs(30);
+
+pub(crate) fn fresh(at: i64, now: i64) -> bool {
+    at <= now && now.saturating_sub(at) < TTL.as_millis() as i64
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +51,10 @@ pub struct SessionWorkStatus {
     /// Last successful verification, not the time of the last user message.
     pub observed_at_ms: Option<i64>,
     pub stale: bool,
+    /// An open escalation may outlive its tool call. Only blocking requests
+    /// also change state. Omitted when no question is waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_pending_question: Option<bool>,
     /// Semantic changes only. Scoped to the lifetime of this core.
     pub revision: u64,
 }
@@ -126,6 +135,9 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    pub fn started_ms(&self) -> i64 {
+        self.at_ms
+    }
     pub fn targets(&self) -> Vec<Target> {
         self.targets.iter().map(|(t, _)| t.clone()).collect()
     }
@@ -174,11 +186,20 @@ impl WorkBook {
         })
     }
 
+    #[cfg(test)]
     pub fn apply(&mut self, batch: Batch, observations: HashMap<Target, WorkObservation>) {
         let at = batch.at_ms;
         self.apply_timed(batch, |target| {
             observations.get(target).copied().map(|v| (at, v))
         });
+    }
+
+    pub fn apply_samples(
+        &mut self,
+        batch: Batch,
+        samples: HashMap<Target, (i64, WorkObservation)>,
+    ) {
+        self.apply_timed(batch, |target| samples.get(target).copied())
     }
 
     pub fn apply_timed(
@@ -208,20 +229,35 @@ impl WorkBook {
         }
     }
 
+    #[cfg(test)]
     pub fn snapshot(
         &mut self,
         harness: &HashMap<Target, (State, i64)>,
+    ) -> HashMap<Target, SessionWorkStatus> {
+        self.snapshot_with_questions(harness, &HashMap::new())
+    }
+
+    pub fn snapshot_with_questions(
+        &mut self,
+        harness: &HashMap<Target, (State, i64)>,
+        questions: &HashMap<Target, super::question::PendingQuestion>,
     ) -> HashMap<Target, SessionWorkStatus> {
         let now = Instant::now();
         let at_ms = super::state::now_ms();
         let mut result = HashMap::new();
         for (target, entry) in &mut self.entries {
-            let requests = Requests::for_target(target);
+            let mut requests = Requests::for_target(target);
+            let question = questions.get(target);
+            requests.input |= question.is_some_and(|q| q.blocking);
             let mut status = entry.resolve(now, at_ms, requests, harness.get(target).copied());
+            if !status.stale && question.is_some() {
+                status.has_pending_question = Some(true);
+            }
             let revision = match entry.last {
                 Some(old)
-                    if (old.state, old.source, old.stale)
-                        == (status.state, status.source, status.stale) =>
+                    if old.has_pending_question == status.has_pending_question
+                        && (old.state, old.source, old.stale)
+                            == (status.state, status.source, status.stale) =>
                 {
                     old.revision
                 }
@@ -251,13 +287,12 @@ impl Entry {
             source: Source::Unknown,
             observed_at_ms: None,
             stale: false,
+            has_pending_question: None,
             revision: 0,
         };
         // Some platforms suspend their monotonic clock across sleep.
-        let expired = |(start, ts)| {
-            now.saturating_duration_since(start) >= TTL
-                || at_ms.saturating_sub(ts) >= TTL.as_millis() as i64
-        };
+        let expired =
+            |(start, ts)| now.saturating_duration_since(start) >= TTL || !fresh(ts, at_ms);
         if self.verified.is_none_or(expired) {
             result.stale = true;
             return result;

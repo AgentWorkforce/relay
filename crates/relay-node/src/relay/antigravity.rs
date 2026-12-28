@@ -21,6 +21,7 @@ mod live_tests;
 pub mod proof;
 mod receipts;
 mod sessions;
+pub(crate) use sessions::{activity, owners};
 mod settings;
 mod sidecar_settings;
 #[cfg(test)]

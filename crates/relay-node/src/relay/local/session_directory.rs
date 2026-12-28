@@ -166,14 +166,7 @@ impl LocalSessions {
     ) -> Vec<DiscoveredSession> {
         self.presentation_partitions()
             .into_iter()
-            .filter(|partition| {
-                !matches!(
-                    partition,
-                    SessionPartition::OpenClaw | SessionPartition::Hermes
-                )
-            })
             .flat_map(discover)
-            .chain(self.gateway_sessions())
             .collect()
     }
 
@@ -326,53 +319,13 @@ impl LocalSessions {
         &self,
         partition: SessionPartition,
     ) -> Option<Vec<DiscoveredSession>> {
-        if let Some(provider) = crate::relay::harness::sessions::facet(partition) {
-            let mut rows = provider.discover(self)?;
-            rows.retain(|row| partition.contains(&row.target));
-            return Some(rows);
+        if partition == SessionPartition::All {
+            return Some(self.all());
         }
-        let found = match partition {
-            SessionPartition::Droid => crate::relay::droid::discover(
-                &crate::relay::droid::DroidConfig::from_local(&self.config),
-                &*self.scans,
-            ),
-            SessionPartition::All => self.all(),
-            SessionPartition::Grok => self.grok_sessions(),
-            SessionPartition::Muse => self.muse_sessions(),
-            SessionPartition::Pi => self.pi_sessions(),
-            SessionPartition::OpenCode => self.opencode_sessions(),
-            SessionPartition::Devin => self.devin_sessions(),
-            SessionPartition::Copilot => crate::relay::copilot::discover(
-                &self.config.copilot,
-                &*self.scans,
-                self.config.uid,
-            )?,
-            SessionPartition::Antigravity => crate::relay::antigravity::discover(
-                &self.config.antigravity,
-                &*self.scans,
-                self.config.uid,
-            )?,
-            SessionPartition::CursorCli => {
-                cursor_cli::discover(&self.config.cursor, &*self.scans, self.config.uid)
-            }
-            SessionPartition::OpenClaw => self
-                .config
-                .openclaw
-                .as_ref()
-                .filter(|c| c.enabled())
-                .map(|config| self.openclaw.sessions(config))
-                .unwrap_or_default(),
-            SessionPartition::Hermes => self
-                .config
-                .hermes
-                .as_ref()
-                .filter(|c| c.enabled())
-                .map(|config| self.hermes.sessions(config))
-                .unwrap_or_default(),
-            // No registered capability. Never probe another harness.
-            _ => return None,
-        };
-        Some(found)
+        let provider = crate::relay::harness::sessions::facet(partition)?;
+        let mut rows = provider.discover(self)?;
+        rows.retain(|row| partition.contains(&row.target));
+        Some(rows)
     }
 
     /// Every shared Codex home's threads (`codex_homes_sessions`). Each
@@ -426,134 +379,6 @@ impl LocalSessions {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .finish_fresh(revision, threads)
-    }
-
-    fn grok_sessions(&self) -> Vec<DiscoveredSession> {
-        let mut found = Vec::new();
-        // Each Grok row is offered exactly when delivery would use it: a
-        // managed row is judged by the same per-session claim `grok_route`
-        // reads, so a session both routes claim, or one whose claim cannot
-        // be read, is listed under neither kind.
-        if let Some(managed) = &self.managed {
-            let routed = |session: &DiscoveredSession| {
-                session.target.kind != SessionKind::Grok
-                    || self.config.existing_grok.is_none()
-                    || matches!(
-                        existing_grok_claim(
-                            &self.config,
-                            &self.scans,
-                            self.managed.as_deref(),
-                            &session.target.id,
-                        ),
-                        Ok(ExistingClaim::Absent)
-                    )
-            };
-            found.extend(
-                managed
-                    .sessions_for(SessionKind::Grok)
-                    .into_iter()
-                    .filter(routed),
-            );
-        }
-        if let Ok(existing) =
-            existing_grok_bindings(&self.config, &self.scans, self.managed.as_deref())
-        {
-            // A proved binding says the leader runs, not that the client
-            // does: the shared leader outlives a closed TUI. The row is live
-            // only while the session is still deliverable: the TUI registry
-            // lists it, or the Paseo stdio client is attached to a leader
-            // that is running.
-            let open =
-                crate::relay::grok::open_sessions(&self.config.grok, &*self.scans, self.config.uid);
-            let hosted: HashSet<String> =
-                crate::relay::grok::paseo_sessions(&*self.scans, self.config.uid)
-                    .into_iter()
-                    .map(|session| session.session_id)
-                    .collect();
-            found.extend(existing.free.iter().map(|binding| {
-                let live = open.iter().any(|session| {
-                    session.session_id == binding.session_id
-                        && session.cwd.as_deref().is_some_and(|cwd| {
-                            Path::new(cwd) == binding.cwd
-                                || std::fs::canonicalize(cwd).ok()
-                                    == std::fs::canonicalize(&binding.cwd).ok()
-                        })
-                });
-                DiscoveredSession {
-                    title: crate::relay::grok::binding_title(binding, &*self.scans)
-                        .unwrap_or_else(|| format!("Grok {}", binding.model_id)),
-                    live,
-                    host: hosted
-                        .contains(&binding.session_id)
-                        .then(|| crate::relay::paseo::HOST.to_string()),
-                    ..enablement::session(binding)
-                }
-            }));
-            found.extend(self.open_grok_sessions(&existing));
-        }
-        found
-    }
-
-    fn muse_sessions(&self) -> Vec<DiscoveredSession> {
-        let mut found = Vec::new();
-        // Open Muse sessions the person started, delivered to through a
-        // probe-owned courier. On by default (`AGENT_RELAY_ENABLE_MUSE_OPEN=0`
-        // turns it off). A TUI is read from this probe's registry when that
-        // directory exists. A `muse serve` session Paseo drives is listed
-        // from that process even when this probe has no Muse directory: its
-        // log is in the process's own store.
-        if self.config.muse_open {
-            found.extend(crate::relay::muse::discover(
-                &self.config.muse,
-                &*self.scans,
-                self.config.uid,
-                true,
-                &|_| false,
-            ));
-        }
-        found
-    }
-
-    fn pi_sessions(&self) -> Vec<DiscoveredSession> {
-        let mut found = Vec::new();
-        for extension in [&self.config.pi, &self.config.omp] {
-            found.extend(crate::relay::pi::discover(
-                extension,
-                &*self.scans,
-                self.config.uid,
-            ));
-        }
-        found
-    }
-
-    fn opencode_sessions(&self) -> Vec<DiscoveredSession> {
-        let mut found = Vec::new();
-        if let Some(managed) = &self.managed {
-            found.extend(managed.sessions_for(SessionKind::OpenCode));
-        }
-        // OpenCode sessions held by a process running Agent Relay's plugin,
-        // which the person installs from Settings.
-        if self.config.opencode_open && self.config.opencode.installed() {
-            found.extend(crate::relay::opencode::discover(
-                &self.config.opencode,
-                &*self.scans,
-                self.config.uid,
-            ));
-            // OpenCode windows opened before the plugin was on: listed, not
-            // live, until OpenCode restarts.
-            found.extend(crate::relay::opencode::needing_restart(
-                &self.config.opencode,
-                &*self.scans,
-                self.config.uid,
-            ));
-        }
-        found
-    }
-
-    fn devin_sessions(&self) -> Vec<DiscoveredSession> {
-        let mut found = Vec::new();
-        lock_held::discover_devin(&self.config, &*self.scans, &mut found);
-        found
     }
 }
 

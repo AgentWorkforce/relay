@@ -240,3 +240,93 @@ fn codex_completion_and_abort_only_apply_to_the_matching_episode() {
         );
     }
 }
+
+#[test]
+fn managed_work_never_transfers_to_an_open_runtime_or_survives_lost_discovery() {
+    for (managed, open) in [
+        (SessionKind::Grok, SessionKind::GrokOpen),
+        (SessionKind::OpenCode, SessionKind::OpenCodeOpen),
+    ] {
+        let rows = [row(managed, "same"), row(open, "same")];
+        let owner = &rows[0].target;
+        let sibling = &rows[1].target;
+        let partition = SessionPartition::for_target(owner);
+        assert!(partition.contains(sibling));
+        let mut book = WorkBook::default();
+        let batch = book.reconcile(&rows, partition, true).unwrap();
+        let harness = HashMap::from([(
+            owner.clone(),
+            (State::harness(WorkState::Working), batch.at_ms),
+        )]);
+        book.apply(batch, HashMap::new());
+        let current = book.snapshot(&harness);
+        assert_eq!(current[owner].source, Source::Harness);
+        assert_eq!(current[owner].state, State::InProgress);
+        assert_eq!(current[sibling].state, State::Unknown);
+        assert_eq!(current[sibling].source, Source::Unknown);
+        assert_eq!(book.snapshot(&HashMap::new())[owner].state, State::Unknown);
+        assert!(book.reconcile(&rows, partition, false).is_none());
+        let stale = book.snapshot(&harness);
+        assert!(stale[owner].stale);
+        assert_eq!(stale[owner].state, State::Unknown);
+    }
+}
+
+#[test]
+fn an_open_hook_question_can_coexist_with_work_and_native_requests_take_precedence() {
+    use crate::relay::question::PendingQuestion;
+    let mut book = WorkBook::default();
+    let r = row(SessionKind::OpenCode, "ses_workQuestion");
+    let batch = sample(&mut book, &r);
+    apply(&mut book, batch, &r, State::InProgress);
+    let first = status(&mut book, &r);
+    let mut questions = HashMap::from([(r.target.clone(), PendingQuestion { blocking: false })]);
+    let shown = book.snapshot_with_questions(&HashMap::new(), &questions)[&r.target];
+    assert_eq!(shown.state, State::InProgress);
+    assert_eq!(shown.has_pending_question, Some(true));
+    assert!(shown.revision > first.revision);
+    questions.get_mut(&r.target).unwrap().blocking = true;
+    let blocked = book.snapshot_with_questions(&HashMap::new(), &questions)[&r.target];
+    assert_eq!(
+        (blocked.state, blocked.source),
+        (State::NeedsInput, Source::PendingRequest)
+    );
+    assert_eq!(status(&mut book, &r).state, State::InProgress);
+    book.reconcile(&[r.clone()], SessionPartition::All, false);
+    let stale = book.snapshot_with_questions(&HashMap::new(), &questions)[&r.target];
+    assert!(stale.stale && stale.has_pending_question.is_none());
+}
+
+#[test]
+fn rediscovery_does_not_extend_the_lifetime_of_event_or_heartbeat_evidence() {
+    for kind in [
+        SessionKind::GrokOpen,
+        SessionKind::OpenCodeOpen,
+        SessionKind::Pi,
+        SessionKind::Omp,
+    ] {
+        let mut book = WorkBook::default();
+        let r = row(kind, "expired");
+        let at = crate::relay::state::now_ms() - 60000;
+        for _ in 0..2 {
+            let batch = sample(&mut book, &r);
+            book.apply_samples(
+                batch,
+                HashMap::from([(
+                    r.target.clone(),
+                    (
+                        at,
+                        WorkObservation {
+                            state: State::InProgress,
+                            source: Source::Harness,
+                        },
+                    ),
+                )]),
+            );
+            let stale = status(&mut book, &r);
+            assert_eq!(stale.state, State::Unknown);
+            assert_eq!(stale.observed_at_ms, Some(at));
+            assert!(stale.stale);
+        }
+    }
+}

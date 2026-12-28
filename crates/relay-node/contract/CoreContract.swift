@@ -23,6 +23,7 @@ public enum CoreMethod {
     public static let workspaceVerify = "workspace.verify"
     public static let daemonShutdown = "daemon.shutdown"
     public static let sessionsList = "sessions.list"
+    public static let sessionsNavigation = "sessions.navigation"
     public static let sessionsTitleCapability = "sessions.title.capability"
     public static let sessionsTitleSet = "sessions.title.set"
     public static let sessionsManagedLaunch = "sessions.managed.launch"
@@ -4290,6 +4291,89 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
     }
 }
 
+/// A point-in-time hint for the native client, never a launch instruction.
+/// Recheck the process incarnation and unique pane before focusing.
+public struct SessionNavigation: Codable, Equatable, Hashable, Sendable {
+    public let action: SessionNavigationAction
+    public let pid: Int?
+    public let processStart: Int?
+    public let runtime: String?
+    public let tty: String?
+    public let url: String?
+
+    public init(action: SessionNavigationAction, pid: Int? = nil, processStart: Int? = nil, runtime: String? = nil, tty: String? = nil, url: String? = nil) {
+        self.action = action
+        self.pid = pid
+        self.processStart = processStart
+        self.runtime = runtime
+        self.tty = tty
+        self.url = url
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case action
+        case pid
+        case processStart = "process_start"
+        case runtime
+        case tty
+        case url
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.action = try c.decode(SessionNavigationAction.self, forKey: .action)
+        self.pid = try c.decodeIfPresent(Int.self, forKey: .pid)
+        self.processStart = try c.decodeIfPresent(Int.self, forKey: .processStart)
+        self.runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
+        self.tty = try c.decodeIfPresent(String.self, forKey: .tty)
+        self.url = try c.decodeIfPresent(String.self, forKey: .url)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.action, forKey: .action)
+        try c.encode(self.pid, forKey: .pid)
+        try c.encode(self.processStart, forKey: .processStart)
+        try c.encode(self.runtime, forKey: .runtime)
+        try c.encode(self.tty, forKey: .tty)
+        try c.encode(self.url, forKey: .url)
+    }
+}
+
+public enum SessionNavigationAction: String, Codable, CaseIterable, Hashable, Sendable {
+    case unavailable
+    case focusTerminal = "focus_terminal"
+    case openLink = "open_link"
+
+    /// A value this build does not know reads as `unavailable`.
+    public init(from decoder: Decoder) throws {
+        self = SessionNavigationAction(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unavailable
+    }
+}
+
+/// Request a fresh focus target. No client-supplied path, pid or URL.
+public struct SessionNavigationParams: Codable, Equatable, Hashable, Sendable {
+    public let target: Target
+
+    public init(target: Target) {
+        self.target = target
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case target
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.target = try c.decode(Target.self, forKey: .target)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.target, forKey: .target)
+    }
+}
+
 /// A session's registration, as `sessions.list` reports it.
 public struct SessionRegistration: Codable, Equatable, Hashable, Sendable {
     public let addedBySession: Bool
@@ -4545,6 +4629,9 @@ public enum SessionWorkState: String, Codable, CaseIterable, Hashable, Sendable 
 }
 
 public struct SessionWorkStatus: Codable, Equatable, Hashable, Sendable {
+    /// An open escalation may outlive its tool call. Only blocking requests
+    /// also change state. Omitted when no question is waiting.
+    public let hasPendingQuestion: Bool?
     /// Last successful verification, not the time of the last user message.
     public let observedAtMs: Int64?
     /// Semantic changes only. Scoped to the lifetime of this core.
@@ -4553,7 +4640,8 @@ public struct SessionWorkStatus: Codable, Equatable, Hashable, Sendable {
     public let stale: Bool
     public let state: SessionWorkState
 
-    public init(observedAtMs: Int64? = nil, revision: Int, source: SessionWorkSource, stale: Bool, state: SessionWorkState) {
+    public init(hasPendingQuestion: Bool? = nil, observedAtMs: Int64? = nil, revision: Int, source: SessionWorkSource, stale: Bool, state: SessionWorkState) {
+        self.hasPendingQuestion = hasPendingQuestion
         self.observedAtMs = observedAtMs
         self.revision = revision
         self.source = source
@@ -4562,6 +4650,7 @@ public struct SessionWorkStatus: Codable, Equatable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case hasPendingQuestion = "has_pending_question"
         case observedAtMs = "observed_at_ms"
         case revision
         case source
@@ -4571,6 +4660,7 @@ public struct SessionWorkStatus: Codable, Equatable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.hasPendingQuestion = try c.decodeIfPresent(Bool.self, forKey: .hasPendingQuestion)
         self.observedAtMs = try c.decodeIfPresent(Int64.self, forKey: .observedAtMs)
         self.revision = try c.decode(Int.self, forKey: .revision)
         self.source = try c.decode(SessionWorkSource.self, forKey: .source)
@@ -4580,6 +4670,7 @@ public struct SessionWorkStatus: Codable, Equatable, Hashable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.hasPendingQuestion, forKey: .hasPendingQuestion)
         try c.encode(self.observedAtMs, forKey: .observedAtMs)
         try c.encode(self.revision, forKey: .revision)
         try c.encode(self.source, forKey: .source)
@@ -7430,6 +7521,12 @@ extension CoreClient {
     @discardableResult
     public func sessionsList() async throws -> LocalSessions {
         try await call(CoreMethod.sessionsList, NoParams())
+    }
+
+    /// `sessions.navigation`.
+    @discardableResult
+    public func sessionsNavigation(_ params: SessionNavigationParams) async throws -> SessionNavigation {
+        try await call(CoreMethod.sessionsNavigation, params)
     }
 
     /// `sessions.title.capability`.

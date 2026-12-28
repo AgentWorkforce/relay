@@ -249,17 +249,20 @@ impl<T: MessagingHarness + ?Sized> MessagingHarness for Arc<T> {
     }
 }
 
+type Selector = Arc<dyn Fn(&Target, Option<&MessagePayload>) -> Option<&'static str> + Send + Sync>;
+
 /// Ordered registry of [`MessagingHarness`] runtimes with optional daemon-backed
 /// scheduling for [`MessageKind::AtASpecificTime`].
 ///
-/// Order matters: register more specific runtimes (such as `claude-spawned` or
-/// `claude-desktop-local`) ahead of broader fallbacks (`claude-terminal`).
+/// Built-in runtime catalogs resolve a scoped target exactly once. Ordered
+/// first-match dispatch remains available for standalone transports.
 #[derive(Clone, Default)]
 pub struct MessagingRegistry {
     harnesses: Vec<(
         Option<crate::relay::sessions::SessionPartition>,
         Arc<dyn MessagingHarness>,
     )>,
+    selectors: std::collections::HashMap<crate::relay::sessions::SessionPartition, Selector>,
     scheduler: Option<Arc<dyn MessageScheduler>>,
 }
 
@@ -273,11 +276,31 @@ impl MessagingRegistry {
         self
     }
 
+    // A provider with multiple runtimes classifies once per delivery. A failed
+    // or ambiguous selection must never fall through to another transport.
+    pub(crate) fn select_partition(
+        mut self,
+        partition: crate::relay::sessions::SessionPartition,
+        select: impl Fn(&Target, Option<&MessagePayload>) -> Option<&'static str>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        for (scope, _) in &mut self.harnesses {
+            *scope = Some(partition);
+        }
+        self.selectors.insert(partition, Arc::new(select));
+        self
+    }
+
     pub(crate) fn extend_partition(
         &mut self,
         partition: crate::relay::sessions::SessionPartition,
         routes: Self,
     ) {
+        if let Some(select) = routes.selectors.get(&partition) {
+            self.selectors.insert(partition, select.clone());
+        }
         self.harnesses.extend(
             routes
                 .harnesses
@@ -301,6 +324,23 @@ impl MessagingRegistry {
     }
 
     pub fn harness_for(&self, target: &Target) -> Option<&dyn MessagingHarness> {
+        self.resolve(target, None)
+    }
+
+    fn resolve(
+        &self,
+        target: &Target,
+        payload: Option<&MessagePayload>,
+    ) -> Option<&dyn MessagingHarness> {
+        let partition = crate::relay::sessions::SessionPartition::for_target(target);
+        if let Some(select) = self.selectors.get(&partition) {
+            let id = select(target, payload)?;
+            return self
+                .harnesses
+                .iter()
+                .find(|(scope, h)| *scope == Some(partition) && h.runtime_id() == id)
+                .map(|(_, h)| h.as_ref());
+        }
         self.harnesses
             .iter()
             .find(|(scope, harness)| {
@@ -323,7 +363,7 @@ impl MessagingRegistry {
     /// daemon [`MessageScheduler`] for [`MessageIntent::AtASpecificTime`] when
     /// the harness has no native scheduler.
     pub fn deliver(&self, target: &Target, message: &OutboundMessage) -> InjectOutcome {
-        let Some(harness) = self.harness_for(target) else {
+        let Some(harness) = self.resolve(target, Some(&message.payload)) else {
             return InjectOutcome::Refused(format!(
                 "no messaging harness matches session kind {}",
                 target.kind.as_str()

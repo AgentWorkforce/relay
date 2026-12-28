@@ -4,7 +4,7 @@
 use super::extension::{valid_id, valid_name};
 use crate::relay::{
     daemon::Config,
-    session_status::{SessionWorkSource, SessionWorkState, WorkObservation, TTL},
+    session_status::{SessionWorkSource, SessionWorkState, WorkObservation},
     sessions::DiscoveredSession,
     store::{SessionKind, Target},
 };
@@ -127,9 +127,7 @@ fn read_file(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-pub(crate) fn fresh(at: i64, now: i64) -> bool {
-    at <= now && now.saturating_sub(at) < TTL.as_millis() as i64
-}
+pub(crate) use crate::relay::session_status::fresh;
 
 fn parse(bytes: &[u8], now: i64) -> Option<Snapshot> {
     if bytes.len() as u64 > MAX_BYTES {

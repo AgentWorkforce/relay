@@ -154,6 +154,12 @@ const TURN_VERSION: u32 = 1;
 /// `stop` names it (`stop_seen`).
 #[derive(Serialize, Deserialize)]
 struct CurrentTurn {
+    #[serde(
+        default,
+        deserialize_with = "Hook::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    activity: Option<Hook>,
     version: u32,
     generation: String,
     /// Whether its `stop` ran. Cursor starts a turn only once the one
@@ -211,6 +217,7 @@ fn start_turn(
     }
     let written = generation.filter(|generation| {
         let turn = CurrentTurn {
+            activity: None,
             version: TURN_VERSION,
             generation: generation.to_string(),
             ended,
@@ -296,6 +303,7 @@ pub fn stop_seen(config: &CursorConfig, payload: &Value) {
                     config,
                     session,
                     &CurrentTurn {
+                        activity: None,
                         ended: true,
                         ..turn
                     },
@@ -305,6 +313,75 @@ pub fn stop_seen(config: &CursorConfig, payload: &Value) {
             start_turn(config, session, Some(generation), true);
         }
     });
+}
+
+use crate::relay::{
+    process::ProcessInfo,
+    session_status::hook::{Hook, Phase},
+};
+
+/// Unauthenticated turn_seen is deliberately insufficient. Only a holder
+/// proven by the normal hook route can attach evidence to this generation.
+pub(super) fn observe(
+    config: &CursorConfig,
+    table: &dyn ProcessTable,
+    helper: i32,
+    holder: Holder,
+    payload: &Value,
+) -> Option<()> {
+    let sid = payload_session(payload)?;
+    let generation = generation(payload)?;
+    let stop = payload["hook_event_name"] == "stop";
+    let phase = match payload["hook_event_name"].as_str()? {
+        "beforeSubmitPrompt" | "postToolUse" => Phase::InProgress,
+        "stop" if payload["status"] == "completed" => Phase::Idle,
+        "stop" => Phase::Unknown,
+        _ => return None,
+    };
+    let hook = Hook::capture(
+        table,
+        table.process(holder.pid())?,
+        table.process(helper)?,
+        sid,
+        phase,
+    )?;
+    locked(config, sid, || {
+        let mut turn = read_turn(config, sid)?;
+        if turn.generation != generation
+            || turn.ended != stop
+            || turn.earlier.iter().any(|s| s == generation)
+        {
+            return None;
+        }
+        turn.activity = Some(hook.merge(turn.activity));
+        write_turn(config, sid, &turn).then_some(())
+    })?
+}
+
+/// A follow-up has been handed back to Cursor. Its next generation may
+/// have no prompt hook, so stop presenting the previous turn as idle.
+pub(super) fn continued(config: &CursorConfig, payload: &Value) -> Option<()> {
+    let sid = payload_session(payload)?;
+    let generation = generation(payload)?;
+    locked(config, sid, || {
+        let mut turn = read_turn(config, sid)?;
+        if turn.generation == generation && turn.ended && turn.activity.take().is_some() {
+            write_turn(config, sid, &turn);
+        }
+        Some(())
+    })?
+}
+
+pub(crate) fn activity(config: &CursorConfig, sid: &str, p: ProcessInfo) -> Option<(i64, Phase)> {
+    if !super::is_session_id(sid) {
+        return None;
+    }
+    let turn = read_turn(config, sid)?;
+    let (at, phase) = turn.activity?.sample(p, sid)?;
+    if turn.generation.is_empty() || turn.ended == matches!(phase, Phase::InProgress) {
+        return None;
+    }
+    Some((at, phase))
 }
 
 /// Whether `payload` is a turn a hook waits after: a `stop` whose turn

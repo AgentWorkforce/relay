@@ -213,22 +213,7 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn presentation_partitions(&self) -> Vec<SessionPartition> {
-        facets::registered()
-            .map(|(partition, _)| partition)
-            .chain([
-                SessionPartition::Grok,
-                SessionPartition::Muse,
-                SessionPartition::Pi,
-                SessionPartition::OpenCode,
-                SessionPartition::Devin,
-                SessionPartition::Droid,
-                SessionPartition::CursorCli,
-                SessionPartition::Copilot,
-                SessionPartition::Antigravity,
-                SessionPartition::OpenClaw,
-                SessionPartition::Hermes,
-            ])
-            .collect()
+        facets::presentation_partitions()
     }
 
     fn discover_partition(&self, partition: SessionPartition) -> Option<Vec<DiscoveredSession>> {
@@ -253,6 +238,20 @@ impl SessionDirectory for LocalSessions {
         self.without_fleet_owned(self.provider_sessions(SessionPartition::for_target(target))?)
             .into_iter()
             .find(|row| &row.target == target)
+    }
+
+    fn navigation(&self, target: &Target) -> crate::relay::contract::agents::SessionNavigation {
+        use crate::relay::{contract::agents::SessionNavigation, harness::runtime};
+        let Some(provider) = runtime::catalog(target) else {
+            return SessionNavigation::unavailable();
+        };
+        if !target.is_valid()
+            || self.presentation_hides(target)
+            || self.fleet_owned(target).unwrap_or(true)
+        {
+            return SessionNavigation::unavailable();
+        }
+        provider.navigate(self, target)
     }
 
     fn auto_activation_sessions(&self) -> Vec<DiscoveredSession> {
@@ -409,6 +408,15 @@ impl SessionDirectory for LocalSessions {
         targets: &[Target],
     ) -> HashMap<Target, crate::relay::session_status::WorkObservation> {
         facets::work(self, targets)
+    }
+    /// Called on a bounded discovery worker, outside presentation locks.
+    fn timed_work_observations(
+        &self,
+        targets: &[Target],
+        started: i64,
+    ) -> std::collections::HashMap<Target, (i64, crate::relay::session_status::WorkObservation)>
+    {
+        facets::timed_work(self, targets, started)
     }
 
     fn activity(

@@ -1,19 +1,19 @@
-//! Harnesses: the agent command lines Agent Relay drives on this computer,
-//! one adapter module each behind `HarnessAdapter`.
+//! Built-in runtime catalogs for local sessions and gateway agents.
+//! Products Relay can launch also publish a spawn descriptor.
 //!
 //! A harness is known by a stable id (`codex`, `claude`), the one Relaycast
 //! routes spawns by (`spawn:<id>`) and the settings are keyed by
-//! (`spawn_harnesses.<id>`). Each adapter module owns everything particular
-//! to its harness: its descriptor (label, full-access wording and default,
+//! (`spawn_harnesses.<id>`). Each product owns its descriptor (label, full-access wording and default,
 //! whether billing may be stated), whether it is installed, and optional
 //! facets. Spawning is the spawn facet (`SpawnFacet`): starting an
 //! agent headless and watching it, behind the spawn module's `Spawner` and
 //! `Observe` seams (`spawn::launch::RegistrySpawner`,
 //! `spawn::observe::RegistryObserver`). Per-runtime message delivery lives
-//! behind `messaging::MessagingHarness`.
+//! behind `messaging::MessagingHarness`. Runtime catalogs bind transports,
+//! work observations, approval channels and focus plans through `runtime`.
 //!
-//! Built-ins pair their descriptor and spawn factory with optional local
-//! session facets in `BUILTINS`. Hosts can link trusted additional harnesses
+//! The registry pairs local session facets with optional spawn factories.
+//! Hosts can link trusted additional harnesses
 //! through `extension::install` before building their core. Snapshot reports
 //! are a separate presentation-only input.
 //! One special case is `HarnessContext::antigravity`:
@@ -36,11 +36,13 @@ pub mod muse;
 pub mod opencode;
 pub mod relay_mcp;
 pub(crate) mod reports;
+pub(crate) mod runtime;
 pub mod sessions;
 
 use crate::relay::claude::AgentEnvironment;
 use crate::relay::contract::transcript::{LocalTranscriptCursor, LocalTranscriptPage};
 use crate::relay::inject::InjectOutcome;
+use crate::relay::local::adapters;
 use crate::relay::process::{ProcessTable, SystemProcesses};
 use crate::relay::spawn::intents::Intent;
 use crate::relay::spawn::launch::{
@@ -55,50 +57,53 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Every harness this core knows, in the order the apps list them. Adding
-/// a harness adds its module's `BUILTIN` here.
-static BUILTINS: &[Registration] = &[
-    codex::REGISTRATION,
-    claude::REGISTRATION,
-    Registration::spawn_only(opencode::BUILTIN),
-    Registration::spawn_only(grok::BUILTIN),
-    Registration::spawn_only(muse::BUILTIN),
-    Registration::spawn_only(devin::BUILTIN),
-    Registration::spawn_only(droid::BUILTIN),
-    Registration::spawn_only(agy::BUILTIN),
-];
-
-/// Keep the public Builtin constructor compatible. Local session facets are
-/// stateless and need no spawn context, even when spawning is disabled.
+/// One session catalog per discovery domain. Only products with a spawn
+/// factory appear in spawn settings, wire capabilities or recovery.
 struct Registration {
-    builtin: Builtin,
-    sessions: Option<(
-        crate::relay::sessions::SessionPartition,
-        &'static dyn sessions::SessionFacet,
-    )>,
+    builtin: Option<Builtin>,
+    sessions: &'static dyn runtime::BuiltinSessions,
+    // Stable, independent ordering of the pre-existing public lists.
+    scan: u8,
+    display: u8,
+    messaging: u8,
 }
 
 impl Registration {
-    const fn spawn_only(builtin: Builtin) -> Self {
-        Self {
-            builtin,
-            sessions: None,
-        }
-    }
-    const fn with_sessions(
-        builtin: Builtin,
-        partition: crate::relay::sessions::SessionPartition,
-        sessions: &'static dyn sessions::SessionFacet,
+    const fn new(
+        sessions: &'static dyn runtime::BuiltinSessions,
+        builtin: Option<Builtin>,
+        [scan, display, messaging]: [u8; 3],
     ) -> Self {
         Self {
             builtin,
-            sessions: Some((partition, sessions)),
+            sessions,
+            scan,
+            display,
+            messaging,
         }
     }
 }
 
+/// Spawn order is declaration order. The final column gives the directory,
+/// sessions.list and transport orders. Ordering never establishes authority.
+static BUILTINS: &[Registration] = &[
+    Registration::new(codex::SESSIONS, Some(codex::BUILTIN), [1, 1, 2]),
+    Registration::new(claude::SESSIONS, Some(claude::BUILTIN), [2, 2, 1]),
+    Registration::new(&adapters::OPENCODE, Some(opencode::BUILTIN), [7, 6, 10]),
+    Registration::new(&adapters::GROK, Some(grok::BUILTIN), [4, 3, 9]),
+    Registration::new(&adapters::MUSE, Some(muse::BUILTIN), [5, 4, 11]),
+    Registration::new(&adapters::DEVIN, Some(devin::BUILTIN), [8, 7, 3]),
+    Registration::new(&adapters::DROID, Some(droid::BUILTIN), [9, 12, 5]),
+    Registration::new(&adapters::ANTIGRAVITY, Some(agy::BUILTIN), [12, 13, 7]),
+    Registration::new(&adapters::CURSOR, None, [10, 8, 4]),
+    Registration::new(&adapters::COPILOT, None, [11, 9, 6]),
+    Registration::new(&adapters::PI, None, [6, 5, 8]),
+    Registration::new(&adapters::OPENCLAW, None, [13, 10, 12]),
+    Registration::new(&adapters::HERMES, None, [14, 11, 13]),
+];
+
 fn builtins() -> impl Iterator<Item = &'static Builtin> {
-    BUILTINS.iter().map(|entry| &entry.builtin)
+    BUILTINS.iter().filter_map(|entry| entry.builtin.as_ref())
 }
 
 /// A harness by its stable id, as Relaycast and the settings name it: only

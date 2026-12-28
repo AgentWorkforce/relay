@@ -127,6 +127,7 @@ methods! {
 
     // Agents on this computer.
     SessionsList = "sessions.list", Always, NoParams => LocalSessions;
+    SessionsNavigation = "sessions.navigation", Always, SessionNavigationParams => SessionNavigation;
     SessionsTitleCapability = "sessions.title.capability", Always, SessionTitleIdentity => SessionTitleCapability;
     SessionsTitleSet = "sessions.title.set", Always, SessionTitleSetParams => SessionTitleUpdated;
     SessionsManagedLaunch = "sessions.managed.launch", Always, ManagedLaunchParams => ManagedSessionStarted;

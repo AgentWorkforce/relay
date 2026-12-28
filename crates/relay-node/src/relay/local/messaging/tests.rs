@@ -64,6 +64,9 @@ fn registry_covers_every_session_kind_with_expected_runtime_order() {
             "claude-desktop-local",
             "claude-terminal",
             "claude-cloud",
+            "codex-spawned",
+            "codex-desktop",
+            "codex-terminal",
             "codex",
             "devin",
             "cursor-cli",
@@ -522,4 +525,173 @@ fn codex_harness_routes_fleet_targets_through_fleet_router() {
         ),
         InjectOutcome::Waiting("The fleet worker registration is temporarily unavailable.".into())
     );
+}
+
+#[test]
+fn codex_runtime_follows_the_verified_owner_and_refuses_foreign_context() {
+    use crate::relay::codex::processes::tests::{
+        codex_process, lock, process, trusted_table, OTHER, SESSION,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let table = Arc::new(trusted_table());
+    let injector = test_injector(home.path(), table.clone());
+    let uid = injector.config.uid;
+    let routes = injector.messaging();
+    let t = Target::new(SessionKind::Codex, SESSION);
+    let route = || routes.harness_for(&t).unwrap().runtime_id();
+    assert_eq!(route(), "codex");
+    table.insert(
+        501,
+        FakeProcess {
+            uid,
+            open_files: vec![lock(SESSION)],
+            has_terminal: true,
+            ..codex_process(5, &["codex"])
+        },
+    );
+    assert_eq!(route(), "codex-terminal");
+    let executable = std::path::PathBuf::from("/Applications/Codex.app/Contents/Resources/codex");
+    table.trust(executable.clone());
+    table.insert(
+        500,
+        FakeProcess {
+            uid,
+            executable: Some("/Applications/Codex.app/Contents/MacOS/Codex".into()),
+            ..process(1, 2)
+        },
+    );
+    table.insert(
+        501,
+        FakeProcess {
+            uid,
+            parent: 500,
+            executable: Some(executable),
+            open_files: vec![lock(SESSION)],
+            ..codex_process(7, &["codex", "app-server"])
+        },
+    );
+    assert_eq!(route(), "codex-desktop");
+    let mut msg = wake_msg("id", "hello", FramingPolicy::Any);
+    msg.payload = msg
+        .payload
+        .with_registration(registration(SessionKind::Codex, OTHER), "delivery");
+    assert!(matches!(
+        routes.deliver(&t, &msg),
+        InjectOutcome::Refused(_)
+    ));
+}
+
+#[test]
+fn managed_capabilities_require_the_right_spawn_and_end_at_takeover() {
+    use crate::relay::harness::{codex::runtimes, runtime::ApprovalChannel};
+    let home = tempfile::tempdir().unwrap();
+    let injector = test_injector(home.path(), Arc::new(FakeProcesses::default()));
+    let mut r = registration(SessionKind::Codex, "11111111-2222-3333-4444-555555555555");
+    assert!(ApprovalChannel::for_spawn(&r).is_none());
+    r.spawn = Some(
+        serde_json::from_value(json!({
+            "harness":"codex","nodeID":"n","nodeName":"node","invocationID":"inv"
+        }))
+        .unwrap(),
+    );
+    let route = |reg: &Registration| {
+        let payload = MessagePayload::new("id", "text").with_registration(reg.clone(), "delivery");
+        runtimes::message_runtime(&injector, &reg.target, Some(&payload))
+            .unwrap()
+            .id
+    };
+    assert_eq!(route(&r), "codex-spawned");
+    assert_eq!(ApprovalChannel::for_spawn(&r).unwrap().label, "Codex");
+    r.spawn.as_mut().unwrap().harness = "claude".into();
+    assert!(ApprovalChannel::for_spawn(&r).is_none());
+    r.target.kind = SessionKind::ClaudeTerminal;
+    assert_eq!(ApprovalChannel::for_spawn(&r).unwrap().label, "Claude");
+    r.target.kind = SessionKind::ClaudeCloud;
+    assert!(ApprovalChannel::for_spawn(&r).is_none());
+    r.target.kind = SessionKind::Codex;
+    let spawn = r.spawn.as_mut().unwrap();
+    spawn.harness = "codex".into();
+    spawn.taken_over_at = Some("2026-11-28T00:00:00Z".into());
+    assert_eq!(route(&r), "codex");
+    assert!(ApprovalChannel::for_spawn(&r).is_none());
+}
+
+#[test]
+fn kind_catalogs_route_exact_sessions_without_granting_control_or_inventing_work() {
+    use crate::relay::{
+        contract::agents::SessionNavigation, harness::runtime, local::LocalSessions,
+    };
+    use SessionKind::*;
+    let home = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let injector = test_injector(home.path(), table.clone());
+    let local = LocalSessions::new((*injector.config).clone(), table);
+    let registry = injector.messaging();
+    let mut targets = Vec::new();
+    for kind in [
+        Grok,
+        GrokOpen,
+        OpenCode,
+        OpenCodeOpen,
+        MuseOpen,
+        Pi,
+        Omp,
+        Devin,
+        Droid,
+        CursorCli,
+        Copilot,
+        Antigravity,
+        OpenClaw,
+        Hermes,
+    ] {
+        let target = Target::new(kind, "shared");
+        let provider = runtime::catalog(&target).expect("missing built-in runtime catalog");
+        let direct = provider.messaging(Arc::new(injector.clone()));
+        for routes in [&direct, &registry] {
+            let handler = routes.harness_for(&target).unwrap();
+            assert_eq!(handler.runtime_id(), kind.as_str());
+            assert!(handler.matches(&target));
+        }
+        assert_eq!(provider.pending(&target), Default::default());
+        assert!(provider.channel(&target).is_none());
+        assert!(!provider.permission_open(&target, "ticket"));
+        assert!(!provider.decide_permission(&target, "ticket", true));
+        assert_eq!(
+            provider.navigate(&local, &target),
+            SessionNavigation::unavailable()
+        );
+        targets.push(target);
+    }
+    assert!(facets::work(&local, &targets).is_empty());
+}
+
+#[test]
+fn shared_discovery_never_allows_a_sibling_or_wrong_session_to_send() {
+    use SessionKind::*;
+    let home = tempfile::tempdir().unwrap();
+    let injector = test_injector(home.path(), Arc::new(FakeProcesses::default()));
+    let registry = injector.messaging();
+    for (kind, sibling) in [
+        (Pi, Omp),
+        (Grok, GrokOpen),
+        (OpenCode, OpenCodeOpen),
+        (OpenClaw, Hermes),
+    ] {
+        let target = Target::new(kind, "shared");
+        for foreign in [
+            registration(sibling, "shared"),
+            registration(kind, "different"),
+        ] {
+            let mut msg = wake_msg("id", "hello", FramingPolicy::Any);
+            msg.payload = msg.payload.with_registration(foreign, "delivery");
+            for outcome in [
+                registry.deliver(&target, &msg),
+                injector.deliver_via_messaging(&target, msg.payload),
+            ] {
+                assert!(
+                    matches!(outcome, InjectOutcome::Refused(reason) if reason.contains("no messaging harness"))
+                );
+            }
+        }
+    }
 }
