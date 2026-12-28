@@ -270,6 +270,21 @@ impl ClaudeCloudHarness {
     pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
         Self { injector }
     }
+    fn deliver_cloud(&self, target: &Target, text: &str) -> InjectOutcome {
+        self.injector
+            .config
+            .sources
+            .remote
+            .send(&self.injector.config, target, text)
+            .unwrap_or_else(|| {
+                claude::send_to_cloud(
+                    &self.injector.config.claude,
+                    &self.injector.claude,
+                    &target.id,
+                    text,
+                )
+            })
+    }
 }
 
 impl MessagingHarness for ClaudeCloudHarness {
@@ -301,12 +316,7 @@ impl MessagingHarness for ClaudeCloudHarness {
         payload: &MessagePayload,
         _framing: FramingPolicy,
     ) -> InjectOutcome {
-        claude::send_to_cloud(
-            &self.injector.config.claude,
-            &self.injector.claude,
-            &target.id,
-            &payload.text,
-        )
+        self.deliver_cloud(target, &payload.text)
     }
 
     fn queue_next_message(
@@ -315,11 +325,6 @@ impl MessagingHarness for ClaudeCloudHarness {
         payload: &MessagePayload,
         _framing: FramingPolicy,
     ) -> InjectOutcome {
-        claude::send_to_cloud(
-            &self.injector.config.claude,
-            &self.injector.claude,
-            &target.id,
-            &payload.text,
-        )
+        self.deliver_cloud(target, &payload.text)
     }
 }

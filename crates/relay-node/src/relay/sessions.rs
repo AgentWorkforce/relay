@@ -19,6 +19,8 @@ use std::path::PathBuf;
 pub struct AutomaticCandidate {
     pub session: DiscoveredSession,
     pub(crate) runtime: Option<crate::relay::process::CodexRuntimeProof>,
+    /// A source admitted this row; registration must obtain its current yes.
+    pub(crate) source_admitted: bool,
 }
 
 impl AutomaticCandidate {
@@ -27,6 +29,7 @@ impl AutomaticCandidate {
         session.live.then_some(Self {
             session,
             runtime: None,
+            source_admitted: false,
         })
     }
 }
