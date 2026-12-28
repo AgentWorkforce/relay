@@ -10,11 +10,101 @@ use super::{DeliveryOutcome, DeliveryState};
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::daemon::Core;
 use crate::relay::spawn::drive::OwnerReply;
-use crate::relay::store::Registration;
+use crate::relay::store::{Registration, SessionKind};
 use crate::relay::workspace::Secret;
+use std::collections::VecDeque;
 use std::sync::{Arc, MutexGuard, PoisonError};
-#[cfg(test)]
 use std::time::{Duration, Instant};
+
+const T3_PAIR_WINDOW: Duration = Duration::from_secs(10 * 60);
+const T3_PAIR_TURNS: usize = 20;
+const T3_RECENT_TURNS: usize = 4096;
+
+struct T3PeerTurn {
+    pair: (String, String),
+    message_id: String,
+    at: Instant,
+}
+
+/// Bound T3-to-T3 wakes at the receiving core, including peers that do not
+/// enforce their own limit. Human input and regular Relay routes bypass it.
+#[derive(Default)]
+pub(super) struct T3PeerTurns(VecDeque<T3PeerTurn>);
+
+impl T3PeerTurns {
+    fn allow(&mut self, a: &str, b: &str, message_id: &str, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|turn| now.duration_since(turn.at) >= T3_PAIR_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        let mut recent = 0;
+        for turn in self
+            .0
+            .iter()
+            .filter(|turn| (turn.pair.0.as_str(), turn.pair.1.as_str()) == pair)
+        {
+            if turn.message_id == message_id {
+                return true;
+            }
+            recent += 1;
+        }
+        if recent >= T3_PAIR_TURNS || self.0.len() >= T3_RECENT_TURNS {
+            return false;
+        }
+        self.0.push_back(T3PeerTurn {
+            pair: (pair.0.into(), pair.1.into()),
+            message_id: message_id.into(),
+            at: now,
+        });
+        true
+    }
+}
+
+fn t3_sender_target<'a>(agent: &'a serde_json::Value, sender_id: &str) -> Option<&'a str> {
+    let metadata = &agent["metadata"];
+    if agent["id"].as_str() != Some(sender_id)
+        || metadata["source"].as_str() != Some("relay-desktop")
+        || metadata["session_kind"].as_str() != Some(SessionKind::T3.as_str())
+    {
+        return None;
+    }
+    metadata["session_id"]
+        .as_str()
+        .filter(|id| crate::relay::harness::t3::is_target_id(id))
+}
+
+fn t3_self_delivery() -> crate::relay::inject::InjectOutcome {
+    crate::relay::inject::InjectOutcome::Refused(
+        "A Relay message cannot be handed back to its originating T3 Code thread.".into(),
+    )
+}
+
+fn t3_message_text(
+    recipient: &str,
+    sender: Option<&str>,
+    delivery: &Delivery,
+    text: String,
+) -> Result<String, crate::relay::inject::InjectOutcome> {
+    if sender == Some(recipient) {
+        return Err(t3_self_delivery());
+    }
+    let mut metadata = serde_json::json!({
+        "creationSource": "mcp",
+        "relayMessageId": delivery.message_id,
+    });
+    if let Some((environment, thread)) = sender.and_then(crate::relay::harness::t3::split_target) {
+        metadata["senderThreadId"] = serde_json::json!(thread);
+        metadata["senderEnvironmentId"] = serde_json::json!(environment);
+    }
+    if let Some(address) = &delivery.sender_address {
+        metadata["senderAddress"] = serde_json::json!(address);
+    }
+    Ok(format!("{text}\n\n[Agent Relay delivery {metadata}]"))
+}
 
 /// What became of a delivery that may be a Relay Connect seat notice
 /// (`Core::took_connect_notice`).
@@ -379,6 +469,14 @@ impl Core {
             InputSource::Teammate => super::policy::without_leader_line(&text),
             _ => text,
         };
+        let text = if held.target.kind == SessionKind::T3 && held.spawn.is_none() {
+            match self.t3_ui_delivery_text(&held, &routed, text).await {
+                Ok(text) => text,
+                Err(outcome) => return outcome,
+            }
+        } else {
+            text
+        };
         tokio::task::spawn_blocking(move || {
             if let Some(authority) = &authority {
                 if let Err(failure) = authority.check(&core, &held) {
@@ -416,6 +514,60 @@ impl Core {
         })
         .await
         .unwrap_or_else(|_| InjectOutcome::InDoubt("the injection stopped unexpectedly".into()))
+    }
+
+    /// T3 Code assigns native message provenance from the authenticated MCP
+    /// caller. An external Relay client can't assert a T3 sender in the tool
+    /// schema, so give the receiving chat the verified Relay sender in its
+    /// prompt.
+    async fn t3_ui_delivery_text(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        text: String,
+    ) -> Result<String, crate::relay::inject::InjectOutcome> {
+        let sender_thread = async {
+            let name = delivery.sender.as_deref()?;
+            let key = self.key_for(registration)?;
+            let workspace = crate::relay::workspace::workspace_route(
+                &registration.base_url,
+                &key,
+                registration.control_url.as_deref(),
+            );
+            let http = crate::relay::sdk_gaps::route_http(&workspace).ok()?;
+            let agent = crate::relay::sdk_gaps::get_agent(&http, name)
+                .await
+                .ok()??;
+            t3_sender_target(&agent, delivery.sender_id.as_deref()?).map(str::to_owned)
+        };
+        if delivery.sender_id.as_deref() == Some(&registration.agent_id) {
+            return Err(t3_self_delivery());
+        }
+        let sender = if matches!(
+            delivery.reason.as_deref(),
+            Some("dm" | "mention" | "thread-reply")
+        ) {
+            tokio::time::timeout(Duration::from_secs(3), sender_thread)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let text = t3_message_text(&registration.target.id, sender.as_deref(), delivery, text)?;
+        if let Some(sender) = sender {
+            if !self.receipt_state().t3_peer_turns.allow(
+                &registration.target.id,
+                &sender,
+                &delivery.message_id,
+                Instant::now(),
+            ) {
+                return Err(crate::relay::inject::InjectOutcome::Refused(
+                    "These T3 Code threads have exchanged too many Relay messages recently.".into(),
+                ));
+            }
+        }
+        Ok(text)
     }
 
     /// The pointer a native turn shows for relayed `text`, with the text
@@ -850,6 +1002,19 @@ mod tests {
     use crate::relay::inject::InjectOutcome;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn t3_peer_turns_count_both_directions_once_and_expire() {
+        let mut turns = T3PeerTurns::default();
+        let now = Instant::now();
+        for index in 0..T3_PAIR_TURNS {
+            assert!(turns.allow("env-a/thread", "env-b/thread", &index.to_string(), now));
+        }
+        assert!(turns.allow("env-b/thread", "env-a/thread", "0", now));
+        assert!(!turns.allow("env-b/thread", "env-a/thread", "new", now));
+        assert!(turns.allow("env-a/thread", "env-c/thread", "new", now));
+        assert!(turns.allow("env-b/thread", "env-a/thread", "new", now + T3_PAIR_WINDOW));
+    }
 
     // #2290 review: a delivery the session's own queue settled is read again
     // at once and is the session's: never held behind an earlier message,

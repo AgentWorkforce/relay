@@ -423,6 +423,7 @@ pub struct DeliveryState {
     /// Deliveries tried and not yet settled, by delivery id. Dropped once
     /// a delivery settles, leaves its queue, or its agent is removed.
     retries: HashMap<String, Retry>,
+    t3_peer_turns: session_text::T3PeerTurns,
     /// Deliveries a session's own queue acknowledged that have not settled,
     /// by delivery id (`DeliveryState::acknowledge`). Dropped once the
     /// delivery settles, or after `ACKNOWLEDGED_FOR`.

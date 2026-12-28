@@ -45,6 +45,7 @@
 
 #[cfg(test)]
 mod tests;
+pub(crate) mod ui;
 
 use super::{
     Builtin, Descriptor, FullAccess, HarnessAdapter, HarnessContext, HarnessId, Installed,
@@ -65,7 +66,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 pub const ID: HarnessId = HarnessId("t3");
@@ -86,7 +87,7 @@ pub const BUILTIN: Builtin = Builtin {
 };
 
 fn adapter(cx: &HarnessContext) -> Arc<dyn HarnessAdapter> {
-    Arc::new(T3Adapter::new(cx))
+    T3Adapter::for_context(cx).expect("T3 adapter requires the access plugin")
 }
 
 /// The variable T3 Code sets in each Claude thread's process to that
@@ -302,7 +303,7 @@ pub fn target_id(environment_id: &str, thread_id: &str) -> String {
     format!("{environment_id}/{thread_id}")
 }
 
-fn split_target(id: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_target(id: &str) -> Option<(&str, &str)> {
     let (environment, thread) = id.split_once('/')?;
     (is_part(environment) && is_part(thread)).then_some((environment, thread))
 }
@@ -512,6 +513,8 @@ pub enum CallError {
     NotSent(String),
     /// T3 Code refused the sign-in (401 or 403): nothing was done.
     SignIn(u16),
+    /// A preceding sign-in refusal is still in backoff.
+    SignInBackoff,
     /// The request may have reached T3 Code and been acted on.
     Lost(String),
     /// T3 Code answered, refusing the request: nothing was done.
@@ -528,6 +531,7 @@ impl std::fmt::Display for CallError {
                 f,
                 "T3 Code refused Agent Relay's sign-in (HTTP {status}); connect T3 Code again"
             ),
+            CallError::SignInBackoff => f.write_str(SIGN_IN_NEEDED),
             CallError::Lost(why) => write!(f, "T3 Code's answer was lost ({why})"),
             CallError::Refused(why) => write!(f, "T3 Code refused the request ({why})"),
             CallError::Tool { code, message } => write!(f, "T3 Code: {message} ({code})"),
@@ -751,6 +755,10 @@ pub struct T3Adapter {
     pub http: Arc<dyn McpHttp>,
     pub timeout: Duration,
     owned: Owned,
+    ui_threads: Mutex<ui::UiThreads>,
+    ui_directories: Mutex<ui::UiDirectories>,
+    /// The last target attempted by the bounded UI archive scan.
+    ui_archive_after: Mutex<Option<Target>>,
     /// The last gate verdict, by MCP address and sign-in: the environment
     /// id, or why T3 Code there is unusable.
     gate: Mutex<Option<Gate>>,
@@ -773,12 +781,24 @@ pub fn owned_path(app_data_dir: &Path) -> PathBuf {
 }
 
 impl T3Adapter {
-    pub fn new(cx: &HarnessContext) -> T3Adapter {
-        T3Adapter::with(
-            cx.t3_code.clone(),
+    /// Share claims and auth backoff across the spawner, lifecycle observer,
+    /// session directory and local injector for this core.
+    pub(crate) fn for_context(cx: &HarnessContext) -> Option<Arc<Self>> {
+        static ADAPTERS: Mutex<BTreeMap<PathBuf, Weak<T3Adapter>>> = Mutex::new(BTreeMap::new());
+
+        let access = cx.t3_code.as_ref()?;
+        let mut adapters = ADAPTERS.lock().unwrap_or_else(|e| e.into_inner());
+        adapters.retain(|_, adapter| adapter.strong_count() > 0);
+        if let Some(adapter) = adapters.get(&cx.app_data_dir).and_then(Weak::upgrade) {
+            return Some(adapter);
+        }
+        let adapter = Arc::new(Self::with(
+            Some(access.clone()),
             Arc::new(SystemMcpHttp),
             &cx.app_data_dir,
-        )
+        ));
+        adapters.insert(cx.app_data_dir.clone(), Arc::downgrade(&adapter));
+        Some(adapter)
     }
 
     pub fn with(
@@ -791,6 +811,9 @@ impl T3Adapter {
             http,
             timeout: REQUEST_TIMEOUT,
             owned: Owned::load(owned_path(app_data_dir)),
+            ui_threads: Mutex::new(ui::UiThreads::default()),
+            ui_directories: Mutex::new(ui::UiDirectories::default()),
+            ui_archive_after: Mutex::new(None),
             gate: Mutex::new(None),
             signed_out: Mutex::new(None),
             windows: cfg!(windows),
@@ -858,9 +881,27 @@ impl T3Adapter {
     /// A gated connection: the server's version and tools pass, and its
     /// environment id, which is returned.
     fn connect(&self, credential: &T3Credential) -> Result<(Connection<'_>, String), CallError> {
-        let opened = Connection::open(self.http.as_ref(), credential, self.timeout);
-        self.note_sign_in(credential, matches!(opened, Err(CallError::SignIn(_))));
-        let mut connection = opened?;
+        if self.held_back(credential) {
+            return Err(CallError::SignInBackoff);
+        }
+        let result = self.open_checked(credential);
+        self.auth_result(credential, &result);
+        result
+    }
+
+    fn auth_result<T>(&self, credential: &T3Credential, result: &Result<T, CallError>) {
+        match result {
+            Ok(_) => self.note_sign_in(credential, false),
+            Err(CallError::SignIn(_)) => self.note_sign_in(credential, true),
+            _ => {}
+        }
+    }
+
+    fn open_checked(
+        &self,
+        credential: &T3Credential,
+    ) -> Result<(Connection<'_>, String), CallError> {
+        let mut connection = Connection::open(self.http.as_ref(), credential, self.timeout)?;
         let version_ok = parse_version(&connection.version).is_some_and(|v| v >= VERSION_FLOOR);
         if !version_ok {
             let (major, minor, patch) = VERSION_FLOOR;
@@ -1352,20 +1393,48 @@ impl SpawnFacet for T3Adapter {
             Err(Refusal::Permanent(why)) => return Some(InjectOutcome::Refused(why)),
             Err(Refusal::Call(error)) => return Some(not_sent(error)),
         };
+        Some(self.queue_message(
+            &mut connection,
+            &credential,
+            &thread,
+            message.delivery_id,
+            message.text,
+        ))
+    }
+}
+
+impl T3Adapter {
+    fn queue_message(
+        &self,
+        connection: &mut Connection<'_>,
+        credential: &T3Credential,
+        thread: &str,
+        delivery_id: &str,
+        text: &str,
+    ) -> InjectOutcome {
         let sent = connection.call(
             "t3_thread_send",
             json!({
                 "threadId": thread,
-                "message": message.text,
+                "message": text,
                 "mode": "queue",
-                "clientRequestId": message.delivery_id,
+                "clientRequestId": delivery_id,
             }),
         );
         if let Err(CallError::SignIn(_)) = sent {
-            self.note_sign_in(&credential, true);
+            self.note_sign_in(credential, true);
         }
-        Some(match sent {
-            Ok(_) => InjectOutcome::Delivered,
+        match sent {
+            Ok(answer)
+                if answer["threadId"].as_str() == Some(thread)
+                    && matches!(
+                        answer["delivery"].as_str(),
+                        Some("started" | "queued" | "steered" | "restarted")
+                    ) =>
+            {
+                InjectOutcome::Delivered
+            }
+            Ok(_) => InjectOutcome::InDoubt("T3 Code returned an unexpected queue receipt.".into()),
             Err(CallError::Lost(why)) => InjectOutcome::InDoubt(format!(
                 "T3 Code may have queued the message ({why}); it is not sent again"
             )),
@@ -1373,7 +1442,7 @@ impl SpawnFacet for T3Adapter {
                 InjectOutcome::Refused(format!("T3 Code refused the message: {message} ({code})"))
             }
             Err(error) => not_sent(error),
-        })
+        }
     }
 }
 
@@ -1385,7 +1454,9 @@ pub const SIGN_IN_NEEDED: &str = "T3 Code needs Agent Relay signed in again; mes
 /// What a failure before anything was sent means for a message.
 fn not_sent(error: CallError) -> InjectOutcome {
     match error {
-        CallError::SignIn(_) => InjectOutcome::Waiting(SIGN_IN_NEEDED.into()),
+        CallError::SignIn(_) | CallError::SignInBackoff => {
+            InjectOutcome::Waiting(SIGN_IN_NEEDED.into())
+        }
         CallError::NotSent(_) | CallError::Refused(_) => InjectOutcome::Waiting(error.to_string()),
         // Only reading the environment came before the send: nothing was sent.
         CallError::Lost(_) | CallError::Tool { .. } => InjectOutcome::Waiting(error.to_string()),
