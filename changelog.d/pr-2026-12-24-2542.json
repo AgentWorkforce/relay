@@ -1,0 +1,10 @@
+{
+  "number": 2542,
+  "title": "fix(relay-node): limit Windows handle scans before Codex delivery",
+  "author": "AgentRelayBot",
+  "mergedAt": "2026-12-24T07:26:20Z",
+  "mergeCommit": "676fae5501bc1dc76903e8e40a066234ccfd0772",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

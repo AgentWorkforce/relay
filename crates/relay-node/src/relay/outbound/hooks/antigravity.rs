@@ -145,7 +145,7 @@ impl Outbound {
         .await
         .ok()
         .flatten()
-        .ok_or_else(OutboundError::not_a_session)?;
+        .ok_or_else(|| OutboundError::not_a_session())?;
         let claimed = answer.get("decision").is_some() || answer.get("injectSteps").is_some();
         let unchanged = self.core.workspace() == workspace
             && self.core.plugins.cloud.identity_sync_generation() == generation;

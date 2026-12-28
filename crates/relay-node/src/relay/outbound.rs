@@ -37,12 +37,13 @@ use crate::relay::connect_presence::RosterEntry;
 use crate::relay::daemon::Core;
 use crate::relay::links::Endpoint;
 use crate::relay::peer::current_uid;
+use crate::relay::process::ProcessInfo;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::sdk_gaps;
 use crate::relay::sessions::{CallerMiss, DiscoveredSession, UnreadableSessionFile};
 use crate::relay::setup::{DirectDelivery, Setup};
 use crate::relay::state::now_ms;
-use crate::relay::store::{Registration, SessionKind};
+use crate::relay::store::{Registration, SessionKind, Target};
 use crate::relay::transport::{self, CoreListener, CoreStream};
 use crate::relay::workspace::Secret;
 use fs2::FileExt;
@@ -57,8 +58,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod caller;
+pub(crate) use caller::WAIT as CALLER_CONTEST_WAIT;
 pub mod channels;
 mod connect_send;
+mod credential_lease;
 mod delegation;
 pub(crate) use delegation::identity as delegation_identity;
 pub(crate) mod fetch;
@@ -75,6 +79,7 @@ pub(crate) mod send_trace;
 mod session_routes;
 mod settings;
 mod socket_path;
+pub(crate) use caller::caller_session;
 use connect_send::ConnectSendKey;
 pub use hints::shell_quote;
 pub(crate) use hints::{
@@ -248,7 +253,18 @@ pub struct OutboundError {
 }
 
 impl OutboundError {
+    #[track_caller]
     pub fn new(status: u16, code: &str, message: impl Into<String>) -> OutboundError {
+        // Some registration/setup/credential gates construct this code
+        // directly rather than using not_a_session(). Cover those too.
+        if code == "not_a_relay_session" {
+            let at = std::panic::Location::caller();
+            crate::relay::diagnostics::write(format_args!(
+                "session attribution: not_a_relay_session callsite={}:{}",
+                at.file(),
+                at.line()
+            ));
+        }
         OutboundError {
             status,
             code: code.into(),
@@ -279,11 +295,29 @@ impl OutboundError {
         )
     }
 
+    #[track_caller]
     pub fn not_a_session() -> OutboundError {
         OutboundError::new(
             403,
             "not_a_relay_session",
             "This command is not running inside a supported live Agent Relay session.",
+        )
+    }
+
+    /// Published Connect clients recognize this exact wire status/code as a
+    /// live probe rejecting its caller. Keep the reason separate from that
+    /// compatibility discriminator so a refusal cannot trigger an install.
+    #[track_caller]
+    pub(crate) fn codex_witness_refused(
+        pid: i32,
+        refusal: crate::relay::sessions::CodexWitnessRefusal,
+    ) -> OutboundError {
+        let (reason, detail) = refusal.diagnostic();
+        crate::relay::diagnostics::attribution_refused(pid, reason);
+        OutboundError::new(
+            403,
+            "not_a_relay_session",
+            format!("Agent Relay cannot verify this Codex caller ({reason}). {detail}"),
         )
     }
 
@@ -314,6 +348,7 @@ impl OutboundError {
         )
     }
 
+    #[track_caller]
     pub fn not_registered() -> OutboundError {
         OutboundError::new(
             403,
@@ -537,6 +572,12 @@ impl Outbound {
             ("POST", "/delegation/redeem") => {
                 self.redeem_delegation_route(pid, uid, &request.query).await
             }
+            ("POST", "/credentials/lease") => self.lease_credential_route(pid, uid, request).await,
+            ("POST", "/credentials/list") => self.list_credential_leases_route(pid, uid).await,
+            ("POST", "/credentials/revoke") => {
+                self.revoke_credential_lease_route(pid, uid, &request.query)
+                    .await
+            }
             ("POST", "/end") => {
                 // Keep the session proved by the kernel lookup. A second
                 // caller lookup could lose attribution and serve as person.
@@ -631,18 +672,67 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
+        let give_up = tokio::time::Instant::now() + caller::WAIT;
+        let has_token = SEND_TOKEN
+            .try_with(|token| token.is_some())
+            .unwrap_or(false);
+        let original = if has_token {
+            let directory = self.core.plugins.sessions.clone();
+            tokio::task::spawn_blocking(move || directory.caller_process(pid))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         match caller_session(&self.core, pid).await {
             Ok(session) => Ok(session),
             Err(CallerMiss::Unreadable(file)) => Err(OutboundError::session_file_unreadable(&file)),
-            Err(CallerMiss::CodexHistoryUnavailable) => match self.token_caller(pid).await {
+            Err(CallerMiss::CodexHistoryUnavailable) => match self.token_caller(original).await {
                 Some(session) => Ok(session),
                 None => Err(OutboundError::codex_history_unavailable()),
             },
-            Err(CallerMiss::Unattributed) => match self.token_caller(pid).await {
+            Err(CallerMiss::CodexWitness(refusal)) => match self.token_caller(original).await {
                 Some(session) => Ok(session),
-                None => Err(OutboundError::not_a_session()),
+                None => Err(OutboundError::codex_witness_refused(pid, refusal)),
             },
-            Err(CallerMiss::NotASession) => Err(OutboundError::not_a_session()),
+            Err(CallerMiss::Unattributed) => match self.token_caller(original).await {
+                Some(session) => Ok(session),
+                None => {
+                    crate::relay::diagnostics::attribution_refused(
+                        pid,
+                        "socket_caller_unattributed",
+                    );
+                    Err(OutboundError::not_a_session())
+                }
+            },
+            // The token is not tried again after the wait. A token-bearing
+            // request whose caller changed during the first look is refused.
+            Err(CallerMiss::Contested(contest)) => {
+                if has_token && original != Some(contest.caller) {
+                    crate::relay::diagnostics::attribution_refused(
+                        pid,
+                        "socket_contested_caller_changed",
+                    );
+                    return Err(OutboundError::not_a_session());
+                }
+                match self.token_caller(original).await {
+                    Some(session) => Ok(session),
+                    None => caller::settled(&self.core.plugins.sessions, *contest, give_up)
+                        .await
+                        .map_err(|_| {
+                            crate::relay::diagnostics::attribution_refused(
+                                pid,
+                                "socket_contested_caller_unsettled",
+                            );
+                            OutboundError::not_a_session()
+                        }),
+                }
+            }
+            Err(CallerMiss::NotASession) => {
+                crate::relay::diagnostics::attribution_refused(pid, "socket_no_session_ancestor");
+                Err(OutboundError::not_a_session())
+            }
         }
     }
 
@@ -652,7 +742,8 @@ impl Outbound {
     /// only for the registration the token was minted for, and only when
     /// that session is one the caller's own host process holds
     /// (`SessionDirectory::caller_among_held`). Anything else names nobody.
-    async fn token_caller(&self, pid: i32) -> Option<DiscoveredSession> {
+    async fn token_caller(&self, original: Option<ProcessInfo>) -> Option<DiscoveredSession> {
+        let original = original?;
         let token = SEND_TOKEN.try_with(Clone::clone).ok().flatten()?;
         if !crate::relay::session_tokens::well_formed(&token)
             || !self.core.store.read(|store| store.session_send_tokens_on())
@@ -668,7 +759,7 @@ impl Outbound {
             return None;
         }
         let directory = self.core.plugins.sessions.clone();
-        tokio::task::spawn_blocking(move || directory.caller_among_held(pid, &target))
+        tokio::task::spawn_blocking(move || directory.caller_among_held(original, &target))
             .await
             .ok()
             .flatten()
@@ -877,8 +968,9 @@ impl Outbound {
             Some(Err(error)) => return Err(error),
             Some(Ok(invitation)) => {
                 return self
+                    .core
                     .connect_join_control(
-                        &session,
+                        &session.target,
                         issuing_site,
                         &requested_id,
                         name,
@@ -978,43 +1070,19 @@ impl Outbound {
                 return Err(error);
             }
         };
-        if joined.connect_id != requested_id {
-            return Err(OutboundError::new(
-                502,
-                "invalid_join_response",
-                "Relay Connect returned a different Connect.",
-            ));
-        }
-        let adopted =
-            ConnectSession::from_join(session.target.clone(), joined)?.issued_by(issuing_site);
-        if adopted.expired() {
-            return Err(OutboundError::new(
-                410,
-                "connect_expired",
-                "This Connect has expired.",
-            ));
-        }
+        let adopted = ConnectSession::from_hosted_join(
+            session.target.clone(),
+            issuing_site,
+            &requested_id,
+            joined,
+        )?;
         let result = self.connect_join_result(&session, &adopted);
-        self.core
-            .connect
-            .lock()
-            .unwrap()
-            .insert(adopted)
-            .map_err(|_| {
-                OutboundError::new(
-                    500,
-                    "connect_save_failed",
-                    "This Connect could not be saved locally.",
-                )
-            })?;
-        if let Some(core) = self.core.arc() {
-            tokio::spawn(async move {
-                core.poll_connects().await;
-            });
-        }
+        self.core.save_connect_seat(adopted, None)?;
         Ok(result)
     }
+}
 
+impl Core {
     /// Joins, or adopts a host seat of, a self-hosted Control room
     /// (`control-room-v1`). A guest joins through the invitation's public
     /// join URL with a private idempotency key persisted before the call, so
@@ -1030,10 +1098,10 @@ impl Outbound {
     /// (`connect_guest_seat_taken` or `connect_name_taken`). That is left as
     /// is; the person asks the host for a new link.
     #[allow(clippy::too_many_arguments)]
-    async fn connect_join_control(
+    pub(crate) async fn connect_join_control(
         &self,
-        session: &DiscoveredSession,
-        site: &'static str,
+        target: &Target,
+        site: &str,
         connect_id: &str,
         name: Option<String>,
         claim: Option<String>,
@@ -1042,6 +1110,39 @@ impl Outbound {
         replacing: Option<ConnectSession>,
         rotation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, OutboundError> {
+        let adopted = self
+            .control_seat(
+                target,
+                site,
+                connect_id,
+                name,
+                claim,
+                seat_token,
+                invitation,
+                replacing.as_ref(),
+            )
+            .await?;
+        let result = adopted.join_public();
+        self.save_connect_seat(adopted, rotation_guard)?;
+        Ok(result)
+    }
+
+    /// The seat [`Self::connect_join_control`] joins or adopts, checked but
+    /// not yet saved: a seat adopted from a site's notice
+    /// (`connect::desktop_seat`) is saved by its caller once the notice's
+    /// delivery consent is checked again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn control_seat(
+        &self,
+        target: &Target,
+        site: &str,
+        connect_id: &str,
+        name: Option<String>,
+        claim: Option<String>,
+        seat_token: Option<Secret>,
+        invitation: crate::relay::connect::control::ControlInvitation,
+        replacing: Option<&ConnectSession>,
+    ) -> Result<ConnectSession, OutboundError> {
         use crate::relay::connect::control::{
             ControlJoin, ControlRequest, ControlRoomSeat, CONTROL_TIMEOUT,
         };
@@ -1052,7 +1153,7 @@ impl Outbound {
                 "A self-hosted Relay Connect room has no host claim; connect create hands its host the seat.",
             ));
         }
-        let client = self.core.plugins.connect_cloud.clone();
+        let client = self.plugins.connect_cloud.clone();
         let call = |request: ControlRequest| {
             let client = client.clone();
             async move {
@@ -1111,7 +1212,7 @@ impl Outbound {
                     ..ControlRoomSeat::default()
                 };
                 ConnectSession::from_control(
-                    session.target.clone(),
+                    target.clone(),
                     site,
                     connect_id,
                     &invitation,
@@ -1129,11 +1230,10 @@ impl Outbound {
                 // `probe-v1-<uuid>`: 45 base64url characters, private to this
                 // core's 0600 state, as Control requires (at least 32).
                 let idempotency_key = self
-                    .core
                     .connect
                     .lock()
                     .unwrap()
-                    .begin_join_attempt(&session.target, &request_hash)
+                    .begin_join_attempt(target, &request_hash)
                     .map_err(|_| {
                         OutboundError::new(
                             500,
@@ -1172,11 +1272,10 @@ impl Outbound {
                         // Only a definite refusal frees the key; an unknown
                         // outcome keeps it, so the retry recovers the seat.
                         if error.status < 500 && error.status != 429 {
-                            self.core
-                                .connect
+                            self.connect
                                 .lock()
                                 .unwrap()
-                                .clear_join_attempt(&session.target, &idempotency_key);
+                                .clear_join_attempt(target, &idempotency_key);
                         }
                         return Err(match error.code.as_str() {
                             "connect_timeout" => OutboundError::new(
@@ -1205,7 +1304,7 @@ impl Outbound {
                 // The roster is best effort: the join already holds the seat.
                 let status = call(status_with(&joined.token)).await.ok();
                 ConnectSession::from_control(
-                    session.target.clone(),
+                    target.clone(),
                     site,
                     connect_id,
                     &invitation,
@@ -1225,10 +1324,11 @@ impl Outbound {
             ));
         }
         // A rotated bearer is the same seat: keep its delivery ledger. Its
-        // caller ([`Self::connect_join`]) holds the seat's delivery lock
+        // caller ([`Outbound::connect_join`]) holds the seat's delivery lock
         // from before the new bearer was checked through this save.
-        if let Some(previous) = replacing.as_ref() {
+        if let Some(previous) = replacing {
             adopted.agent_id = previous.agent_id.clone();
+            adopted.notice_sender_id = previous.notice_sender_id.clone();
             if let (Some(previous), crate::relay::connect::ConnectTransport::ControlRoom(seat)) =
                 (previous.control_seat(), &mut adopted.transport)
             {
@@ -1239,28 +1339,11 @@ impl Outbound {
                 }
             }
         }
-        let result = adopted.join_public();
-        self.core
-            .connect
-            .lock()
-            .unwrap()
-            .insert(adopted)
-            .map_err(|_| {
-                OutboundError::new(
-                    500,
-                    "connect_save_failed",
-                    "This Connect could not be saved locally.",
-                )
-            })?;
-        drop(rotation_guard);
-        if let Some(core) = self.core.arc() {
-            tokio::spawn(async move {
-                core.poll_connects().await;
-            });
-        }
-        Ok(result)
+        Ok(adopted)
     }
+}
 
+impl Outbound {
     fn connect_join_result(&self, caller: &DiscoveredSession, room: &ConnectSession) -> Value {
         let mut result = room.join_public();
         // A self-hosted Control room's seat bearer is Control's alone: it
@@ -1850,7 +1933,7 @@ impl Outbound {
             .core
             .once_spawns_save(|store| store.registration_for(&session.target).cloned())
             .await
-            .ok_or_else(OutboundError::not_registered)?;
+            .ok_or_else(|| OutboundError::not_registered())?;
         let (registration, token) =
             self.core
                 .agent_credential(&registration.name)
@@ -2049,7 +2132,7 @@ impl Outbound {
                         && current.target == registration.target
                 })
                 .map(|(_, token)| token)
-                .ok_or_else(OutboundError::not_registered)
+                .ok_or_else(|| OutboundError::not_registered())
         };
         let mut token = match &registration.gate {
             Some(_) => gate_token()?,
@@ -2863,18 +2946,6 @@ impl Outbound {
         self.admit(&session.target.key())?;
         self.setup.handle(&session, route, request).await
     }
-}
-
-/// The supported live session the process `pid` runs inside, as the
-/// session directory walks up to it. The relay-send socket names its caller
-/// with this, and the bridge uses it to keep sessions from sending as the
-/// person (`relay::person_guard`). A walk that could not finish names no
-/// session.
-pub(crate) async fn caller_session(core: &Core, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
-    let directory = core.plugins.sessions.clone();
-    tokio::task::spawn_blocking(move || directory.caller(pid))
-        .await
-        .unwrap_or(Err(CallerMiss::NotASession))
 }
 
 tokio::task_local! {

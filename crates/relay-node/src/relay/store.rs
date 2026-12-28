@@ -305,6 +305,15 @@ pub struct Registration {
     /// and is not delivered into this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleared: Option<i64>,
+    /// The original Relaycast session binding retained when Claude Code's
+    /// `/clear` moves this registration to a successor conversation. Older
+    /// moved rows lack this proof and cannot use owner recovery.
+    #[serde(
+        rename = "registeredTarget",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub registered_target: Option<Target>,
     /// For an agent enrolled through relaygate (a gate-only install): what
     /// it re-registers with. Absent for every agent registered with a
     /// workspace key, so their records are unchanged.
@@ -389,6 +398,19 @@ impl GateEnrolment {
 }
 
 impl Registration {
+    /// Follow a verified Claude `/clear` without losing the session binding
+    /// Relaycast stored when this agent was registered. The first transition
+    /// is the only one that can establish that original binding; older rows
+    /// already moved without one remain unproven.
+    pub(crate) fn follow_clear(&mut self, old: &Target, new: &Target, at_ms: i64) {
+        if self.cleared.is_none() {
+            self.registered_target = Some(old.clone());
+        }
+        self.target = new.clone();
+        self.cleared = Some(at_ms);
+        self.missing_since = None;
+    }
+
     /// The machine half of this agent's address: `<prefix>-<agent id>` for
     /// a session on its own direct node (the agent id keeps it unique beside
     /// another session on the same computer), the node name for an agent on
@@ -931,8 +953,9 @@ pub struct Store {
     /// Forward-only, local binding of an immutable Relaycast agent id to the
     /// signed-in person present when this desktop registered it, or, for a
     /// spawned agent, the person its spawn node was claimed for once the
-    /// agent's record names them (`spawn::credit`). Older agents have no
-    /// entry and remain unknown.
+    /// agent's record names them (`spawn::credit`). A person without a
+    /// Cloud workspace can still be the registration's owner for aliases.
+    /// Registrations created without known ownership have no entry.
     #[serde(
         rename = "agentOwners",
         default,

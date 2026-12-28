@@ -40,6 +40,7 @@ import { registerStatusCommand } from './commands/status.js';
 import { registerLocalWorkflowCommands } from './commands/local-workflow.js';
 import { registerCloudCommands } from './commands/cloud.js';
 import { registerDelegatesCommands } from './commands/delegates.js';
+import { registerAuthCommands } from './commands/auth.js';
 import { registerWorkspaceCommands } from './commands/workspace.js';
 import { registerInitCommand } from './commands/init.js';
 import { registerObserverCommands } from './commands/observer.js';
@@ -428,6 +429,7 @@ export function createProgram(options: { name?: string; helperEnv?: NodeJS.Proce
   registerSetupCommands(program);
   registerCloudCommands(program);
   registerDelegatesCommands(program);
+  registerAuthCommands(program);
   registerInitCommand(program, { cliVersion: VERSION });
   registerWorkspaceCommands(program);
   registerObserverCommands(program);

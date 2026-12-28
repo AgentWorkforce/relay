@@ -124,6 +124,44 @@ pub fn managed_daemon_executable(home: &Path) -> Option<PathBuf> {
         .find(|path| crate::platform::exe::is_executable(path))
 }
 
+/// Why `codex app-server daemon start` failed, in words; `None` when it
+/// exited 0. A start that fails leaves only the proxy's own error (no
+/// control socket) without this, which does not say why no daemon runs:
+/// for example "managed standalone Codex install not found" from a
+/// command-line Codex whose home has no managed package.
+fn daemon_start_problem(
+    starter: &Path,
+    outcome: &crate::relay::codex::runner::RunOutcome,
+) -> Option<String> {
+    use crate::relay::codex::runner::{stderr_tail, RunOutcome};
+    let command = format!("`{} app-server daemon start`", starter.display());
+    match outcome {
+        RunOutcome::Exited { code: 0, .. } => None,
+        RunOutcome::Exited {
+            code,
+            stdout,
+            stderr,
+        } => {
+            let tail = stderr_tail(if stderr.trim().is_empty() {
+                stdout
+            } else {
+                stderr
+            });
+            Some(if tail.is_empty() {
+                format!("{command} exited {code} with no output")
+            } else {
+                format!("{command} exited {code}: {tail}")
+            })
+        }
+        RunOutcome::TimedOut => Some(format!(
+            "{command} did not finish within {}s",
+            DAEMON_TIMEOUT.as_secs()
+        )),
+        RunOutcome::InputIncomplete => Some(format!("{command} did not take its input")),
+        RunOutcome::NotStarted(error) => Some(format!("{command} could not run: {error}")),
+    }
+}
+
 /// Codex on this computer.
 pub struct CodexAdapter {
     pub codex: CodexConfig,
@@ -183,20 +221,21 @@ impl CodexAdapter {
     }
 
     /// Starts the daemon if it is not running; one already running answers
-    /// at once. Its own answer does not matter: the proxy fails if no
-    /// daemon came up. The managed package's binary is used when it is
+    /// at once. Its answer does not stop the launch (the proxy fails if no
+    /// daemon came up), but a failed start is returned in words so that
+    /// failure can say why no daemon came up. The managed package's binary is used when it is
     /// installed, not `cli`: a version-managed CLI older than that package
     /// cannot start it. It starts in `config`'s home; with `account`,
     /// without the variables that would sign it in some other way
     /// (`CodexRunner::run_in_account`). Another home without a managed
     /// package of its own runs the default home's.
-    fn start_daemon_in(&self, cli: &Path, config: &CodexConfig, account: bool) {
+    fn start_daemon_in(&self, cli: &Path, config: &CodexConfig, account: bool) -> Option<String> {
         let starter = managed_daemon_executable(&config.home)
             .or_else(|| managed_daemon_executable(&self.codex.home))
             .unwrap_or_else(|| cli.to_path_buf());
         let (home, sqlite_home) = (&config.home, &config.sqlite_home);
         let start = ["app-server", "daemon", "start"].map(String::from);
-        let _ = match &self.systemd_run {
+        let outcome = match &self.systemd_run {
             // A daemon started from the core's cgroup would end with it.
             Some(systemd_run) => {
                 let arguments: Vec<String> = scope_arguments(&scope_unit(&random_uuid()))
@@ -230,6 +269,7 @@ impl CodexAdapter {
                 .runner
                 .run_in_home(&starter, &start, DAEMON_TIMEOUT, home, sqlite_home),
         };
+        daemon_start_problem(&starter, &outcome)
     }
 
     /// The home a Codex process without `CODEX_HOME` runs in: `~/.codex`.
@@ -273,7 +313,7 @@ impl CodexAdapter {
             && (codex_daemon_possible(home) || (other && codex_daemon_possible(&self.codex.home)))
         {
             if let Some(cli) = &cli {
-                self.start_daemon_in(cli, &config, other);
+                let _ = self.start_daemon_in(cli, &config, other);
             }
         }
         let Some(cli) =
@@ -497,7 +537,12 @@ impl SpawnFacet for CodexAdapter {
                     return Err(LaunchError::Failed(problem));
                 }
             }
-            self.start_daemon_in(&cli, &config, account);
+            let daemon = self.start_daemon_in(&cli, &config, account);
+            // A failure after a failed daemon start carries that start's answer.
+            let with_daemon = |message: String| match &daemon {
+                Some(problem) => format!("{message}; {problem}"),
+                None => message,
+            };
             let (home, sqlite_home) = (&config.home, &config.sqlite_home);
             let executable = self.proxy_executable(&cli, &config);
             let stream = if account {
@@ -506,7 +551,9 @@ impl SpawnFacet for CodexAdapter {
                 self.runner.proxy_in_home(&executable, home, sqlite_home)
             }
             .map_err(|error| {
-                LaunchError::Failed(format!("could not reach Codex's app-server: {error}"))
+                LaunchError::Failed(with_daemon(format!(
+                    "could not reach Codex's app-server: {error}"
+                )))
             })?;
             let access = if launch.full_access {
                 Access::Full
@@ -541,7 +588,9 @@ impl SpawnFacet for CodexAdapter {
                 },
             )
             .map_err(|error| {
-                LaunchError::Failed(format!("Codex did not start a thread: {error}"))
+                LaunchError::Failed(with_daemon(format!(
+                    "Codex did not start a thread: {error}"
+                )))
             })?;
             let target = Target::new(SessionKind::Codex, started.thread_id.to_lowercase());
             let task = match started.turn {
@@ -563,7 +612,7 @@ impl SpawnFacet for CodexAdapter {
             })
         })();
         if let Err(error) = &result {
-            crate::relay::diagnostics::write(format_args!("Agent Relay Codex launch failed: {}; argv=not applicable (app-server RPC); exit_status=not applicable; stderr_tail=unavailable over RPC",
+            crate::relay::diagnostics::write(format_args!("Agent Relay Codex launch failed: {}; argv=not applicable (app-server RPC); exit_status and stderr_tail: in the reason (proxy and daemon start)",
                 super::diagnostics::redact(&error.code())));
         }
         result

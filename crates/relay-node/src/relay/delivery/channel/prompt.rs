@@ -67,6 +67,17 @@ impl Core {
         saved
     }
 
+    /// The hosted MCP entry a session of `kind` has its tools from: a
+    /// Desktop profile names its own for Codex chats ([`hosted_mcp::server_for`]),
+    /// the one it installs; every other session has the stock entry.
+    pub(crate) fn hosted_mcp_server(&self, kind: SessionKind) -> String {
+        if kind == SessionKind::Codex {
+            hosted_mcp::server_for(&self.config)
+        } else {
+            hosted_mcp::MCP.into()
+        }
+    }
+
     /// The lines after a channel injection's attribution: how to reply in
     /// the latest post's thread, then the host's note when the app the
     /// session runs in does not show relayed messages (as for a DM).
@@ -109,7 +120,9 @@ impl Core {
                 .read(|store| store.link_address_for(registration, &self.machine_prefix))
         });
         let access = self.relay_mcp_access(&registration.target);
+        let server = self.hosted_mcp_server(kind);
         let lines = ChannelReply {
+            server: &server,
             access,
             channel,
             thread_id: thread,
@@ -195,7 +208,9 @@ impl Core {
                 &link_address,
             );
         }
-        hosted_mcp::dm_reply_hint(
+        let server = self.hosted_mcp_server(registration.target.kind);
+        hosted_mcp::dm_reply_hint_for(
+            &server,
             access,
             &recipient,
             &delivery.message_id,

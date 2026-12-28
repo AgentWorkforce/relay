@@ -923,6 +923,51 @@ mod tests {
         assert!(discover(&config, &table, current_uid()).is_empty());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pi_and_omp_discovery_keep_a_readable_registry_after_an_incomplete_scan() {
+        use crate::relay::process::{FakeProcess, FakeProcesses, OpenFilesError, ProcessSnapshot};
+        use std::sync::Arc;
+
+        let (_temp, mut config, _held, _) = fixture();
+        let registry = config
+            .runtime
+            .join("123456789012345678901234567890ab/session.json");
+        let pid = std::process::id() as i32;
+        let uid = current_uid();
+        let raw = Arc::new(FakeProcesses::default());
+        raw.insert(
+            pid,
+            FakeProcess {
+                uid,
+                open_files: vec![registry],
+                ..FakeProcess::default()
+            },
+        );
+        raw.open_files_errors
+            .lock()
+            .unwrap()
+            .insert(pid, OpenFilesError::Unavailable);
+
+        for flavor in [Flavor::Pi, Flavor::Omp] {
+            config.flavor = flavor;
+            let snapshot = ProcessSnapshot::new(raw.clone());
+            // Discovery can arrive after another consumer cached the
+            // failure of the stricter descriptor lookup.
+            assert!(matches!(
+                snapshot.scan_opened_files(pid),
+                Err(OpenFilesError::Unavailable)
+            ));
+            let rows = discover(&config, &snapshot, uid);
+            assert_eq!(rows.len(), 1, "{flavor:?}");
+            assert_eq!(rows[0].target, Target::new(flavor.kind(), ID));
+            assert_eq!(
+                snapshot.scan_open_files(pid),
+                Err(OpenFilesError::Unavailable)
+            );
+        }
+    }
+
     #[test]
     fn two_live_runtimes_cannot_claim_the_same_session() {
         let (_temp, config, _held, _) = fixture();

@@ -60,6 +60,7 @@ const expectedLeafCommands = [
   'delegates revoke',
   'delegates revoke-all',
   'delegates claim',
+  'auth lease',
   'cloud integration catalog',
   'cloud integration connections',
   'cloud integration connect',
@@ -180,14 +181,14 @@ describe('createProgram output redaction', () => {
     }) as never);
     try {
       await expect(
-        program.parseAsync(['node', 'agent-relay', 'status', '--workspce-key=rk_live_0123456789abcdef'])
+        program.parseAsync(['node', 'agent-relay', 'status', '--workspce-key=rk_live_fixture_key_abcdef'])
       ).rejects.toThrow();
     } finally {
       spy.mockRestore();
     }
     const stderr = writes.join('');
     expect(stderr).toContain('rk_live_…cdef');
-    expect(stderr).not.toContain('rk_live_0123456789abcdef');
+    expect(stderr).not.toContain('rk_live_fixture_key_abcdef');
   });
 });
 

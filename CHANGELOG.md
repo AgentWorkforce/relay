@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- feat(relay-node): OpenCode 2.x plugin and owner questions (#2578, miyaontherelay, 2026-12-27)
+- feat(relay-node): spawn OpenCode 2.x agents (#2574, miyaontherelay, 2026-12-27)
+- feat(relay-node): recognize routine work handed over by an attested owner bot (#2552, khaliqgant, 2026-12-27)
+- feat(cli): lease short-lived provider credentials with relay auth lease (#2537, khaliqgant, 2026-12-23)
+- feat(relay-node): inject MCP-made Relay Connect rooms by adopting the chat&#39;s seat from the site&#39;s notice (#2525, khaliqgant, 2026-12-22)
 - feat(relay-node): apply model and reasoning options across native spawn harnesses (#2522, khaliqgant, 2026-12-22)
 - feat(relay-node): support per-agent model and reasoning effort for MCP spawns (#2518, khaliqgant, 2026-12-22)
 - feat(relay-node): escalate OpenCode, Pi and Oh My Pi questions to the owner&#39;s inbox (#2520, miyaontherelay, 2026-12-22)
@@ -20,8 +25,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - feat(relay-node): keep a Cloud answer&#39;s Retry-After (#2513, miyaontherelay, 2026-12-21)
 - feat(relay-node): accept an optional source on SessionOverviewParams (#2511, miyaontherelay, 2026-12-21)
 
+### Changed
+
+- docs(agents): routine work under an owner delegate line is assigned work (#2553, khaliqgant, 2026-12-27)
+- chore(security): disable npm install scripts and harden the publish workflow (#2561, willwashburn, 2026-12-27)
+- Scope Codex join hooks and hints to the Desktop profile (#2424, AgentRelayBot, 2026-12-26)
+
 ### Fixed
 
+- fix(core): persist Windows native input journals at long paths (#2562, khaliqgant, 2026-12-28)
+- fix(relay-node): admit and deliver source-backed cloud sessions with fresh authority (#2554, khaliqgant, 2026-12-28)
+- fix(relay-node): identify OpenCode 2 shell replies (supersedes #2549) (#2583, miyaontherelay, 2026-12-28)
+- fix(relay-node): show the redacted command in spawned Claude and Codex approval prompts (#2548, khaliqgant, 2026-12-27)
+- fix(relay-node): recover historical owners across Desktop harnesses (#2573, khaliqgant, 2026-12-27)
+- fix(relay-node): send Codex 0.180&#39;s async questions to the owner&#39;s inbox (#2570, miyaontherelay, 2026-12-25)
+- fix(relay-node): say why a Codex spawn&#39;s app-server closed the proxy (#2569, miyaontherelay, 2026-12-25)
+- fix(relay-node): start OpenCode spawns on nodes that launch OpenCode through a shim (#2568, miyaontherelay, 2026-12-25)
+- fix(relay-node): send a spawned Grok&#39;s first-turn question at once as its spawn&#39;s agent (#2565, miyaontherelay, 2026-12-25)
+- fix(relay-node): native owner approvals, replies and caller diagnostics (#2563, kjgbot, 2026-12-25)
+- fix(relay-node): send a spawned agent&#39;s first-turn question instead of dropping it (#2564, miyaontherelay, 2026-12-25)
+- fix(relay-node): bind all Desktop registrations to Cloud owner (#2558, khaliqgant, 2026-12-24)
+- fix(relay-node): recover historically owned Codex Desktop registrations (#2425, AgentRelayBot, 2026-12-24)
+- fix(relay-node): preserve ownership of Codex Desktop registrations (#2411, khaliqgant, 2026-12-24)
+- fix(relay-node): verify the Antigravity app once per caller lookup (#2559, khaliqgant, 2026-12-24)
+- fix(antigravity): wait through command background window (#2555, khaliqgant, 2026-12-24)
+- fix(relay-node): give native test receipts time to arrive (#2490, wilson-swe, 2026-12-24)
+- fix(relay-node): limit Windows handle scans before Codex delivery (#2542, AgentRelayBot, 2026-12-24)
+- fix(relay-node): keep words typed beside owner-inbox choices (#2540, miyaontherelay, 2026-12-23)
+- fix(relay-node): tell apart Antigravity chats that start a command moments apart (#2539, khaliqgant, 2026-12-23)
+- fix(relay-node): name the calling Antigravity chat on Windows (#2535, khaliqgant, 2026-12-23)
+- fix(relay-node): relay init --tools leaves Devin&#39;s config alone unless Devin is selected (#2528, replicas-connector&#91;bot&#93;, 2026-12-23)
+- fix(relay-node): stop a background command from blocking other Antigravity chats (#2534, khaliqgant, 2026-12-23)
+- fix(relay-node): recognize Codex guardian review threads (#2527, kvdb, 2026-12-22)
+- fix(relay-node): identify an Antigravity chat whose shell execs the relay CLI (#2530, khaliqgant, 2026-12-22)
 - fix(relay-node): attribute Antigravity callers across long sibling turns (#2524, khaliqgant, 2026-12-22)
 - fix(relay-node): owner-inbox follow-ups: restart, account switch and #2521 review (#2523, miyaontherelay, 2026-12-22)
 - fix(relay-node): owner-inbox follow-ups from #2516 review (#2521, miyaontherelay, 2026-12-22)

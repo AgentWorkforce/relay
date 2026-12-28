@@ -277,6 +277,7 @@ jobs:
           relay::codex::router::native::tests::windows_t3_
           relay::codex::tests::discovery_reports_each_running_signal
           relay::codex::tests::recent_and_open_threads
+          relay::codex::processes::tests::windows_probe_reply_client_requires_no_handle_scan
           relay::codex::ipc::
           relay::local::runtime_registration::
           relay::process::windows::
@@ -293,13 +294,15 @@ jobs:
           relay::process::windows_signing::
       # Antigravity hook delivery on Windows: the install layout and the
       # `cmd /s /c` hook chain under the Windows process table's path forms
-      # (its Authenticode check runs with windows_signing above).
+      # (its Authenticode check runs with windows_signing above), and which
+      # chat a tool shell belongs to.
       - name: Test Windows Antigravity proof
         shell: bash
         run: >-
           cargo test --locked --lib --
           relay::antigravity::tests::windows_
           relay::antigravity::tests::install_layouts_
+          relay::antigravity::tests::recorded::
       - name: Test Windows Antigravity wake sidecar
         run: 'cargo test --locked --lib relay::cli::antigravity_sidecar::tests::'
 

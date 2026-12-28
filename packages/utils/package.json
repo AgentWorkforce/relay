@@ -97,7 +97,6 @@
     "build": "npm run clean && npm run build:esm && npm run build:cjs",
     "build:esm": "tsc",
     "build:cjs": "node ./scripts/build-cjs.mjs",
-    "postbuild": "npm run build:cjs",
     "prepack": "if [ -d node_modules ]; then npm run build; else true; fi",
     "clean": "rm -rf dist",
     "test": "vitest run",

@@ -1,0 +1,10 @@
+{
+  "number": 2530,
+  "title": "fix(relay-node): identify an Antigravity chat whose shell execs the relay CLI",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-22T21:50:35Z",
+  "mergeCommit": "01af78d66cfc8c7173bc8e6fcf3296f2f1f7eeb9",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

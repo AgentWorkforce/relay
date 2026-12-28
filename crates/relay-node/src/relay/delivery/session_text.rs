@@ -1,8 +1,8 @@
 //! The text a delivery puts into a session.
 
 use super::policy::{
-    injected_text, with_attachments, with_leader_line, with_owner_authority_line, with_owner_line,
-    Delivery,
+    injected_text, with_attachments, with_leader_line, with_owner_authority_line,
+    with_owner_delegate_line, with_owner_line, Delivery,
 };
 #[cfg(test)]
 use super::Retry;
@@ -12,9 +12,22 @@ use crate::relay::daemon::Core;
 use crate::relay::spawn::drive::OwnerReply;
 use crate::relay::store::Registration;
 use crate::relay::workspace::Secret;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError};
 #[cfg(test)]
 use std::time::{Duration, Instant};
+
+/// What became of a delivery that may be a Relay Connect seat notice
+/// (`Core::took_connect_notice`).
+pub(super) enum NoticeTaken {
+    /// Not a notice the core answered: deliver it as any message.
+    Not,
+    /// Answered (a room woken or a seat adopted) and settled.
+    Taken,
+    /// The chat's delivery consent changed to this decision while the
+    /// notice's seat was claimed: nothing was adopted, and the notice takes
+    /// the decision's path.
+    Reconsent(crate::relay::claude_delivery_policy::Decision),
+}
 
 /// Why a delivery admitted before the organization's hold began waits.
 pub(crate) const HELD_SINCE: &str =
@@ -52,6 +65,23 @@ impl InputSource {
 
 fn requester_native_input(enabled: bool, registration: &Registration, delivery: &Delivery) -> bool {
     enabled && crate::relay::spawn::from_requester(registration, delivery)
+}
+
+/// What a hand-over refused for a lapsed owner delegate verdict reports:
+/// handed over when the session already holds the message from an earlier
+/// pass, so nothing new goes in and the provider keeps it; else waiting.
+fn owner_delegate_lapsed_outcome(already_held: bool) -> crate::relay::inject::InjectOutcome {
+    use crate::relay::inject::InjectOutcome;
+    match already_held {
+        true => InjectOutcome::Accepted(
+            "The session already holds this message; the owner delegate verdict lapsed, \
+             so nothing new goes in."
+                .into(),
+        ),
+        false => {
+            InjectOutcome::Waiting("The owner delegate verdict lapsed; verifying it again.".into())
+        }
+    }
 }
 
 impl Core {
@@ -377,6 +407,22 @@ impl Core {
             if let Some(waiting) = core.hand_over_held(&held, &routed) {
                 return waiting;
             }
+            // Only a verdict current at the hand-over reaches the session.
+            // A lapsed one goes no further, as a hold does: the retry formats
+            // the message again, with a fresh verdict or as a peer's, so the
+            // text handed over is always the one its receipt recorded. When
+            // the session already holds the message from an earlier pass,
+            // that refusal before sending keeps it the provider's: it stays
+            // handed over (and its reply allowed), and the retry observes it.
+            if source == InputSource::Peer && core.owner_delegate_lapsed(&routed.id, &text) {
+                return owner_delegate_lapsed_outcome(
+                    core.peer_handoff_selected(&routed)
+                        || injector.codex_recorded(
+                            &held.target,
+                            &super::policy::MessageRef::of(&routed.message_id),
+                        ),
+                );
+            }
             // A teammate's turn that lost its plugin between classification
             // and delivery goes the peer way, as its text already says.
             let native = matches!(
@@ -460,6 +506,55 @@ impl Core {
             Some(detail),
         );
         true
+    }
+
+    /// Whether `delivery` was a Relay Connect seat notice that the core
+    /// answered itself (`connect::desktop_seat`): from the room's verified
+    /// notice sender, it woke the chat's room inbox or adopted a seat the
+    /// app granted, so the room's own messages reach the
+    /// chat with their text. Such a notice is marked handled, acknowledged
+    /// and recorded as skipped, never injected. Any other message, or a
+    /// notice the core could not answer, goes on to be injected as before.
+    pub(super) async fn took_connect_notice(
+        self: &Arc<Self>,
+        registration: &Registration,
+        delivery: &Delivery,
+        (workspace, base, token): (&WorkspaceScope, &str, &Secret),
+    ) -> NoticeTaken {
+        use crate::relay::connect::desktop_seat::SeatNotice;
+        let Some(room) = crate::relay::connect::desktop_seat::notice_room(delivery) else {
+            return NoticeTaken::Not;
+        };
+        let taken = self.take_seat_notice(registration, delivery, &room).await;
+        if let SeatNotice::ConsentChanged(decision) = taken {
+            return NoticeTaken::Reconsent(decision);
+        }
+        let Some(detail) = taken.taken_detail() else {
+            return NoticeTaken::Not;
+        };
+        // The notice is settled for good before it is acknowledged: a lost
+        // acknowledgement brings it back to the handled check in `handle`,
+        // which acknowledges it again, never to adoption. A record that
+        // cannot be saved leaves it unacknowledged for the next pass.
+        if self
+            .store
+            .remember(|store| store.record_injected(&delivery.id))
+            .is_err()
+        {
+            return NoticeTaken::Taken;
+        }
+        let _ = self
+            .relaycast_ack(workspace, base, token, &delivery.id)
+            .await;
+        // A notice the person approved is settled like any approved message.
+        self.claude_delivery.finish(&delivery.id);
+        self.record(
+            registration,
+            delivery,
+            DeliveryOutcome::Skipped,
+            Some(detail.into()),
+        );
+        NoticeTaken::Taken
     }
 
     /// Whether `delivery` is a teammate's direct message that the session's
@@ -608,7 +703,9 @@ impl Core {
         let message = saved.unwrap_or(delivery);
         if owner {
             let text = with_attachments(
-                message.text.clone().unwrap_or_default(),
+                // Native messages have no attribution header. Keep a copied
+                // approval line in their body from becoming a core frame.
+                super::policy::frame::body(message.text.as_deref().unwrap_or_default()),
                 &message.attachments,
             );
             // These harnesses answer through the session socket, without
@@ -673,6 +770,24 @@ impl Core {
             && !native
             && leader.is_none()
             && self.teammate_native_turn(registration, delivery).await;
+        // A bot the person operates hands over the person's routine work.
+        // Only Agent Relay Cloud's verdict for this exact message says so
+        // (`Core::owner_delegate_sent`), and only where nothing above
+        // already framed the sender. A session whose host owns its input
+        // takes such a bot's message on its inbox route as a peer's
+        // (`owner_route_absent`); elsewhere the same verdict already made
+        // it the owner's native input, or proved an ordinary peer.
+        let owner_delegate = match relayed
+            && !native
+            && !teammate
+            && !from_requester
+            && leader.is_none()
+            && delivery.sender.is_some()
+            && self.owner_route_absent(registration).await
+        {
+            true => self.owner_delegate_sent(registration, delivery).await,
+            false => None,
+        };
         let text = injected_text(message, &registration.name, via_webhook, lines.as_deref());
         let text = if native || teammate {
             text.replacen(super::policy::PEER_HEADER, super::policy::NATIVE_HEADER, 1)
@@ -693,6 +808,15 @@ impl Core {
             true => with_owner_line(&text),
             false => text,
         };
+        // Named as the attribution names the sender, which a kept copy
+        // reads back (`policy::with_owner_delegate_line_again`).
+        let text = match (owner_delegate, delivery.sender.as_deref()) {
+            (Some(expires_at_ms), Some(name)) => {
+                self.remember_owner_delegate(delivery, expires_at_ms);
+                with_owner_delegate_line(&text, name)
+            }
+            _ => text,
+        };
         let source = if native {
             InputSource::Requester
         } else if teammate {
@@ -703,6 +827,87 @@ impl Core {
             InputSource::Peer
         };
         (text, hint, source)
+    }
+
+    /// Remembers when the verdict behind `delivery`'s owner delegate line
+    /// expires, forgetting every verdict that already has. Recorded under
+    /// its delivery id, which delivery checks, and under its message id,
+    /// which a kept copy's `read` checks (`Core::kept_owner_delegate_lapsed`);
+    /// a re-check rebuilds a kept message with its message id as both.
+    fn remember_owner_delegate(&self, delivery: &Delivery, expires_at_ms: i64) {
+        let now = self.owner_input_now_ms();
+        let mut state = self.receipt_state();
+        state.owner_delegate_expiry.retain(|_, at| *at > now);
+        for id in [&delivery.id, &delivery.message_id] {
+            state
+                .owner_delegate_expiry
+                .insert(id.to_string(), expires_at_ms);
+        }
+    }
+
+    /// Asks Cloud again for the verdict behind `text`'s owner delegate line
+    /// when the one recorded here lapsed, or none is (after a restart), and
+    /// records a positive one, as formatting `delivery` would
+    /// (`Core::owner_delegate_sent`). For recovery of an offer handed over
+    /// with that text, which advances it only on a current verdict. The line
+    /// must name `delivery`'s own sender, and the session still have no
+    /// owner route.
+    pub(crate) async fn refresh_owner_delegate(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        text: &str,
+    ) {
+        if !self.owner_delegate_lapsed(&delivery.id, text)
+            || super::policy::owner_delegate_name(text).as_deref() != delivery.sender.as_deref()
+            || !self.owner_route_absent(registration).await
+        {
+            return;
+        }
+        if let Some(expires_at_ms) = self.owner_delegate_sent(registration, delivery).await {
+            self.remember_owner_delegate(delivery, expires_at_ms);
+        }
+    }
+
+    /// Whether a verdict recorded for `id` (a delivery or message id) is
+    /// still current.
+    fn owner_delegate_verdict_current(&self, id: &str) -> bool {
+        let now = self.owner_input_now_ms();
+        self.receipt_state()
+            .owner_delegate_expiry
+            .get(id)
+            .is_some_and(|at| *at > now)
+    }
+
+    /// Whether `kept`'s proven owner delegate framing outlived its verdict.
+    /// The seal proves only what this core wrote, not that the verdict
+    /// behind it is still current, so a sealed read checks it as delivery
+    /// does.
+    pub(crate) fn kept_owner_delegate_lapsed(
+        &self,
+        kept: &crate::relay::message_pointer::Kept,
+    ) -> bool {
+        kept.verified_framing() == crate::relay::message_pointer::Framing::OwnerDelegate
+            && !self.owner_delegate_verdict_current(&kept.message_id)
+    }
+
+    /// Whether `text` carries an owner delegate line whose verdict expired,
+    /// or was never recorded here, so it may not reach the session as it is.
+    /// Reads the recorded verdict without taking it, so concurrent reads of
+    /// one message each see it; `remember_owner_delegate` drops it once it
+    /// expires, and every new attempt records its own.
+    pub(crate) fn owner_delegate_lapsed(&self, delivery_id: &str, text: &str) -> bool {
+        super::policy::owner_delegate_framed(text)
+            && !self.owner_delegate_verdict_current(delivery_id)
+    }
+
+    /// `text` as a read may show it now: without its owner delegate line
+    /// once the verdict behind it lapsed (`owner_delegate_lapsed`).
+    pub(crate) fn owner_delegate_current(&self, delivery_id: &str, text: String) -> String {
+        match self.owner_delegate_lapsed(delivery_id, &text) {
+            true => super::policy::without_owner_delegate_line(&text),
+            false => text,
+        }
     }
 
     /// The delivery state for a native receipt, still usable after a thread
@@ -743,6 +948,16 @@ impl Core {
                 handed_over: false,
             },
         );
+    }
+
+    /// Records `delivery_id` as handed over by an earlier pass, as a
+    /// provider's acknowledgment does, without asking for a queue read.
+    #[cfg(test)]
+    pub(crate) fn hold_handed_over_retry(&self, delivery_id: &str, agent: &str) {
+        self.hold_delivery_retry(delivery_id, agent, Duration::from_secs(60));
+        if let Some(retry) = self.receipt_state().retries.get_mut(delivery_id) {
+            retry.handed_over = true;
+        }
     }
 
     /// Whether `delivery_id` still waits out its retry.

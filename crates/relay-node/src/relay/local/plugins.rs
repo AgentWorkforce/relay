@@ -62,15 +62,16 @@ pub fn plugins_for(
     plugins_with_options(config, agent_environment, profile, true, Default::default())
 }
 
-/// `plugins_for`; `install_pi_at_start` false (a core `relay init`
-/// manages) leaves Pi's folder alone until `pi_extension` is turned on.
+/// `plugins_for`; `install_unasked` false (a core `relay init`
+/// manages) leaves Pi's folder alone until `pi_extension` is turned on,
+/// and Devin's `config.json` until `devin_direct_delivery` is.
 /// `sources` are what the build knows about sessions beyond this computer's
 /// discovery.
 pub fn plugins_with_options(
     config: &Config,
     agent_environment: Option<claude::AgentEnvironment>,
     profile: Option<ClientProfile>,
-    install_pi_at_start: bool,
+    install_unasked: bool,
     sources: crate::relay::session_sources::SessionSources,
 ) -> Plugins {
     let build = outbound::Build::of(&config.app_data_dir);
@@ -119,7 +120,7 @@ pub fn plugins_with_options(
     }
     // Pi's and OMP's extension is one file every build would share, so a
     // profile build never writes it, not even at start.
-    let install_pi_at_start = install_pi_at_start && !matches!(build, outbound::Build::Profile(_));
+    let install_pi_at_start = install_unasked && !matches!(build, outbound::Build::Profile(_));
     let pi_setup = Arc::new(crate::relay::pi::setup::PiSetup::new(
         &local.pi,
         install_pi_at_start,
@@ -192,12 +193,15 @@ pub fn plugins_with_options(
     }
     // Devin's lifecycle hooks in ~/.config/devin/config.json drain the
     // inbox deliveries stage into the conversation — the managed route in.
-    let devin_settings = Arc::new(devin::DevinSettings::new(
-        &local.devin,
-        devin::DevinSettings::command_for(
-            &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
-        ),
-    ));
+    let devin_settings = Arc::new(
+        devin::DevinSettings::new(
+            &local.devin,
+            devin::DevinSettings::command_for(
+                &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
+            ),
+        )
+        .with_question_hook_unasked(install_unasked),
+    );
     // Agent Relay's Antigravity hooks in ~/.gemini/config/hooks.json hand
     // staged messages to the session at its next tool call or turn end. An
     // installed copy is brought up to date off the start path in production.
@@ -307,6 +311,7 @@ pub fn plugins_with_options(
             local.codex.executable.clone(),
             stop_hook_inbox.clone(),
         )
+        .with_mcp_server(crate::relay::hosted_mcp::server_for(config))
         .with_sandbox_rules(codex::stop_hook::SandboxRules {
             probe: probe.clone(),
             socket: relay_send_socket.clone(),
@@ -682,6 +687,42 @@ mod tests {
             .flat_map(|s| s.get().keys().cloned().collect::<Vec<_>>())
             .collect();
         assert!(!keys.iter().any(|k| k == "pi_extension"), "{keys:?}");
+    }
+
+    /// The plugins a packaged profile build starts with install its Codex
+    /// join hook for the MCP entry that profile writes, not the stock one.
+    #[test]
+    fn a_profile_build_installs_its_codex_join_hook_for_its_own_mcp_entry() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let mut profile = config(home.path());
+        profile.app_data_dir = home.path().join("com.agentrelay.desktop.alpha");
+        profile.paths =
+            CorePaths::for_socket(home.path().join("core.com.agentrelay.desktop.alpha.sock"))
+                .unwrap();
+        let plugins = plugins_with_options(&profile, None, None, false, Default::default());
+        let codex = plugins
+            .settings
+            .iter()
+            .find(|s| s.get().contains_key(codex::stop_hook::SETTING))
+            .expect("the Codex hook setting");
+        // Trusting the hook needs a real Codex; the entry is written first.
+        let _ = codex.set(codex::stop_hook::SETTING, &serde_json::Value::Bool(true));
+        let hooks: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join(".codex/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let matchers: Vec<&str> = hooks["hooks"][codex::stop_hook::QUESTION_EVENT]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|group| group["matcher"].as_str())
+            .collect();
+        assert_eq!(
+            matchers,
+            ["^(request_user_input(_async)?|mcp__agent[-_]relay[-_]alpha__join_relay)$"],
+            "{hooks}"
+        );
     }
 
     #[test]

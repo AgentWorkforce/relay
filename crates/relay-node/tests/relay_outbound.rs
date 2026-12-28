@@ -279,6 +279,105 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
     h.stop().await;
 }
 
+/// A renamed session asks with its alias's own id and token; its owner is
+/// still the one its registration was made for.
+#[tokio::test]
+async fn a_renamed_session_asks_owner_questions_only_as_its_registered_owner() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed149";
+    let chat = session(SessionKind::Copilot, sid, "/fixture/copilot-vscode");
+    h.sessions.0.lock().unwrap().push(chat.clone());
+    h.sessions.call_from(4500, chat.clone());
+    h.core
+        .register_session(&chat, Some("copilot-first"), None, false)
+        .await
+        .unwrap();
+    h.core
+        .register_session(&chat, Some("copilot-renamed"), None, false)
+        .await
+        .unwrap();
+    let alias = h.fake.agent("copilot-renamed").unwrap();
+    let path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        path,
+        Ok(json!({"request_id":"huq_copilot1","status":"pending"})),
+    );
+    let ask = json!({
+        "sessionId": sid, "relayEvent": "before", "toolName": "ask_user",
+        "toolArgs": {"question":
+            r#"ask_owner_question {"question":"Which scope?","severity":"urgent","idempotency_key":"scope"}"#},
+    });
+    let asked = || -> Vec<Value> {
+        let calls = cloud.calls.lock().unwrap();
+        calls
+            .iter()
+            .filter_map(|(_, called, body)| (called == path).then(|| body.clone().unwrap()))
+            .collect()
+    };
+
+    let _ = h.call(4500, "POST", "/copilot/hook", ask.clone()).await;
+    assert_eq!(asked().len(), 1);
+    assert_eq!(asked()[0]["agent_id"], alias.id);
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-owner".into());
+    let _ = h.call(4500, "POST", "/copilot/hook", ask).await;
+    assert_eq!(
+        asked().len(),
+        1,
+        "another person asked as the owner's agent"
+    );
+    h.stop().await;
+}
+
+/// An owner saved before their Cloud workspace was attached names no
+/// workspace. The same person may still ask; nobody else may.
+#[tokio::test]
+async fn an_owner_saved_without_a_workspace_can_still_ask_owner_questions() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    h.register(IN_CODEX, json!({"name":"test-codex","mcp":"none"}))
+        .await;
+    let agent = h.fake.agent("test-codex").unwrap();
+    let cloud_path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({"request_id": "huq_native01", "status": "pending", "severity": "normal"})),
+    );
+    let ask = "/owner/questions?severity=normal&idempotency_key=scope";
+    let saved = |user: &str, workspace: Option<&str>| {
+        h.core
+            .store
+            .update(|store| {
+                let owner = store.agent_owners.get_mut(&agent.id).unwrap();
+                owner.user_id = user.into();
+                owner.workspace_id = workspace.map(str::to_owned);
+            })
+            .unwrap();
+    };
+
+    saved("test-owner", None);
+    let result = h
+        .call_text(IN_CODEX, "POST", ask, "Which scope?")
+        .await
+        .unwrap();
+    assert_eq!(result["request_id"], "huq_native01");
+
+    for (user, workspace) in [
+        ("other-owner", None),
+        ("test-owner", Some("other-workspace")),
+    ] {
+        saved(user, workspace);
+        assert_eq!(
+            code(h.call_text(IN_CODEX, "POST", ask, "Which scope?").await),
+            (403, "owner_inbox_unavailable".into())
+        );
+    }
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn workspace_owner_questions_forward_only_the_retry_after_cloud_sent() {
     use agent_relay_node::relay::cloud_http::Answer;
@@ -3374,6 +3473,72 @@ async fn setup_status_names_a_renamed_session_as_whoami_does() {
 }
 
 #[tokio::test]
+async fn a_workspace_key_rotation_keeps_the_codex_join_link_and_sender() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("user-1"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud)).await;
+    let original = h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let renamed = h.register(IN_CODEX, json!({"name": "codex-renamed"})).await;
+    let old_agent = h.fake.agent("codex-api").unwrap();
+    let rotated = Secret::new("rk_live_rotated_fixture");
+    h.core.verify_workspace().await.unwrap();
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().key = rotated.clone())
+        .unwrap();
+    h.core.refresh_workspace().await;
+
+    let synced_address = h.core.store.read(|store| {
+        let registered = store.registration_named("codex-api").unwrap();
+        assert_eq!(registered.workspace_key.as_ref(), Some(&rotated));
+        assert_eq!(registered.agent_id, old_agent.id);
+        assert_eq!(store.tokens["codex-api"].expose(), old_agent.token);
+        assert_eq!(
+            store.owner_of(&registered.agent_id).unwrap().user_id,
+            "user-1"
+        );
+        // Desktop sync builds its identity row from this root registration.
+        registered.direct_address(&h.core.machine_prefix)
+    });
+    let status = h
+        .call(IN_CODEX, "GET", "/setup/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(status["session"]["link_address"], synced_address);
+    assert_eq!(original["address"], synced_address);
+    let hook = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/codex/stop-hook",
+            json!({"session_id": CODEX, "hook_event_name": "SessionStart"}),
+        )
+        .await
+        .unwrap();
+    let guidance = hook["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(guidance.contains(&format!("join_relay desktop_address=\"{synced_address}\"")));
+    let joined = h.register(IN_CODEX, json!({})).await;
+    assert_eq!(joined["already_registered"], true);
+    assert_eq!(joined["address"], renamed["address"]);
+    assert_eq!(status["session"]["address"], joined["address"]);
+    assert_ne!(joined["address"], synced_address);
+    let chat_registrations = h
+        .fake
+        .calls("POST", "/v1/agents")
+        .into_iter()
+        .filter(|call| {
+            matches!(
+                call.body["name"].as_str(),
+                Some("codex-api" | "codex-renamed")
+            )
+        })
+        .count();
+    assert_eq!(chat_registrations, 2);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_self_rename_keeps_the_mcp_it_declares() {
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
@@ -4437,6 +4602,20 @@ async fn whoami_names_the_caller_registered_or_not() {
         code(h.call(OUTSIDE, "GET", "/whoami", Value::Null).await),
         (403, "not_a_relay_session".into())
     );
+    h.stop().await;
+}
+
+/// A caller that several sessions may have started is looked up again, and
+/// named only by a later look.
+#[tokio::test]
+async fn a_contested_caller_is_named_once_only_one_session_can_have_started_it() {
+    let h = Harness::start().await;
+    let whoami = || h.call(IN_CODEX, "GET", "/whoami", Value::Null);
+    h.sessions.contest(IN_CODEX, 3);
+    assert_eq!(whoami().await.unwrap()["session_id"], CODEX);
+    // More than can be ruled out in the time there is.
+    h.sessions.contest(IN_CODEX, 1_000);
+    assert_eq!(code(whoami().await), (403, "not_a_relay_session".into()));
     h.stop().await;
 }
 
@@ -7419,6 +7598,24 @@ async fn a_renamed_gate_agent_sends_as_its_new_name() {
 // the session once and acknowledged over HTTP; nothing is ever deferred,
 // and a group DM the gate filtered never arrives.
 #[tokio::test]
+async fn a_gate_chat_waits_for_its_account_workspace_binding() {
+    let h = Harness::start_gate().await;
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().account_workspace_id = None)
+        .unwrap();
+    let error = h
+        .call(IN_CODEX, "POST", "/register", json!({"name": "codex-api"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 401);
+    assert_eq!(error.code, "not_signed_in");
+    assert!(h.fake.calls("POST", "/v1/register").is_empty());
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_gate_agent_goes_live_through_the_gate_and_acks_over_http() {
     let h = Harness::start_gate().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
@@ -7690,6 +7887,22 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
         };
         async move { harness.call_text(pid, "POST", &path, "hello").await }
     };
+    let reused = |pid: i32, token: String| {
+        let sessions = &h.sessions;
+        let send = &send;
+        async move {
+            let (entered, resume) = sessions.hold_caller(pid);
+            let (result, ()) = tokio::join!(send(pid, Some(token)), async {
+                tokio::task::spawn_blocking(move || entered.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                sessions.replace_process(pid);
+                resume.send(()).unwrap();
+            });
+            result
+        }
+    };
     // Without a token, or with a wrong one, the tool is nobody.
     assert_eq!(
         send(under_x, None).await.unwrap_err().code,
@@ -7711,6 +7924,11 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
     assert_eq!(sent["from"], "codex-api");
     let sent = send(under_x, Some(second.clone())).await.unwrap();
     assert_eq!(sent["from"], "codex-web");
+    // The token cannot name the process that got this pid during caller lookup.
+    assert_eq!(
+        reused(under_x, first.clone()).await.unwrap_err().code,
+        "not_a_relay_session"
+    );
 
     // An observed missing-history refusal keeps this same opt-in, host-scoped
     // token path. It does not enable tokens or infer a session on its own.
@@ -7727,6 +7945,22 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
     assert_eq!(
         send(under_x, Some(first.clone())).await.unwrap()["from"],
         "codex-api"
+    );
+    assert_eq!(
+        reused(under_x, first.clone()).await.unwrap_err().code,
+        "codex_history_unavailable"
+    );
+    h.sessions.15.lock().unwrap().remove(&under_x);
+
+    // A contested caller's token names it before any wait would.
+    h.sessions.contest(under_x, 1_000);
+    assert_eq!(
+        send(under_x, Some(first.clone())).await.unwrap()["from"],
+        "codex-api"
+    );
+    assert_eq!(
+        reused(under_x, first.clone()).await.unwrap_err().code,
+        "not_a_relay_session"
     );
     h.sessions.15.lock().unwrap().remove(&under_x);
 
@@ -8837,5 +9071,700 @@ async fn an_expired_seat_with_a_refused_bearer_closes_only_when_its_room_is_over
     h.restart_after(expire).await;
     eventually("the ended seat to close", || saved_room_seat(&h).is_null()).await;
     assert_eq!(h.join.page_reads(&format!("/connect/{ROOM}")), 0);
+    h.stop().await;
+}
+
+// Relay Connect seat notices: a chat that holds a room through the remote
+// MCP tools gets a content-free notice from its site's Relay Connect sender.
+// The app's seat claim (`ConnectSeats`) names that sender's agent id; a seat
+// granted for the notice's own sender is held for the chat and the room's
+// messages are injected.
+
+const CONNECT_SENDER: &str = "agent-relay-connect";
+/// A hosted room's opaque id, as Cloud names it.
+const HOSTED_ROOM: &str = "cn_01HZX8Q4M2Z7K9Y3V5T6R1P0AB";
+
+fn control_notice(room: &str) -> String {
+    format!("New Relay Connect message in room {room}. Call connect_inbox.")
+}
+
+fn cloud_notice(room: &str) -> String {
+    format!("Relay Connect room {room} has a seat for this chat. Call connect_inbox.")
+}
+
+/// A self-hosted site's claim answer for `room`'s host seat, naming
+/// `sender_id` as its notice sender.
+fn control_grant(room: &str, sender_id: Option<&str>) -> Value {
+    json!({
+        "protocol": "control-room-v1", "connect_id": room, "role": "host",
+        "agent_name": "host", "seat_token": "rc_seat_host_mcp",
+        "expires_at": "2099-10-01T12:00:00.000Z", "notice_sender_id": sender_id,
+        "link": format!("https://agentrelay.com/connect/{room}"),
+    })
+}
+
+/// A core with `codex-api` registered and the site's Relay Connect sender
+/// in its workspace; returns the sender's agent id.
+async fn notice_harness() -> (Harness, String) {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api", "mcp": "none"}))
+        .await;
+    let sender = h.fake.seed_agent(CONNECT_SENDER, "agent", json!({}));
+    (h, sender.id)
+}
+
+fn seat_claims(h: &Harness) -> Vec<agent_relay_node::relay::connect::desktop_seat::ConnectNotice> {
+    h.seats.notices.lock().unwrap().clone()
+}
+
+/// Sends a 1:1 DM to `codex-api`, carrying its conversation's channel as
+/// Relaycast's queue does, and waits until Relaycast has it settled.
+async fn send_notice(h: &Harness, sender: &str, text: &str) {
+    let (delivery, _) = h.fake.send_private_dm(sender, "codex-api", text);
+    eventually("the notice settled", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+}
+
+fn skipped_notice_detail(h: &Harness) -> Option<String> {
+    h.core
+        .activity_list(None)
+        .into_iter()
+        .find(|activity| {
+            activity.outcome == agent_relay_node::relay::delivery::DeliveryOutcome::Skipped
+                && activity
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with("Relay Connect notice"))
+        })
+        .and_then(|activity| activity.detail)
+}
+
+#[tokio::test]
+async fn a_control_room_notice_adopts_the_granted_seat_and_injects_room_messages() {
+    let (h, sender) = notice_harness().await;
+    h.join.room().enabled = true;
+    h.join.room().inbox.push((
+        "d-1".into(),
+        "m-1".into(),
+        "guest".into(),
+        "Please review the release notes.".into(),
+    ));
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    eventually("the room message acknowledged", || {
+        h.join.room().acknowledged == ["d-1"]
+    })
+    .await;
+    // The room message arrives with its text; the notice itself is not
+    // injected.
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 1, "only the room message");
+    assert_eq!(injected[0].message_id, "m-1");
+    assert!(injected[0]
+        .text
+        .starts_with("[Relay Connect — from guest · ref "));
+    assert!(injected[0]
+        .text
+        .contains("Please review the release notes."));
+    assert!(!injected[0].text.contains("connect_inbox"));
+    // The app was asked for the chat's seat by its own synced address.
+    let (target, address, source) = h.core.store.read(|store| {
+        let registration = store
+            .registrations
+            .iter()
+            .find(|r| r.name == "codex-api")
+            .unwrap();
+        (
+            registration.target.clone(),
+            store.link_address_for(registration, &h.core.machine_prefix),
+            store.desktop_sync_source_id.clone(),
+        )
+    });
+    assert_eq!(
+        seat_claims(&h),
+        vec![
+            agent_relay_node::relay::connect::desktop_seat::ConnectNotice {
+                chat: target,
+                chat_address: address,
+                connect_id: ROOM.into(),
+                source_id: source,
+            }
+        ]
+    );
+    // The seat bearer was confirmed with the room and reads its inbox.
+    assert_eq!(
+        h.join.control_calls("status")[0].2.as_deref(),
+        Some("rc_seat_host_mcp")
+    );
+    assert_eq!(
+        h.join.control_calls("inbox").last().unwrap().2.as_deref(),
+        Some("rc_seat_host_mcp")
+    );
+    assert!(h.join.control_calls("join").is_empty(), "no join call");
+    let status = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(status["protocol"], "control-room-v1");
+    assert_eq!(status["role"], "host");
+    assert!(skipped_notice_detail(&h).unwrap().contains("now held here"));
+    // The notice sender is saved with the seat.
+    let saved = std::fs::read_to_string(
+        h.config
+            .app_data_dir
+            .join(agent_relay_node::relay::connect::CONNECT_STORE_FILE),
+    )
+    .unwrap();
+    assert!(saved.contains(&format!("\"notice_sender_id\":\"{sender}\"")));
+
+    // A later notice from that sender for the same room only wakes its
+    // inbox.
+    h.join.room().inbox.push((
+        "d-2".into(),
+        "m-2".into(),
+        "guest".into(),
+        "One more thing.".into(),
+    ));
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    eventually("the second room message acknowledged", || {
+        h.join.room().acknowledged == ["d-1", "d-2"]
+    })
+    .await;
+    assert_eq!(seat_claims(&h).len(), 1, "no second claim");
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 2);
+    assert!(injected[1].text.contains("One more thing."));
+    assert!(skipped_notice_detail(&h).is_some());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_cloud_notice_adopts_the_granted_seat_from_its_join_answer() {
+    let (h, sender) = notice_harness().await;
+    let host = h.connect_fake.agent("connect-host").unwrap();
+    let guest = h.connect_fake.agent("connect-guest").unwrap();
+    *h.seats.answer.lock().unwrap() = Some(json!({
+        "protocol": "relaycast", "notice_sender_id": sender,
+        "link": format!("https://agentrelay.com/connect/{HOSTED_ROOM}"),
+        "connect_id": HOSTED_ROOM, "task": "Review the release",
+        "expires_at": "2099-10-01T12:00:00Z",
+        "host": {"person": "Alice", "agent_name": host.name},
+        "participant": {
+            "agent_name": guest.name, "agent_id": guest.id, "role": "guest",
+            "token": guest.token, "relay_base_url": h.connect_fake.base_url,
+        },
+        "participants": [
+            {"agent_name": host.name, "role": "host"},
+            {"agent_name": guest.name, "role": "guest"},
+        ],
+    }));
+    send_notice(&h, CONNECT_SENDER, &cloud_notice(HOSTED_ROOM)).await;
+    assert_eq!(seat_claims(&h).len(), 1);
+    assert_eq!(seat_claims(&h)[0].connect_id, HOSTED_ROOM);
+    assert_eq!(h.join.calls(), 0, "no hosted join");
+    let (delivery, message) =
+        h.connect_fake
+            .send_dm("connect-host", "connect-guest", "Please review this.");
+    eventually("the room message acknowledged", || {
+        h.connect_fake
+            .delivery_state(&delivery)
+            .is_some_and(|delivery| delivery.state == "acked")
+    })
+    .await;
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 1, "only the room message");
+    assert_eq!(injected[0].message_id, message);
+    assert!(injected[0]
+        .text
+        .starts_with("[Relay Connect — from connect-host · ref "));
+    assert!(injected[0].text.contains("Please review this."));
+    let status = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(status["connect_id"], HOSTED_ROOM);
+    assert!(skipped_notice_detail(&h).unwrap().contains("now held here"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_grant_for_another_sender_never_adopts_or_swallows_a_notice() {
+    let (h, sender) = notice_harness().await;
+    h.join.room().enabled = true;
+    // Someone in the workspace names an agent like the site's sender.
+    h.fake.seed_agent(
+        "agent-relay-connect-2",
+        "agent",
+        json!({"source": "control-connect-notice"}),
+    );
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    send_notice(&h, "agent-relay-connect-2", &control_notice(ROOM)).await;
+    // A site that names no notice sender grants nothing either.
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, None));
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    assert_eq!(seat_claims(&h).len(), 2);
+    assert_eq!(h.injector.injected().len(), 2, "each injected as sent");
+    assert!(h.join.control_calls("status").is_empty(), "nothing adopted");
+
+    // Once the seat is held, an impostor's notice for its room is injected,
+    // never swallowed, and asks nothing of the app.
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    assert!(skipped_notice_detail(&h).is_some(), "the real one adopts");
+    send_notice(&h, "agent-relay-connect-2", &control_notice(ROOM)).await;
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 3);
+    assert!(injected[2].text.contains(&control_notice(ROOM)));
+    assert_eq!(seat_claims(&h).len(), 3);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_notice_for_a_room_joined_over_the_socket_is_injected_without_a_claim() {
+    let (h, _) = notice_harness().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_1"}),
+    )
+    .await
+    .unwrap();
+    // The seat names no notice sender, so no notice is proven to be its.
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    assert!(seat_claims(&h).is_empty(), "no claim for a held room");
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 1);
+    assert!(injected[0].text.contains(&control_notice(ROOM)));
+    assert!(skipped_notice_detail(&h).is_none());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_chat_holding_another_room_gets_the_notice_injected() {
+    let (h, sender) = notice_harness().await;
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": "connect-1"}),
+    )
+    .await
+    .unwrap();
+    send_notice(&h, CONNECT_SENDER, &cloud_notice(ROOM)).await;
+    assert!(seat_claims(&h).is_empty(), "one Connect per chat");
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 1);
+    assert!(injected[0].text.contains(&cloud_notice(ROOM)));
+    assert!(skipped_notice_detail(&h).is_none());
+    let status = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(status["connect_id"], "connect-1", "the held room stays");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn no_grant_or_a_grant_that_does_not_check_out_leaves_the_notice_injected() {
+    let (h, sender) = notice_harness().await;
+    // No grant: the default for a core whose app claims no seats.
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    assert_eq!(seat_claims(&h).len(), 1);
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 1);
+    assert!(injected[0].text.contains(&control_notice(ROOM)));
+
+    // A grant for another room, and a self-hosted grant for a room whose
+    // invitation says it is hosted.
+    *h.seats.answer.lock().unwrap() = Some(control_grant(HOSTED_ROOM, Some(&sender)));
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    assert_eq!(seat_claims(&h).len(), 3);
+    assert_eq!(h.injector.injected().len(), 3, "each notice injected");
+    assert!(h.join.control_calls("status").is_empty(), "nothing adopted");
+    assert_eq!(
+        code(
+            h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+                .await
+        ),
+        (404, "connect_not_joined".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_message_that_is_not_a_seat_notice_is_delivered_untouched() {
+    let (h, sender) = notice_harness().await;
+    h.join.room().enabled = true;
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    send_notice(&h, CONNECT_SENDER, "Relay Connect is down for maintenance.").await;
+    send_notice(
+        &h,
+        CONNECT_SENDER,
+        &format!("New message about {ROOM}. Call connect_inbox."),
+    )
+    .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    send_notice(&h, "alice", &control_notice(ROOM)).await;
+    assert!(seat_claims(&h).is_empty());
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 3);
+    assert!(injected[0]
+        .text
+        .contains("Relay Connect is down for maintenance."));
+    h.stop().await;
+}
+
+/// Sends a 1:1 DM to `recipient` without waiting for it to settle.
+fn queue_notice(h: &Harness, sender: &str, recipient: &str, text: &str) -> String {
+    h.fake.send_private_dm(sender, recipient, text).0
+}
+
+fn connect_store(h: &Harness) -> std::path::PathBuf {
+    h.config
+        .app_data_dir
+        .join(agent_relay_node::relay::connect::CONNECT_STORE_FILE)
+}
+
+#[tokio::test]
+async fn a_notice_held_by_ask_first_adopts_nothing_until_approved() {
+    let (h, sender) = notice_harness().await;
+    h.join.room().enabled = true;
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    h.register(IN_CLAUDE, json!({"name": "claude-api", "mcp": "none"}))
+        .await;
+    h.core.set_claude_session_delivery(CLAUDE, false).unwrap();
+    let notice = queue_notice(&h, CONNECT_SENDER, "claude-api", &control_notice(ROOM));
+    eventually("the notice held for approval", || {
+        h.core
+            .claude_delivery_status()
+            .held
+            .iter()
+            .any(|held| held.id == notice)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(seat_claims(&h).is_empty(), "a held notice asks for no seat");
+    assert!(h.join.control_calls("status").is_empty(), "nothing adopted");
+    assert_eq!(
+        code(
+            h.call(IN_CLAUDE, "GET", "/connect/status", Value::Null)
+                .await
+        ),
+        (404, "connect_not_joined".into())
+    );
+    assert!(h.injector.injected().is_empty());
+
+    // The person's approval lets it through: then, and only then, the seat
+    // is adopted and the notice is not injected.
+    assert!(h.core.approve_claude_delivery(&notice).unwrap());
+    eventually("the approved notice settled", || {
+        h.fake.delivery_state(&notice).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(seat_claims(&h).len(), 1);
+    let status = h
+        .call(IN_CLAUDE, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(status["protocol"], "control-room-v1");
+    assert!(
+        h.injector.injected().is_empty(),
+        "the notice is not injected"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_notice_after_a_local_leave_is_injected_until_a_socket_rejoin() {
+    let (h, sender) = notice_harness().await;
+    h.join.room().enabled = true;
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    assert_eq!(seat_claims(&h).len(), 1);
+    h.call(IN_CODEX, "POST", "/connect/leave", json!({}))
+        .await
+        .unwrap();
+    let saved = std::fs::read_to_string(connect_store(&h)).unwrap();
+    assert!(saved.contains("\"left_seats\""), "{saved}");
+
+    // The site still grants the seat, but the chat left it: the notice is
+    // injected, and the app is not asked.
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    assert_eq!(seat_claims(&h).len(), 1, "no claim after a leave");
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 1);
+    assert!(injected[0].text.contains(&control_notice(ROOM)));
+    assert_eq!(
+        code(
+            h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+                .await
+        ),
+        (404, "connect_not_joined".into())
+    );
+
+    // A join over the socket undoes the leave; once that seat is left too,
+    // a notice adopts the room again.
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_1"}),
+    )
+    .await
+    .unwrap();
+    let saved = std::fs::read_to_string(connect_store(&h)).unwrap();
+    assert!(!saved.contains("\"left_seats\""), "{saved}");
+    h.call(IN_CODEX, "POST", "/connect/leave", json!({}))
+        .await
+        .unwrap();
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    assert_eq!(seat_claims(&h).len(), 2);
+    assert_eq!(h.injector.injected().len(), 1, "adopted, not injected");
+    h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_seat_whose_save_fails_is_not_adopted_and_the_notice_is_injected() {
+    let (h, sender) = notice_harness().await;
+    h.join.room().enabled = true;
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    // The seat file cannot be written: a directory stands in its place.
+    let store = connect_store(&h);
+    let _ = std::fs::remove_file(&store);
+    std::fs::create_dir_all(store.join("blocked")).unwrap();
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    assert_eq!(seat_claims(&h).len(), 1);
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 1, "the notice is injected");
+    assert!(injected[0].text.contains(&control_notice(ROOM)));
+    assert_eq!(
+        code(
+            h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+                .await
+        ),
+        (404, "connect_not_joined".into()),
+        "no seat is held without its notice sender"
+    );
+
+    // Once the seat can be saved, the next notice adopts it, sender and all.
+    std::fs::remove_dir_all(&store).unwrap();
+    send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
+    assert_eq!(h.injector.injected().len(), 1);
+    let saved = std::fs::read_to_string(&store).unwrap();
+    assert!(saved.contains(&format!("\"notice_sender_id\":\"{sender}\"")));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_incomplete_hosted_grant_or_join_answer_is_refused() {
+    let (h, sender) = notice_harness().await;
+    let host = h.connect_fake.agent("connect-host").unwrap();
+    let guest = h.connect_fake.agent("connect-guest").unwrap();
+    // A participant without a name: listed among the participants, so the
+    // join answer's own check passes, but no seat may be saved without one.
+    *h.seats.answer.lock().unwrap() = Some(json!({
+        "protocol": "relaycast", "notice_sender_id": sender,
+        "link": format!("https://agentrelay.com/connect/{HOSTED_ROOM}"),
+        "connect_id": HOSTED_ROOM, "task": "Review the release",
+        "expires_at": "2099-10-01T12:00:00Z",
+        "host": {"person": "Alice", "agent_name": host.name},
+        "participant": {
+            "agent_name": "", "agent_id": guest.id, "role": "guest",
+            "token": guest.token, "relay_base_url": h.connect_fake.base_url,
+        },
+        "participants": [
+            {"agent_name": host.name, "role": "host"},
+            {"agent_name": "", "role": "guest"},
+        ],
+    }));
+    send_notice(&h, CONNECT_SENDER, &cloud_notice(HOSTED_ROOM)).await;
+    assert_eq!(seat_claims(&h).len(), 1);
+    assert_eq!(h.injector.injected().len(), 1, "the notice is injected");
+    assert_eq!(
+        code(
+            h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+                .await
+        ),
+        (404, "connect_not_joined".into())
+    );
+    // A socket join refuses the same answer.
+    h.join.set_response(JoinResponse {
+        connect_id: "connect-1".into(),
+        task: "Review the release".into(),
+        expires_at: "2099-10-01T12:00:00Z".into(),
+        host: ConnectHost {
+            person: "Alice".into(),
+            agent_name: host.name.clone(),
+        },
+        participant: JoinedParticipant {
+            agent_name: String::new(),
+            agent_id: guest.id.clone(),
+            role: "guest".into(),
+            token: Secret::new(guest.token.clone()),
+            relay_base_url: h.connect_fake.base_url.clone(),
+        },
+        participants: vec![Participant {
+            agent_name: String::new(),
+            role: "guest".into(),
+        }],
+    });
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": "connect-1"})
+            )
+            .await
+        ),
+        (502, "invalid_join_response".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_notice_redelivered_after_a_lost_ack_is_not_adopted_again() {
+    let (mut h, sender) = notice_harness().await;
+    h.join.room().enabled = true;
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    h.fake.set_failing(&["POST /v1/deliveries/*"]);
+    let notice = queue_notice(&h, CONNECT_SENDER, "codex-api", &control_notice(ROOM));
+    eventually("the seat adopted", || skipped_notice_detail(&h).is_some()).await;
+    assert_eq!(seat_claims(&h).len(), 1);
+    assert_ne!(
+        h.fake.delivery_state(&notice).map(|d| d.state).as_deref(),
+        Some("acked"),
+        "the acknowledgement was lost"
+    );
+    // The seat is gone by the time Relaycast offers the notice again (here:
+    // dropped while the core was stopped), with no leave recorded.
+    h.restart_after(|app_data| {
+        let path = app_data.join(agent_relay_node::relay::connect::CONNECT_STORE_FILE);
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved["sessions"] = json!([]);
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    })
+    .await;
+    h.fake.set_failing(&[]);
+    eventually("the redelivered notice settled", || {
+        h.fake.delivery_state(&notice).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(seat_claims(&h).len(), 1, "not claimed again");
+    assert!(h.injector.injected().is_empty(), "nor injected");
+    assert_eq!(
+        code(
+            h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+                .await
+        ),
+        (404, "connect_not_joined".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_hold_that_starts_while_the_seat_is_claimed_adopts_nothing_and_holds_the_notice() {
+    let (h, sender) = notice_harness().await;
+    h.join.room().enabled = true;
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    // The organization starts holding messages from non-admins while the
+    // app claims the seat, after consent first let the notice through.
+    let core = h.core.clone();
+    *h.seats.during.lock().unwrap() = Some(Box::new(move || {
+        let policy = serde_json::from_value(json!({
+            "locked": {"inbound_default": "hold", "admin_senders": ["lead"]},
+        }))
+        .unwrap();
+        core.apply_settings_policy(Some(policy)).unwrap();
+    }));
+    let notice = queue_notice(&h, CONNECT_SENDER, "codex-api", &control_notice(ROOM));
+    eventually("the notice held for approval", || {
+        h.core
+            .claude_delivery_status()
+            .held
+            .iter()
+            .any(|held| held.id == notice)
+    })
+    .await;
+    assert_eq!(seat_claims(&h).len(), 1, "consent let it reach the claim");
+    assert_eq!(
+        code(
+            h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+                .await
+        ),
+        (404, "connect_not_joined".into()),
+        "no seat"
+    );
+    // Nothing partial: no saved seat, sender or leave.
+    let saved = std::fs::read_to_string(connect_store(&h)).unwrap_or_default();
+    assert!(!saved.contains("notice_sender_id"), "{saved}");
+    assert!(!saved.contains("left_seats"), "{saved}");
+    assert!(
+        h.join.control_calls("inbox").is_empty(),
+        "the room is not read"
+    );
+    assert!(h.injector.injected().is_empty(), "the notice waits, held");
+    assert!(skipped_notice_detail(&h).is_none());
+    assert_ne!(
+        h.fake.delivery_state(&notice).map(|d| d.state).as_deref(),
+        Some("acked")
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn shared_codex_witness_refusals_keep_legacy_wire_errors_and_distinct_reasons() {
+    use agent_relay_node::relay::sessions::{CallerMiss, CodexWitnessRefusal as Witness};
+    let h = Harness::start().await;
+    for (refusal, reason) in [
+        (Witness::ConflictingRollouts, "codex_rollouts_conflict"),
+        (
+            Witness::RecordedWithoutRollout,
+            "codex_recorded_rollout_unavailable",
+        ),
+        (Witness::UninspectableStore, "codex_store_uninspectable"),
+        (Witness::HeldChatsChanged, "codex_held_chats_changed"),
+        (Witness::NoOpenRollout, "codex_rollout_unavailable"),
+        (Witness::UnreadableTranscript, "codex_transcript_unreadable"),
+        (Witness::CommandNotSeen, "codex_command_not_seen"),
+        (Witness::OtherChats, "codex_command_ambiguous"),
+        (Witness::AlreadyBound, "codex_command_already_bound"),
+    ] {
+        h.sessions
+            .15
+            .lock()
+            .unwrap()
+            .insert(IN_CODEX, CallerMiss::CodexWitness(refusal));
+        for (method, path) in [
+            ("GET", "/setup/status"),
+            ("POST", "/integrations/subscribe"),
+            ("GET", "/connect/local-state"),
+        ] {
+            let error = h.call(IN_CODEX, method, path, json!({})).await.unwrap_err();
+            assert_eq!(
+                (error.status, error.code.as_str()),
+                (403, "not_a_relay_session"),
+                "{refusal:?}: {path}"
+            );
+            assert!(
+                error.message.contains(reason),
+                "{refusal:?}: {}",
+                error.message
+            );
+            assert!(!error.message.contains(CODEX));
+        }
+    }
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
     h.stop().await;
 }
