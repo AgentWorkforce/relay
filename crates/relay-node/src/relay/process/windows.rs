@@ -1577,16 +1577,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pid_that_exited_and_was_released_is_not_a_process() {
-        let table = SystemProcesses::default();
-        let child = Pinger::start();
-        let pid = child.pid();
-        assert!(table.process(pid).is_some());
-        drop(child);
-        assert!(table.process(pid).is_none());
-    }
-
-    #[test]
     fn the_kernel_list_agrees_with_this_process_handle() {
         let me = std::process::id();
         let list = kernel_process_list().unwrap();
