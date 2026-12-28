@@ -213,7 +213,7 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn presentation_partitions(&self) -> Vec<SessionPartition> {
-        vec![
+        let mut partitions = vec![
             SessionPartition::Codex,
             SessionPartition::Claude,
             SessionPartition::Grok,
@@ -227,7 +227,12 @@ impl SessionDirectory for LocalSessions {
             SessionPartition::Antigravity,
             SessionPartition::OpenClaw,
             SessionPartition::Hermes,
-        ]
+        ];
+        if self.t3.is_some() {
+            // Populate the catalog before legacy process discovery.
+            partitions.insert(0, SessionPartition::T3);
+        }
+        partitions
     }
 
     fn discover_partition(&self, partition: SessionPartition) -> Option<Vec<DiscoveredSession>> {
@@ -243,21 +248,29 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn filter_presentation(&self, sessions: Vec<DiscoveredSession>) -> Vec<DiscoveredSession> {
-        self.without_unshared_codex(self.without_fleet_owned(sessions))
+        self.without_unshared_codex(self.without_fleet_owned(self.without_t3_aliases(sessions)))
     }
 
     fn find_session(&self, target: &Target) -> Option<DiscoveredSession> {
         // Explicit registration does not trust presentation's retained rows.
         self.refresh_fleet_ownership();
-        self.without_fleet_owned(self.provider_sessions(SessionPartition::for_target(target))?)
+        let row = self
+            .without_fleet_owned(self.provider_sessions(SessionPartition::for_target(target))?)
             .into_iter()
-            .find(|row| &row.target == target)
+            .find(|row| &row.target == target)?;
+        if target.kind == SessionKind::T3 {
+            return self.t3.as_ref()?.current_ui_session(&row);
+        }
+        Some(row)
     }
 
     fn auto_activation_sessions(&self) -> Vec<DiscoveredSession> {
         let eligible = self.activation_check();
-        self.fresh_sessions()
-            .into_iter()
+        let mut rows = self.fresh_sessions();
+        if let Some(t3) = &self.t3 {
+            t3.resolve_ui_directories(&mut rows);
+        }
+        rows.into_iter()
             .filter(|session| eligible(session))
             .collect()
     }
@@ -292,6 +305,13 @@ impl SessionDirectory for LocalSessions {
         &self,
         candidate: &crate::relay::sessions::AutomaticCandidate,
     ) -> bool {
+        if candidate.session.target.kind == SessionKind::T3 {
+            return self
+                .t3
+                .as_ref()
+                .and_then(|t3| t3.current_ui_session(&candidate.session))
+                .is_some_and(|session| self.runtime_admitted(&session));
+        }
         let Some(proof) = candidate.runtime.as_ref() else {
             // A Codex row's home may have been turned off since it was
             // read: recheck its sharing before admitting it.
@@ -385,7 +405,24 @@ impl SessionDirectory for LocalSessions {
             .unwrap_or_else(|e| e.into_inner()) = Some(source);
     }
 
+    fn registered_targets_from(&self, source: crate::relay::sessions::RegisteredTargets) {
+        *self
+            .registered_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(source);
+    }
+
     fn auto_activates(&self, session: &DiscoveredSession) -> bool {
+        if session.target.kind == SessionKind::T3 {
+            return self
+                .t3
+                .as_ref()
+                .and_then(|t3| t3.current_ui_session(session))
+                .is_some_and(|session| {
+                    (self.activation_check())(&session)
+                        && !self.without_fleet_owned(vec![session]).is_empty()
+                });
+        }
         // As candidate discovery does: a fleet's session is never activated
         // here, so it is never promised.
         (self.activation_check())(session)
@@ -397,6 +434,24 @@ impl SessionDirectory for LocalSessions {
         sessions: &[(Target, Option<String>)],
     ) -> HashMap<Target, crate::relay::activity::SessionActivity> {
         self.session_activity(sessions)
+    }
+
+    fn registration_alias(&self, target: &Target) -> Option<Target> {
+        if self.t3.is_none()
+            || !matches!(target.kind, SessionKind::T3 | SessionKind::ClaudeTerminal)
+        {
+            return None;
+        }
+        let aliases = self.read_t3_claude_aliases(Some(target));
+        if target.kind == SessionKind::ClaudeTerminal {
+            return aliases.get(target).cloned();
+        }
+        let registered = self.registered_targets();
+        aliases
+            .keys()
+            .find(|target| registered.contains(*target))
+            .or_else(|| aliases.keys().next())
+            .cloned()
     }
 
     fn archived(&self, targets: &[Target]) -> HashSet<Target> {
@@ -416,13 +471,18 @@ impl SessionDirectory for LocalSessions {
         );
         let opencode = of_kind(&[SessionKind::OpenCode, SessionKind::OpenCodeOpen]);
         let opencode = crate::relay::opencode::archived_ids(&self.config.opencode, opencode);
-        // A Claude app session's archive is learned from the send it
-        // refuses; the other kinds have no archive.
+        let t3 = self
+            .t3
+            .as_ref()
+            .map(|t3| t3.archived_ui_targets(targets))
+            .unwrap_or_default();
+        // A Claude app session's archive is learned from the send it refuses.
         targets
             .iter()
             .filter(|target| match target.kind {
                 SessionKind::Codex => codex.contains(&target.id),
                 SessionKind::OpenCode | SessionKind::OpenCodeOpen => opencode.contains(&target.id),
+                SessionKind::T3 => t3.contains(target),
                 _ => false,
             })
             .cloned()
@@ -650,6 +710,7 @@ fn fallback_title(kind: SessionKind) -> &'static str {
         SessionKind::Hermes => "Hermes",
         SessionKind::Pi => "Pi session",
         SessionKind::Omp => "Oh My Pi session",
+        SessionKind::T3 => "T3 Code thread",
     }
 }
 
@@ -754,7 +815,10 @@ impl LocalSessions {
             SessionKind::ClaudeCloud
             | SessionKind::OpenCode
             | SessionKind::OpenClaw
-            | SessionKind::Hermes => None,
+            | SessionKind::Hermes
+            // A T3 Code thread is reached through T3 Code's server; no
+            // local process of its own calls the socket as it.
+            | SessionKind::T3 => None,
         };
         found
             .map(|s| DiscoveredSession { live: true, ..s })
@@ -914,6 +978,9 @@ impl LocalSessions {
                 // proof; like Codex, it joins only with the opt-in.
                 SessionKind::CursorCli | SessionKind::Copilot | SessionKind::Antigravity => true,
                 SessionKind::OpenClaw | SessionKind::Hermes => false,
+                // Only paired T3 UI chats reach this scan. The store still
+                // requires the person's normal automatic activation opt-in.
+                SessionKind::T3 => true,
             }
         }
     }

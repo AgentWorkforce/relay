@@ -861,8 +861,32 @@ impl Core {
         candidate: Option<&AutomaticCandidate>,
     ) -> Result<Registered, RpcError> {
         let target = &session.target;
+        let other_target = if matches!(target.kind, SessionKind::T3 | SessionKind::ClaudeTerminal) {
+            let directory = self.plugins.sessions.clone();
+            let wanted = target.clone();
+            tokio::task::spawn_blocking(move || directory.registration_alias(&wanted))
+                .await
+                .ok()
+                .flatten()
+                .filter(|other| other != target)
+        } else {
+            None
+        };
+        // An already-open T3 chat can also have a Claude target. Take
+        // both target locks in a stable order so neither route can claim
+        // an address while the other is registering the same chat.
         let lock = self.target_locks.get(&target.key());
-        let _changing = lock.lock().await;
+        let other_lock = other_target
+            .as_ref()
+            .map(|target| self.target_locks.get(&target.key()));
+        let (_changing, mut alias_changing) = match (other_target.as_ref(), other_lock.as_ref()) {
+            (Some(other), Some(other_lock)) if other < target => {
+                let other = other_lock.lock().await;
+                (lock.lock().await, Some(other))
+            }
+            (_, Some(other_lock)) => (lock.lock().await, Some(other_lock.lock().await)),
+            _ => (lock.lock().await, None),
+        };
         // An existing managed registration is answered only after the live
         // authority check; a new one is checked once its binding exists.
         if let Some(existing) = self.store.read(|s| s.registration_for(target).cloned()) {
@@ -870,13 +894,25 @@ impl Core {
                 self.verify_managed_registration_authority(target).await?;
             }
             self.recover_codex_owner_soon(&existing);
+            drop(alias_changing);
             return self.answer_registered(existing, raw_name, _changing).await;
+        }
+        let existing_alias = other_target.as_ref().and_then(|other| {
+            self.store
+                .read(|store| store.registration_for(other).cloned())
+        });
+        if let Some((existing, changing)) = existing_alias
+            .and_then(|existing| alias_changing.take().map(|changing| (existing, changing)))
+        {
+            drop(_changing);
+            return self.answer_registered(existing, raw_name, changing).await;
         }
         // A session a spawn here has started is that spawn's agent: its own
         // connection (its SessionStart hook, an activation pass, its own
         // registration request) binds to the spawn's registration once the
         // spawn saves it, and never gets a second identity.
         if self.spawning_targets().contains(target) {
+            drop(alias_changing);
             return match self.saved_spawn_registration(target).await {
                 Some(existing) => self.answer_registered(existing, raw_name, _changing).await,
                 None => Err(spawned_session()),

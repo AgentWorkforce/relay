@@ -195,6 +195,7 @@ pub struct LocalSessions {
     /// themselves, read on every check
     /// (`SessionDirectory::forced_repositories_from`).
     forced_repositories: std::sync::Mutex<Option<crate::relay::sessions::ForcedRepositories>>,
+    registered_targets: Mutex<Option<crate::relay::sessions::RegisteredTargets>>,
     /// Codex's threads as last read, kept while Codex holds its database.
     codex_threads: std::sync::Mutex<session_directory::CodexDiscoveryCache>,
     /// The other shared Codex homes' threads as last read, kept while one
@@ -208,6 +209,8 @@ pub struct LocalSessions {
     /// The installed, trusted hook reaches runtime-proven Codex user chats.
     codex_hook: Option<Arc<codex::stop_hook::StopHookInbox>>,
     managed: Option<Arc<ManagedSessions>>,
+    t3: Option<Arc<crate::relay::harness::t3::T3Adapter>>,
+    t3_aliases: Mutex<HashMap<Target, Target>>,
     /// The Gateway's agents as last listed.
     openclaw: crate::relay::openclaw::Listing,
     /// Whether the Hermes API answered, as last checked.
@@ -1027,6 +1030,7 @@ pub struct LocalInjector {
     /// Runs `claude --cloud`, with the agents' environment.
     claude: claude::SystemRunner,
     managed: Option<Arc<ManagedSessions>>,
+    t3: Option<Arc<crate::relay::harness::t3::T3Adapter>>,
     opencode: Option<Arc<opencode_existing::OpenCodeInjector>>,
     managed_cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
@@ -1295,6 +1299,11 @@ fn verified_fleet_codex_binding(
 }
 
 impl LocalInjector {
+    pub(crate) fn with_t3(mut self, t3: Option<Arc<crate::relay::harness::t3::T3Adapter>>) -> Self {
+        self.t3 = t3;
+        self
+    }
+
     pub fn new(
         config: LocalConfig,
         table: Arc<dyn ProcessTable>,
@@ -1323,6 +1332,7 @@ impl LocalInjector {
             serving,
             claude: claude::SystemRunner::default(),
             managed: None,
+            t3: None,
             opencode: None,
             managed_cancellations: Arc::new(Mutex::default()),
         }
@@ -1506,7 +1516,8 @@ impl LocalInjector {
                 claude::terminal_session(&self.config.claude, &*self.table, &target.id)
                     .is_some_and(|session| session.can_reply())
             }
-            SessionKind::ClaudeCloud | SessionKind::Copilot => false,
+            // A T3 Code thread has no local caller to reply as it.
+            SessionKind::ClaudeCloud | SessionKind::Copilot | SessionKind::T3 => false,
             SessionKind::Antigravity => crate::relay::antigravity::session(
                 &self.config.antigravity,
                 &*self.table,

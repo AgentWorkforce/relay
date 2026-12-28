@@ -131,6 +131,7 @@ pub enum SessionPartition {
     Antigravity,
     OpenClaw,
     Hermes,
+    T3,
 }
 
 impl SessionPartition {
@@ -149,6 +150,7 @@ impl SessionPartition {
             SessionKind::Antigravity => Self::Antigravity,
             SessionKind::OpenClaw => Self::OpenClaw,
             SessionKind::Hermes => Self::Hermes,
+            SessionKind::T3 => Self::T3,
         }
     }
 
@@ -156,6 +158,8 @@ impl SessionPartition {
         self == Self::All || self == Self::for_target(target)
     }
 }
+
+pub type RegisteredTargets = std::sync::Arc<dyn Fn() -> HashSet<Target> + Send + Sync>;
 
 /// Where a session directory reads the organization's forced repositories
 /// (`SessionDirectory::forced_repositories_from`).
@@ -385,6 +389,16 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// automatic activation leaves out. It is read on every check, so no
     /// caller can leave an older list in place.
     fn forced_repositories_from(&self, _source: ForcedRepositories) {}
+
+    /// The registered targets, read when discovery finds two local routes
+    /// for one chat and needs to preserve its existing address.
+    fn registered_targets_from(&self, _source: RegisteredTargets) {}
+
+    /// Another target for the same runtime, when a provider offers two
+    /// routes into one local chat. May read fresh provider evidence.
+    fn registration_alias(&self, _target: &Target) -> Option<Target> {
+        None
+    }
 
     fn archived(&self, _targets: &[Target]) -> HashSet<Target> {
         HashSet::new()
