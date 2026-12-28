@@ -31,7 +31,8 @@ pub(crate) fn provider_key(advisory_id: &str) -> Option<String> {
 /// a party-less notice into the exact existing chat. Future kinds need review.
 fn supported(kind: SessionKind) -> bool {
     match kind {
-        SessionKind::OpenClaw | SessionKind::Hermes => false,
+        // Its spawn facet carries only the agent's own messages.
+        SessionKind::OpenClaw | SessionKind::Hermes | SessionKind::T3 => false,
         SessionKind::Droid
         | SessionKind::Pi
         | SessionKind::Omp

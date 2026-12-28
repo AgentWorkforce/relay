@@ -194,6 +194,7 @@ pub enum SessionPartition {
     Antigravity,
     OpenClaw,
     Hermes,
+    T3,
 }
 
 impl SessionPartition {
@@ -212,6 +213,7 @@ impl SessionPartition {
             SessionKind::Antigravity => Self::Antigravity,
             SessionKind::OpenClaw => Self::OpenClaw,
             SessionKind::Hermes => Self::Hermes,
+            SessionKind::T3 => Self::T3,
         }
     }
 
