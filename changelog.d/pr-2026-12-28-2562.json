@@ -1,0 +1,10 @@
+{
+  "number": 2562,
+  "title": "fix(core): persist Windows native input journals at long paths",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-28T11:46:05Z",
+  "mergeCommit": "8e1f7a55407ea6e447fa82a1dcd84e3b2ce0465e",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
