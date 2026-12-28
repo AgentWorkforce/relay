@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -12,6 +13,23 @@ import {
   type ReleasePlatform,
 } from './install.js';
 import { Watcher, watchSessions, type CoreState, type SessionWatcher } from './observe.js';
+
+const launched = vi.hoisted((): string[] => []);
+// Records what `promisify(execFile)` starts, and starts it.
+vi.mock('node:child_process', async (importOriginal) => {
+  const original = await importOriginal<typeof import('node:child_process')>();
+  const run = promisify(original.execFile);
+  const execFile = Object.assign(
+    (...args: Parameters<typeof original.execFile>) => original.execFile(...args),
+    {
+      [promisify.custom]: (...args: Parameters<typeof run>) => {
+        launched.push(args[0]);
+        return run(...args);
+      },
+    }
+  );
+  return { ...original, execFile };
+});
 
 /** An executable that stands in for `agent-relay-node`. */
 function script(file: string, body: string): string {
@@ -203,12 +221,17 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
     });
 
     it('stops a version check and a download when aborted, and installs nothing', async () => {
-      const slow = script(path.join(dir, 'bin', 'agent-relay-node'), 'setTimeout(() => {}, 60_000)');
+      const wait = 'setTimeout(() => {}, 60_000)';
+      const slow = script(path.join(dir, 'bin', 'agent-relay-node'), wait);
+      const own = script(path.join(dir, 'observe', 'agent-relay-node'), wait);
+      launched.length = 0;
       const checking = new AbortController();
       const checked = find({ install: false, signal: checking.signal });
       checking.abort();
       await expect(checked).resolves.toHaveProperty('reason');
+      expect(launched).toEqual([slow]);
       fs.rmSync(slow);
+      fs.rmSync(path.dirname(own), { recursive: true });
 
       const downloading = new AbortController();
       const download = vi.fn(async () => {

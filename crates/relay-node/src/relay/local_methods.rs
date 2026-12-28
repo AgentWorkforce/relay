@@ -273,7 +273,8 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
     let harness = core.harness_work();
     let store = core.store.snapshot();
     let questions = crate::relay::question::pending_for_status(&store);
-    // Read before the rows: once it is false, every provider's are in them.
+    // Read before the rows: once it is false, they hold the whole first pass,
+    // but for a provider still not done at its time limit.
     let discovering = core
         .session_snapshot
         .discovering

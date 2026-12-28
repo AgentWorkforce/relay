@@ -270,6 +270,8 @@ async function relayNodeVersion(
   binary: string,
   options: { env: Env; signal?: AbortSignal }
 ): Promise<string | undefined> {
+  // `execFile` starts the program even when its signal has already aborted.
+  if (options.signal?.aborted) return undefined;
   try {
     const { stdout } = await promisify(execFile)(binary, ['--version'], {
       ...options,

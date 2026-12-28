@@ -2540,8 +2540,9 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
 
 /// `sessions.list`'s result.
 public struct LocalSessions: Codable, Equatable, Hashable, Sendable {
-    /// True until every provider was looked at once since this core started:
-    /// a session missing meanwhile may only not have been found yet. A
+    /// True until every provider was looked at once since this core started,
+    /// or 15 seconds have passed: a session missing meanwhile may only not
+    /// have been found yet, and a slower provider's can still follow. A
     /// `sessions` invalidation follows when it ends. Absent otherwise, and
     /// in older cores.
     public let discovering: Bool?

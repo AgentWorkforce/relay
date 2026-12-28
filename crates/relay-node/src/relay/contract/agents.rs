@@ -23,8 +23,9 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LocalSessions {
     pub sessions: Vec<LocalSession>,
-    /// True until every provider was looked at once since this core started:
-    /// a session missing meanwhile may only not have been found yet. A
+    /// True until every provider was looked at once since this core started,
+    /// or 15 seconds have passed: a session missing meanwhile may only not
+    /// have been found yet, and a slower provider's can still follow. A
     /// `sessions` invalidation follows when it ends. Absent otherwise, and
     /// in older cores.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
