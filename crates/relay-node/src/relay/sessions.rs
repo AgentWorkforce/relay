@@ -19,6 +19,8 @@ use std::path::PathBuf;
 pub struct AutomaticCandidate {
     pub session: DiscoveredSession,
     pub(crate) runtime: Option<crate::relay::process::CodexRuntimeProof>,
+    /// A source admitted this row; registration must obtain its current yes.
+    pub(crate) source_admitted: bool,
 }
 
 impl AutomaticCandidate {
@@ -27,6 +29,7 @@ impl AutomaticCandidate {
         session.live.then_some(Self {
             session,
             runtime: None,
+            source_admitted: false,
         })
     }
 }
@@ -468,6 +471,13 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// process says about itself. May block.
     fn caller(&self, _pid: i32) -> Result<DiscoveredSession, CallerMiss> {
         Err(CallerMiss::NotASession)
+    }
+
+    /// Caller attribution when admitting an action as the signed-in
+    /// person. Conflicting evidence can be `Unattributed` here even when
+    /// the session socket can name the exact session. May block.
+    fn caller_for_person_guard(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+        self.caller(pid)
     }
 
     /// The session of a caller that was `CallerMiss::Contested`, looked up
