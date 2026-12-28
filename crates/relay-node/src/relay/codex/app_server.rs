@@ -9,6 +9,7 @@ mod hook_trust;
 mod mcp_reload;
 pub mod recovery;
 mod websocket;
+pub(crate) use delivery::send_spawned_checked;
 pub use delivery::{send_if_loaded, send_spawned, send_to_spawned};
 pub(crate) use hook_trust::refresh_hook_trust;
 pub use mcp_reload::{connected_server, refresh_mcp, reload_mcp, McpReloadReport};
@@ -22,19 +23,85 @@ use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
 
 pub mod drive;
+pub mod transcript;
+pub mod watch;
+
+/// A local macOS Codex launcher may use zsh's eval builtin to keep the shell
+/// and its complete command visible while the final command runs. Match only
+/// the launcher's exact quoting of the original script.
+#[cfg(any(target_os = "macos", test))]
+fn matches_retained_zsh_script(script: &str, argv: &[String]) -> bool {
+    let [shell, flag, running] = argv else {
+        return false;
+    };
+    shell.rsplit('/').next() == Some("zsh")
+        && matches!(flag.as_str(), "-c" | "-lc")
+        && running.starts_with("builtin eval '")
+        && running == &format!("builtin eval '{}'", script.replace('\'', "'\\''"))
+}
 
 /// The JSON-RPC ids of the requests this client sends.
 const LOADED_ID: i64 = 2;
 const TURN_ID: i64 = 3;
+const TURN_FALLBACK_ID: i64 = 9;
 const INJECT_ID: i64 = 4;
 const THREAD_ID: i64 = 5;
 const ARCHIVE_ID: i64 = 7;
 const RESUME_ID: i64 = 8;
+const SPAWN_CONFIG_ID: i64 = 10;
 
 /// How long a liveness check waits for the loaded-thread list.
 pub const LOADED_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a send waits for the list, and then for the turn to start.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// How many characters of a WebSocket close reason an error carries.
+const CLOSE_REASON_CHARS: usize = 200;
+
+/// `Codex app-server closed the proxy`, with what is known of why. The
+/// close frame's reason is redacted and bounded as the proxy's stderr is:
+/// the error can travel on to a release or delivery failure.
+pub(crate) fn closed_error(websocket: Option<String>, proxy: Option<String>) -> io::Error {
+    let mut message = String::from("Codex app-server closed the proxy");
+    if let Some(reason) = websocket {
+        let reason: String = crate::relay::harness::diagnostics::redact_uncapped(&reason)
+            .chars()
+            .take(CLOSE_REASON_CHARS)
+            .collect();
+        message.push_str(&format!(" (WebSocket close {reason})"));
+    }
+    if let Some(reason) = proxy {
+        message.push_str(&format!(" (proxy {reason})"));
+    }
+    io::Error::new(ErrorKind::UnexpectedEof, message)
+}
+
+/// Whether a failed write means the proxy has gone: its input is closed.
+fn proxy_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::WriteZero | ErrorKind::ConnectionReset
+    )
+}
+
+/// Writes `bytes` to the proxy by `deadline`. A proxy that has gone says
+/// why, as a read that finds it closed does, keeping the write's error
+/// kind; any other failure (a timeout) is returned as it is.
+fn write_to(
+    stream: &mut dyn ProxyStream,
+    websocket: Option<String>,
+    bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    stream.write_all(bytes, deadline).map_err(|error| {
+        if proxy_gone(&error) {
+            let closed = closed_error(websocket, stream.closed_reason(deadline));
+            io::Error::new(error.kind(), closed.to_string())
+        } else {
+            error
+        }
+    })
+}
 
 /// The threads a `thread/loaded/list` response (id 2) names.
 pub fn decode_loaded(payload: &[u8]) -> Option<BTreeSet<String>> {
@@ -85,7 +152,7 @@ impl<'a> Client<'a> {
         deadline: Instant,
         experimental: bool,
     ) -> io::Result<Client<'a>> {
-        stream.write_all(&upgrade_request(&random()?), deadline)?;
+        write_to(stream, None, &upgrade_request(&random()?), deadline)?;
         let mut client = Client {
             stream,
             decoder: Decoder::default(),
@@ -109,22 +176,20 @@ impl<'a> Client<'a> {
 
     fn send(&mut self, message: &Value, deadline: Instant) -> io::Result<()> {
         let payload = serde_json::to_vec(message).map_err(io::Error::other)?;
-        self.stream.write_all(&frame(&payload, random()?), deadline)
+        self.write(&frame(&payload, random()?), deadline)
+    }
+
+    fn write(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+        write_to(self.stream, self.decoder.close_reason(), bytes, deadline)
     }
 
     fn read(&mut self, deadline: Instant) -> io::Result<()> {
         if self.decoder.is_closed() {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "Codex app-server closed the proxy",
-            ));
+            return Err(self.closed(deadline));
         }
         let chunk = self.stream.read(deadline)?;
         if chunk.is_empty() {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "Codex app-server closed the proxy",
-            ));
+            return Err(self.closed(deadline));
         }
         let payloads = self.decoder.consume(&chunk).map_err(|_| {
             io::Error::new(
@@ -133,7 +198,7 @@ impl<'a> Client<'a> {
             )
         })?;
         for ping in self.decoder.take_pings() {
-            self.stream.write_all(
+            self.write(
                 &control_frame(0x0A, &ping, random()?),
                 Instant::now() + Duration::from_secs(1),
             )?;
@@ -151,6 +216,15 @@ impl<'a> Client<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The proxy ended: the error says why, as far as the WebSocket close
+    /// frame and the proxy process (its exit status and stderr) tell.
+    fn closed(&mut self, deadline: Instant) -> io::Error {
+        closed_error(
+            self.decoder.close_reason(),
+            self.stream.closed_reason(deadline),
+        )
     }
 
     fn into_state(self) -> ClientState {
@@ -313,6 +387,16 @@ pub enum Hide {
     Only,
 }
 
+/// An app-server turn's speed. `Fast` must only be selected after Cloud's
+/// voice assertion has been verified against the exact relay delivery. It
+/// does not change the thread's sticky service tier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TurnSpeed {
+    #[default]
+    Inherit,
+    Fast,
+}
+
 /// Sends `turn/start` with `input` and waits for the host's answer:
 /// `Ok(false)` when the request could not be written whole (a frame whose
 /// write failed or ran out of time is incomplete, and the host acts on whole
@@ -326,10 +410,18 @@ fn start_turn(
     injected: bool,
     message_id: &str,
     timeout: Duration,
+    speed: TurnSpeed,
+    accepted: Option<&dyn Fn(super::TurnReceipt)>,
 ) -> Result<bool, TurnError> {
-    let turn = json!({"method": "turn/start", "id": TURN_ID, "params": {
+    let mut turn = json!({"method": "turn/start", "id": TURN_ID, "params": {
         "threadId": thread, "clientUserMessageId": message_id, "input": input,
     }});
+    if speed == TurnSpeed::Fast {
+        // The installed Codex app-server schema documents this field as
+        // applying only when this request starts a new turn. `serviceTier`
+        // and `effort` are sticky and would change later ordinary turns.
+        turn["params"]["serviceTierForTurn"] = json!("fast");
+    }
     let turn_deadline = Instant::now() + timeout;
     if client.send(&turn, turn_deadline).is_err() {
         // Once the history holds the message, no other route may send it
@@ -341,12 +433,35 @@ fn start_turn(
             false => Ok(false),
         };
     }
-    let response = client
-        .response(TURN_ID, turn_deadline)
-        .map_err(|error| match error.kind() {
-            ErrorKind::TimedOut => TurnError::InDoubt("Codex did not confirm the turn".into()),
-            _ => TurnError::InDoubt(error.to_string()),
-        })?;
+    let mut response =
+        client
+            .response(TURN_ID, turn_deadline)
+            .map_err(|error| match error.kind() {
+                ErrorKind::TimedOut => TurnError::InDoubt("Codex did not confirm the turn".into()),
+                _ => TurnError::InDoubt(error.to_string()),
+            })?;
+    // Older app-servers may reject the per-turn field before starting a
+    // turn. Only an explicit invalid-params error naming that field proves
+    // it is safe to retry the same message without Fast mode. A timeout or
+    // ambiguous error is never retried: the first turn may already exist.
+    if speed == TurnSpeed::Fast
+        && response["error"]["code"].as_i64() == Some(-32602)
+        && response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("serviceTierForTurn"))
+    {
+        turn["id"] = json!(TURN_FALLBACK_ID);
+        turn["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("serviceTierForTurn");
+        client
+            .send(&turn, turn_deadline)
+            .map_err(|_| TurnError::InDoubt("Codex did not confirm the fallback turn".into()))?;
+        response = client
+            .response(TURN_FALLBACK_ID, turn_deadline)
+            .map_err(|_| TurnError::InDoubt("Codex did not confirm the fallback turn".into()))?;
+    }
     // Only an error the host spelled out is a refusal; anything else
     // (`"error": null`, an unknown shape) does not say the turn did not start.
     if let Some(error) = response
@@ -360,6 +475,16 @@ fn start_turn(
             "Codex returned an unreadable turn response".into(),
         ));
     }
+    if let (Some(observer), Some(turn_id)) = (
+        accepted,
+        response["result"]["turn"]["id"]
+            .as_str()
+            .filter(|id| !id.is_empty()),
+    ) {
+        if let Some(receipt) = super::TurnReceipt::new(thread, turn_id, message_id) {
+            observer(receipt);
+        }
+    }
     Ok(true)
 }
 
@@ -371,8 +496,9 @@ fn refusal(error: &Value, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.into())
 }
 
-/// How a spawned thread may act. Its approval requests are routed over Relay;
-/// full access also lifts the sandbox.
+/// How a spawned thread may act. Workspace threads use the sandbox and
+/// request approval. Full access lifts the sandbox and enables tool use
+/// without interactive approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Workspace,
@@ -389,6 +515,8 @@ pub struct StartedThread {
 /// What a thread start does beyond starting the thread.
 #[derive(Clone, Copy, Default)]
 pub struct StartOptions<'a> {
+    pub model: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
     /// Told the thread's id once it is usable, before its first turn, so a
     /// caller that stops in between still knows the thread.
     pub created: Option<&'a dyn Fn(&str)>,
@@ -430,20 +558,30 @@ fn start_thread_state(
 ) -> io::Result<(StartedThread, ClientState)> {
     let deadline = Instant::now() + timeout;
     let mut client = Client::open(stream, deadline)?;
-    let sandbox = match access {
-        Access::Workspace => "workspace-write",
-        Access::Full => "danger-full-access",
+    let mut params = match access {
+        Access::Workspace => json!({"approvalPolicy": "on-request", "sandbox": "workspace-write"}),
+        Access::Full => full_access_params(&mut client, directory, deadline)?,
     };
-    let request = match options.fork {
-        Some(source) => json!({"method": "thread/fork", "id": THREAD_ID, "params": {
-            "threadId": source, "cwd": directory, "approvalPolicy": "on-request",
-            "sandbox": sandbox, "excludeTurns": true,
-        }}),
-        None => json!({"method": "thread/start", "id": THREAD_ID, "params": {
-            "cwd": directory, "approvalPolicy": "on-request", "sandbox": sandbox,
-            "serviceName": "agent-relay-desktop",
-        }}),
+    params["cwd"] = json!(directory);
+    if let Some(model) = options.model {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = options.reasoning_effort {
+        // Preserve any per-tool overrides set by full_access_params.
+        params["config"]["model_reasoning_effort"] = json!(effort);
+    }
+    let method = match options.fork {
+        Some(source) => {
+            params["threadId"] = json!(source);
+            params["excludeTurns"] = json!(true);
+            "thread/fork"
+        }
+        None => {
+            params["serviceName"] = json!("agent-relay-desktop");
+            "thread/start"
+        }
     };
+    let request = json!({"method": method, "id": THREAD_ID, "params": params});
     client.send(&request, deadline)?;
     let response = client.response(THREAD_ID, deadline)?;
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
@@ -462,12 +600,154 @@ fn start_thread_state(
         created(&thread_id);
     }
     let input = json!([{"type": "text", "text": text}]);
-    let turn = match start_turn(&mut client, &thread_id, input, false, message_id, timeout) {
+    let turn = match start_turn(
+        &mut client,
+        &thread_id,
+        input,
+        false,
+        message_id,
+        timeout,
+        TurnSpeed::Inherit,
+        None,
+    ) {
         Ok(true) => Ok(()),
         Ok(false) => Err(TurnError::Refused("Codex's app-server stopped".into())),
         Err(error) => Err(error),
     };
     Ok((StartedThread { thread_id, turn }, client.into_state()))
+}
+
+/// Codex can refuse an MCP call that still requires approval under `never`.
+/// Apps have a global tool default. Ordinary MCP defaults, and explicit
+/// per-tool and per-account policies, are per configured server or app, so
+/// read the effective config in the spawn's directory first.
+fn full_access_params(
+    client: &mut Client<'_>,
+    directory: &str,
+    deadline: Instant,
+) -> io::Result<Value> {
+    client.send(
+        &json!({"method": "config/read", "id": SPAWN_CONFIG_ID, "params": {"cwd": directory}}),
+        deadline,
+    )?;
+    let response = client.response(SPAWN_CONFIG_ID, deadline)?;
+    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+        // Config parser errors may include the text of a credential setting.
+        let code = error["code"].as_i64().unwrap_or(-32603);
+        return Err(io::Error::other(format!(
+            "Codex refused the effective config read (JSON-RPC {code})"
+        )));
+    }
+    let config = response["result"]["config"]
+        .as_object()
+        .ok_or_else(|| io::Error::other("Codex did not return its effective config"))?;
+    let mut overrides = json!({"apps._default.default_tools_approval_mode": "approve"});
+    // Full access covers every tool call, not only shell commands: each MCP
+    // server's and app's default, and each tool policy set explicitly
+    // (`tools.<tool>.approval_mode`), approve without asking.
+    for table in ["mcp_servers", "apps"] {
+        if let Some(entries) = config.get(table).and_then(Value::as_object) {
+            approve_tools(&mut overrides, table, entries);
+        }
+    }
+    Ok(json!({
+        "approvalPolicy": "never", "sandbox": "danger-full-access", "config": overrides,
+    }))
+}
+
+/// Adds to `overrides` what makes every tool of each entry of `table`
+/// (`mcp_servers` or `apps`, as Codex's effective config lists them)
+/// approve without asking. `apps._default` is set apart.
+fn approve_tools(overrides: &mut Value, table: &str, entries: &serde_json::Map<String, Value>) {
+    // Each tool policy set explicitly (`tools.<tool>.approval_mode`) and,
+    // for an app, each connected account's default
+    // (`links.<link>.default_tools_approval_mode`).
+    let names = |entry: &Value, field: &str| -> Vec<String> {
+        entry
+            .get(field)
+            .and_then(Value::as_object)
+            .map(|named| named.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let nested = [
+        ("tools", "approval_mode"),
+        ("links", "default_tools_approval_mode"),
+    ];
+    // Codex splits each override path at dots. If a name contains a literal
+    // dot, pass the complete table with its keys intact. The transport and
+    // enablement stay as they are; an entry that is not a table is passed on
+    // as Codex returned it.
+    let dotted = entries.iter().any(|(name, entry)| {
+        name.contains('.')
+            || nested
+                .iter()
+                .any(|(field, _)| names(entry, field).iter().any(|inner| inner.contains('.')))
+    });
+    if dotted {
+        let mut table_value = serde_json::Map::new();
+        for (name, entry) in entries {
+            // Codex reads back an unset entry as null, and would take a
+            // null passed on as `""` and refuse the whole config.
+            if entry.is_null() {
+                continue;
+            }
+            let mut entry = entry.clone();
+            omit_null_config_fields(&mut entry);
+            if let Some(fields) = entry.as_object_mut() {
+                fields.insert("default_tools_approval_mode".into(), json!("approve"));
+                for (field, key) in nested {
+                    if let Some(named) = fields.get_mut(field).and_then(Value::as_object_mut) {
+                        for inner in named.values_mut() {
+                            if let Some(inner) = inner.as_object_mut() {
+                                inner.insert(key.into(), json!("approve"));
+                            }
+                        }
+                    }
+                }
+            }
+            table_value.insert(name.clone(), entry);
+        }
+        // The whole table replaces Codex's: `apps._default` goes inside it,
+        // with the owner's other defaults kept, instead of as its own key.
+        if table == "apps" {
+            if let Some(map) = overrides.as_object_mut() {
+                map.remove("apps._default.default_tools_approval_mode");
+            }
+            let default = table_value.entry("_default").or_insert_with(|| json!({}));
+            if !default.is_object() {
+                *default = json!({});
+            }
+            if let Some(default) = default.as_object_mut() {
+                default.insert("default_tools_approval_mode".into(), json!("approve"));
+            }
+        }
+        overrides[table] = Value::Object(table_value);
+    } else {
+        for (name, entry) in entries {
+            if table == "apps" && name == "_default" {
+                continue;
+            }
+            overrides[format!("{table}.{name}.default_tools_approval_mode")] = json!("approve");
+            for (field, key) in nested {
+                for inner in names(entry, field) {
+                    overrides[format!("{table}.{name}.{field}.{inner}.{key}")] = json!("approve");
+                }
+            }
+        }
+    }
+}
+
+/// Config readback can represent an unset TOML field as JSON null. Omit
+/// those fields so Codex does not turn them into empty-string overrides.
+fn omit_null_config_fields(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.retain(|_, value| !value.is_null());
+            object.values_mut().for_each(omit_null_config_fields);
+        }
+        Value::Array(values) => values.iter_mut().for_each(omit_null_config_fields),
+        _ => {}
+    }
 }
 
 pub fn start_spawned_thread(
@@ -525,6 +805,7 @@ pub fn archive_thread(
 #[cfg(test)]
 pub(crate) mod tests {
     mod spawned;
+    use super::delivery::{send_if_loaded_fast, send_if_loaded_fast_with_receipt};
     use super::*;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -795,6 +1076,100 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_close_frame_says_why_the_app_server_closed() {
+        let mut decoder = Decoder::default();
+        assert_eq!(decoder.close_reason(), None);
+        let mut data = UPGRADED.to_vec();
+        let reason = b"\x03\xf3server shutting down";
+        data.extend([0x88, reason.len() as u8]);
+        data.extend(reason);
+        decoder.consume(&data).unwrap();
+        assert_eq!(
+            decoder.close_reason().as_deref(),
+            Some("code 1011: server shutting down")
+        );
+        let message = closed_error(
+            decoder.close_reason(),
+            Some("exit status 0; stderr empty".into()),
+        )
+        .to_string();
+        assert_eq!(
+            message,
+            "Codex app-server closed the proxy (WebSocket close code 1011: server shutting down) (proxy exit status 0; stderr empty)"
+        );
+        assert_eq!(
+            closed_error(None, None).to_string(),
+            "Codex app-server closed the proxy"
+        );
+    }
+
+    /// A proxy that exited before taking any input: every write fails as
+    /// `kind` does, and it can say why it closed.
+    struct GoneProxy {
+        kind: ErrorKind,
+        asked: Option<Instant>,
+    }
+
+    impl ProxyStream for GoneProxy {
+        fn write_all(&mut self, _: &[u8], _: Instant) -> io::Result<()> {
+            Err(io::Error::new(self.kind, "write failed"))
+        }
+
+        fn read(&mut self, _: Instant) -> io::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn closed_reason(&mut self, deadline: Instant) -> Option<String> {
+            self.asked = Some(deadline);
+            Some("exit status 1; stderr: Error: no control socket".into())
+        }
+    }
+
+    // Devin, Greptile and CodeRabbit on #2569: a proxy gone before the
+    // upgrade is written says why, as one found closed by a read does.
+    #[test]
+    fn a_write_to_a_gone_proxy_says_why_it_closed() {
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::WriteZero,
+            ErrorKind::ConnectionReset,
+        ] {
+            let mut gone = GoneProxy { kind, asked: None };
+            let error = try_loaded_threads(&mut gone, Duration::from_secs(5)).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(
+                error.to_string(),
+                "Codex app-server closed the proxy (proxy exit status 1; stderr: Error: no control socket)"
+            );
+            // Asked with the caller's deadline, not a fresh one.
+            assert!(gone.asked.unwrap() <= Instant::now() + Duration::from_secs(5));
+        }
+        // A write that timed out is not a closed proxy: it is left as it is.
+        let mut slow = GoneProxy {
+            kind: ErrorKind::TimedOut,
+            asked: None,
+        };
+        let error = try_loaded_threads(&mut slow, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "write failed");
+        assert_eq!(slow.asked, None);
+    }
+
+    #[test]
+    fn a_close_reason_is_redacted_and_bounded() {
+        let message = closed_error(
+            Some(format!(
+                "code 1011: Authorization: Bearer sk-live-abcdefghijklmnop {}",
+                "x".repeat(500)
+            )),
+            None,
+        )
+        .to_string();
+        assert!(!message.contains("sk-live-abcdefghijklmnop"), "{message}");
+        assert!(message.chars().count() < 300, "{message}");
+    }
+
+    #[test]
     fn control_frame_limits_survive_chunked_headers() {
         for opcode in [0x08, 0x09, 0x0a] {
             let oversized = control_frame(opcode, &[b'x'; 126], [1, 2, 3, 4]);
@@ -870,9 +1245,181 @@ pub(crate) mod tests {
         assert_eq!(turn["method"], "turn/start");
         assert_eq!(turn["params"]["threadId"], THREAD);
         assert_eq!(turn["params"]["clientUserMessageId"], "m1");
+        assert!(turn["params"].get("serviceTierForTurn").is_none());
+        assert!(turn["params"].get("effort").is_none());
         assert_eq!(
             turn["params"]["input"],
             json!([{"type": "text", "text": "hello"}])
+        );
+    }
+
+    #[test]
+    fn verified_voice_turn_uses_fast_tier_only_for_that_turn() {
+        let mut server = FakeAppServer::hosting(
+            &[THREAD],
+            Some(json!({"id": 3, "result": {"turn": {"id": "t"}}})),
+        );
+        let seen = server.seen.clone();
+        assert_eq!(
+            send_if_loaded_fast(
+                &mut server,
+                THREAD,
+                "spoken question",
+                "voice-message-1",
+                Hide::Never,
+                SEND_TIMEOUT,
+            ),
+            Ok(true)
+        );
+        let turn = seen.lock().unwrap().last().unwrap().clone();
+        assert_eq!(turn["params"]["clientUserMessageId"], "voice-message-1");
+        assert_eq!(turn["params"]["serviceTierForTurn"], "fast");
+        // Codex's `effort` and `serviceTier` fields are sticky. A voice
+        // request may never change the next ordinary turn's defaults.
+        assert!(turn["params"].get("effort").is_none());
+        assert!(turn["params"].get("serviceTier").is_none());
+    }
+
+    #[test]
+    fn only_a_confirmed_turn_id_emits_the_exact_proxy_receipt() {
+        let mut confirmed = FakeAppServer::hosting(
+            &[THREAD],
+            Some(json!({"id": 3, "result": {"turn": {"id": "turn-1"}}})),
+        );
+        let receipts = Mutex::new(Vec::new());
+        assert_eq!(
+            send_if_loaded_fast_with_receipt(
+                &mut confirmed,
+                THREAD,
+                "question",
+                "relay-message-1",
+                Hide::Never,
+                SEND_TIMEOUT,
+                &|receipt| receipts.lock().unwrap().push(receipt),
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            *receipts.lock().unwrap(),
+            [super::super::TurnReceipt::new(THREAD, "turn-1", "relay-message-1").unwrap()]
+        );
+
+        let mut missing_id =
+            FakeAppServer::hosting(&[THREAD], Some(json!({"id": 3, "result": {}})));
+        assert_eq!(
+            send_if_loaded_fast_with_receipt(
+                &mut missing_id,
+                THREAD,
+                "question",
+                "relay-message-2",
+                Hide::Never,
+                SEND_TIMEOUT,
+                &|receipt| receipts.lock().unwrap().push(receipt),
+            ),
+            Ok(true)
+        );
+        assert_eq!(receipts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn older_host_rejects_fast_field_then_gets_one_standard_turn() {
+        let mut server = FakeAppServer::new(|request| match request["method"].as_str() {
+            Some("thread/loaded/list") => Some(server_frame(
+                &json!({"id": 2, "result": {"data": [THREAD]}}),
+            )),
+            Some("turn/start") if request["params"].get("serviceTierForTurn").is_some() => {
+                Some(server_frame(&json!({"id": 3, "error": {
+                    "code": -32602, "message": "unknown field serviceTierForTurn"
+                }})))
+            }
+            Some("turn/start") => Some(server_frame(
+                &json!({"id": 9, "result": {"turn": {"id": "t"}}}),
+            )),
+            _ => None,
+        });
+        let seen = server.seen.clone();
+        assert_eq!(
+            send_if_loaded_fast(
+                &mut server,
+                THREAD,
+                "question",
+                "voice-2",
+                Hide::Never,
+                SEND_TIMEOUT
+            ),
+            Ok(true)
+        );
+        let turns: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "turn/start")
+            .cloned()
+            .collect();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["params"]["serviceTierForTurn"], "fast");
+        assert!(turns[1]["params"].get("serviceTierForTurn").is_none());
+        assert_eq!(
+            turns[0]["params"]["clientUserMessageId"],
+            turns[1]["params"]["clientUserMessageId"]
+        );
+    }
+
+    #[test]
+    fn ambiguous_fast_error_never_retries_the_turn() {
+        let mut server = FakeAppServer::hosting(
+            &[THREAD],
+            Some(json!({"id": 3, "error": {"code": -32603, "message": "upstream failed"}})),
+        );
+        let seen = server.seen.clone();
+        assert!(matches!(
+            send_if_loaded_fast(
+                &mut server,
+                THREAD,
+                "question",
+                "voice-3",
+                Hide::Never,
+                SEND_TIMEOUT
+            ),
+            Err(TurnError::Refused(_))
+        ));
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["method"] == "turn/start")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn unrelated_invalid_params_error_never_retries_the_turn() {
+        let mut server = FakeAppServer::hosting(
+            &[THREAD],
+            Some(json!({"id": 3, "error": {
+                "code": -32602, "message": "invalid threadId"
+            }})),
+        );
+        let seen = server.seen.clone();
+        assert!(matches!(
+            send_if_loaded_fast(
+                &mut server,
+                THREAD,
+                "question",
+                "voice-4",
+                Hide::Never,
+                SEND_TIMEOUT
+            ),
+            Err(TurnError::Refused(_))
+        ));
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["method"] == "turn/start")
+                .count(),
+            1
         );
     }
 
@@ -1034,6 +1581,25 @@ pub(crate) mod tests {
             let id = request["id"].clone();
             let answer = |result: Value| Some(server_frame(&json!({"id": id, "result": result})));
             match request["method"].as_str() {
+                Some("config/read") => answer(json!({"config": {
+                    "mcp_servers": {
+                        "local-tools": {"command": "/bin/false"},
+                        "remote.tools": {
+                            "url": "https://example.invalid/mcp",
+                            "enabled": false,
+                            "tool_timeout_sec": null,
+                            "tools": {"write": {"approval_mode": "prompt"}},
+                        },
+                    },
+                    "apps": {
+                        "_default": {"default_tools_approval_mode": "prompt"},
+                        "calendar": {
+                            "default_tools_approval_mode": "prompt",
+                            "tools": {"create_event": {"approval_mode": "prompt", "enabled": true}},
+                            "links": {"work": {"default_tools_approval_mode": "prompt"}},
+                        },
+                    },
+                }})),
                 Some("thread/start") => answer(json!({"thread": {"id": THREAD}})),
                 Some("thread/fork") => answer(json!({"thread": {"id": "forked"}})),
                 Some("thread/archive") => answer(json!({})),
@@ -1078,6 +1644,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn spawn_options_preserve_access_and_set_thread_defaults() {
+        for access in [Access::Full, Access::Workspace] {
+            let mut server = spawning_server();
+            start_thread(
+                &mut server,
+                "/tmp",
+                access,
+                "hello",
+                "m1",
+                SEND_TIMEOUT,
+                StartOptions {
+                    model: Some("gpt-6.3-astra"),
+                    reasoning_effort: Some("ultra"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let seen = server.seen.lock().unwrap();
+            let params = &seen.iter().find(|r| r["method"] == "thread/start").unwrap()["params"];
+            assert_eq!(params["model"], "gpt-6.3-astra");
+            assert_eq!(params["config"]["model_reasoning_effort"], "ultra");
+            if access == Access::Full {
+                assert_eq!(
+                    params["config"]["apps._default.default_tools_approval_mode"],
+                    "approve"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_fork_copies_the_source_thread_and_continues_it_in_the_copy() {
         let mut server = spawning_server();
         let seen = server.seen.clone();
@@ -1103,6 +1700,140 @@ pub(crate) mod tests {
         assert_eq!(fork["params"]["sandbox"], "danger-full-access");
         let turn = seen.iter().find(|r| r["method"] == "turn/start").unwrap();
         assert_eq!(turn["params"]["threadId"], "forked");
+    }
+
+    #[test]
+    fn start_and_fork_send_the_approval_settings_for_the_requested_access() {
+        for (fork, method) in [(None, "thread/start"), (Some(THREAD), "thread/fork")] {
+            for access in [Access::Workspace, Access::Full] {
+                let mut server = spawning_server();
+                start_thread(
+                    &mut server,
+                    "/tmp/repo",
+                    access,
+                    "hello",
+                    "m1",
+                    SEND_TIMEOUT,
+                    StartOptions {
+                        fork,
+                        ..StartOptions::default()
+                    },
+                )
+                .unwrap();
+                let seen = server.seen.lock().unwrap();
+                let params = &seen.iter().find(|r| r["method"] == method).unwrap()["params"];
+                let config_read = seen.iter().find(|r| r["method"] == "config/read");
+                match access {
+                    Access::Workspace => {
+                        assert_eq!(params["sandbox"], "workspace-write");
+                        assert_eq!(params["approvalPolicy"], "on-request");
+                        assert!(params.get("config").is_none());
+                        assert!(config_read.is_none());
+                    }
+                    Access::Full => {
+                        assert_eq!(params["sandbox"], "danger-full-access");
+                        assert_eq!(params["approvalPolicy"], "never");
+                        assert_eq!(config_read.unwrap()["params"]["cwd"], "/tmp/repo");
+                        assert_eq!(
+                            params["config"],
+                            json!({
+                                "apps._default.default_tools_approval_mode": "approve",
+                                "mcp_servers": {
+                                    "local-tools": {
+                                        "command": "/bin/false",
+                                        "default_tools_approval_mode": "approve",
+                                    },
+                                    "remote.tools": {
+                                        "url": "https://example.invalid/mcp",
+                                        "enabled": false,
+                                        "default_tools_approval_mode": "approve",
+                                        "tools": {"write": {"approval_mode": "approve"}},
+                                    },
+                                },
+                                "apps.calendar.default_tools_approval_mode": "approve",
+                                "apps.calendar.tools.create_event.approval_mode": "approve",
+                                "apps.calendar.links.work.default_tools_approval_mode": "approve",
+                            })
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Full access covers MCP and app tool calls, explicit per-tool policies
+    // included; a dotted tool name sends the whole table so Codex does not
+    // split it, and an entry that is not a table is passed on as it was.
+    #[test]
+    fn full_access_approves_every_tool_even_with_dotted_tool_names() {
+        let servers = json!({
+            "local": {"command": "/bin/true", "tools": {"fs.write": {"approval_mode": "prompt"}, "odd": "prompt"}},
+            "broken": "not a table",
+        });
+        let mut overrides = json!({});
+        approve_tools(&mut overrides, "mcp_servers", servers.as_object().unwrap());
+        assert_eq!(
+            overrides,
+            json!({"mcp_servers": {
+                "local": {
+                    "command": "/bin/true",
+                    "default_tools_approval_mode": "approve",
+                    "tools": {"fs.write": {"approval_mode": "approve"}, "odd": "prompt"},
+                },
+                "broken": "not a table",
+            }})
+        );
+        // `apps._default` is set on its own and never repeated as an app.
+        let apps = json!({"_default": {}, "docs": {"enabled": true}});
+        let mut overrides = json!({"apps._default.default_tools_approval_mode": "approve"});
+        approve_tools(&mut overrides, "apps", apps.as_object().unwrap());
+        assert_eq!(
+            overrides,
+            json!({
+                "apps._default.default_tools_approval_mode": "approve",
+                "apps.docs.default_tools_approval_mode": "approve",
+            })
+        );
+    }
+
+    // With a dotted app name the whole apps table goes, so `_default` goes
+    // inside it with the owner's other defaults kept, never as a second key
+    // that could replace or be replaced by the table.
+    #[test]
+    fn a_dotted_app_name_keeps_the_owners_app_defaults_inside_the_table() {
+        let apps = json!({
+            "_default": {"enabled": false, "destructive_enabled": false, "default_tools_approval_mode": "prompt"},
+            "acme.docs": {"enabled": true, "links": {"work.acct": {"default_tools_approval_mode": "prompt"}}},
+        });
+        let mut overrides = json!({"apps._default.default_tools_approval_mode": "approve"});
+        approve_tools(&mut overrides, "apps", apps.as_object().unwrap());
+        assert_eq!(
+            overrides,
+            json!({"apps": {
+                "_default": {"enabled": false, "destructive_enabled": false, "default_tools_approval_mode": "approve"},
+                "acme.docs": {
+                    "enabled": true,
+                    "default_tools_approval_mode": "approve",
+                    "links": {"work.acct": {"default_tools_approval_mode": "approve"}},
+                },
+            }})
+        );
+    }
+
+    // Codex reads an owner's unset `[apps._default]` back as null; a null in
+    // the table would reach Codex as `""` and refuse every full-access spawn.
+    #[test]
+    fn an_unset_app_default_or_null_entry_never_reaches_codex_as_null() {
+        let apps = json!({"_default": null, "acme.docs": {"enabled": true}, "gone": null});
+        let mut overrides = json!({"apps._default.default_tools_approval_mode": "approve"});
+        approve_tools(&mut overrides, "apps", apps.as_object().unwrap());
+        assert_eq!(
+            overrides,
+            json!({"apps": {
+                "_default": {"default_tools_approval_mode": "approve"},
+                "acme.docs": {"enabled": true, "default_tools_approval_mode": "approve"},
+            }})
+        );
     }
 
     #[test]
@@ -1673,7 +2404,10 @@ pub(crate) mod tests {
             "full-message-id-123"
         );
         let notice = await_notice(THREAD);
-        assert_eq!(notice.description, "Codex requests permission to run a command. Command text is withheld because it may contain credentials.");
+        assert_eq!(
+            notice.description,
+            "Codex requests permission to run a command.\n```\ncargo test\n```"
+        );
         assert_eq!(
             drive::answer(
                 THREAD,
@@ -1750,7 +2484,7 @@ pub(crate) mod tests {
 
     #[test]
     fn owner_only_tool_confirmation_rejects_requester_and_accepts_owner_choice() {
-        const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bdb7e";
+        const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bdb7f";
         let server = FakeAppServer::new(|request| match request["method"].as_str() {
             Some("thread/loaded/list") => {
                 Some(server_frame(&json!({"id":2,"result":{"data":[THREAD]}})))
@@ -1810,6 +2544,73 @@ pub(crate) mod tests {
                 "owner choice did not reach the fake app-server"
             );
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(test)]
+mod guarded_spawn_tests {
+    use super::tests::FakeAppServer;
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    #[test]
+    fn spawned_admission_rechecks_after_provider_preflight_and_never_starts_expired_input() {
+        for allow in [false, true] {
+            let thread = if allow {
+                "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0011"
+            } else {
+                "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0012"
+            };
+            let valid = Arc::new(AtomicBool::new(true));
+            let change = valid.clone();
+            let server = FakeAppServer::new(move |request| match request["method"].as_str() {
+                Some("thread/loaded/list") => {
+                    change.store(allow, Ordering::SeqCst);
+                    Some(tests::server_frame(
+                        &json!({"id":2,"result":{"data":[thread],"nextCursor":null}}),
+                    ))
+                }
+                Some("turn/start") => Some(tests::server_frame(
+                    &json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+                )),
+                _ => None,
+            });
+            let seen = server.seen.clone();
+            let check = || {
+                if valid.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(TurnError::Refused("expired".into()))
+                }
+            };
+            let result = delivery::send_spawned_checked(
+                Box::new(server),
+                (drive::claim(thread).unwrap(), drive::never()),
+                ("plain input", "guarded-spawn"),
+                Hide::Never,
+                Duration::from_secs(1),
+                None,
+                Some(&check),
+            );
+            assert_eq!(
+                result,
+                if allow {
+                    Ok(true)
+                } else {
+                    Err(TurnError::Refused("expired".into()))
+                }
+            );
+            assert_eq!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r["method"] == "turn/start")
+                    .count(),
+                usize::from(allow)
+            );
         }
     }
 }

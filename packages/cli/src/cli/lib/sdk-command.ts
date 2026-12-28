@@ -10,6 +10,7 @@ import {
 import { AgentRemovalPendingError } from './agent-removal.js';
 import { FleetSpawnError } from './spawn-liveness.js';
 import { defaultExit } from './exit.js';
+import { ManagedCliInstallError } from './managed-cli-install.js';
 import { createAgentRelay, createWorkspaceRelay, type SdkClientOptions } from './sdk-client.js';
 import { sanitizedSpawnReceipt } from './spawn-lifecycle.js';
 
@@ -82,9 +83,11 @@ export async function runSdk(deps: SdkCommandDeps, fn: () => Promise<void>): Pro
   } catch (err) {
     const raw = safeRelayErrorMessage(err);
     // A bare network failure most often means the server is not running.
-    const message = /fetch failed|ECONNREFUSED|Network request failed/i.test(raw)
-      ? `${raw}\nCould not reach the Relay server. For a server on this machine run \`relay init\`; otherwise check the URL and your network.`
-      : raw;
+    const message =
+      !(err instanceof ManagedCliInstallError) &&
+      /fetch failed|ECONNREFUSED|Network request failed/i.test(raw)
+        ? `${raw}\nCould not reach the Relay server. For a server on this machine run \`relay init\`; otherwise check the URL and your network.`
+        : raw;
     if (err instanceof RelayPlacementError || err instanceof FleetSpawnError) {
       const structured = {
         error: {

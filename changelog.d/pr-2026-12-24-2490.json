@@ -1,0 +1,10 @@
+{
+  "number": 2490,
+  "title": "fix(relay-node): give native test receipts time to arrive",
+  "author": "wilson-swe",
+  "mergedAt": "2026-12-24T08:26:07Z",
+  "mergeCommit": "757b9b4d4f913868fe98c6a11c3309ed0ebfe2ec",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

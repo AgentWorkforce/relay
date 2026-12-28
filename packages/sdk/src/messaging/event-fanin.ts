@@ -39,7 +39,7 @@ export interface EventFanInOptions {
  * several locally-registered agents surfaces once.
  */
 export interface RelayEventFanIn extends RelayMessagingEventsSurface {
-  /** Add a registered agent's events surface. Idempotent per surface. */
+  /** Register once per surface. Forward only between connect() and disconnect(). */
   addSource(source: RelayMessagingEventsSurface): void;
   /** Whether any registered-agent sources have been added. */
   hasAgentSources(): boolean;
@@ -64,6 +64,8 @@ function dedupeKey(event: RelayMessagingEvent): string | null {
       return event.message?.messageId
         ? `${event.type}:${event.conversationId}:${event.message.messageId}`
         : null;
+    case 'sentDelivery':
+      return JSON.stringify([event.type, event.deliveryId, event.status, event.at, event.accepted]);
     case 'messageRead':
       return `${event.type}:${event.messageId}:${event.agentName}`;
     case 'reactionAdded':
@@ -99,6 +101,12 @@ interface OccurrenceRecord {
   sources: Set<RelayMessagingEventsSurface>;
 }
 
+/** Identity also invalidates callbacks a source copied before unsubscribe. */
+interface Connection {
+  forwarding: Map<RelayMessagingEventsSurface, () => void>;
+  connecting: boolean;
+}
+
 /**
  * Create an events fan-in.
  *
@@ -119,13 +127,11 @@ export function createEventFanIn(
   const handlers = new Map<string, Set<(event: RelayMessagingEvent) => void | Promise<void>>>();
   const sources: RelayMessagingEventsSurface[] = [];
   const seenSources = new Set<RelayMessagingEventsSurface>();
-  /** Active `on('any', ...)` forwarding per source, so disconnect can detach. */
-  const sourceForwarding = new Map<RelayMessagingEventsSurface, () => void>();
   const desiredChannels = new Set<string>();
   /** Dedupe keys → current occurrence, insertion-ordered for eviction. */
   const seenEvents = new Map<string, OccurrenceRecord>();
 
-  let connectRequested = false;
+  let connection: Connection | undefined;
   let fallbackForwarding: (() => void) | undefined;
   let fallbackConnected = false;
   let noSourceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -143,8 +149,10 @@ export function createEventFanIn(
   };
 
   const emitLocal = (event: RelayMessagingEvent): void => {
+    const current = connection;
     for (const key of [event.type, 'any'] as const) {
       for (const handler of handlers.get(key) ?? []) {
+        if (connection !== current) return;
         try {
           void Promise.resolve(handler(event)).catch(report);
         } catch (error) {
@@ -194,7 +202,7 @@ export function createEventFanIn(
     if (noSourceTimer !== undefined || noSourceWarningMs <= 0) return;
     noSourceTimer = setTimeout(() => {
       noSourceTimer = undefined;
-      if (!connectRequested || sources.length > 0) return;
+      if (!connection || sources.length > 0) return;
       report(
         new Error(
           'Listening for relay events, but no registered agent is connected. ' +
@@ -208,20 +216,35 @@ export function createEventFanIn(
     (noSourceTimer as { unref?: () => void }).unref?.();
   };
 
-  const attachSourceForwarding = (source: RelayMessagingEventsSurface): void => {
-    if (sourceForwarding.has(source)) return;
-    sourceForwarding.set(
-      source,
-      source.on('any', (event) => forward(source, event))
-    );
+  const stopForwarding = (off: () => void): void => {
+    try {
+      off();
+    } catch (error) {
+      // A faulty source must not prevent us from detaching the others.
+      report(error);
+    }
   };
 
-  const detachAllForwarding = (): void => {
-    for (const off of sourceForwarding.values()) off();
-    sourceForwarding.clear();
+  const listen = (current: Connection, source: RelayMessagingEventsSurface, isFallback = false) => {
+    const active = () => connection === current && (!isFallback || sources.length === 0);
+    try {
+      const off = source.on('any', (event) => {
+        if (active()) forward(source, event);
+      });
+      // A surface may deliver synchronously inside on(), before we have its off function.
+      if (active()) return off;
+      stopForwarding(off);
+    } catch (error) {
+      report(error);
+    }
   };
 
-  const connectSource = (source: RelayMessagingEventsSurface): void => {
+  const connectSource = (current: Connection, source: RelayMessagingEventsSurface): void => {
+    if (!current.forwarding.has(source)) {
+      const off = listen(current, source);
+      if (!off) return;
+      current.forwarding.set(source, off);
+    }
     if (typeof source.connect === 'function') {
       try {
         source.connect();
@@ -229,7 +252,7 @@ export function createEventFanIn(
         report(error);
       }
     }
-    if (desiredChannels.size > 0 && typeof source.subscribe === 'function') {
+    if (connection === current && desiredChannels.size > 0 && typeof source.subscribe === 'function') {
       try {
         source.subscribe([...desiredChannels]);
       } catch (error) {
@@ -238,16 +261,19 @@ export function createEventFanIn(
     }
   };
 
-  const attachFallback = (): void => {
+  const attachFallback = (current: Connection): void => {
     // Injected fakes may carry a partial surface; only a stream that can be
     // observed is worth attaching.
     if (!fallback || fallbackForwarding || typeof fallback.on !== 'function') return;
-    fallbackForwarding = fallback.on('any', (event) => forward(fallback, event));
+    const off = listen(current, fallback, true);
+    if (!off) return;
+    fallbackForwarding = off;
     if (typeof fallback.connect === 'function') {
       try {
-        fallback.connect();
         fallbackConnected = true;
+        fallback.connect();
       } catch (error) {
+        if (connection === current) fallbackConnected = false;
         // A workspace-key client may have no stream at all; agent sources can
         // still arrive later, so surface the failure without giving up.
         report(error);
@@ -256,18 +282,37 @@ export function createEventFanIn(
   };
 
   const detachFallback = (): void => {
-    if (!fallbackForwarding) return;
-    fallbackForwarding();
+    const off = fallbackForwarding;
+    if (!off) return;
     fallbackForwarding = undefined;
-    if (fallbackConnected) {
-      fallbackConnected = false;
-      if (typeof fallback?.disconnect === 'function') {
-        try {
-          void fallback.disconnect().catch(() => {});
-        } catch {
-          // Fallback surfaces whose disconnect misbehaves are left as-is.
-        }
+    const connected = fallbackConnected;
+    fallbackConnected = false;
+    stopForwarding(off);
+    if (connected && typeof fallback?.disconnect === 'function') {
+      try {
+        void fallback.disconnect().catch(() => {});
+      } catch {
+        // Fallback surfaces whose disconnect misbehaves are left as-is.
       }
+    }
+  };
+
+  const connectSources = (current: Connection, start = 0): void => {
+    // addSource connects new arrivals itself. A synchronous callback can
+    // also disconnect this entire batch before we reach the next source.
+    const count = sources.length;
+    const wasConnecting = current.connecting;
+    current.connecting = true;
+    try {
+      if (count === 0) {
+        scheduleNoSourceWarning();
+        attachFallback(current);
+      }
+      for (let i = start; i < count && connection === current; i++) {
+        connectSource(current, sources[i]);
+      }
+    } finally {
+      current.connecting = wasConnecting;
     }
   };
 
@@ -279,10 +324,10 @@ export function createEventFanIn(
       if (seenSources.has(source)) return;
       seenSources.add(source);
       sources.push(source);
-      attachSourceForwarding(source);
-      if (connectRequested) {
-        connectSource(source);
+      const current = connection;
+      if (current) {
         clearNoSourceTimer();
+        connectSources(current, sources.length - 1);
         // The agent transport is the real event stream; stop the workspace
         // fallback so it does not sit in a doomed reconnect loop.
         detachFallback();
@@ -292,34 +337,28 @@ export function createEventFanIn(
     hasAgentSources: () => sources.length > 0,
 
     connect: () => {
-      connectRequested = true;
-      if (sources.length > 0) {
-        for (const source of sources) {
-          // Re-attach forwarding dropped by a prior disconnect().
-          attachSourceForwarding(source);
-          connectSource(source);
-        }
-        return;
-      }
-      attachFallback();
-      scheduleNoSourceWarning();
+      if (connection?.connecting) return;
+      connection ??= { forwarding: new Map(), connecting: false };
+      connectSources(connection);
     },
 
     disconnect: async () => {
-      connectRequested = false;
+      const current = connection;
+      if (!current) return;
+      connection = undefined;
       clearNoSourceTimer();
       detachFallback();
       // Stop forwarding first so a source another owner reconnects later
       // cannot feed listeners that were explicitly disconnected.
-      detachAllForwarding();
-      await Promise.allSettled(
-        sources.map((source) =>
-          Promise.resolve().then(() => {
-            if (typeof source.disconnect === 'function') return source.disconnect();
-            return undefined;
-          })
-        )
+      for (const off of current.forwarding.values()) stopForwarding(off);
+      // A new connect() can supersede this teardown before the microtask runs.
+      const pending = Array.from(current.forwarding.keys(), (source) =>
+        Promise.resolve().then(() => {
+          if (!connection && typeof source.disconnect === 'function') return source.disconnect();
+        })
       );
+      current.forwarding.clear();
+      await Promise.allSettled(pending);
     },
 
     subscribe: (channels) => {

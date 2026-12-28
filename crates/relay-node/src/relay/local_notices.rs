@@ -31,7 +31,7 @@ pub(crate) fn provider_key(advisory_id: &str) -> Option<String> {
 /// a party-less notice into the exact existing chat. Future kinds need review.
 fn supported(kind: SessionKind) -> bool {
     match kind {
-        SessionKind::OpenClaw | SessionKind::Hermes => false,
+        SessionKind::External | SessionKind::OpenClaw | SessionKind::Hermes => false,
         SessionKind::Droid
         | SessionKind::Pi
         | SessionKind::Omp
@@ -45,7 +45,8 @@ fn supported(kind: SessionKind) -> bool {
         | SessionKind::OpenCodeOpen
         | SessionKind::Devin
         | SessionKind::CursorCli
-        | SessionKind::Copilot => true,
+        | SessionKind::Copilot
+        | SessionKind::Antigravity => true,
     }
 }
 
@@ -218,7 +219,10 @@ impl Core {
             return Err(Fence::Changed);
         }
         self.store
-            .read(|store| crate::relay::copilot::delivery_registration(store, expected))
+            .read(|store| {
+                crate::relay::copilot::delivery_registration(store, expected)
+                    .and_then(|r| crate::relay::antigravity::delivery_registration(store, &r))
+            })
             .ok_or(Fence::Registration)
     }
 }

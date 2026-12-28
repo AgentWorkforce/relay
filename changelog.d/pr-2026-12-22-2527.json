@@ -1,0 +1,10 @@
+{
+  "number": 2527,
+  "title": "fix(relay-node): recognize Codex guardian review threads",
+  "author": "kvdb",
+  "mergedAt": "2026-12-22T22:00:47Z",
+  "mergeCommit": "9a19778a86b88aa3201aac11f661357b312600dc",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

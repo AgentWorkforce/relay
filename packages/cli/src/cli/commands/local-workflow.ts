@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { Command, InvalidArgumentError } from 'commander';
 
 import { defaultExit } from '../lib/exit.js';
+import { parseNonNegativeInteger, parsePositiveInteger } from '../lib/integer-options.js';
 import {
   buildRelayflowsRunArgs,
   resolveAgentRelayCliChildCommand,
@@ -89,22 +90,6 @@ function withDefaults(overrides: Partial<LocalWorkflowDependencies> = {}): Local
     exit: defaultExit,
     ...overrides,
   };
-}
-
-function parsePositiveInteger(value: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new InvalidArgumentError('Expected a positive integer.');
-  }
-  return parsed;
-}
-
-function parseNonNegativeInteger(value: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed < 0) {
-    throw new InvalidArgumentError('Expected a non-negative integer.');
-  }
-  return parsed;
 }
 
 function parseLocalWorkflowFileType(value: string): LocalWorkflowFileType {
@@ -379,6 +364,9 @@ async function runLocalWorkflow(
       cwd,
       detached: true,
       stdio: ['ignore', logFd, logFd],
+      // The full environment, Cloudflare Access token included: the workflow
+      // runner is often this CLI again, and it and the core it starts need
+      // the token. The core strips it from the agents it spawns.
       env: deps.env,
     });
   } finally {

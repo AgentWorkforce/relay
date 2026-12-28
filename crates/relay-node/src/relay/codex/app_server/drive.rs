@@ -41,6 +41,18 @@ pub fn last_progress(thread: &str) -> Option<i64> {
     progress_times().get(&thread.to_ascii_lowercase()).copied()
 }
 
+/// Presentation only. Never expose the request, reference, or a capability to answer.
+pub(crate) fn work_requests(id: &str) -> crate::relay::session_status::Requests {
+    let mut requests = crate::relay::session_status::Requests::default();
+    let now = Instant::now();
+    for p in pending().values() {
+        if p.notice.thread.eq_ignore_ascii_case(id) && p.answer.is_none() && now < p.deadline {
+            requests.add(p.notice.approvable);
+        }
+    }
+    requests
+}
+
 pub fn awaiting_input(thread: &str) -> bool {
     let now = Instant::now();
     pending().values().any(|pending| {
@@ -120,12 +132,17 @@ pub fn claim(thread: &str) -> Option<Claim> {
     claimed.then(|| Claim(key))
 }
 
-/// What the owner is told a request is. Never its command text or
-/// parameters, which may hold credentials.
+/// What the owner is told a request is. A command is shown redacted, cut
+/// and fenced (`crate::relay::command_preview`) with Codex's reason; other
+/// parameters never are, since they may hold credentials.
 fn describe(method: &str, params: &Value) -> Option<String> {
     Some(match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
-            "Codex requests permission to run a command. Command text is withheld because it may contain credentials.".into()
+            crate::relay::command_preview::render(
+                "Codex",
+                command_text(params).as_deref(),
+                params["reason"].as_str(),
+            )
         }
         "item/fileChange/requestApproval" | "applyPatchApproval" => {
             "Codex requests permission to change files.".into()
@@ -139,6 +156,19 @@ fn describe(method: &str, params: &Value) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// A command request's command: a string (`item/commandExecution`) or an
+/// argument list (`execCommandApproval`), quoted as a shell would read it.
+fn command_text(params: &Value) -> Option<String> {
+    match &params["command"] {
+        Value::String(command) => Some(command.clone()),
+        Value::Array(arguments) => {
+            let words: Option<Vec<&str>> = arguments.iter().map(Value::as_str).collect();
+            words.map(shell_words::join)
+        }
+        _ => None,
+    }
 }
 
 fn mcp_request(params: &Value) -> &Value {
@@ -461,13 +491,7 @@ pub(crate) fn expire(reference: &str) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplyResult {
-    Answered,
-    Unauthorized,
-    Unknown,
-    InvalidChoice,
-}
+pub use crate::relay::harness::runtime::ReplyResult;
 
 /// Records `answer` for the open request `reference` of `thread` when the
 /// sender is the one allowed to answer (`owner_id`: the verified owner, or
@@ -679,6 +703,72 @@ pub(super) fn start(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_command_request_shows_its_redacted_command_and_reason_and_keeps_its_params() {
+        let thread = "command-text-thread";
+        let secret = &format!("{}{}", "ghp", "_1234567890abcdefghijABCDEF");
+        register(
+            thread,
+            "command-text-connection",
+            json!({"id": 80, "method": "item/commandExecution/requestApproval",
+                "params": {"threadId": thread, "turnId": "t", "itemId": "i",
+                    "command": format!("GH_TOKEN={secret} gh pr list"),
+                    "cwd": "/tmp/project", "reason": "List PRs\nwith password=hunter2"}}),
+        );
+        register(
+            thread,
+            "command-text-connection",
+            json!({"id": 81, "method": "execCommandApproval",
+                "params": {"conversationId": thread, "callId": "c",
+                    "command": ["bash", "-lc", "curl -H 'Authorization: Bearer abc123' https://x"],
+                    "cwd": "/tmp/project"}}),
+        );
+        let mut notices = unforwarded(thread);
+        notices.sort_by_key(|notice| pending()[&notice.reference].id.as_i64());
+        let [v2, v1] = notices.as_slice() else {
+            panic!("two notices, got {notices:?}");
+        };
+        assert!(v2.approvable && v1.approvable);
+        assert_eq!(
+            v2.description,
+            "Codex requests permission to run a command.\n\
+             Description: List PRs with password=[REDACTED]\n\
+             ```\nGH_TOKEN=[REDACTED] gh pr list\n```\n\
+             One value that looked like a credential is shown as [REDACTED]."
+        );
+        assert!(!v2.description.contains("/tmp/project"));
+        assert!(
+            v1.description
+                .contains("```\nbash -lc 'curl -H '\\''Authorization: Bearer [REDACTED]"),
+            "{}",
+            v1.description
+        );
+        assert!(!v1.description.contains("abc123"));
+        // What is kept to answer with is Codex's own request, unredacted.
+        let entries = pending();
+        assert!(entries[&v2.reference].params["command"]
+            .as_str()
+            .unwrap()
+            .contains(secret));
+        drop(entries);
+        for notice in [v2, v1] {
+            pending().remove(&notice.reference);
+        }
+    }
+
+    #[test]
+    fn a_command_request_without_text_says_so() {
+        assert_eq!(
+            describe("item/commandExecution/requestApproval", &json!({})).unwrap(),
+            "Codex requests permission to run a command.\nNo command text was supplied."
+        );
+        assert_eq!(
+            command_text(&json!({"command": ["git", "commit", "-m", "two words"]})).unwrap(),
+            "git commit -m 'two words'"
+        );
+        assert_eq!(command_text(&json!({"command": [1, 2]})), None);
+    }
+
     // Security decision: every request is answered by the verified
     // owner only; the spawn's requester, or any other agent, cannot.
     #[test]
@@ -699,7 +789,17 @@ mod tests {
         let notices = unforwarded(thread);
         assert_eq!(notices.len(), 4);
         for notice in notices {
-            assert!(!notice.description.contains("cargo test"));
+            // Only a command request shows its command.
+            let method = pending()[&notice.reference].method.clone();
+            let command = matches!(
+                method.as_str(),
+                "item/commandExecution/requestApproval" | "execCommandApproval"
+            );
+            assert_eq!(
+                notice.description.contains("cargo test"),
+                command,
+                "{method}"
+            );
             for sender in [Some("requester"), Some("other"), None] {
                 assert_eq!(
                     answer(thread, &notice.reference, sender, Some("owner"), true),

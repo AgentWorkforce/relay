@@ -57,8 +57,8 @@ mod permission_tests;
 mod permissions;
 mod rollback;
 pub use output::{
-    claude_ancestor, has_person, hook_output, joining, nudge, question_hook_output, read_probe,
-    read_status, registration_off, StatusRead, JOINING_FOR_PERSON, NUDGE_FOR_PERSON,
+    claude_ancestor, has_person, hook_output, is_hosted_chat, joining, nudge, question_hook_output,
+    read_probe, read_status, registration_off, StatusRead, JOINING_FOR_PERSON, NUDGE_FOR_PERSON,
     OBSERVE_HEADER, OBSERVE_VALUE,
 };
 #[cfg(test)]
@@ -416,18 +416,35 @@ impl ClaudeSessionHookSettings {
     /// Helper" hook, say) as a displaced copy of its own, at `refresh`; a
     /// profile build never matches it, nor a hook naming another build's
     /// socket.
-    fn is_ours(&self, command: &str, event: Event) -> bool {
-        crate::relay::hook_owner::same_build(command, &self.command, |body| {
-            body.ends_with(event.subcommand())
+    fn owned_command(&self, hook: &Value, event: Event) -> Option<String> {
+        // The subcommand is the first argument in exec form. A user's
+        // command may mention it elsewhere, such as in a label argument.
+        let exec_body = if let Some(args) = hook.get("args") {
+            if args.as_array()?.first()?.as_str()? != event.subcommand() {
+                return None;
+            }
+            let program = crate::relay::outbound::shell_quote(hook["command"].as_str()?);
+            Some(format!("{program} {}", event.subcommand()))
+        } else {
+            None
+        };
+        let command = crate::relay::hook_owner::command_text(hook)?;
+        crate::relay::hook_owner::same_build(&command, &self.command, |body| {
+            exec_body.as_ref().map_or_else(
+                || body.ends_with(event.subcommand()),
+                |exec_body| body == exec_body,
+            )
         })
+        .then_some(command)
     }
 
-    fn our_commands<'a>(&self, groups: &'a [Value], event: Event) -> Vec<&'a str> {
+    /// This build's `event` hooks in `groups`, each as one line whichever
+    /// form it was written in (`hook_owner::command_text`).
+    fn our_commands(&self, groups: &[Value], event: Event) -> Vec<String> {
         groups
             .iter()
             .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-            .filter_map(|hook| hook["command"].as_str())
-            .filter(|command| self.is_ours(command, event))
+            .filter_map(|hook| self.owned_command(hook, event))
             .collect()
     }
 
@@ -437,11 +454,7 @@ impl ClaudeSessionHookSettings {
         let before = groups.clone();
         for group in groups.iter_mut() {
             if let Some(hooks) = group["hooks"].as_array_mut() {
-                hooks.retain(|hook| {
-                    !hook["command"]
-                        .as_str()
-                        .is_some_and(|c| self.is_ours(c, event))
-                });
+                hooks.retain(|hook| self.owned_command(hook, event).is_none());
             }
         }
         groups.retain(|group| {
@@ -452,21 +465,14 @@ impl ClaudeSessionHookSettings {
         *groups != before
     }
 
-    fn entry(&self, event: Event) -> Value {
+    fn entry_in(&self, event: Event, windows: bool) -> Value {
+        let hook = crate::relay::hook_owner::claude_hook_entry;
         match event {
-            Event::Stop => {
-                json!({"hooks":[{"type":"command","command":self.stop_command(),"timeout":5}]})
-            }
-            Event::Start => {
-                json!({"hooks": [{"type": "command", "command": self.command, "timeout": 10}]})
-            }
+            Event::Stop => json!({"hooks": [hook(&self.stop_command(), 5, windows)]}),
+            Event::Start => json!({"hooks": [hook(&self.command, 10, windows)]}),
             Event::Question => json!({
                 "matcher": QUESTION_TOOL,
-                "hooks": [{
-                    "type": "command",
-                    "command": self.question_command(),
-                    "timeout": QUESTION_HOOK_TIMEOUT.as_secs(),
-                }],
+                "hooks": [hook(&self.question_command(), QUESTION_HOOK_TIMEOUT.as_secs(), windows)],
             }),
         }
     }
@@ -493,7 +499,12 @@ impl ClaudeSessionHookSettings {
             .any(|path| self.file_has_hook(path))
     }
 
-    fn install_into(&self, path: &Path, object: &mut Map<String, Value>) -> Result<(), String> {
+    fn install_into(
+        &self,
+        path: &Path,
+        object: &mut Map<String, Value>,
+        windows: bool,
+    ) -> Result<(), String> {
         let hooks = object.entry("hooks").or_insert_with(|| json!({}));
         let Some(hooks) = hooks.as_object_mut() else {
             return Err(Self::fail(
@@ -522,7 +533,7 @@ impl ClaudeSessionHookSettings {
             let Some(groups) = list.as_array_mut() else {
                 continue;
             };
-            let entry = self.entry(event);
+            let entry = self.entry_in(event, windows);
             let current = groups.contains(&entry) && self.our_commands(groups, event).len() == 1;
             if !current {
                 self.take_out(groups, event);
@@ -610,7 +621,7 @@ impl ClaudeSessionHookSettings {
             };
             let before = Value::Object(object.clone());
             if enable && shared {
-                self.install_into(&path, &mut object)?;
+                self.install_into(&path, &mut object, cfg!(windows))?;
                 if self.permissions.is_some() {
                     let owned = permissions::add(&mut object, &rules, added_before.of(&path))
                         .map_err(|why| Self::fail(&path, why))?;
@@ -908,13 +919,13 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
-    fn command(value: &Value) -> Vec<&str> {
+    fn command(value: &Value) -> Vec<String> {
         value["hooks"]["SessionStart"]
             .as_array()
             .into_iter()
             .flatten()
             .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-            .filter_map(|hook| hook["command"].as_str())
+            .filter_map(crate::relay::hook_owner::command_text)
             .collect()
     }
 
@@ -944,6 +955,123 @@ mod tests {
             },
         );
         table
+    }
+
+    const APP: &str = "/Applications/Claude.app/Contents/MacOS/Claude";
+    const APP_CLAUDE: &str = "/Users/me/Library/Application Support/Claude/claude-code/2.1.331/x/claude.app/Contents/MacOS/claude";
+
+    /// A chat in Claude's desktop app, as macOS runs it: the app (10)
+    /// starts `disclaimer` (20), which runs the app's own Claude Code (100)
+    /// as a `stream-json` pipe with no terminal; Claude runs the hook (200)
+    /// through a shell. `nested` adds a `claude -p` (300) the chat started
+    /// from its Bash tool (250), with its hook (400).
+    fn app_chat_processes(nested: bool) -> crate::relay::process::FakeProcesses {
+        use crate::relay::process::{FakeProcess, FakeProcesses};
+        let at = |parent: i32, executable: &str, arguments: &[&str]| FakeProcess {
+            parent,
+            uid: 501,
+            executable: Some(executable.into()),
+            arguments: arguments.iter().map(|arg| arg.to_string()).collect(),
+            ..FakeProcess::default()
+        };
+        let table = FakeProcesses::default();
+        table.insert(10, at(1, APP, &[APP]));
+        table.insert(
+            20,
+            at(
+                10,
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                &[],
+            ),
+        );
+        let chat = [
+            APP_CLAUDE,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+        ];
+        table.insert(100, at(20, APP_CLAUDE, &chat));
+        let hook = ["/bin/sh", "-c", "agent-relay claude-session-hook"];
+        table.insert(200, at(100, "/bin/sh", &hook));
+        if nested {
+            table.insert(250, at(100, "/bin/zsh", &["/bin/zsh", "-c", "claude -p x"]));
+            table.insert(300, at(250, APP_CLAUDE, &[APP_CLAUDE, "-p", "x"]));
+            table.insert(400, at(300, "/bin/sh", &hook));
+        }
+        table
+    }
+
+    fn app_session(
+        pid: i32,
+        entrypoint: &str,
+        kind: &str,
+    ) -> crate::relay::claude::TerminalSession {
+        crate::relay::claude::TerminalSession {
+            session_id: format!("7f2a4cab-5d9e-4e3a-9b8c-3c4d5e6f{pid:04}"),
+            pid,
+            socket_path: "/s".into(),
+            peer_protocol: 1,
+            proc_start: None,
+            cwd: Some("/Users/me/project".into()),
+            name: None,
+            status: None,
+            entrypoint: Some(entrypoint.into()),
+            kind: Some(kind.into()),
+            updated_at_ms: None,
+            registry: None,
+        }
+    }
+
+    fn sessions(
+        sessions: Vec<crate::relay::claude::TerminalSession>,
+    ) -> crate::relay::claude::Registry {
+        crate::relay::claude::Registry {
+            sessions,
+            unreadable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_claude_desktop_app_chat_is_asked_like_a_terminal_session() {
+        let table = app_chat_processes(false);
+        // Its command line alone reads as automation...
+        assert!(!has_person(&table, 200));
+        let claude = claude_ancestor(&table, 200).expect("the app's Claude Code");
+        assert_eq!(claude, 100);
+        // ...but its registry entry and the app above it make it a chat.
+        let chat = sessions(vec![app_session(100, "claude-desktop", "interactive")]);
+        assert!(is_hosted_chat(&table, claude, &chat, 501));
+        // Without its registry entry (or with another process's), it is
+        // not recognized: the hook stays quiet as before.
+        assert!(!is_hosted_chat(&table, claude, &sessions(Vec::new()), 501));
+        let other = sessions(vec![app_session(101, "claude-desktop", "interactive")]);
+        assert!(!is_hosted_chat(&table, claude, &other, 501));
+        // An entry that is not the app's interactive chat stays automation.
+        for (entrypoint, kind) in [("claude-desktop", "background"), ("sdk-cli", "interactive")] {
+            let entry = sessions(vec![app_session(100, entrypoint, kind)]);
+            assert!(
+                !is_hosted_chat(&table, claude, &entry, 501),
+                "{entrypoint} {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claude_run_a_desktop_app_chat_starts_stays_automation() {
+        let table = app_chat_processes(true);
+        assert_eq!(claude_ancestor(&table, 400), Some(300));
+        assert!(!has_person(&table, 400));
+        // The nested run inherits the chat's entrypoint, but the chat's own
+        // session sits between it and the app.
+        let both = sessions(vec![
+            app_session(100, "claude-desktop", "interactive"),
+            app_session(300, "claude-desktop", "interactive"),
+        ]);
+        assert!(!is_hosted_chat(&table, 300, &both, 501));
+        // The chat itself is still recognized.
+        assert!(is_hosted_chat(&table, 100, &both, 501));
     }
 
     #[test]
@@ -988,6 +1116,26 @@ mod tests {
     }
 
     #[test]
+    fn npm_native_claude_is_found_by_its_executable() {
+        // `npm i -g @anthropic-ai/claude-code` runs the native binary from
+        // the package's `bin/claude.exe`, whatever its arguments say.
+        let table = processes(&["claude-code-session"], true);
+        let mut claude = table.process_record(100).unwrap();
+        claude.executable =
+            Some("/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe".into());
+        table.insert(100, claude.clone());
+        assert_eq!(claude_ancestor(&table, 200), Some(100));
+        assert!(has_person(&table, 200));
+        // A `claude.exe` elsewhere is not Claude Code outside Windows.
+        claude.executable = Some("/usr/local/bin/claude.exe".into());
+        table.insert(100, claude);
+        assert_eq!(
+            claude_ancestor(&table, 200),
+            if cfg!(windows) { Some(100) } else { None }
+        );
+    }
+
+    #[test]
     fn automatic_activation_tells_claude_it_joins_without_asking() {
         let body = br#"{"ok":true,"data":{"auto_activate":true,"allow_self_registration":true,"session":{"registered":false,"auto_activates":true}}}"#;
         assert_eq!(read_status(200, body), StatusRead::Joining);
@@ -998,6 +1146,19 @@ mod tests {
             read_status(200, skipped),
             StatusRead::Registered { .. }
         ));
+        // Another build on this computer puts the chat on: its hook speaks,
+        // and this one is silent rather than promising a second identity.
+        let elsewhere = br#"{"ok":true,"data":{"auto_activate":true,"allow_self_registration":true,"session":{"registered":false,"auto_activates":false,"activated_elsewhere":true}}}"#;
+        assert_eq!(read_status(200, elsewhere), StatusRead::Elsewhere);
+        assert_eq!(
+            hook_output(
+                Some(StatusRead::Elsewhere),
+                Path::new("/run/user/1000/agent-relay/relay.sock"),
+                true,
+                None
+            ),
+            json!({})
+        );
         // Already on the relay: the identity reminder, whatever the setting.
         let on = br#"{"ok":true,"data":{"auto_activate":true,"session":{"registered":true,"name":"n","address":"n@m"}}}"#;
         assert!(matches!(read_status(200, on), StatusRead::OnRelay { .. }));
@@ -1023,6 +1184,31 @@ mod tests {
             hook_output(Some(StatusRead::Joining), socket, false, None),
             json!({})
         );
+    }
+
+    #[test]
+    fn joining_chats_get_conditional_owner_inbox_guidance() {
+        let socket = Path::new("/tmp/relay.sock");
+        for status in [
+            StatusRead::Joining,
+            open(false),
+            StatusRead::Registered {
+                on_relay: false,
+                self_registration: false,
+            },
+        ] {
+            let output = hook_output(Some(status), socket, true, None);
+            let context = output["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(context.contains("After this session joins Agent Relay"));
+            assert!(context.ends_with(hosted_mcp::OWNER_RULE_IF_AVAILABLE));
+            assert!(!context.contains(hosted_mcp::OWNER_RULE));
+            assert!(!output["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("ask_owner_question"));
+        }
     }
 
     #[test]
@@ -1142,7 +1328,8 @@ mod tests {
                     name: "api".into(),
                     address: "api@mac-1".into(),
                     link_address: "api@mac-1".into(),
-                    mcp: access
+                    mcp: access,
+                    connect_joined: false,
                 }
             );
             // Nothing for the person to answer, so automated runs get it too.
@@ -1151,7 +1338,15 @@ mod tests {
                 assert!(out.get("systemMessage").is_none());
                 assert_eq!(
                     out["hookSpecificOutput"]["additionalContext"],
-                    hosted_mcp::preamble("api", "api@mac-1", "api@mac-1", access, socket, None)
+                    hosted_mcp::preamble(
+                        "api",
+                        "api@mac-1",
+                        "api@mac-1",
+                        access,
+                        socket,
+                        None,
+                        false
+                    )
                 );
             }
         }
@@ -1283,26 +1478,110 @@ mod tests {
         assert_eq!(std::fs::read(&primary).unwrap(), kept);
     }
 
-    fn question_commands(value: &Value) -> Vec<(&str, &str, u64)> {
+    /// Each PreToolUse hook as (matcher, one-line command, timeout), the
+    /// command read in either form (`hook_owner::command_text`).
+    fn question_commands(value: &Value) -> Vec<(String, String, u64)> {
         value["hooks"]["PreToolUse"]
             .as_array()
             .into_iter()
             .flatten()
             .flat_map(|group| {
-                let matcher = group["matcher"].as_str().unwrap_or("");
+                let matcher = group["matcher"].as_str().unwrap_or("").to_string();
                 group["hooks"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .map(move |hook| {
                         (
-                            matcher,
-                            hook["command"].as_str().unwrap_or(""),
+                            matcher.clone(),
+                            crate::relay::hook_owner::command_text(hook).unwrap_or_default(),
                             hook["timeout"].as_u64().unwrap_or(0),
                         )
                     })
             })
             .collect()
+    }
+
+    #[test]
+    fn mixed_windows_install_refreshes_both_old_hook_forms_to_one_shared_command() {
+        let root = tempfile::tempdir().unwrap();
+        login(root.path(), ".claude");
+        let hook_settings = |executable| {
+            ClaudeSessionHookSettings::new(
+                &ClaudeConfig {
+                    home: root.path().join(".claude"),
+                    executable: Some(root.path().join(executable)),
+                    app_sessions: None,
+                    dirs: ClaudeDirs::default(),
+                },
+                settings(root.path()).command,
+            )
+        };
+        let npm = hook_settings("npm/claude-2.1.138.exe");
+        let winget = hook_settings("winget/claude-2.1.332.exe");
+        let mut value = json!({"hooks": {}});
+        for event in Event::ALL {
+            let shell = npm.entry_in(event, false);
+            let mut exec = shell.clone();
+            exec["hooks"][0]["command"] = json!("/Apps/Agent Relay.app/probe");
+            exec["hooks"][0]["args"] = json!([event.subcommand()]);
+            value["hooks"][event.key()] = json!([shell, exec]);
+        }
+        let path = root.path().join(".claude/settings.json");
+        npm.install_into(&path, value.as_object_mut().unwrap(), true)
+            .unwrap();
+        let shared = value.clone();
+        winget
+            .install_into(&path, value.as_object_mut().unwrap(), true)
+            .unwrap();
+        assert_eq!(value, shared);
+        for event in Event::ALL {
+            let groups = shared["hooks"][event.key()].as_array().unwrap();
+            assert_eq!(groups.len(), 1);
+            let hook = &groups[0]["hooks"][0];
+            assert!(hook.get("args").is_none());
+            assert!(hook["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("powershell.exe "));
+            assert_eq!(
+                winget.our_commands(groups, event),
+                npm.our_commands(groups, event)
+            );
+            assert_eq!(winget.our_commands(groups, event).len(), 1);
+        }
+        winget.remove_from(value.as_object_mut().unwrap());
+        assert_eq!(value, json!({}));
+    }
+
+    #[test]
+    fn exec_form_hooks_preserve_other_programs_arguments_on_refresh_and_off() {
+        let root = tempfile::tempdir().unwrap();
+        let user_hook = json!({"hooks": [{
+            "type": "command",
+            "command": "python.exe",
+            "args": ["audit.py", "--label", "review claude-session-hook --dev"],
+        }]});
+        let mut settings = settings(root.path());
+        settings.command.push_str(" --dev");
+        let mut value = json!({"hooks": {"SessionStart": [user_hook.clone()]}});
+        let path = root.path().join("settings.json");
+        settings
+            .install_into(&path, value.as_object_mut().unwrap(), false)
+            .unwrap();
+        assert_eq!(
+            value["hooks"]["SessionStart"][1],
+            settings.entry_in(Event::Start, false)
+        );
+        settings
+            .install_into(&path, value.as_object_mut().unwrap(), true)
+            .unwrap();
+        assert_eq!(
+            value["hooks"]["SessionStart"],
+            json!([user_hook, settings.entry_in(Event::Start, true)])
+        );
+        settings.remove_from(value.as_object_mut().unwrap());
+        assert_eq!(value, json!({"hooks": {"SessionStart": [user_hook]}}));
     }
 
     // Review on question escalation (finding 4b): the Claude path needs a
@@ -1360,10 +1639,10 @@ mod tests {
         assert_eq!(
             question_commands(&installed),
             vec![
-                ("Bash", "lint", 0),
+                ("Bash".to_string(), "lint".to_string(), 0),
                 (
-                    "AskUserQuestion",
-                    "'/Apps/Agent Relay.app/probe' claude-question-hook",
+                    "AskUserQuestion".to_string(),
+                    "'/Apps/Agent Relay.app/probe' claude-question-hook".to_string(),
                     QUESTION_HOOK_TIMEOUT.as_secs()
                 )
             ],
@@ -1422,9 +1701,11 @@ mod tests {
                 Path::new(socket),
             );
             assert_eq!(hooks.question_command(), expected);
-            assert!(hooks.is_ours(&expected, Event::Question));
-            assert!(!hooks.is_ours(&expected, Event::Start));
-            assert!(!hooks.is_ours("/p/probe claude-question-hook", Event::Question));
+            let entry = json!({"command": expected});
+            assert!(hooks.owned_command(&entry, Event::Question).is_some());
+            assert!(hooks.owned_command(&entry, Event::Start).is_none());
+            let production = json!({"command": "/p/probe claude-question-hook"});
+            assert!(hooks.owned_command(&production, Event::Question).is_none());
         }
     }
 
@@ -1489,9 +1770,10 @@ mod tests {
         assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
         let installed = read(&root.path().join(".claude/settings.json"));
         let commands = command(&installed);
-        assert!(commands.contains(&"echo theirs"), "{commands:?}");
-        assert!(commands.contains(&dev.as_str()), "{commands:?}");
-        assert!(!commands.contains(&earlier.as_str()), "{commands:?}");
+        let has = |wanted: &str| commands.iter().any(|command| command == wanted);
+        assert!(has("echo theirs"), "{commands:?}");
+        assert!(has(&dev), "{commands:?}");
+        assert!(!has(&earlier), "{commands:?}");
         assert_eq!(
             commands
                 .iter()

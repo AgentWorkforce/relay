@@ -25,6 +25,7 @@
 //! | `client` | Relaycast clients over the `relaycast` SDK |
 //! | `sdk_gaps` | The Relaycast surface the SDK does not yet cover |
 //! | `push` | Per-agent direct node sockets |
+//! | `command_preview` | The redacted, fenced command text a spawned agent's approval DM shows |
 //! | `cli` | `call`, a one-shot bridge client |
 //! | `store` | The agent store: format, migration, three-way merge, the file |
 //! | `agents` | Registration, rename, removal, webhooks, test messages, settings |
@@ -58,9 +59,11 @@
 pub mod activity;
 pub mod admission;
 pub mod agents;
+pub mod antigravity;
 pub mod app_store;
 pub mod automatic_edit;
 pub mod backoff;
+pub mod cf_access;
 pub mod claude;
 pub mod claude_delivery_policy;
 pub mod claude_dirs;
@@ -73,14 +76,18 @@ pub mod cloud_http;
 pub mod cloud_login;
 pub mod cloud_session;
 pub mod codex;
+pub mod codex_dirs;
 pub mod codex_mobile;
+pub mod command_preview;
 pub mod conductor;
+pub mod config_dirs;
 pub mod connect;
 mod connect_inbox;
 mod connect_lifetime;
 pub mod connect_presence;
 pub mod contract;
 pub mod copilot;
+pub mod credential_lease;
 pub mod cursor_cli;
 pub mod daemon;
 pub mod delegation;
@@ -99,6 +106,7 @@ pub mod harness;
 pub mod hermes;
 pub mod hook_agents;
 pub mod hook_owner;
+pub mod hook_program;
 pub mod hosted_mcp;
 pub mod inject;
 pub mod integration_defaults;
@@ -109,6 +117,8 @@ pub mod local;
 pub mod local_methods;
 pub mod local_notices;
 pub mod machine;
+#[cfg(unix)]
+mod managed_native;
 pub mod managed_sessions;
 pub mod message_pointer;
 pub mod messaging;
@@ -116,13 +126,16 @@ pub mod methods;
 pub mod mobile_handoff;
 mod mobile_permissions;
 pub mod muse;
+pub(crate) mod native_consumption;
 pub(crate) mod native_continuation;
 pub mod node_credential;
+pub mod op_sender;
 pub mod openclaw;
 pub mod opencode;
 pub mod opencode_existing;
 pub mod opencode_serve;
 pub mod outbound;
+pub(crate) mod owner_input;
 pub mod paseo;
 pub mod paths;
 pub mod peer;
@@ -145,6 +158,7 @@ pub mod server;
 pub mod session_cli;
 pub mod session_socket;
 pub mod session_sources;
+pub mod session_status;
 pub mod session_titles;
 pub mod session_tokens;
 pub mod sessions;
@@ -157,6 +171,7 @@ pub mod spawn;
 pub mod state;
 pub mod store;
 pub mod store_settings;
+mod t3_code;
 #[doc(hidden)]
 pub mod test_account;
 pub mod transport;

@@ -113,19 +113,53 @@ fn completed_native_receipt_survives_restart_without_live_readiness_or_resubmiss
             table()
         };
         let restarted = injector(&path, processes, offline.clone());
-        assert_eq!(restarted.inject_native_guarded(&request, &|| false), completed);
-        assert_eq!(fs::read(restarted.journal.path(request.delivery_id)).unwrap(), receipt);
-        for changed in [Request { text: "different text", ..request }, Request {
-            message_id: "other-message", ..request
-        }] {
-            assert_eq!(restarted.inject_native(&changed), Outcome::InDoubt(Failure::JournalUnavailable));
+        assert_eq!(
+            restarted.inject_native_guarded(&request, &|| false),
+            completed
+        );
+        assert_eq!(
+            fs::read(restarted.journal.path(request.delivery_id)).unwrap(),
+            receipt
+        );
+        for changed in [
+            Request {
+                text: "different text",
+                ..request
+            },
+            Request {
+                message_id: "other-message",
+                ..request
+            },
+        ] {
+            assert_eq!(
+                restarted.inject_native(&changed),
+                Outcome::InDoubt(Failure::JournalUnavailable)
+            );
         }
         let mut other_owner = binding.clone();
         other_owner.owner_id = "different-owner".into();
-        let foreign = Request { binding: &other_owner, ..request };
-        assert_eq!(restarted.inject_native(&foreign), Outcome::InDoubt(Failure::JournalUnavailable));
-        assert!(offline.calls.lock().unwrap().is_empty(), "receipt-only retries make no provider calls");
-        assert_eq!(original_http.calls.lock().unwrap().iter().filter(|call| call.0 == "POST").count(), 1);
+        let foreign = Request {
+            binding: &other_owner,
+            ..request
+        };
+        assert_eq!(
+            restarted.inject_native(&foreign),
+            Outcome::InDoubt(Failure::JournalUnavailable)
+        );
+        assert!(
+            offline.calls.lock().unwrap().is_empty(),
+            "receipt-only retries make no provider calls"
+        );
+        assert_eq!(
+            original_http
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.0 == "POST")
+                .count(),
+            1
+        );
     }
 }
 
@@ -617,4 +651,47 @@ fn opt_out_observes_an_unsettled_native_turn_without_posting_or_peer_text() {
             "{state}"
         );
     }
+}
+
+#[test]
+fn expired_native_admission_keeps_an_unsent_opencode_attempt_retryable() {
+    let temp = tempfile::tempdir().unwrap();
+    let http = Arc::new(FakeHttp::default());
+    native_capability(&http);
+    http.push(200, session());
+    http.push(200, b"{}".to_vec());
+    let path = temp.path().join("journal");
+    let engine = injector(&path, table(), http.clone());
+    let binding = binding();
+    let cancelled = AtomicBool::new(false);
+    let request = request(&binding, &cancelled);
+    let expired = crate::relay::inject::CheckedAdmission(|| {
+        Err(crate::relay::inject::InjectOutcome::Waiting(
+            "proof expired".into(),
+        ))
+    });
+    assert_eq!(
+        engine.inject_native_guarded(&request, &expired),
+        Outcome::Waiting(Failure::CancelledBeforeSend)
+    );
+    assert!(http
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|call| call.0 != "POST"));
+    accept_native(&http, &request);
+    assert!(matches!(
+        injector(&path, table(), http.clone()).inject_native(&request),
+        Outcome::Completed { .. }
+    ));
+    assert_eq!(
+        http.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.0 == "POST")
+            .count(),
+        1
+    );
 }

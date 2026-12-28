@@ -34,6 +34,23 @@ pub trait SettingsExtension: Send + Sync + 'static {
         &[]
     }
 
+    /// The saved state behind this extension's list settings, by the
+    /// setting keys it stands for, as kept on disk rather than as `get`
+    /// shows it, so a refused batch can tell what it changed
+    /// ([`SettingsExtension::restore_saved`]). Empty when it keeps none.
+    fn saved(&self) -> Map<String, Value> {
+        Map::new()
+    }
+
+    /// Undoes a refused batch's own changes to the state
+    /// [`SettingsExtension::saved`] returned (`saved`), under the
+    /// extension's own lock and against what it keeps now, so another
+    /// writer's change since is kept; never so that it shares more than it
+    /// does now.
+    fn restore_saved(&self, _saved: &Map<String, Value>) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Gives the extension a way to tell the apps its values changed on
     /// their own (not through `settings.set`): `changed` publishes a
     /// Settings invalidation.

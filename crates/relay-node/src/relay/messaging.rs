@@ -66,8 +66,8 @@
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::client::{self, Sent};
 use crate::relay::cloud_session::{segment, CloudAccount, CloudError};
-use crate::relay::contract::directory::Recipient;
 use crate::relay::contract::directory::{Conversation, ConversationPeer, Conversations, History};
+use crate::relay::contract::directory::{MessagingOwner, Recipient};
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::Attachment;
 use crate::relay::links::Endpoint;
@@ -212,9 +212,6 @@ pub struct MessagingState {
     /// name)`: an entry is there while that identity's reads are settled.
     /// The task settling them is marked by the number beside its queue.
     settling: HashMap<(String, String), (u64, Vec<acks::ConversationRead>)>,
-    /// The newest message marked read in each conversation, by
-    /// `(base url, identity name, conversation id)`.
-    marked: HashMap<(String, String, String), String>,
 }
 
 impl MessagingState {
@@ -392,6 +389,7 @@ mod history_tests;
 mod inbox;
 #[cfg(test)]
 mod inbox_tests;
+mod owner;
 pub use conversations::{direct_conversations, find_conversation};
 
 /// The agent id a desktop address carries: `name@<machine prefix>-<id>`,
@@ -402,6 +400,23 @@ fn address_agent_id(address: &str) -> Option<(&str, &str)> {
     let (_, id) = machine.rsplit_once('-')?;
     (!name.is_empty() && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
         .then_some((name, id))
+}
+
+/// Whether `conversation` lists an agent with the name `address` goes by
+/// or the agent id it carries: only such a conversation can prove it
+/// ([`endpoint_binding`] needs a message from a listed agent, which sends
+/// under its own name, or the id in the address).
+fn may_prove(conversation: &Value, address: &str) -> bool {
+    let name = address.split('@').next().unwrap_or_default();
+    let id = address_agent_id(address).map(|(_, id)| id);
+    conversation["participants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|p| {
+            p["agent_name"].as_str() == Some(name)
+                || id.is_some_and(|id| text(&p["agent_id"]).as_deref() == Some(id))
+        })
 }
 
 /// The immutable `(agent id, address)` this history proves for `address`
@@ -686,6 +701,12 @@ impl Core {
             Err(CloudError::SignedOut | CloudError::Rejected) => return Err(sign_in_required()),
             Err(error) => return Err(RpcError::cloud(&error)),
         };
+        // Signed out, or another account signed in, while it was asked
+        // for: the credential may be the next account's session's, and is
+        // not this account's to keep or hand out (as at the gate).
+        if self.plugins.cloud.account().map(|a| account_key(&a)) != Some(account_key(&account)) {
+            return Err(sign_in_required());
+        }
         let identity = &body["identity"];
         let (Some(name), Some(agent_id), Some(token), Some(base_url)) = (
             text(&identity["name"]),
@@ -882,7 +903,7 @@ impl Core {
         if let Some((wait, why)) = self.person_renewal_wait(&channel) {
             return usable.ok_or_else(|| person_gate_waiting(wait, why));
         }
-        let enrolled = self.enrol_at_gate(gate_url, &name).await;
+        let enrolled = self.enrol_at_gate(gate_url, &name, None).await;
         // Signed out, or another account signed in, while it enrolled:
         // neither the new token nor the one held before is this person's
         // to keep or hand out.
@@ -959,6 +980,19 @@ impl Core {
         text_: &str,
         reply_to: Option<&str>,
     ) -> Result<Sent, RpcError> {
+        self.send_as_person_for(None, endpoint, text_, reply_to)
+            .await
+    }
+
+    /// Sends as you, and only as `expect` when it is given
+    /// (`MessagingOwner`).
+    pub async fn send_as_person_for(
+        &self,
+        expect: Option<&MessagingOwner>,
+        endpoint: &Endpoint,
+        text_: &str,
+        reply_to: Option<&str>,
+    ) -> Result<Sent, RpcError> {
         let body = text_.trim();
         if body.is_empty() {
             return Err(RpcError::invalid_params("Type a message first."));
@@ -973,10 +1007,12 @@ impl Core {
                 }
             }
         };
-        let identity = self.person_identity(false).await?;
+        let identity = self.person_identity_as(expect, false).await?;
         let (identity, sent) = match send(identity.clone()).await {
             Err(error) if error.is_auth_rejection() => {
-                let fresh = self.person_identity_refused(&identity.token).await?;
+                let fresh = self
+                    .person_identity_refused_as(expect, &identity.token)
+                    .await?;
                 (fresh.clone(), send(fresh).await)
             }
             other => (identity, other),
@@ -1107,14 +1143,27 @@ impl Core {
         endpoint: &Endpoint,
         before: Option<&str>,
     ) -> Result<History, RpcError> {
-        let identity = self.person_identity(false).await?;
+        self.history_for(None, endpoint, before).await
+    }
+
+    /// Your conversation with `endpoint`, as `history`, read only as
+    /// `expect` when it is given (`MessagingOwner`).
+    pub async fn history_for(
+        self: &Arc<Self>,
+        expect: Option<&MessagingOwner>,
+        endpoint: &Endpoint,
+        before: Option<&str>,
+    ) -> Result<History, RpcError> {
+        let identity = self.person_identity_as(expect, false).await?;
         let scope = self.person_scope(&identity);
         self.person_read_allowed(&scope)?;
         let result = match self.history_as(&identity, endpoint, before).await {
             Err(error) if error.is_auth_rejection() => {
                 // Nothing read with the refused token is used again.
                 self.messaging.lock().unwrap().drop_listing();
-                let fresh = self.person_identity_refused(&identity.token).await?;
+                let fresh = self
+                    .person_identity_refused_as(expect, &identity.token)
+                    .await?;
                 self.history_as(&fresh, endpoint, before)
                     .await
                     .map(|m| (fresh, m))
@@ -1122,6 +1171,9 @@ impl Core {
             other => other.map(|m| (identity, m)),
         };
         let (identity, messages) = result.map_err(|e| self.person_error(&scope, &e))?;
+        // Read as the account meant, which may have been signed out of
+        // while it was read: then none of it is handed out.
+        self.owner_still_signed_in(expect)?;
         Ok(History {
             identity: identity.name,
             messages,
@@ -1224,17 +1276,11 @@ impl Core {
                 .await?
             }
         };
-        let read = acks::ConversationRead {
-            identity: identity.clone(),
-            scope: scope.clone(),
-            conversation: selected,
-            on_page: page.iter().filter_map(|m| text(&m["id"])).collect(),
-            latest: before.is_none(),
-        };
+        // Reading the history is not reading it on Relaycast: an app that
+        // follows a conversation in the background would mark it read on
+        // every device, the phone included. The person marks it read
+        // (`messages.mark_read`) when they have seen it.
         let hydrated = self.hydrate(&http, identity, &scope, page).await?;
-        // Read on Relaycast after the page is returned, and only this
-        // conversation: there an ack is also a read.
-        self.settle_read(read);
         Ok(threaded(&hydrated, &identity.name))
     }
 
@@ -1323,6 +1369,13 @@ impl Core {
                     let Some(id) = text(&candidate["id"]) else {
                         continue;
                     };
+                    // A conversation whose other side has neither the
+                    // address's name nor the agent id it carries cannot
+                    // hold its proof: it is not read. An agent you never
+                    // wrote to is then answered without reading any.
+                    if !may_prove(candidate, address) {
+                        continue;
+                    }
                     // A conversation read without proof is read again only
                     // once the listing shows it changed. What was read before
                     // an error stays read, so a retry goes on from there.

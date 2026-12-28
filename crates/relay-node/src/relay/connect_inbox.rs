@@ -100,6 +100,27 @@ impl Core {
         Some(result)
     }
 
+    /// Whether a self-hosted room's inbox, which passes no Relaycast
+    /// workspace gate, is due for a read at `now`.
+    pub(crate) fn connect_inbox_due(&self, agent_id: &str, now: Instant) -> bool {
+        let fast_poll = self.config.delivery_timing.fast_poll;
+        self.connect_inbox_reads(|reads| reads.due(agent_id, fast_poll, now))
+    }
+
+    /// Records a self-hosted room's inbox read that began `started`.
+    pub(crate) fn record_connect_inbox_read(
+        &self,
+        agent_id: &str,
+        pending: bool,
+        started: Instant,
+    ) {
+        let state = &mut *self.connect.lock().unwrap_or_else(PoisonError::into_inner);
+        state.inbox_reads.record(agent_id, pending, started);
+        state
+            .inbox_reads
+            .retain_seats(state.sessions.values().map(|seat| seat.agent_id.as_str()));
+    }
+
     /// The local session is using this Connect (a send or a status read), so
     /// a reply may follow: its inbox is read at the next pass.
     pub(crate) fn wake_connect_inbox(&self, session: &ConnectSession) {

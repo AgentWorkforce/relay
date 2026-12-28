@@ -49,9 +49,10 @@ pub struct CursorConfig {
     /// The user's home. Cursor reads user hooks from `~/.cursor/hooks.json`
     /// whatever the data and config directories are.
     pub home: PathBuf,
-    /// Agent Relay Dev stages and drains its own inbox, so neither build's
-    /// hook consumes the other's messages.
-    pub development: bool,
+    /// Optional inbox override used by legacy `--dev` hooks to run the full
+    /// hook lifecycle against an unmigrated `inbox-dev.d` without reading
+    /// production's `inbox.d`.
+    inbox_override: Option<PathBuf>,
 }
 
 impl CursorConfig {
@@ -68,13 +69,15 @@ impl CursorConfig {
                 .or_else(|| set("XDG_CONFIG_HOME").map(|dir| dir.join("cursor")))
                 .unwrap_or_else(|| home.join(".cursor")),
             home: home.to_path_buf(),
-            development: false,
+            inbox_override: None,
         }
     }
 
-    /// This configuration selecting Agent Relay Dev's inbox.
-    pub fn development(mut self, development: bool) -> CursorConfig {
-        self.development = development;
+    /// Directs this config at a specific inbox directory (used by legacy
+    /// `--dev` hooks to keep the full hook lifecycle against an unmigrated
+    /// `inbox-dev.d` without reading production's `inbox.d`).
+    pub(crate) fn with_inbox(mut self, inbox: PathBuf) -> Self {
+        self.inbox_override = Some(inbox);
         self
     }
 
@@ -88,19 +91,15 @@ impl CursorConfig {
         self.home.join(".cursor").join("hooks.json")
     }
 
-    /// The queue this build's hook drains: `inbox.d` for Agent Relay,
-    /// `inbox-dev.d` for Agent Relay Dev.
+    /// The queue hooks drain into the conversation.
     pub fn inbox(&self) -> PathBuf {
-        let name = if self.development {
-            "inbox-dev.d"
-        } else {
-            "inbox.d"
-        };
-        self.home
-            .join(".agentworkforce")
-            .join("desktop")
-            .join("cursor")
-            .join(name)
+        self.inbox_override.clone().unwrap_or_else(|| {
+            self.home
+                .join(".agentworkforce")
+                .join("desktop")
+                .join("cursor")
+                .join("inbox.d")
+        })
     }
 
     /// Cursor CLI has run on this computer (it writes `cli-config.json`),
@@ -569,12 +568,6 @@ pub fn run_hook_with(
     let Some(session) = payload_session(payload) else {
         return false;
     };
-    if payload["hook_event_name"] == "beforeSubmitPrompt" {
-        if let Some(HookCaller::Editor { host }) = hook_caller(config, table, pid, session) {
-            let _ = record_editor_hook(config, table, pid, host, payload);
-        }
-        return false;
-    }
     let holder = match hook_caller(config, table, pid, session) {
         None => return false,
         Some(HookCaller::Cli { agent }) => wait::Holder::Cli { agent },
@@ -585,10 +578,15 @@ pub fn run_hook_with(
             wait::Holder::Editor { host }
         }
     };
+    if payload["hook_event_name"] == "beforeSubmitPrompt" {
+        let _ = wait::observe(config, table, pid, holder, payload);
+        return false;
+    }
     wait::stop_seen(config, payload);
     if wait::stale_stop(config, payload) {
         return false;
     }
+    let _ = wait::observe(config, table, pid, holder, payload);
     let mut advisory = None;
     let mut ids = None;
     let mut take = || {
@@ -615,6 +613,9 @@ pub fn run_hook_with(
             !wait::stale_stop(config, payload) && answer_now(config, payload, &mut advisory, write)
         }
     };
+    if answered && payload["hook_event_name"] == "stop" {
+        let _ = wait::continued(config, payload);
+    }
     // Taken out of the option only once an answer carrying it was written.
     if let (Some(ids), None, Some(turn_end)) = (ids, &advisory, turn_end) {
         (turn_end.shown)(session, &ids);

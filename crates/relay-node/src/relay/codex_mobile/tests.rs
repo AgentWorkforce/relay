@@ -116,10 +116,10 @@ impl Injector for Native {
         _: &Registration,
         _: &DeliveryRoute<'_>,
         _: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
-        if !admit() {
-            return InjectOutcome::Refused("revoked".into());
+        if let Err(outcome) = admit.check() {
+            return outcome;
         }
         self.accepted.store(true, Ordering::SeqCst);
         InjectOutcome::Delivered

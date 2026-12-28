@@ -33,6 +33,7 @@ export const RELAY_DELEGATION_CLASSES: readonly RelayDelegationActionClass[] = [
   'external_comms',
   'prompt_approval',
   'config_change',
+  'push',
 ];
 
 /** Settings a `config_change` may never name (the recipient's delegation settings). */
@@ -127,13 +128,20 @@ function validAction(action: unknown): action is RelayDelegationAction {
     conditions.length <= 5 &&
     conditions.every(validCondition) &&
     (a.class !== 'config_change' || parseConfigChangeTarget(a.target) !== undefined) &&
-    (a.class !== 'config_change' ||
+    ((a.class !== 'config_change' && a.class !== 'push') ||
       conditions.every((c) => (c as Record<string, unknown>).type === 'not_before')) &&
     (a.class !== 'prompt_approval' || (conditions.length === 0 && PROMPT_TARGET.test(a.target))) &&
-    (a.class !== 'pr_ops' || parsePrOpsTarget(a.target) !== undefined)
+    (a.class !== 'pr_ops' || parsePrOpsTarget(a.target) !== undefined) &&
+    (a.class !== 'push' || PUSH_TARGET.test(a.target))
   );
 }
 
+/**
+ * `owner/repo:<branch>@<sha40>` or `owner/repo:pr-open:<head>[-><base>]`.
+ * Shape only: Cloud decides which branches may be pushed.
+ */
+const PUSH_TARGET =
+  /^[^\s/#:*]+\/[^\s/#:*]+:(?:pr-open:(?:(?!->)[^\s:*])+(?:->(?:(?!->)[^\s:*])+)?|[^\s:*]+@[0-9a-f]{40})$/;
 const PROMPT_TARGET = /^[^:\s]+:[0-9a-f]{16}:(approve|deny)$/;
 
 /**
@@ -358,10 +366,86 @@ export function sessionSocketEndpoint(path: string, platform: NodeJS.Platform = 
   return `\\\\.\\pipe\\agent-relay-${hex}`;
 }
 
+/**
+ * Cloud's claim on an approval redeemed from a granted approver: who it is,
+ * which grant, who granted it and, judged fresh at redeem, whether that
+ * person is a code owner. An absent `granted_by_standing` is not a code
+ * owner's OK.
+ */
+export interface RelayRedeemApprover {
+  grant_id: string;
+  agent_id: string;
+  address: string;
+  granted_by: string;
+  granted_by_standing?: 'code_owner' | 'none';
+}
+
 /** What redeeming an approval came to. */
 export type RelayRedeemResult =
-  | { ok: true; consumed: boolean; checked?: { head_sha: string } }
+  | { ok: true; consumed: boolean; checked?: { head_sha: string }; approver?: RelayRedeemApprover }
   | { ok: false; reason: string; unmet?: unknown[] };
+
+/**
+ * Control characters, line and paragraph separators, and every Unicode
+ * format character (`Cf`, such as U+061C or a tag character): the set the
+ * node's approver claim check refuses, so both drop the same claims.
+ */
+const INVISIBLE_OR_CONTROL = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+/**
+ * Whether `text` has at most `max` code points, without materializing them:
+ * a string longer than `2 * max` UTF-16 units cannot fit, and the count
+ * stops at `max + 1`.
+ * @param text - The string to measure
+ * @param max - The most code points allowed
+ * @returns True when it fits
+ */
+function withinCodePoints(text: string, max: number): boolean {
+  if (text.length <= max) return true;
+  if (text.length > 2 * max) return false;
+  let count = 0;
+  for (const _ of text) {
+    if (++count > max) return false;
+  }
+  return true;
+}
+
+/**
+ * The approver claim, rebuilt with only its known fields, or undefined when
+ * it is absent or malformed. A malformed claim is dropped whole, never
+ * repaired: callers decide from it whether an approver counts. A field must
+ * be a non-empty string of at most 256 characters (code points, as the node
+ * counts) with none of the characters above.
+ * @param value - The `approver` field of the node's answer
+ * @returns The claim, or undefined
+ */
+function approverClaim(value: unknown): RelayRedeemApprover | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const claim = value as Record<string, unknown>;
+  const field = (name: string): string | undefined => {
+    const text = claim[name];
+    return typeof text === 'string' &&
+      text.length > 0 &&
+      withinCodePoints(text, 256) &&
+      !INVISIBLE_OR_CONTROL.test(text)
+      ? text
+      : undefined;
+  };
+  const grantId = field('grant_id');
+  const agentId = field('agent_id');
+  const address = field('address');
+  const grantedBy = field('granted_by');
+  if (!grantId || !agentId || !address || !grantedBy) return undefined;
+  const standing = claim.granted_by_standing;
+  if (standing !== undefined && standing !== 'code_owner' && standing !== 'none') return undefined;
+  return {
+    grant_id: grantId,
+    agent_id: agentId,
+    address,
+    granted_by: grantedBy,
+    ...(standing ? { granted_by_standing: standing } : {}),
+  };
+}
 
 export interface RelayRedeemOptions {
   /**
@@ -385,7 +469,7 @@ export interface RelayRedeemOptions {
  * @param approvalId - The approval id from the delegate line (`apv_…`)
  * @param action - The exact class and target about to be acted on
  * @param options - Where the node's session socket is
- * @returns `{ok: true, consumed}` or `{ok: false, reason, unmet?}`
+ * @returns `{ok: true, consumed, checked?, approver?}` or `{ok: false, reason, unmet?}`
  */
 export async function redeemOwnerApproval(
   approvalId: string,
@@ -401,10 +485,12 @@ export async function redeemOwnerApproval(
   if (answer.ok === true) {
     const checked = answer.checked as Record<string, unknown> | undefined;
     const sha = checked && typeof checked.head_sha === 'string' ? checked.head_sha : undefined;
+    const approver = approverClaim(answer.approver);
     return {
       ok: true,
       consumed: answer.consumed === true,
       ...(sha && /^[0-9a-f]{40}$/.test(sha) ? { checked: { head_sha: sha } } : {}),
+      ...(approver ? { approver } : {}),
     };
   }
   return {

@@ -20,6 +20,13 @@ use std::time::{Duration, Instant};
 const FRAME_LIMIT: u64 = 8 * 1024 * 1024;
 const MAX_MESSAGES: usize = 4096;
 
+struct BoundSocket(std::path::PathBuf);
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 struct Provider(Child, std::path::PathBuf);
 impl Drop for Provider {
     fn drop(&mut self) {
@@ -37,6 +44,7 @@ impl Drop for Provider {
 }
 
 pub fn run(
+    options: &crate::relay::spawn::wire::ModelOptions,
     executable: &Path,
     directory: &Path,
     runtime: &Path,
@@ -59,9 +67,11 @@ pub fn run(
     let socket = sockets.join(format!("{launch_id}.sock"));
     // Never unlink a socket that an earlier host might still own.
     let listener = UnixListener::bind(&socket)?;
+    let _cleanup = BoundSocket(socket.clone());
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     let (mut provider, mut input, rx) = provider(
+        options.model.as_deref(),
         executable,
         directory,
         launch_id,
@@ -91,6 +101,13 @@ pub fn run(
         .filter(|s| crate::relay::devin::is_session_id(s))
         .ok_or_else(|| anyhow!("Devin ACP did not create a session; check Devin sign-in"))?
         .to_string();
+    if let Some(effort) = &options.reasoning_effort {
+        if let Err(error) = set_effort(&rx, &mut input, &created["result"], &session, effort) {
+            // Never forward provider text from the detached host's log.
+            let _ = std::fs::File::create_new(runtime.join(format!("{launch_id}.effort-refused")));
+            return Err(error);
+        }
+    }
     let table = SystemProcesses::default();
     let host = table
         .process(std::process::id() as i32)
@@ -112,11 +129,64 @@ pub fn run(
     write_record(&runtime.join(format!("{launch_id}.ready.json")), &record)?;
     let result = drive(&listener, &mut provider, &mut input, &rx, &session, &alias);
     // Retain the identity record as evidence for an unreleased, ended worker.
-    let _ = std::fs::remove_file(socket);
     result
 }
 
+// Only select an effort offered by this session's chosen model. Never
+// report readiness or send a task after a refused or ignored selection.
+fn set_effort(
+    rx: &Receiver<Value>,
+    input: &mut impl Write,
+    created: &Value,
+    session: &str,
+    effort: &str,
+) -> Result<()> {
+    let option = created["configOptions"]
+        .as_array()
+        .and_then(|items| {
+            items.iter().find(|o| {
+                o["category"] == "thought_level"
+                    || matches!(
+                        o["id"].as_str(),
+                        Some("reasoning_effort" | "reasoningEffort" | "effort" | "thought_level")
+                    )
+            })
+        })
+        .ok_or_else(|| anyhow!("Devin did not offer reasoning effort for this model"))?;
+    let id = option["id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Missing Devin effort option id"))?;
+    if option["currentValue"] == effort {
+        return Ok(());
+    }
+    if !option["options"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|v| v["value"] == effort))
+    {
+        return Err(anyhow!(
+            "Devin does not support this effort for the selected model"
+        ));
+    }
+    send(
+        input,
+        json!({"jsonrpc":"2.0","id":"effort","method":"session/set_config_option","params":{"sessionId":session,"configId":id,"value":effort}}),
+    )?;
+    let result = reply(rx, input, "effort", Duration::from_secs(5))?;
+    if !result["result"]["configOptions"]
+        .as_array()
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|o| o["id"] == id && o["currentValue"] == effort)
+        })
+    {
+        return Err(anyhow!("Devin did not confirm the requested effort"));
+    }
+    Ok(())
+}
+
 fn provider(
+    model: Option<&str>,
     executable: &Path,
     directory: &Path,
     launch_id: &str,
@@ -139,6 +209,7 @@ fn provider(
             },
             "acp",
         ])
+        .args(model.into_iter().flat_map(|id| ["--model", id]))
         .env(MARKER, launch_id)
         .current_dir(directory)
         .stdin(Stdio::piped())
@@ -387,6 +458,8 @@ impl Engine {
         match request["op"].as_str() {
             Some("status") => json!({"state":if self.active.is_some(){"working"}else{"idle"}}),
             Some("stop") => json!({"status":"stopped"}),
+            Some("receipt") => json!({"receipt": request["id"].as_str()
+                .and_then(|id| self.turns.get(id)).map(|turn| turn.status)}),
             Some("prompt") => {
                 let Some(id) = request["id"]
                     .as_str()
@@ -473,7 +546,11 @@ mod tests {
     fn persistent_host_serializes_turns_and_replays_without_duplicate_prompt() {
         let mut host = Engine::default();
         let request = json!({"op":"prompt","id":"one","text":"hello"});
+        let receipt = json!({"op":"receipt","id":"one"});
+        assert!(host.request(&receipt)["receipt"].is_null());
+        assert!(host.next("session-one").is_none());
         assert_eq!(host.request(&request)["status"], "accepted");
+        assert_eq!(host.request(&receipt)["receipt"], "accepted");
         assert_eq!(host.request(&request)["status"], "accepted");
         assert!(host.next("session-one").is_some());
         assert!(host.next("session-one").is_none());
@@ -481,6 +558,7 @@ mod tests {
         host.observe(&json!({"id":"prompt:one","result":{"stopReason":"end_turn"}}));
         assert_eq!(host.request(&json!({"op":"status"}))["state"], "idle");
         assert_eq!(host.request(&request)["status"], "delivered");
+        assert_eq!(host.request(&receipt)["receipt"], "delivered");
         assert!(host.next("session-one").is_none());
         host.request(&json!({"op":"prompt","id":"two","text":"again"}));
         assert_eq!(
@@ -520,6 +598,18 @@ mod tests {
         );
         assert!(host.next("session-one").is_none());
     }
+    #[test]
+    fn effort_requires_an_offer_and_acknowledgement() {
+        let (tx, rx) = mpsc::channel();
+        let mut input = Vec::new();
+        assert!(set_effort(&rx, &mut input, &json!({}), "s", "high").is_err());
+        assert!(input.is_empty());
+        let config = json!({"configOptions":[{"id":"effort","currentValue":"low","options":[{"value":"high"}]}]});
+        tx.send(json!({"id":"effort","result":config})).unwrap();
+        assert!(set_effort(&rx, &mut input, &config, "s", "high").is_err());
+        assert!(!input.is_empty());
+    }
+
     #[test]
     fn permission_requests_are_cancelled_and_rpc_errors_fail_closed() {
         let mut input = Vec::new();
@@ -572,12 +662,20 @@ mod transport_tests {
             &executable,
             r#"#!/usr/bin/python3
 import sys,json
+assert sys.argv[-3:] == ['acp','--model','swe']
+effort={'id':'thinking','category':'thought_level','currentValue':'low','options':[{'value':'high'}]}
 for line in sys.stdin:
     f=json.loads(line)
     m=f.get('method')
     if m=='initialize': r={'protocolVersion':1}
-    elif m=='session/new': r={'sessionId':'mock-spawn-session'}
-    elif m=='session/prompt': r={'stopReason':'end_turn'}
+    elif m=='session/new': r={'sessionId':'mock-spawn-session','configOptions':[effort]}
+    elif m=='session/set_config_option':
+        assert f['params']=={'sessionId':'mock-spawn-session','configId':'thinking','value':'high'}
+        effort['currentValue']='high'
+        r={'configOptions':[effort]}
+    elif m=='session/prompt':
+        assert effort['currentValue']=='high'
+        r={'stopReason':'end_turn'}
     else: continue
     print(json.dumps({'jsonrpc':'2.0','id':f['id'],'result':r}),flush=True)
 "#,
@@ -594,6 +692,10 @@ for line in sys.stdin:
         );
         let host = std::thread::spawn(move || {
             run(
+                &crate::relay::spawn::wire::ModelOptions {
+                    model: Some("swe".into()),
+                    reasoning_effort: Some("high".into()),
+                },
                 &cli,
                 &cwd,
                 &folder,

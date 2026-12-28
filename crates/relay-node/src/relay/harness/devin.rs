@@ -12,6 +12,7 @@ pub mod host {
     use std::path::Path;
 
     pub fn run(
+        _options: &crate::relay::spawn::wire::ModelOptions,
         _executable: &Path,
         _directory: &Path,
         _runtime: &Path,
@@ -83,11 +84,14 @@ pub struct Record {
 }
 
 pub fn runtime(config: &DevinConfig) -> PathBuf {
-    config.data_dir.join("relay").join(if config.development {
-        "spawned-dev"
-    } else {
-        "spawned"
-    })
+    config.data_dir.join("relay").join("spawned")
+}
+
+/// Legacy runtime directory written by Agent Relay Dev before dev-specific
+/// provider paths were removed. Consulted only by Development builds so live
+/// pre-upgrade detached hosts can still be recovered, messaged, and stopped.
+pub fn legacy_dev_runtime(config: &DevinConfig) -> PathBuf {
+    config.data_dir.join("relay").join("spawned-dev")
 }
 
 fn private(path: &Path, directory: bool) -> bool {
@@ -143,6 +147,16 @@ fn verified(record: &Record, table: &dyn ProcessTable) -> bool {
 /// the kernel reports at the other end.
 #[cfg(unix)]
 pub(super) fn exchange(record: &Record, table: &dyn ProcessTable, request: Value) -> Option<Value> {
+    exchange_checked(record, table, request, &|| true)
+}
+
+#[cfg(unix)]
+fn exchange_checked(
+    record: &Record,
+    table: &dyn ProcessTable,
+    request: Value,
+    admit: &dyn Fn() -> bool,
+) -> Option<Value> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixStream;
@@ -165,6 +179,9 @@ pub(super) fn exchange(record: &Record, table: &dyn ProcessTable, request: Value
     stream
         .set_write_timeout(Some(Duration::from_secs(3)))
         .ok()?;
+    if !admit() {
+        return None;
+    }
     writeln!(stream, "{request}").ok()?;
     let mut response = String::new();
     BufReader::new(stream)
@@ -184,17 +201,25 @@ pub(super) fn exchange(
     None
 }
 
-pub fn deliver(
-    config: &DevinConfig,
+#[cfg(windows)]
+fn exchange_checked(
+    record: &Record,
+    table: &dyn ProcessTable,
+    request: Value,
+    _admit: &dyn Fn() -> bool,
+) -> Option<Value> {
+    exchange(record, table, request)
+}
+
+fn deliver_from_runtime(
+    dir: &Path,
     table: &dyn ProcessTable,
     session: &str,
     id: &str,
     text: &str,
+    admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
 ) -> Option<InjectOutcome> {
-    if !is_session_id(session) {
-        return None;
-    }
-    let path = runtime(config).join(format!("{session}.json"));
+    let path = dir.join(format!("{session}.json"));
     if !path.exists() {
         return None;
     }
@@ -203,8 +228,27 @@ pub fn deliver(
             "Devin spawn ownership could not be verified".into(),
         ));
     };
+    let denied = std::sync::Mutex::new(None);
+    let check = || {
+        if let Some(admit) = admit {
+            if let Err(outcome) = admit.check() {
+                *denied.lock().unwrap() = Some(outcome);
+                return false;
+            }
+        }
+        true
+    };
+    let response = exchange_checked(
+        &record,
+        table,
+        json!({"op":"prompt", "id":id, "text":text}),
+        &check,
+    );
+    if let Some(outcome) = denied.into_inner().unwrap() {
+        return Some(observe_receipt(&record, table, id).unwrap_or(outcome));
+    }
     Some(
-        match exchange(&record, table, json!({"op":"prompt", "id":id, "text":text}))
+        match response
             .and_then(|v| v["status"].as_str().map(str::to_string))
             .as_deref()
         {
@@ -219,7 +263,68 @@ pub fn deliver(
     )
 }
 
+fn observe_receipt(record: &Record, table: &dyn ProcessTable, id: &str) -> Option<InjectOutcome> {
+    let response = exchange(record, table, json!({"op":"receipt", "id": id}))?;
+    match response["receipt"].as_str()? {
+        "delivered" => Some(InjectOutcome::Delivered),
+        "accepted" => Some(InjectOutcome::Accepted(
+            "Devin ACP host queued this turn".into(),
+        )),
+        "refused" => Some(InjectOutcome::Refused("Devin ACP refused the turn".into())),
+        "in_doubt" => Some(InjectOutcome::InDoubt(
+            "Devin ACP handoff could not be confirmed; it will not be repeated".into(),
+        )),
+        _ => None,
+    }
+}
+
+pub fn deliver(
+    config: &DevinConfig,
+    table: &dyn ProcessTable,
+    session: &str,
+    id: &str,
+    text: &str,
+) -> Option<InjectOutcome> {
+    deliver_with_legacy_dev(config, table, session, id, text, false)
+}
+
+pub(crate) fn deliver_with_legacy_dev(
+    config: &DevinConfig,
+    table: &dyn ProcessTable,
+    session: &str,
+    id: &str,
+    text: &str,
+    include_legacy_dev: bool,
+) -> Option<InjectOutcome> {
+    deliver_guarded(config, table, session, id, text, include_legacy_dev, None)
+}
+
+fn deliver_guarded(
+    config: &DevinConfig,
+    table: &dyn ProcessTable,
+    session: &str,
+    id: &str,
+    text: &str,
+    include_legacy_dev: bool,
+    admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
+) -> Option<InjectOutcome> {
+    if !is_session_id(session) {
+        return None;
+    }
+    if let Some(outcome) = deliver_from_runtime(&runtime(config), table, session, id, text, admit) {
+        return Some(outcome);
+    }
+    if include_legacy_dev {
+        return deliver_from_runtime(&legacy_dev_runtime(config), table, session, id, text, admit);
+    }
+    None
+}
+
+type Terminate = Arc<dyn Fn(&dyn ProcessTable, SpawnedProcess) + Send + Sync>;
+
 pub struct DevinAdapter {
+    version: super::opencode::VersionCache,
+    terminate: Terminate,
     executable: Option<PathBuf>,
     config: DevinConfig,
     table: Arc<dyn ProcessTable>,
@@ -263,18 +368,21 @@ impl DevinAdapter {
         }
         if root.is(self.table.process(root.pid)) {
             for process in owned {
-                stop_process(self.table.as_ref(), process.pid, Some(process.start));
+                (self.terminate)(self.table.as_ref(), SpawnedProcess::of(process));
             }
         }
     }
     pub fn new(cx: &HarnessContext) -> Self {
         let executable = executable(cx);
         let build = Build::of(&cx.app_data_dir);
-        let development = build.is_development();
         Self {
+            version: Default::default(),
+            terminate: Arc::new(|table, process| {
+                stop_process(table, process.pid, Some(process.start))
+            }),
             build,
             executable,
-            config: DevinConfig::from_env(&|k| cx.var(k), &cx.home).development(development),
+            config: DevinConfig::from_env(&|k| cx.var(k), &cx.home),
             table: cx.table.clone(),
             helper: std::env::current_exe().ok(),
             environment: cx
@@ -286,9 +394,44 @@ impl DevinAdapter {
             ready_timeout: TIMEOUT,
         }
     }
+    fn host_arguments(&self, executable: &Path, dir: &Path, launch: &Launch) -> Vec<String> {
+        let mut arguments = vec![
+            "devin-spawn-host".into(),
+            "--executable".into(),
+            executable.display().to_string(),
+            "--directory".into(),
+            launch.directory.display().to_string(),
+            "--runtime".into(),
+            dir.display().to_string(),
+            "--launch-id".into(),
+            launch.session_id.clone(),
+        ];
+        arguments.extend(launch.model_options.flags("--reasoning-effort"));
+        if launch.full_access {
+            arguments.push("--full-access".into());
+        }
+        match &self.build {
+            Build::Production => {}
+            Build::Development => arguments.push("--dev".into()),
+            Build::Profile(id) => {
+                // One word, so an id starting with `-` is never read
+                // as an option.
+                arguments.push(format!("--profile={id}"));
+            }
+        }
+        arguments
+    }
+    fn read_runtime_record(&self, file_name: &str) -> Option<Record> {
+        read_record(&runtime(&self.config).join(file_name)).or_else(|| {
+            self.build
+                .is_development()
+                .then(|| read_record(&legacy_dev_runtime(&self.config).join(file_name)))
+                .flatten()
+        })
+    }
     fn record(&self, target: &Target) -> Option<Record> {
         self.owns(target)
-            .then(|| read_record(&runtime(&self.config).join(format!("{}.json", target.id))))
+            .then(|| self.read_runtime_record(&format!("{}.json", target.id)))
             .flatten()
             .filter(|r| r.session_id == target.id)
     }
@@ -347,7 +490,33 @@ impl HarnessAdapter for DevinAdapter {
     }
 }
 
+// ACP session configuration controls first shipped in Devin 3000.11.1.
+// Cache the normalized version by executable stamp, including a bounded
+// backoff for failed probes. Unknown versions retain model-only support.
+fn supports_acp_effort(version: &str) -> bool {
+    super::opencode::parse_version(version).is_some_and(|value| value >= (3000, 11, 1))
+}
+
 impl SpawnFacet for DevinAdapter {
+    fn supports_effort(&self) -> bool {
+        self.executable
+            .as_deref()
+            .filter(|path| path.is_absolute())
+            .and_then(|path| {
+                self.version.get(path, &|path| {
+                    let output = super::opencode::system_version(path)?;
+                    output
+                        .trim()
+                        .strip_prefix("devin ")
+                        .unwrap_or(output.trim())
+                        .split_whitespace()
+                        .next()
+                        .map(str::to_owned)
+                })
+            })
+            .is_some_and(|v| supports_acp_effort(&v))
+    }
+
     fn owns(&self, target: &Target) -> bool {
         target.kind == SessionKind::Devin && is_session_id(&target.id)
     }
@@ -355,6 +524,61 @@ impl SpawnFacet for DevinAdapter {
     /// Its ACP host's `session/prompt` is the session's own user input.
     fn native_input(&self, target: &Target) -> bool {
         self.owns(target)
+    }
+
+    fn observe_native_receipt(&self, target: &Target, message_id: &str) -> Option<InjectOutcome> {
+        if !self.owns(target) {
+            return None;
+        }
+        let record = self.record(target)?;
+        observe_receipt(&record, &*self.table, message_id)
+    }
+
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &crate::relay::spawn::launch::Message<'_>,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        if !self.owns(target) || !message.native {
+            return None;
+        }
+        Some(
+            deliver_guarded(
+                &self.config,
+                &*self.table,
+                &target.id,
+                message.message_id,
+                message.text,
+                self.build.is_development(),
+                Some(admit),
+            )
+            .unwrap_or_else(|| {
+                InjectOutcome::Waiting("The verified Devin ACP host is unavailable.".into())
+            }),
+        )
+    }
+    fn deliver(
+        &self,
+        target: &Target,
+        message: &crate::relay::spawn::launch::Message<'_>,
+    ) -> Option<InjectOutcome> {
+        if !self.owns(target) || !message.native {
+            return None;
+        }
+        Some(
+            deliver_with_legacy_dev(
+                &self.config,
+                &*self.table,
+                &target.id,
+                message.message_id,
+                message.text,
+                self.build.is_development(),
+            )
+            .unwrap_or_else(|| {
+                InjectOutcome::Waiting("The verified Devin ACP host is unavailable.".into())
+            }),
+        )
     }
 
     fn launch(&self, launch: &Launch, started: Started) -> Result<Launched, LaunchError> {
@@ -370,28 +594,15 @@ impl SpawnFacet for DevinAdapter {
             let helper = self.helper.as_ref().ok_or_else(|| {
                 LaunchError::Unavailable("Agent Relay helper is unavailable".into())
             })?;
+            if launch.model_options.reasoning_effort.is_some() && !self.supports_effort() {
+                return Err(LaunchError::Unavailable(
+                    "Devin reasoning effort requires Devin CLI 3000.11.1 or newer.".into(),
+                ));
+            }
             let dir = runtime(&self.config);
             crate::relay::paths::socket_directory(&dir)
                 .map_err(|_| LaunchError::Failed("Devin spawn folder is not private".into()))?;
-            let mut arguments = vec![
-                "devin-spawn-host".into(),
-                "--executable".into(),
-                executable.display().to_string(),
-                "--directory".into(),
-                launch.directory.display().to_string(),
-                "--runtime".into(),
-                dir.display().to_string(),
-                "--launch-id".into(),
-                launch.session_id.clone(),
-            ];
-            if launch.full_access {
-                arguments.push("--full-access".into());
-            }
-            if let Build::Profile(id) = &self.build {
-                // One word, so an id starting with `-` is never read
-                // as an option.
-                arguments.push(format!("--profile={id}"));
-            }
+            let arguments = self.host_arguments(executable, &dir, launch);
             let mut environment = self.environment.clone();
             environment.insert(MARKER.into(), launch.session_id.clone());
             let log = dir.join(format!("{}.host.log", launch.session_id));
@@ -454,6 +665,13 @@ impl SpawnFacet for DevinAdapter {
                     if let Some(process) = process {
                         self.stop_pending(process, &launch.session_id);
                     }
+                    if launch.model_options.reasoning_effort.is_some()
+                        && dir
+                            .join(format!("{}.effort-refused", launch.session_id))
+                            .is_file()
+                    {
+                        return Err(LaunchError::Failed("Devin did not confirm the requested reasoning effort. Choose a level offered by this model or omit reasoning_effort.".into()));
+                    }
                     return Err(LaunchError::Failed("Devin ACP session did not start; check `devin auth status` and sign in with `devin auth login`".into()));
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -479,11 +697,11 @@ impl SpawnFacet for DevinAdapter {
         })
     }
     fn find(&self, intent: &Intent) -> Option<(Target, Option<SpawnedProcess>)> {
-        let ready = runtime(&self.config).join(format!("{}.ready.json", intent.session_id));
+        let ready = format!("{}.ready.json", intent.session_id);
         let deadline = Instant::now() + TIMEOUT;
         // The host may still be completing a launch the core interrupted.
         let record = loop {
-            if let Some(record) = read_record(&ready) {
+            if let Some(record) = self.read_runtime_record(&ready) {
                 break record;
             }
             let running = intent.process.is_some_and(|p| {
@@ -525,16 +743,8 @@ impl SpawnFacet for DevinAdapter {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
-            stop_process(
-                self.table.as_ref(),
-                record.child.pid,
-                Some(record.child.start),
-            );
-            stop_process(
-                self.table.as_ref(),
-                record.host.pid,
-                Some(record.host.start),
-            );
+            (self.terminate)(self.table.as_ref(), record.child);
+            (self.terminate)(self.table.as_ref(), record.host);
         }
     }
     fn observe(&self, agents: &[Watched]) -> Vec<Observation> {

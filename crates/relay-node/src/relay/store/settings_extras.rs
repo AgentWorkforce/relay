@@ -35,6 +35,14 @@ pub struct SettingsExtras {
         skip_serializing_if = "Option::is_none"
     )]
     pub spawn_leader_approvals: Option<bool>,
+    /// Missing means on: the spawn node advertises how much of each
+    /// harness's subscription is left (`spawn::settings::share_usage`).
+    #[serde(
+        rename = "spawnShareUsage",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spawn_share_usage: Option<bool>,
     /// Missing means `code_owners`: whose delegates' approvals this computer
     /// accepts (`delegation::accept`), as `off`, `own_owner` or `code_owners`.
     #[serde(
@@ -184,6 +192,11 @@ impl SettingsExtras {
                 &base.spawn_leader_approvals,
                 &ours.spawn_leader_approvals,
                 &theirs.spawn_leader_approvals,
+            ),
+            spawn_share_usage: changed(
+                &base.spawn_share_usage,
+                &ours.spawn_share_usage,
+                &theirs.spawn_share_usage,
             ),
             spawn_delegate_approvals: changed(
                 &base.spawn_delegate_approvals,

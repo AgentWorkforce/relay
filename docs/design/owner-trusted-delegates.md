@@ -161,7 +161,7 @@ A grant lists classes. Each class can be narrowed by a target pattern.
 
 | Class             | Examples                                                                                                                 | Target pattern                                                                                                                                                                                                                  | Default limit                              |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `merge`           | merge a PR, enable auto-merge                                                                                            | `owner/repo`, `owner/repo#N`                                                                                                                                                                                                    | Tier D                                     |
+| `merge`           | merge a PR, enable auto-merge                                                                                            | `owner/repo#N` in an approval (grants may use `owner/repo` or `owner/*`)                                                                                                                                                        | Tier D                                     |
 | `pr_ops`          | open/close PR, label, request review, re-run CI                                                                          | `owner/repo#N:<op>` with `<op>` one of `open`, `close`, `reopen`, `label=<name>`, `unlabel=<name>`, `request_review=<login>`, `rerun_ci`, `comment`; grants use `owner/repo`, `owner/repo#N` or `owner/*`, which cover every op | Tier D                                     |
 | `deploy`          | deploy to a named environment                                                                                            | `service:env` (`*:staging`)                                                                                                                                                                                                     | single-use (every environment)             |
 | `release`         | publish npm/crate/GitHub release, cut a tag                                                                              | package or repo                                                                                                                                                                                                                 | single-use                                 |
@@ -171,6 +171,7 @@ A grant lists classes. Each class can be narrowed by a target pattern.
 | `external_comms`  | post publicly, email customers                                                                                           | channel                                                                                                                                                                                                                         | Tier D                                     |
 | `config_change`   | change the recipient session's own permissions, sandbox, approval profile, instructions, skills, hooks or Relay settings | `<agent id>:<setting>=<value>`, exact, never a wildcard; grants list agent ids or `*` for the agent part only                                                                                                                   | single-use                                 |
 | `prompt_approval` | approve or deny one pending core permission request (#2238's set, §9.3)                                                  | `<session agent id>:<request ref>:approve` or `:deny`; grants use `<agent id>:*` or `*`                                                                                                                                         | Tier D; answers one request; no conditions |
+| `push`            | push a commit to a feature branch, or open a PR from one                                                                 | `owner/repo:<branch>@<sha40>` or `owner/repo:pr-open:<head>[-><base>]`; grants use `owner/repo` or `owner/*`                                                                                                                    | Tier D                                     |
 
 The classes are a closed enum, versioned with the protocol, so no free-form
 classes. `owner_approval.actions[]` entries are `{class, target, conditions?, note?}`
@@ -208,8 +209,9 @@ These stay out of every class, in every tier:
 
 - creating or changing grants, delegation policy, release gates, and the
   recipient's delegation settings themselves (`delegated_approvals_from`,
-  `spawn_delegate_approvals`). Without that limit, a delegate could widen its
-  own reach.
+  `spawn_delegate_approvals`, and any setting whose name contains
+  `delegat`, compared after normalising case and separators). Without that
+  limit, a delegate could widen its own reach.
 - answering choices, forms, `AskUserQuestion`, dialogs or local
   verification. A `prompt_approval` answers #2238's approve/deny set, and
   Codex extra-permission requests too, now that permissions are delegable
@@ -234,6 +236,20 @@ Each recipient node has a setting, `delegated_approvals_from`:
   delegates of any code owner of each action's target;
 - `own_owner`: accepts delegates of the recipient's own owner only;
 - `off`.
+
+**High-risk classes on repo-level targets.** For `release`, `deploy`,
+`secret_change`, `destructive` and `spend` on a whole-repo target
+(`owner/repo` or a wildcard), code-owner standing needs a whole-repo owner:
+a person named by the last `*` or `**` rule in CODEOWNERS. Owning one path
+is not enough.
+
+**A PR's author is not excluded from code-owner standing on their own PR.**
+They count under the same changed-path rules as anyone else: they must be an
+effective owner of a changed path, or of every changed path with
+`code_owner_match: all_paths` (Khaliq, 2026-11-23, 5:42 PM PT: "Let the PR author count as a
+code owner if CODEOWNERS names them", superseding D1 on this point). The PR
+is read fresh for each check, and a `/*` rule is not a catch-all for
+whole-repo standing.
 
 **Who counts as a code owner of a target.** Cloud resolves this, and every
 step fails closed:
@@ -290,13 +306,13 @@ Khaliq's decision (2026-11-23): conditions such as "when CI is green" are
 - **Can't check:** if Cloud cannot check a condition (no GitHub App access,
   an API error), the redeem fails closed with `condition_unavailable`.
 
-| Type               | Fields          | Holds when                                                                                                                                                                                         | Targets |
-| ------------------ | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| `ci_green`         | none            | every required check of the base branch's protection succeeded on the PR's current head; if the branch has no required checks, every check run on the head finished as success, neutral or skipped | PR      |
-| `head_sha`         | `sha` (40 hex)  | the PR's head is exactly this commit, the one the owner saw                                                                                                                                        | PR      |
-| `reviews_approved` | `min` (1 to 10) | at least `min` approving reviews on the current head, and no review requesting changes that is still outstanding                                                                                   | PR      |
-| `mergeable`        | none            | GitHub reports the PR mergeable, with no conflicts                                                                                                                                                 | PR      |
-| `not_before`       | `at` (RFC 3339) | the current time is at or after `at`                                                                                                                                                               | any     |
+| Type               | Fields          | Holds when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Targets |
+| ------------------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- |
+| `ci_green`         | none            | each required check name has at least one result on the PR's current head, counting both check runs and commit statuses of that name (for statuses, only the most recent status per context counts, as GitHub evaluates it), and every such result succeeded (a required name with no result is unmet, and a failing status is never masked by a passing run); if GitHub's test merge commit for the PR also has a result for a required name, that result must succeed too, so a failure GitHub would count blocks the redeem while the approval stays bound to the current head; if the branch has no required checks, the head has at least one check run or commit status, every check run finished as success, neutral or skipped, and the most recent status of every commit-status context is success | PR      |
+| `head_sha`         | `sha` (40 hex)  | the PR's head is exactly this commit, the one the owner saw                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | PR      |
+| `reviews_approved` | `min` (1 to 10) | at least `min` approving reviews on the current head, and no review requesting changes that is still outstanding                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | PR      |
+| `mergeable`        | none            | GitHub reports the PR mergeable, with no conflicts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | PR      |
+| `not_before`       | `at` (RFC 3339) | the current time is at or after `at`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | any     |
 
 - **Delegates encode conditions.** A delegate turns a quoted condition ("when
   green") into its structured form. A condition that is in the quote but not
@@ -443,7 +459,8 @@ revocation hold.
   Revocation takes effect in Cloud at once.
 - **Automatic revocation:** when the delegate's agent id is released or
   re-bound, when its binding changes owner, when the owner leaves the
-  workspace or is suspended, when the org policy changes so the grant no
+  workspace (a suspended or inactive org only refuses, as `not_delegate`,
+  without revoking), when the org policy changes so the grant no
   longer fits, or when the grant expires.
 - **How fast:** a new attestation is refused at once. Every action is
   redeemed right before it is taken (§6.3), and the redeem re-checks
@@ -776,6 +793,95 @@ The default limits in §5.1 apply to everything else.
 - **relay-control** exposes the same route, and accepts OIDC from the
   self-host's configured issuers.
 
+### 11a.3a As built (cloud#6507, relay-control#278)
+
+These details came out of review and are part of the contract:
+
+- **Pinning at registration.** When a gate is registered, its repository is
+  resolved to GitHub's numeric repository and owner ids, through the GitHub
+  App installation or else the public API, and pinned (audited as
+  `gate.pinned`).
+  - A renamed, redirected or missing repository is refused with 422
+    `repository_unresolved`. A GitHub failure on the installation side is a
+    retryable 503. The public API is used only when no installation covers
+    the repository.
+  - relay-control only: for a self-hosted issuer (GitHub Enterprise Server),
+    Control can't resolve the repository on github.com. There, the owner
+    supplies `repository_id` and `repository_owner_id` in the registration
+    body, together with `default_branch`. All three are REQUIRED for every
+    self-hosted gate, and registration refuses a gate that omits any of them,
+    so no gate is ever unpinned. They are refused for GitHub Actions gates,
+    which are always resolved and pinned by Control itself.
+  - Redeem never pins. A token whose repository name matches but whose ids
+    differ is refused with `repository_mismatch`, audited for the owner and
+    logged.
+- **Commit binding.** For `release` targets, the OIDC `sha` claim must equal
+  the source sha in the approved target; otherwise the answer is
+  `sha_mismatch`.
+  - A gate may set `allow_source_sha_mismatch` when the job derives the
+    source commit itself. relay-app's desktop-promote is the example: it runs
+    from `main`, and the job compares the approved sha with the commit it
+    derives after its verify step.
+  - The opt-out is refused on `ref_pattern` (tag) gates, both at
+    registration and at redeem.
+- **Release only.** Gate redeem accepts only `release` actions; any other
+  class answers `out_of_scope`. A land, `<repo>:land:<branch>:<40-hex sha>`,
+  is a `release` target, so it IS gateable. It is commit-bound to the token's
+  `sha`, and the source-sha opt-out never applies to it. Agent-performed
+  merges (class `merge`) stay agent-redeemed through §6.3.
+- **Tag gates and `workflow_ref`.** A gate with `ref_pattern` stores its
+  `workflow_ref` as `<repo>/.github/workflows/<file>@<ref_pattern>`, for
+  example `…/desktop-release.yml@refs/tags/desktop-v*`. A token matches when
+  its `workflow_ref` is that file at a ref under the pattern's prefix, and
+  its `ref` matches the same pattern. A gate with an exact `ref` requires the
+  token's `workflow_ref` to equal `<file>@<ref>` exactly.
+- **Own-repository reusable workflows.** A `job_workflow_ref` in the gate's
+  own repository at the gate's exact ref is accepted without a SHA pin, but
+  never together with the source-sha opt-out. Every other `job_workflow_ref`
+  that differs from the `workflow_ref` must be SHA-pinned.
+- **Signing keys during the cooldown.** An unknown `kid` within the 60 s
+  JWKS refetch cooldown answers `unavailable`.
+- **`job_workflow_ref` default.** A gate registered without a
+  `job_workflow_ref` matches only a token whose `job_workflow_ref` is null or
+  equal to its `workflow_ref`. A reusable workflow called from elsewhere
+  never matches by accident.
+- **The source-sha opt-out** is accepted only when the gate's exact `ref` is
+  `refs/heads/<the repository's default branch>`. The default branch is read
+  at registration and stored on the gate (`default_branch`). If the
+  repository's default branch changes later, the gate must be registered
+  again. On every redeem where the opt-out would apply, Cloud also
+  re-reads the default branch live. If the branch can't be resolved, no gate
+  serves; if GitHub is down, the answer is `unavailable`.
+- **`same_run`** holds only when the token's issuer, repository id and run id
+  all match the run that consumed the approval. Every other run gets
+  `consumed`. Cloud accepts only GitHub's issuer; relay-control can accept
+  several, which is why the issuer is part of the identity.
+- **Signing keys.** Only `sig` (or unspecified-use) keys from GitHub's JWKS
+  are used. An unknown `kid` when the cached JWKS is stale answers
+  `unavailable` (503).
+- **Single use is per action.** The approval-wide `single_use` flag is set
+  only when the owner mints a Tier O approval with `single_use: true`. A
+  delegate's `owner_approval` has no such field. Each action is single
+  use if that flag is set or if the action is high-risk. So a `merge` listed
+  next to a `release` stays reusable, while the `release` is consumed.
+- **Matching rules.** A gate's `target_prefix` must end with `:`. Live gates
+  are unique per workspace and owner on (repository, `workflow_ref`,
+  `job_workflow_ref`, event, `target_prefix`). The `workflow_ref` includes
+  the ref. Only the repository name is compared case-insensitively; workflow
+  paths and refs are case-sensitive. A SHA-pinned `job_workflow_ref` is not
+  required for a top-level workflow. Any `job_workflow_ref` that differs from the
+  `workflow_ref` must be pinned to a 40-hex commit SHA, with one exception: a
+  reusable workflow in the gate's own repository at the gate's exact ref
+  (never together with the source-sha opt-out).
+- **Status codes.** A dry run always answers 200, whether it passes or
+  not; the body carries `ok`, `reason` and `dry_run`. A passing redeem
+  answers 200. A refused redeem that is not a dry run answers 401 for
+  `oidc_invalid`, 503 for `unavailable` and `condition_unavailable`, and
+  403 for every other reason.
+- **Locking.** Consuming redeems lock the approval `FOR NO KEY UPDATE` and
+  record `gate.redeemed` in the same transaction. An approval revoked
+  between the check and the consume answers `revoked`.
+
 ### 11a.4 Order of work
 
 - **Here:** the Cloud and relay-control routes and gate registry, and the
@@ -970,18 +1076,38 @@ to this document first.
 ### 16.1 Action classes
 
 `merge`, `pr_ops`, `deploy`, `release`, `secret_change`, `destructive`,
-`spend`, `external_comms`, `prompt_approval`, `config_change`. A
+`spend`, `external_comms`, `prompt_approval`, `config_change`, `push`. A
 `config_change` target is `<agent id>:<setting>=<value>` (exact, at most 256
 characters, no `*`). A `prompt_approval` target is
 `<agent id>:<request ref>:approve` or `:deny` in an approval, and
 `<agent id>:*` or `*` in a grant. A `pr_ops` target in an approval is
 `owner/repo#N:<op>` (§5.1), so it covers operations on an existing PR only.
-Opening a new PR needs no delegated approval in v1: it changes nothing that
-can't be undone, and the PR has no number yet. A target for opening PRs (for
-example `owner/repo:open:<head branch>`) is a follow-up. A target is a string of at most 256 characters, and
+A `push` target in an approval is `owner/repo:<branch>@<sha40>` (push that
+commit to that branch) or `owner/repo:pr-open:<head>[-><base>]` (open a PR,
+which has no number yet). A `push` grant is `owner/repo` or `owner/*`, and
+covers both forms, for any allowed branch, in the repositories it names; no
+other grant form is valid. The branch pushed, and a PR's head, never has a
+shared name, compared without case: `main`, `master`, `trunk`, `dev`,
+`develop`, `development`, `production`, `prod`, `live`, `staging`, `stage`,
+`stable`, `next`, `canary`, `alpha`, `beta`, `preview`, `release`, `deploy`,
+`gh-pages`, or anything under `release/`, `releases/`, `deploy/`,
+`trunk-train/` or `gh-readonly-queue/`. A PR's base may. No branch may hold
+`->`, start with `refs/`, `heads/`, `remotes/` or `tags/`, or hold a character
+the delegate line cannot show exactly (`]`, or an invisible one). Any other
+valid Git branch name is allowed, but at redeem the delegation service also
+refuses to push a repository's live default branch or a protected one, and
+refuses when it cannot read which those are. A `push` approval never covers a
+forced push (that is `destructive`): the delegate line says "without force",
+and redeem refuses a commit that would drop commits the branch has. A commit
+not on the server yet cannot be compared at redeem, so there the unforced push
+itself is the check. The delegation service enforces
+these rules; the SDK checks the target's shape only. Neither step
+needs a delegated approval by default; the class is for an agent whose harness
+or owner asks for one. A target is a string of at most 256 characters, and
 `*` is a wildcard for one path segment or a whole segment of `owner/repo`,
 `service:env` and similar targets. `owner/*` covers `owner/x` and `owner/x#12`.
-An exact target covers only itself plus, for `owner/repo`, `owner/repo#N`.
+An exact target covers only itself plus, for `owner/repo`, `owner/repo#N`
+and, for `push`, the repository's `push` targets.
 Always `single_use` (per action, §5.1): `release`, `deploy` (every
 environment), `secret_change`, `destructive`, `spend`, `config_change`. No class needs Tier O by default (§15, items A, B and G). An org can still require it for any class with
 `require_tier_o`.
@@ -991,7 +1117,7 @@ Conditions (§5.5) are `{type, …}` with `type` in `ci_green`, `head_sha`
 `mergeable` and `not_before` (`at`: RFC 3339). An action has at most 5. The
 `ci_green`, `head_sha`, `reviews_approved` and `mergeable` types are valid
 only on `owner/repo#N` targets. `prompt_approval` takes no conditions, and
-`config_change` takes only `not_before`.
+`config_change` and `push` take only `not_before`.
 
 ### 16.2 Relaycast
 
@@ -1028,19 +1154,20 @@ an agent token or a plain CLI token. They are refused while the workspace's
 `delegation_enabled` is off, except `GET`, revocation, and `PUT
 /delegates/policy` (the route that turns the feature on):
 
-| Method & path (under `/api/v1/workspaces/{ws}`) | Purpose                                                                                                                           |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /delegates`                                | the caller's grants (admins: `?all=1`)                                                                                            |
-| `POST /delegates`                               | create a grant: `{delegate_agent_id, scopes:[{class, targets[]}], expires_at, require_tier_o?:[class]}`                           |
-| `PATCH /delegates/{grant_id}`                   | narrow scopes or expiry (widening = new grant)                                                                                    |
-| `DELETE /delegates/{grant_id}`                  | revoke                                                                                                                            |
-| `POST /delegates/revoke-all`                    | revoke every grant of the caller (admins: `{all:true}` for the workspace)                                                         |
-| `POST /delegates/claims`                        | start a claim, returns `{claim_id, code, expires_at}` (10 min, single use)                                                        |
-| `POST /delegates/approvals`                     | Tier O: mint `{actions, expires_at, single_use?}` returns `{approval_id}`                                                         |
-| `DELETE /delegates/approvals/{approval_id}`     | revoke one approval (Tier D or Tier O)                                                                                            |
-| `GET /delegates/audit`                          | audit events, `?since=&grant_id=&format=jsonl`                                                                                    |
-| `PUT /delegates/policy`                         | admin only: `{delegation_enabled, max_expiry_days, allowed_classes, require_tier_o, code_owner_match: "any_path" \| "all_paths"}` |
-| `GET`/`PUT /delegates/target-owners`            | admin only: `[{pattern, repo?, owner_ids?}]` for targets that are not repos (§5.4)                                                |
+| Method & path (under `/api/v1/workspaces/{ws}`) | Purpose                                                                                                                                                                         |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /delegates`                                | the caller's grants (admins: `?all=1`)                                                                                                                                          |
+| `POST /delegates`                               | create a grant: `{delegate_agent_id, scopes:[{class, targets[]}], expires_at, require_tier_o?:[class]}`                                                                         |
+| `PATCH /delegates/{grant_id}`                   | narrow scopes or expiry (widening = new grant)                                                                                                                                  |
+| `DELETE /delegates/{grant_id}`                  | revoke                                                                                                                                                                          |
+| `POST /delegates/revoke-all`                    | revoke every grant of the caller (admins: `{all:true}` for the workspace)                                                                                                       |
+| `POST /delegates/claims`                        | start a claim, returns `{claim_id, code, expires_at}` (10 min, single use)                                                                                                      |
+| `DELETE /delegates/claims/{claim_id}`           | owner or admin: release a claimed agent; also revokes the owner's grants to that agent                                                                                          |
+| `POST /delegates/approvals`                     | Tier O: mint `{actions, expires_at, single_use?}` returns `{approval_id}`                                                                                                       |
+| `DELETE /delegates/approvals/{approval_id}`     | revoke one approval (Tier D or Tier O)                                                                                                                                          |
+| `GET /delegates/audit`                          | audit events, `?since=&grant_id=&format=jsonl`                                                                                                                                  |
+| `PUT /delegates/policy`                         | admin only, and fields left out keep their stored values: `{delegation_enabled, max_expiry_days, allowed_classes, require_tier_o, code_owner_match: "any_path" \| "all_paths"}` |
+| `GET`/`PUT /delegates/target-owners`            | admin only: `[{pattern, repo?, owner_ids?}]` for targets that are not repos (§5.4)                                                                                              |
 
 Agent routes are proven with the agent's own Relaycast token, as in
 `native-authority`, with the same bearer rules:
@@ -1063,12 +1190,16 @@ Agent routes are proven with the agent's own Relaycast token, as in
 token>` and `{approval_id, action}`. It returns
   `{ok:true, consumed, same_run?, dry_run?}` or `{ok:false, reason}`. It also
   takes `dry_run`, and a gate may use `ref_pattern` (§11a.3). Its extra reasons
-  are `gate_unknown`, `oidc_invalid`, `gate_mismatch` and `target_prefix`.
+  are `gate_unknown`, `oidc_invalid`, `gate_mismatch`, `target_prefix`,
+  `sha_mismatch`, `repository_mismatch` and (at registration)
+  `repository_unresolved`. Refusals are non-2xx except for dry runs, which
+  always answer 200 with the result in the body (§11a.3a).
 - Keys: `GET /.well-known/relay-delegation-keys.json` returns a JWKS of OKP
   Ed25519 keys with `kid`.
 - Reason codes: `not_enabled`, `not_delegate`, `no_approval`, `out_of_scope`,
   `expired`, `revoked`, `recipient_policy`, `tier_o_required`, `consumed`,
-  `not_pending`, `unavailable`, `condition_unmet`, `condition_unavailable`.
+  `not_pending`, `unavailable`, `condition_unmet`, `condition_unavailable`,
+  `predates_grant`.
 - Defaults: a grant expires after 30 days and may last at most 90. An
   approval expires after 1 hour and may last at most 24 hours, never past its
   grant. An attestation lasts 300 seconds.
@@ -1086,6 +1217,14 @@ once redacted), iat, exp, jti`.
 `approval_id` is Cloud's id for this approval: the minted id in Tier O, and
 one derived for the message in Tier D (`apv_` followed by base62 of
 SHA-256(ws|message_id)[0..16]). Redeem and audit use it.
+
+A Tier D approval is refused as `predates_grant` when its message was sent
+more than 2 seconds (clock skew) before the grant was created. The send time is Relaycast's `created_at` when it
+reports one. Otherwise it is decoded from the Relaycast snowflake message id:
+`(id >> 22)` milliseconds after 2025-01-01T00:00:00Z, accepted at most 5
+minutes in the future. If neither is available, the approval is refused as
+`unavailable`. The send time is also where the approval's expiry window
+starts.
 
 ### 16.5 relay-node
 
@@ -1111,3 +1250,13 @@ SHA-256(ws|message_id)[0..16]). Redeem and audit use it.
   "redeem before acting" (§6.3).
 - Local socket: `POST /delegation/redeem?approval=<id>&class=<c>&target=<t>`
   redeems as the calling session's own agent.
+- Ending a locally spawned agent from inside a registered session uses
+  `agents.end` with `{"name":"<agent-name>","owner_approval":{"approval_ref":"apv_…"}}`,
+  or `agent-relay-probe end <agent-name> --approval-ref apv_…` on the session
+  socket (`POST /end`). The exact approval action is `class: "destructive"`,
+  `target: "agents.end:<agent-id>"`, where `<agent-id>` is the stable Relay
+  agent ID of the registration being ended, not its mutable name. The node
+  identifies the calling session from the kernel, redeems with that session's
+  own credential, and proceeds only when Cloud returns `ok: true` and
+  `consumed: true`. An absent, mismatched or refused approval leaves the
+  existing session guard in force. Cloud enforces single use.

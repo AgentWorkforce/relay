@@ -1,0 +1,10 @@
+{
+  "number": 2454,
+  "title": "fix(relay-node): allow an agent stop with exact redeemed approval",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-15T20:43:14Z",
+  "mergeCommit": "5775325c124b8f47edfd6bbe652d3b9ba16b967a",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

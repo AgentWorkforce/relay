@@ -76,11 +76,14 @@ impl Core {
         self: &Arc<Core>,
         deliveries: &[Delivery],
         registration: &Registration,
+        whole: bool,
     ) {
         let webhook = registration.webhook.as_ref().map(|w| w.channel_id.as_str());
         let integration = registration.integration_channel_id.as_deref();
         let queued: HashSet<&str> = deliveries.iter().map(|d| d.id.as_str()).collect();
-        let _ = self.with_pins(|pins| pins.retain_queued(&registration.agent_id, &queued));
+        if whole {
+            let _ = self.with_pins(|pins| pins.retain_queued(&registration.agent_id, &queued));
+        }
         // What is still queued, by message id (a recorded batch by the id it
         // was handed over with), unless the read stopped at a full page.
         let mut pending: Vec<String> = deliveries
@@ -89,7 +92,6 @@ impl Core {
             .map(|d| d.message_id.clone())
             .collect();
         pending.extend(self.with_pins(|pins| pins.keys_for(&registration.agent_id)));
-        let whole = deliveries.len() < crate::relay::client::QUEUE_PAGE as usize;
         // Every queue feeding the session: its own and its aliases'.
         let queues = self
             .store
@@ -109,7 +111,9 @@ impl Core {
         for delivery in deliveries.iter().filter(|d| d.is_pending()) {
             // Sent under either of the session's names: acknowledged, not injected.
             let own = self.sent_by_itself(delivery, registration);
-            let post = !own && batched(delivery, webhook, integration);
+            let post = !own
+                && batched(delivery, webhook, integration)
+                && !self.native_input_selected(registration, delivery);
             match delivery.channel_id.as_deref().filter(|_| post) {
                 Some(channel) => group_post(&mut groups, channel, delivery.clone()),
                 None => self.handle(delivery, registration, false).await,
@@ -149,6 +153,9 @@ impl Core {
             .into_iter()
             .filter(|post| !self.waiting(post, now))
             .collect();
+        let (native, posts): (Vec<_>, Vec<_>) = posts
+            .into_iter()
+            .partition(|post| self.native_input_selected(&registration, post));
         let pinned = self.with_pins(|pins| {
             pins.find(&registration.agent_id, posts.iter().map(|p| p.id.as_str()))
         });
@@ -160,11 +167,12 @@ impl Core {
             }
             self.inject_pinned(&registration, &token, pin, members)
                 .await;
-            return Vec::new();
+            return native;
         }
         let (ready, mut others): (Vec<_>, Vec<_>) = posts
             .into_iter()
             .partition(|post| self.post_ready(post, &registration));
+        others.extend(native);
         let take = fitting(&ready, MAX_COALESCED, PROMPT_BUDGET);
         if take < ready.len() {
             self.request_drain(&registration.name);
@@ -261,6 +269,15 @@ impl Core {
         if let Some(hook) = self.delivery_state().before_pin.take() {
             hook();
         }
+        // Queue-read credit acquires the store before delivery state. Keep
+        // the native lookup outside the pin lock. Hand-over checks it again
+        // after reloading the store, before submitting the saved prompt.
+        if original
+            .iter()
+            .any(|post| self.native_input_selected(registration, post))
+        {
+            return original;
+        }
         #[cfg(test)]
         let between = self.delivery_state().between_check_and_pin.take();
         // The pin is the hand-over: once saved, every retry hands this batch
@@ -331,10 +348,24 @@ impl Core {
         posts: &[Delivery],
     ) {
         let injector = self.plugins.injector.clone();
-        let Some(registered) = self
-            .store
-            .read(|store| crate::relay::copilot::delivery_registration(store, registration))
-        else {
+        let refreshed = self.store.reload().ok().and_then(|()| {
+            self.store.read(|store| {
+                let (current, credential) =
+                    store.credential_for_agent_id(&registration.agent_id)?;
+                if current.target != registration.target
+                    || current.base_url != registration.base_url
+                    || current.workspace_key != registration.workspace_key
+                    || current.owner_input_generation != registration.owner_input_generation
+                    || current.missing_since.is_some()
+                    || &credential != token
+                {
+                    return None;
+                }
+                crate::relay::copilot::delivery_registration(store, &current)
+                    .and_then(|r| crate::relay::antigravity::delivery_registration(store, &r))
+            })
+        });
+        let Some(registered) = refreshed else {
             let workspace = self.relaycast_registration_scope(registration, token);
             let settle = Settle {
                 routes: &pin.routes,
@@ -342,41 +373,66 @@ impl Core {
                 members: &pin.members,
                 ..Settle::new(registration, token, &workspace, posts)
             };
-            self.posts_failed(
+            self.settle_posts(
                 &settle,
-                "The Copilot registration changed before delivery.".into(),
-            );
+                InjectOutcome::Waiting(
+                    "Waiting to verify the channel batch's current registration.".into(),
+                ),
+            )
+            .await;
             return;
         };
         let (delivery_id, key, text) = (pin.delivery_id.clone(), pin.key.clone(), pin.text.clone());
-        let (reply_post, outcome) = match pin.reply_delivery(registration.target.kind, posts) {
-            Ok(reply_post) => {
-                let channel = reply_post
-                    .as_ref()
-                    .and_then(|p| p.channel_id.clone())
-                    .or_else(|| posts.iter().find_map(|p| p.channel_id.clone()));
-                let answer_ref = reply_post
-                    .as_ref()
-                    .map(|post| post.message_id.clone())
-                    .unwrap_or(key);
-                let spawner = self.plugins.spawner.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    let route = DeliveryRoute {
-                        delivery_id: &delivery_id,
-                        message_id: &answer_ref,
-                        reason: Some("message"),
-                        channel_id: channel.as_deref(),
-                        ..DeliveryRoute::default()
-                    };
-                    spawner.deliver_registered(&*injector, &registered, &route, &text)
-                })
-                .await
-                .unwrap_or_else(|_| {
-                    InjectOutcome::InDoubt("the injection stopped unexpectedly".into())
-                });
-                (reply_post, outcome)
+        let native_member = || {
+            pin.members.iter().any(|id| {
+                self.native_input_selected(
+                    registration,
+                    &Delivery {
+                        id: id.clone(),
+                        ..Delivery::default()
+                    },
+                )
+            })
+        };
+        let (reply_post, outcome) = if native_member() {
+            // A previously frozen batch may already have been accepted. Its
+            // prompt cannot be changed or replayed with a native member.
+            (
+                None,
+                InjectOutcome::InDoubt(
+                    "A channel batch member now requires native delivery.".into(),
+                ),
+            )
+        } else {
+            match pin.reply_delivery(registration.target.kind, posts) {
+                Ok(reply_post) => {
+                    let channel = reply_post
+                        .as_ref()
+                        .and_then(|p| p.channel_id.clone())
+                        .or_else(|| posts.iter().find_map(|p| p.channel_id.clone()));
+                    let answer_ref = reply_post
+                        .as_ref()
+                        .map(|post| post.message_id.clone())
+                        .unwrap_or(key);
+                    let spawner = self.plugins.spawner.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let route = DeliveryRoute {
+                            delivery_id: &delivery_id,
+                            message_id: &answer_ref,
+                            reason: Some("message"),
+                            channel_id: channel.as_deref(),
+                            ..DeliveryRoute::default()
+                        };
+                        spawner.deliver_registered(&*injector, &registered, &route, &text)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        InjectOutcome::InDoubt("the injection stopped unexpectedly".into())
+                    });
+                    (reply_post, outcome)
+                }
+                Err(reason) => (None, InjectOutcome::InDoubt(reason)),
             }
-            Err(reason) => (None, InjectOutcome::InDoubt(reason)),
         };
         if matches!(outcome, InjectOutcome::Delivered) {
             // Delivered stays delivered; this only watches whether a
@@ -449,7 +505,69 @@ mod tests {
             "registeredAt": "2026-11-17T00:00:00Z"
         }))
         .unwrap();
+        assert!(core
+            .store
+            .update(|store| store.add(registration.clone(), Secret::new("token")))
+            .unwrap());
         (home, core, registration)
+    }
+
+    /// The reply lines a packaged profile build gives its Codex chats name
+    /// that profile's own MCP entry, in channel posts and DMs alike; other
+    /// sessions keep the stock entry.
+    #[tokio::test]
+    async fn a_profile_builds_codex_replies_name_its_own_mcp_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(
+                home.path().join("core.com.agentrelay.desktop.alpha.sock"),
+            )
+            .unwrap(),
+            home: home.path().into(),
+            app_data_dir: home.path().join("com.agentrelay.desktop.alpha"),
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "channel-test".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        let (core, _) = Core::with_plugins(config, crate::relay::daemon::Plugins::default());
+        let registration = |name: &str, kind: &str, id: &str| -> Registration {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "agentID": format!("agent-{name}"),
+                "target": {"kind": kind, "id": id}, "title": "API",
+                "baseURL": "http://127.0.0.1:1", "registeredAt": "2026-11-17T00:00:00Z",
+                "mcp": crate::relay::hosted_mcp::SERVER_NAME,
+            }))
+            .unwrap()
+        };
+        let codex = registration("codex-api", "codex", "thread-1");
+        let claude = registration("claude-api", "claude-terminal", "claude-1");
+        for row in [&codex, &claude] {
+            assert!(core
+                .store
+                .update(|store| store.add(row.clone(), Secret::new("token")))
+                .unwrap());
+        }
+        let dm = Delivery {
+            id: "d-1".into(),
+            message_id: "m-1".into(),
+            sender: Some("alice".into()),
+            ..Delivery::default()
+        };
+        for (row, server) in [(&codex, "agent-relay-alpha"), (&claude, "agent-relay")] {
+            let channel = core
+                .channel_prompt_lines(row, "swarm", &[post("1", "alice")])
+                .await;
+            let dm = core.dm_reply_lines(row, &dm).await.unwrap();
+            for lines in [channel, dm] {
+                assert!(lines.contains(&format!("({server} MCP")), "{lines}");
+                if server != "agent-relay" {
+                    assert!(!lines.contains("agent-relay MCP"), "{lines}");
+                }
+            }
+        }
     }
 
     fn post(id: &str, sender: &str) -> Delivery {

@@ -6,6 +6,8 @@ spawns. It runs as `agent-relay.service`, a systemd user service over SSH; no
 desktop window, display server, local browser, or SSH port forwarding is required. The package includes
 the account-aware core, even when you never open its desktop UI.
 
+For the hosted Muse personal assistant, see [muse.ai push via hooks](muse-ai-hooks.md).
+
 ## Choose the right setup path
 
 | Path                                                        | What it does                                                                                                                                                                          |
@@ -105,6 +107,37 @@ form is available, update the Linux package from the download page.
 The stable `2026.11.3` `.deb` installs the helper at the path above and the
 app launcher as `/usr/bin/agent-relay-desktop`. Older packages used the CLI’s
 `agent-relay` name for that launcher; use the full probe path to avoid confusion.
+
+### Relink an already-running Desktop chat after a workspace move
+
+On the machine running the affected chat, sign in to the intended Agent Relay
+site as the same OS user that runs the service. Run the setup command above
+with the destination Cloud workspace UUID, and verify the site and workspace
+before repairing the registration. From the affected chat's own terminal,
+run:
+
+```sh
+agent-relay-probe relink --workspace YOUR-CLOUD-WORKSPACE-UUID
+```
+
+Use the installed probe path if it is outside PATH. The command proves which
+local chat invoked it and checks the selected Cloud workspace before it
+registers that chat. When it reports the new address, call `join_relay` from
+the chat's MCP connection. For an ordinary hosted MCP connection, pass the
+reported address as `desktop_address`. The old agent's approvals and messages
+remain attached to its original Relaycast ID.
+
+If the probe reports that this chat has no local registration, start or
+register the chat through the Desktop integration using its intended name.
+For a spawned or managed worker, use its own launcher to reconnect it.
+
+Relink preserves the calling chat's MCP and automatic-reply preferences. If the
+chat has an inbound webhook, revoke it before moving the registration, then
+create a new webhook in the destination workspace. Relink refuses the move
+until revocation so the original endpoint remains manageable. Unsubscribe the
+chat's provider integrations before moving, then subscribe again in the
+destination workspace; relink preserves their recovery records until cleanup
+finishes.
 
 ## 3. Verify spawning separately from sign-in
 

@@ -72,6 +72,9 @@ pub struct LocalSession {
     /// provider's own: `conductor` or `paseo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Local presentation only. Missing on older cores and rows without a current observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_status: Option<crate::relay::session_status::SessionWorkStatus>,
     pub registration: Option<SessionRegistration>,
     /// The name `agents.register` uses without one.
     pub suggested_name: String,
@@ -186,7 +189,7 @@ pub struct LocalAgent {
     pub registered_at: String,
     pub added_by_session: bool,
     /// `true` always answers, `false` never, `null` only when the session
-    /// cannot answer itself.
+    /// cannot answer itself; for Pi and Oh My Pi sessions `null` never.
     pub reply_with_final_answer: Option<bool>,
     pub webhook: Option<AgentWebhook>,
     pub integrations: Vec<AgentIntegration>,
@@ -286,7 +289,8 @@ pub struct TestMessageSent {
 pub struct ReplySettingParams {
     pub name: String,
     /// `true` always answers, `false` never, `null` only when the session
-    /// cannot answer itself. Required.
+    /// cannot answer itself; for Pi and Oh My Pi sessions `null` never.
+    /// Required.
     #[serde(deserialize_with = "present")]
     #[schemars(schema_with = "nullable::<bool>", required)]
     pub enabled: Option<bool>,
@@ -336,9 +340,9 @@ pub struct IntegrationChange {
 
 mod settings;
 pub use settings::{
-    history_retention, AgentSettingsChange, ClaudeConfigDir, ClaudeConfigDirChange,
-    OrganizationPolicyState, QuestionCoverage, QuestionCoverageState, SettingsChange,
-    SettingsValues, SpawnHarnessSettings, TrustedWorkspaceMember, WorkspaceLeader,
+    history_retention, AgentSettingsChange, ClaudeConfigDir, ClaudeConfigDirChange, CodexHome,
+    CodexHomeChange, OrganizationPolicyState, QuestionCoverage, QuestionCoverageState,
+    SettingsChange, SettingsValues, SpawnHarnessSettings, TrustedWorkspaceMember, WorkspaceLeader,
     WorkspaceLeaders,
 };
 
@@ -351,6 +355,62 @@ pub struct LimitParams {
 #[derive(Clone, Debug, Serialize, JsonSchema, Deserialize)]
 pub struct ActivityLog {
     pub activity: Vec<DeliveryActivity>,
+}
+
+/// Request a fresh focus target. No client-supplied path, pid or URL.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionNavigationParams {
+    pub target: Target,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(extend("x-fallback" = "unavailable"))]
+pub enum SessionNavigationAction {
+    Unavailable,
+    FocusTerminal,
+    OpenLink,
+}
+
+/// A point-in-time hint for the native client, never a launch instruction.
+/// Recheck the process incarnation and unique pane before focusing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionNavigation {
+    pub action: SessionNavigationAction,
+    pub runtime: Option<String>,
+    pub pid: Option<i32>,
+    pub process_start: Option<u64>,
+    pub tty: Option<String>,
+    pub url: Option<String>,
+}
+
+impl SessionNavigation {
+    pub fn unavailable() -> Self {
+        Self {
+            action: SessionNavigationAction::Unavailable,
+            runtime: None,
+            pid: None,
+            process_start: None,
+            tty: None,
+            url: None,
+        }
+    }
+    pub(crate) fn terminal(p: &crate::relay::process::ProcessInfo) -> Self {
+        Self {
+            action: SessionNavigationAction::FocusTerminal,
+            pid: Some(p.pid),
+            process_start: Some(p.start),
+            ..Self::unavailable()
+        }
+    }
+    pub(crate) fn link(p: &crate::relay::process::ProcessInfo, url: String) -> Self {
+        Self {
+            action: SessionNavigationAction::OpenLink,
+            url: Some(url),
+            ..Self::terminal(p)
+        }
+    }
 }
 
 #[cfg(test)]

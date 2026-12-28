@@ -33,6 +33,55 @@ pub fn ended_line(name: &str, turn_in_progress: bool, pending: Option<u32>) -> S
 }
 
 impl Core {
+    /// Only use timestamped, current observations of this registration's running harness.
+    pub(crate) fn harness_work(
+        &self,
+    ) -> std::collections::HashMap<Target, (crate::relay::session_status::SessionWorkState, i64)>
+    {
+        let registrations = self.spawned_registrations();
+        if registrations.is_empty() {
+            return Default::default();
+        }
+        let ledger = self.ledger();
+        let state = ledger.lock();
+        let now = Utc::now();
+        registrations
+            .into_iter()
+            .filter_map(|r| {
+                if r.spawn.as_ref()?.taken_over_at.is_some() {
+                    return None;
+                }
+                let record = state.agents.get(&r.name)?;
+                let (target, agent, since) = record.observed_for.as_ref()?;
+                if target != &r.target || agent != &r.agent_id || since != &r.registered_at {
+                    return None;
+                }
+                let process = record.process?;
+                if process.current(now, lifecycle::EVIDENCE_TTL)? != ProcessLiveness::Running {
+                    return None;
+                }
+                let work = record.work?;
+                // A name can be reused. Never transfer the old agent's observation.
+                let registered = chrono::DateTime::parse_from_rfc3339(&r.registered_at).ok()?;
+                if process.at < registered
+                    || process.at > now
+                    || work.at < registered
+                    || work.at > now
+                {
+                    return None;
+                }
+                let value = work.current(now, lifecycle::EVIDENCE_TTL)?;
+                Some((
+                    r.target,
+                    (
+                        crate::relay::session_status::SessionWorkState::harness(value),
+                        work.at.timestamp_millis(),
+                    ),
+                ))
+            })
+            .collect()
+    }
+
     /// What each spawned agent's harness last said of its turn, by name.
     pub(crate) fn spawned_work(
         &self,
@@ -110,12 +159,16 @@ impl Core {
     /// reclaimed before it.
     pub(crate) async fn observe_spawned(&self) {
         let registrations = self.spawned_registrations();
-        // A core that started again takes up a spawned Claude's pending
-        // requests, which its own output still holds.
+        // Recover requests only on channels with durable provider output.
         // And credits to the node's owner any agent not credited yet: one
         // spawned before, or before the claim settled.
         for registration in &registrations {
-            self.watch_spawned_claude(registration);
+            if let Some(channel) =
+                crate::relay::harness::runtime::ApprovalChannel::for_spawn(registration)
+                    .filter(|channel| channel.recover_on_restart)
+            {
+                (channel.watch)(self, registration);
+            }
             self.credit_spawned_soon(registration);
         }
         let spawner = self.plugins.spawner.clone();
@@ -150,14 +203,38 @@ impl Core {
             let mut state = ledger.lock();
             state.observing = false;
             state.observed = Some(Instant::now());
+            // A blocking observation may have outlived a release and
+            // replacement under the same name.
+            let current = self.spawned_registrations();
             if observed.len() == registrations.len() {
                 for ((registration, observation), sample) in
                     registrations.iter().zip(observed).zip(idle_samples)
                 {
+                    if !current.iter().any(|r| {
+                        r.name == registration.name
+                            && r.target == registration.target
+                            && r.agent_id == registration.agent_id
+                            && r.registered_at == registration.registered_at
+                    }) {
+                        continue;
+                    }
                     // The record borrow ends with this block. The match
                     // below borrows `state` again to record a reclaimed place.
                     let (transition, unfinished) = {
                         let record = state.agents.entry(registration.name.clone()).or_default();
+                        let identity = (
+                            registration.target.clone(),
+                            registration.agent_id.clone(),
+                            registration.registered_at.clone(),
+                        );
+                        if record
+                            .observed_for
+                            .as_ref()
+                            .is_some_and(|id| id != &identity)
+                        {
+                            *record = Default::default();
+                        }
+                        record.observed_for = Some(identity);
                         let before = (
                             record.process.map(|p| p.state),
                             record.work.map(|w| w.state),
@@ -225,7 +302,7 @@ impl Core {
                     }
                 }
             }
-            let names: HashSet<&str> = registrations.iter().map(|r| r.name.as_str()).collect();
+            let names: HashSet<&str> = current.iter().map(|r| r.name.as_str()).collect();
             state.agents.retain(|name, _| names.contains(name.as_str()));
         }
         if places {

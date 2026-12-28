@@ -1,0 +1,527 @@
+{
+  "version": "18.26.0",
+  "startedAt": "2026-12-28T20:01:44Z",
+  "source": "f673bc21eecfe6e82dae8c61a5ee0055ae091488",
+  "pullRequests": [
+    {
+      "number": 2411,
+      "title": "fix(relay-node): preserve ownership of Codex Desktop registrations",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-24T16:08:15Z",
+      "mergeCommit": "0e20f865a4e86caef2994d9f57a9390a5ba82f76",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2424,
+      "title": "Scope Codex join hooks and hints to the Desktop profile",
+      "author": "AgentRelayBot",
+      "mergedAt": "2026-12-26T06:55:26Z",
+      "mergeCommit": "1a0e2a9aa7cd5238d2ab168b31e9dadd4a55cdbb",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2425,
+      "title": "fix(relay-node): recover historically owned Codex Desktop registrations",
+      "author": "AgentRelayBot",
+      "mergedAt": "2026-12-24T17:34:33Z",
+      "mergeCommit": "880ee6cf812a3e27275232c540685b325ce863dc",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2444,
+      "title": "feat(relay-node): raise blockers in the owner inbox with severity and structured options across session types",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-22T00:29:10Z",
+      "mergeCommit": "07756d70d698803f8c1bfbe2440d86938f2d14a6",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2451,
+      "title": "fix(relay-node): prevent panic on missing fields in POST /claude/question",
+      "author": "crubn",
+      "mergedAt": "2026-12-21T21:38:59Z",
+      "mergeCommit": "c0288598f1afa6932b476a1bfc1a66d00b94a2c8",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2490,
+      "title": "fix(relay-node): give native test receipts time to arrive",
+      "author": "wilson-swe",
+      "mergedAt": "2026-12-24T08:26:07Z",
+      "mergeCommit": "757b9b4d4f913868fe98c6a11c3309ed0ebfe2ec",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2509,
+      "title": "test(relay-node): pin multi-hop alias guarantees",
+      "author": "replicas-connector[bot]",
+      "mergedAt": "2026-12-21T06:03:07Z",
+      "mergeCommit": "06f9f7ba01b774de83ad2e2eca7d255aa2569b32",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": false
+    },
+    {
+      "number": 2511,
+      "title": "feat(relay-node): accept an optional source on SessionOverviewParams",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-21T14:06:38Z",
+      "mergeCommit": "699d5ad617f7462ec2f249ffd270957c1fb4d3c0",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2512,
+      "title": "feat(relay-node): host and join self-hosted Relay Connect rooms",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-21T17:37:08Z",
+      "mergeCommit": "c2c0dac7cc7ae2a8f3a928872691e99d1defd0c8",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2513,
+      "title": "feat(relay-node): keep a Cloud answer's Retry-After",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-21T16:37:17Z",
+      "mergeCommit": "fcbe5eb2913566774bc9f11b89162012b58b3905",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2514,
+      "title": "fix(relay-node): keep a self-hosted Connect seat whose bearer was rotated",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-21T21:17:17Z",
+      "mergeCommit": "713179509ffe52c425af7e9558ef1583497e1ea7",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2515,
+      "title": "feat(relay-node): prove Grok 1.0.116 question escalation and say why Droid is not covered",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-21T21:45:10Z",
+      "mergeCommit": "98019666410abf45a5e5aeda3d4d897137fe4dc8",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2516,
+      "title": "feat(relay-node): file harness questions in the owner's inbox with severity and Yes/No choices",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-21T23:00:00Z",
+      "mergeCommit": "cc9c4604a9a597ffdbf81394fc4fb88efb5d5f1c",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2517,
+      "title": "feat(relay-node): take over Copilot form questions, Antigravity ask_question and Devin questions without direct delivery",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-22T00:02:47Z",
+      "mergeCommit": "08f10b22e9e49d82058540e33ad14ab36a33956e",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2518,
+      "title": "feat(relay-node): support per-agent model and reasoning effort for MCP spawns",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-22T02:50:15Z",
+      "mergeCommit": "6d93548ae255c98493b4bce2f2329489b911597f",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2520,
+      "title": "feat(relay-node): escalate OpenCode, Pi and Oh My Pi questions to the owner's inbox",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-22T01:23:50Z",
+      "mergeCommit": "6b3876132fe2c5201cd683b4fac336082a27dde1",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2521,
+      "title": "fix(relay-node): owner-inbox follow-ups from #2516 review",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-22T02:28:43Z",
+      "mergeCommit": "29501fcfa41a66bad611d404eae942c2e3c9b6f1",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2522,
+      "title": "feat(relay-node): apply model and reasoning options across native spawn harnesses",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-22T05:43:00Z",
+      "mergeCommit": "a543a6984a0906110a87e6abc6ef95cac4f3104a",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2523,
+      "title": "fix(relay-node): owner-inbox follow-ups: restart, account switch and #2521 review",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-22T05:15:47Z",
+      "mergeCommit": "e7e3348f8e7f6e7cd9580a464b20773f17152ffa",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2524,
+      "title": "fix(relay-node): attribute Antigravity callers across long sibling turns",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-22T07:06:31Z",
+      "mergeCommit": "6e0e8d31bb40e2182192921b13e364514bffa421",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2525,
+      "title": "feat(relay-node): inject MCP-made Relay Connect rooms by adopting the chat's seat from the site's notice",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-22T13:51:51Z",
+      "mergeCommit": "f57fb89a44196c751da25ee5f3eeb41f3729f605",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2527,
+      "title": "fix(relay-node): recognize Codex guardian review threads",
+      "author": "kvdb",
+      "mergedAt": "2026-12-22T22:00:47Z",
+      "mergeCommit": "9a19778a86b88aa3201aac11f661357b312600dc",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2528,
+      "title": "fix(relay-node): relay init --tools leaves Devin's config alone unless Devin is selected",
+      "author": "replicas-connector[bot]",
+      "mergedAt": "2026-12-23T08:08:52Z",
+      "mergeCommit": "40c8438f972d60092ae7613eed435af686a325be",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2530,
+      "title": "fix(relay-node): identify an Antigravity chat whose shell execs the relay CLI",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-22T21:50:35Z",
+      "mergeCommit": "01af78d66cfc8c7173bc8e6fcf3296f2f1f7eeb9",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2534,
+      "title": "fix(relay-node): stop a background command from blocking other Antigravity chats",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-23T08:06:14Z",
+      "mergeCommit": "f5ba2d660e9823ffd0883af4fd18c254e02bc576",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2535,
+      "title": "fix(relay-node): name the calling Antigravity chat on Windows",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-23T08:49:33Z",
+      "mergeCommit": "9f4ea0036197b8d35086a3ba72106ba937c7b1d1",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2537,
+      "title": "feat(cli): lease short-lived provider credentials with relay auth lease",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-23T13:39:02Z",
+      "mergeCommit": "9f55aef72c68dec7dc2c8da763ca7323079fb5eb",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2539,
+      "title": "fix(relay-node): tell apart Antigravity chats that start a command moments apart",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-23T19:24:51Z",
+      "mergeCommit": "9375598936fab1a02f66a87b320c8cadd59bd596",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2540,
+      "title": "fix(relay-node): keep words typed beside owner-inbox choices",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-23T20:37:34Z",
+      "mergeCommit": "d4936b3195c9666d6e659cdbe2bf0dd70b0d5a5b",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2542,
+      "title": "fix(relay-node): limit Windows handle scans before Codex delivery",
+      "author": "AgentRelayBot",
+      "mergedAt": "2026-12-24T07:26:20Z",
+      "mergeCommit": "676fae5501bc1dc76903e8e40a066234ccfd0772",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2544,
+      "title": "chore(deps): drop the retired harness-driver dev dependency",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-24T04:58:42Z",
+      "mergeCommit": "9cbb2eaaee53d53caadfb4b3ca3bc81f2eaa7a29",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": false
+    },
+    {
+      "number": 2548,
+      "title": "fix(relay-node): show the redacted command in spawned Claude and Codex approval prompts",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-27T16:13:46Z",
+      "mergeCommit": "d07dfddebe000e6759c736f1e47118f945180bb1",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2552,
+      "title": "feat(relay-node): recognize routine work handed over by an attested owner bot",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-27T12:20:54Z",
+      "mergeCommit": "2b5d8005bfead6c142118869a39c14425f548f7a",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2553,
+      "title": "docs(agents): routine work under an owner delegate line is assigned work",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-27T12:21:08Z",
+      "mergeCommit": "47df58218633d4bc99b11ee2c696cb243e9551c9",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2554,
+      "title": "fix(relay-node): admit and deliver source-backed cloud sessions with fresh authority",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-28T11:45:38Z",
+      "mergeCommit": "d093865b630d481ee1c995cb6477071ac8bba0ee",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2555,
+      "title": "fix(antigravity): wait through command background window",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-24T13:35:24Z",
+      "mergeCommit": "eb3b28744e8814528b90a3977641ab540426566d",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2558,
+      "title": "fix(relay-node): bind all Desktop registrations to Cloud owner",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-24T19:59:49Z",
+      "mergeCommit": "f0db014c8bee1c9aeb239c048c1e01d3eaf85d67",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2559,
+      "title": "fix(relay-node): verify the Antigravity app once per caller lookup",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-24T14:04:24Z",
+      "mergeCommit": "8574d2fa7be98db7b4c6e3825ae2982397743503",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2561,
+      "title": "chore(security): disable npm install scripts and harden the publish workflow",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-27T00:34:07Z",
+      "mergeCommit": "a8156ddadb1ea4fd66612de10f99835c65c23de5",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2562,
+      "title": "fix(core): persist Windows native input journals at long paths",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-28T11:46:05Z",
+      "mergeCommit": "8e1f7a55407ea6e447fa82a1dcd84e3b2ce0465e",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2563,
+      "title": "fix(relay-node): native owner approvals, replies and caller diagnostics",
+      "author": "kjgbot",
+      "mergedAt": "2026-12-25T11:58:21Z",
+      "mergeCommit": "ffe58df5ccfcfd7dbedeb346e5bf63c0afc15f0a",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2564,
+      "title": "fix(relay-node): send a spawned agent's first-turn question instead of dropping it",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-25T10:34:25Z",
+      "mergeCommit": "e7516b9ee6d5c0781ef8bf46e6c557507274f1e3",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2565,
+      "title": "fix(relay-node): send a spawned Grok's first-turn question at once as its spawn's agent",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-25T12:47:51Z",
+      "mergeCommit": "fa4aa93b20217ccc8e75bd5ad1adbeeca89f41e4",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2568,
+      "title": "fix(relay-node): start OpenCode spawns on nodes that launch OpenCode through a shim",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-25T14:53:54Z",
+      "mergeCommit": "82c8f5697a5b78d1605a7459c633842564d5ac90",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2569,
+      "title": "fix(relay-node): say why a Codex spawn's app-server closed the proxy",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-25T15:38:06Z",
+      "mergeCommit": "be692334c73e8aad65c7db26cb8a2afcc288c802",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2570,
+      "title": "fix(relay-node): send Codex 0.180's async questions to the owner's inbox",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-25T16:15:37Z",
+      "mergeCommit": "c8943f9857979a151201a5dfe9066a68bc1f9eee",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2573,
+      "title": "fix(relay-node): recover historical owners across Desktop harnesses",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-27T11:05:21Z",
+      "mergeCommit": "55fcc41ce1730777faaec930dd3d55d5efa8a472",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2574,
+      "title": "feat(relay-node): spawn OpenCode 2.x agents",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-27T16:03:41Z",
+      "mergeCommit": "9a9d11c4185584b36a54acf08fb790ffda9b189a",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2578,
+      "title": "feat(relay-node): OpenCode 2.x plugin and owner questions",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-27T20:56:49Z",
+      "mergeCommit": "bba2ccbb509cb623415ab997370bc90fa06608ae",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2579,
+      "title": "docs(relay-node): say which OpenCode 2 plugin cases were run",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-27T20:58:56Z",
+      "mergeCommit": "41428e99e4a4cc6cd4a5f445ab7a14117d9e0d80",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": false
+    },
+    {
+      "number": 2583,
+      "title": "fix(relay-node): identify OpenCode 2 shell replies (supersedes #2549)",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-28T09:47:05Z",
+      "mergeCommit": "ea0d6b35ef0ec51c7f79250cb497c1544cc6454c",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2585,
+      "title": "feat(core): expose live session status and navigation through runtime adapters",
+      "author": "barryollama",
+      "mergedAt": "2026-12-28T19:15:01Z",
+      "mergeCommit": "f68d295d86e110adc1007cc68cc99ddf28e18cd0",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    }
+  ]
+}

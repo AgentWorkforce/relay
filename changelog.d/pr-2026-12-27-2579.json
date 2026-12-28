@@ -1,0 +1,10 @@
+{
+  "number": 2579,
+  "title": "docs(relay-node): say which OpenCode 2 plugin cases were run",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-27T20:58:56Z",
+  "mergeCommit": "41428e99e4a4cc6cd4a5f445ab7a14117d9e0d80",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": false
+}

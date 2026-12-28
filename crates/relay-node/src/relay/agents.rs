@@ -19,6 +19,7 @@ use crate::relay::managed_sessions::ManagedAuthority;
 use crate::relay::people::identity_hash;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::push::{PushState, PushTarget};
+use crate::relay::sdk_gaps;
 use crate::relay::sessions::{AutomaticCandidate, DiscoveredSession};
 use crate::relay::state::{Level, Listing};
 use crate::relay::store::{
@@ -32,10 +33,12 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod activation_claims;
 mod activation_journal;
 mod gate_enrolment;
 pub(crate) use gate_enrolment::{GateCleanup, GateRenewals, Renewal};
 mod naming;
+mod owner_recovery;
 mod registration_routes;
 mod removal;
 mod reply_setting;
@@ -49,7 +52,7 @@ pub(crate) use roster_publication::present_registration_names;
 pub const NAME_MAX: usize = 48;
 const AUTO_ACTIVATE_GRACE_SECONDS: i64 = 5 * 60;
 const AUTO_ACTIVATE_WINDOW_SECONDS: i64 = 60;
-const AUTO_ACTIVATE_MAX_PER_WINDOW: usize = 5;
+pub(crate) const AUTO_ACTIVATE_MAX_PER_WINDOW: usize = 5;
 /// Bound automatic name allocation even when many matching names are taken.
 const NAME_ATTEMPTS: usize = 100;
 
@@ -75,7 +78,10 @@ fn checked_by_owner(key: &str) -> bool {
 /// days) its owner checks and saves as given, never an on/off choice a
 /// default pass could reverse.
 fn is_list_setting(key: &str) -> bool {
-    claude_dirs::is_folder_setting(key) || trusted::is_list_key(key) || key == retention::SETTING
+    claude_dirs::is_folder_setting(key)
+        || crate::relay::codex_dirs::is_home_setting(key)
+        || trusted::is_list_key(key)
+        || key == retention::SETTING
 }
 
 /// The `auto_join_repositories` list a change gives, as it is saved.
@@ -256,6 +262,13 @@ fn busy() -> RpcError {
     )
 }
 
+fn desktop_owner_pending() -> RpcError {
+    RpcError::new(
+        ErrorKind::NotSignedIn,
+        "Agent Relay is still verifying the owner of this Cloud workspace. Complete Desktop sign-in and retry.",
+    )
+}
+
 /// Add operation context without hiding the safe, actionable failure reason.
 fn relaycast_error(error: &relaycast::RelayError, message: String) -> RpcError {
     let mut mapped = RpcError::from_relaycast(error);
@@ -362,10 +375,127 @@ impl Core {
         self.plugins.cloud.agent_owner()
     }
 
-    /// Account changes never transfer ownership of an existing agent. Older
-    /// registrations with no binding remain unknown until re-registered.
+    /// Whom `registration` was made for, whoever is signed in now. `None`
+    /// when it was not recorded, which leaves published owner fields alone.
+    pub(super) fn registered_owner(&self, registration: &Registration) -> Option<AgentOwner> {
+        self.store
+            .read(|store| store.owner_of(&registration.agent_id).cloned())
+    }
+
+    /// Account changes never transfer ownership of an existing agent.
     pub async fn credit_agents(&self) {
+        // What waits on the account does not wait for Relaycast.
         self.agents_changed();
+        self.recover_desktop_owners().await;
+    }
+
+    /// A Desktop chat on a Cloud-linked workspace must be able to sync as its
+    /// owner. Wait for that workspace's account binding before creating an
+    /// agent: sign-in can make the workspace available before its owner is
+    /// attached. A later sign-in cannot prove who created an ownerless agent.
+    /// A build that can never attach an owner (the standalone daemon with a
+    /// saved workspace key) registers with the key alone instead of waiting.
+    fn desktop_registration_owner(
+        &self,
+        workspace: &workspace::Workspace,
+    ) -> Result<Option<AgentOwner>, RpcError> {
+        let owner = self.agent_owner();
+        if !workspace.source.is_cloud() || !self.plugins.cloud.can_attach_owner() {
+            return Ok(owner);
+        }
+        let cloud = self.store.read(|store| store.cloud.clone());
+        let Some(cloud) = cloud else {
+            return Err(desktop_owner_pending());
+        };
+        let gate_url = cloud
+            .gate_url
+            .as_deref()
+            .and_then(workspace::validated_base_url);
+        if cloud.workspace_id != workspace.workspace_id
+            || gate_url != workspace.gate_url
+            || (!workspace.is_gate_only() && cloud.key != workspace.key)
+        {
+            return Err(desktop_owner_pending());
+        }
+        let Some(workspace_id) = cloud.account_workspace_id.as_deref() else {
+            // The account has not bound this Cloud workspace yet. A Desktop
+            // capable of signing in must not attribute it to whichever
+            // account happens to be loaded now, or create an ownerless agent.
+            return Err(desktop_owner_pending());
+        };
+        let owner = owner.filter(|owner| {
+            !owner.user_id.is_empty() && owner.workspace_id.as_deref() == Some(workspace_id)
+        });
+        Ok(Some(owner.ok_or_else(desktop_owner_pending)?))
+    }
+
+    fn grok_open_fallback_account(
+        &self,
+        workspace: &workspace::Workspace,
+    ) -> Option<(
+        crate::relay::cloud_session::CloudAccount,
+        crate::relay::store::CloudWorkspace,
+    )> {
+        if !workspace.source.is_cloud() || !self.plugins.cloud.can_attach_owner() {
+            return None;
+        }
+        let account = self.plugins.cloud.account()?;
+        if account.workspace_id.is_empty() {
+            return None;
+        }
+        let bound = self.store.read(|store| store.cloud.clone())?;
+        let gate_url = bound
+            .gate_url
+            .as_deref()
+            .and_then(workspace::validated_base_url);
+        (bound.workspace_id == workspace.workspace_id
+            && bound.account_workspace_id.as_deref() == Some(account.workspace_id.as_str())
+            && gate_url == workspace.gate_url
+            && (workspace.is_gate_only() || bound.key == workspace.key))
+            .then_some((account, bound))
+    }
+
+    /// An already-open Grok session can recover its signed-in person from
+    /// Cloud after a restart, before the Desktop install has attached. That
+    /// person belongs to this registration only when the saved Cloud binding
+    /// and the account both name this workspace.
+    pub(super) async fn registration_owner_for_session(
+        &self,
+        session: &DiscoveredSession,
+        workspace: &workspace::Workspace,
+    ) -> Result<Option<AgentOwner>, RpcError> {
+        let pending = match self.desktop_registration_owner(workspace) {
+            Ok(owner) => return Ok(owner),
+            Err(error) => error,
+        };
+        if session.target.kind != SessionKind::GrokOpen {
+            return Err(pending);
+        }
+        let account_generation = self.plugins.cloud.identity_sync_generation();
+        let (account, bound) = self
+            .grok_open_fallback_account(workspace)
+            .ok_or_else(|| pending.clone())?;
+        let owner_id = match account.user_id.as_deref() {
+            Some(user_id) => user_id.to_owned(),
+            None => self.saved_sign_in_person().await.ok_or_else(|| {
+                RpcError::new(
+                    ErrorKind::NotSignedIn,
+                    "Agent Relay could not confirm who is signed in. Check your connection, or sign in again.",
+                )
+            })?,
+        };
+        if owner_id.is_empty()
+            || self.plugins.cloud.identity_sync_generation() != account_generation
+            || self.plugins.cloud.account() != Some(account.clone())
+            || self.store.read(|store| store.cloud.clone()) != Some(bound)
+            || self.verified_workspace_id().as_deref() != workspace.workspace_id.as_deref()
+        {
+            return Err(pending);
+        }
+        Ok(Some(AgentOwner {
+            user_id: owner_id,
+            workspace_id: Some(account.workspace_id),
+        }))
     }
 
     fn metadata(
@@ -417,6 +547,27 @@ impl Core {
         }
     }
 
+    async fn verify_not_fleet_owned(&self, target: &Target) -> Result<(), RpcError> {
+        let directory = self.plugins.sessions.clone();
+        let wanted = target.clone();
+        match tokio::task::spawn_blocking(move || directory.fleet_owned(&wanted)).await {
+            Ok(Ok(false)) => Ok(()),
+            Ok(Ok(true)) => {
+                Err(RpcError::new(
+                    ErrorKind::Refused,
+                    "This session is already managed by this computer's relay.",
+                ))
+            }
+            Ok(Err(message)) => Err(RpcError::new(ErrorKind::FleetUnavailable, message)),
+            Err(_) => {
+                Err(RpcError::new(
+                    ErrorKind::FleetUnavailable,
+                    "Could not verify whether this session is already managed by this computer's relay.",
+                ))
+            }
+        }
+    }
+
     pub(crate) fn release_name(&self, name: &str) {
         self.claiming.lock().unwrap().remove(name);
     }
@@ -441,6 +592,7 @@ impl Core {
             }
         } else if let Some(registration) = self.store.read(|s| s.registration_for(target).cloned())
         {
+            self.recover_desktop_owner_soon(&registration);
             return Ok(already_registered(&registration, &self.machine_prefix));
         }
         let sessions = self.plugins.sessions.clone();
@@ -482,6 +634,204 @@ impl Core {
             .await
     }
 
+    /// Repair one running Desktop chat on the account workspace explicitly
+    /// chosen by its caller. Register on the destination before replacing
+    /// the local credential. Never write to the displaced relay.
+    pub(crate) async fn relink_session(
+        &self,
+        session: &DiscoveredSession,
+        expected_workspace: &str,
+    ) -> Result<Registered, RpcError> {
+        let refused = || {
+            RpcError::new(
+            ErrorKind::Refused,
+            format!("Sign in to Agent Relay on {} and connect workspace {expected_workspace} before relinking.", self.host_label()),
+        )
+        };
+        let owner = self
+            .agent_owner()
+            .filter(|owner| {
+                owner
+                    .workspace_id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(expected_workspace))
+            })
+            .ok_or_else(refused)?;
+        let lock = self.target_locks.get(&session.target.key());
+        let _changing = lock.lock().await;
+        let status = self.refresh_workspace().await;
+        let workspace = self
+            .workspace()
+            .filter(|workspace| {
+                workspace.source.is_cloud()
+                    && !workspace.is_gate_only()
+                    && status.verification == crate::relay::state::Verification::Verified
+                    && status.base_url.as_deref() == Some(workspace.base_url.as_str())
+                    && workspace
+                        .workspace_id
+                        .as_ref()
+                        .is_none_or(|id| Some(id) == status.workspace_id.as_ref())
+            })
+            .filter(|workspace| {
+                self.store.read(|store| {
+                    store.cloud.as_ref().is_some_and(|cloud| {
+                        cloud
+                            .account_workspace_id
+                            .as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(expected_workspace))
+                            && cloud.base_url == workspace.base_url
+                            && cloud.key == workspace.key
+                    })
+                })
+            })
+            .ok_or_else(refused)?;
+        if self.agent_owner().as_ref() != Some(&owner) {
+            return Err(refused());
+        }
+
+        self.store.reload().map_err(|error| {
+            RpcError::new(
+                ErrorKind::StoreFailed,
+                format!("Could not refresh the local relay registration. {error}"),
+            )
+        })?;
+        let existing = self.store.read(|store| store.registration_for(&session.target).cloned())
+            .ok_or_else(|| RpcError::new(
+                ErrorKind::Refused,
+                "This chat has no local Relay registration yet. Register this chat with its intended name, then call join_relay.",
+            ))?;
+        if !session.live
+            || existing.spawn.is_some()
+            || existing.archived_at.is_some()
+            || existing.gate.is_some()
+            || is_managed(session.target.kind)
+        {
+            return Err(RpcError::new(
+                ErrorKind::Refused,
+                "Relink requires a running Desktop chat with its own local registration. Restart a managed or spawned agent through its launcher.",
+            ));
+        }
+
+        self.verify_not_fleet_owned(&session.target).await?;
+
+        if existing.base_url == workspace.base_url {
+            let roster = sdk_gaps::workspace_http(&workspace).map_err(|error| {
+                relaycast_error(&error, "Could not verify the destination relay.".into())
+            })?;
+            let live = sdk_gaps::get_agent(&roster, &existing.name)
+                .await
+                .map_err(|error| {
+                    relaycast_error(
+                        &error,
+                        "Could not verify the existing agent on the destination relay.".into(),
+                    )
+                })?;
+            if live
+                .as_ref()
+                .is_some_and(|agent| agent["id"].as_str() == Some(existing.agent_id.as_str()))
+            {
+                let same_owner = self.agent_owner().as_ref() == Some(&owner);
+                let current = self
+                    .store
+                    .update_latest(|store| {
+                        if !same_owner
+                            || store.agent_owners.get(&existing.agent_id) != Some(&owner)
+                            || !store.cloud.as_ref().is_some_and(|cloud| {
+                                cloud.account_workspace_id == owner.workspace_id
+                                    && cloud.base_url == workspace.base_url
+                                    && cloud.key == workspace.key
+                            })
+                        {
+                            return Err(refused());
+                        }
+                        let current = store
+                            .registrations
+                            .iter_mut()
+                            .find(|row| row.target == existing.target)
+                            .ok_or_else(busy)?;
+                        if current.agent_id != existing.agent_id
+                            || current.base_url != existing.base_url
+                            || current.workspace_key != existing.workspace_key
+                            || current.display_name() != existing.display_name()
+                            || current.archived_at.is_some()
+                            || current.spawn.is_some()
+                            || current.gate.is_some()
+                        {
+                            return Err(busy());
+                        }
+                        // The verified destination sees this exact caller. This
+                        // does not authorize rewriting any sibling or cleanup key.
+                        current.workspace_key = Some(workspace.key.clone());
+                        Ok(current.clone())
+                    })
+                    .map_err(|error| {
+                        RpcError::new(
+                            ErrorKind::StoreFailed,
+                            format!("Could not save the relinked registration. {error}"),
+                        )
+                    })??;
+                self.sync_agents().await;
+                self.hub.invalidated(Listing::Agents);
+                self.agents_changed();
+                return Ok(Registered {
+                    address: current.link_address(&self.machine_prefix),
+                    name: current.display_name().to_owned(),
+                    already_registered: true,
+                });
+            }
+            // Only the name we will register can conflict. A renamed chat's
+            // original name may belong to somebody else in the destination.
+            if live.is_some() && existing.name == existing.display_name() {
+                return Err(RpcError::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "@{} is already registered as a different agent on the destination relay.",
+                        existing.name
+                    ),
+                ));
+            }
+        }
+
+        if existing.webhook.is_some() {
+            return Err(RpcError::new(ErrorKind::Refused,
+                "Revoke this chat's webhook before relinking, then create a new webhook in the destination workspace."));
+        }
+
+        if existing
+            .integrations
+            .as_ref()
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            return Err(RpcError::new(ErrorKind::Refused,
+                "Unsubscribe this chat's provider integrations before relinking, then subscribe again in the destination workspace."));
+        }
+
+        let route_binding = self.registration_route_binding(session).await?;
+        let name = existing.display_name();
+        self.claim_name(name)?;
+        let result = self
+            .create_registration(
+                session,
+                name,
+                None,
+                true,
+                existing.auto_activated == Some(true),
+                &workspace,
+                route_binding,
+                Some((&existing, &owner)),
+            )
+            .await;
+        self.release_name(name);
+        let registration = result?;
+        self.sync_agents().await;
+        self.hub.invalidated(Listing::Agents);
+        Ok(Registered {
+            address: registration.direct_address(&self.machine_prefix),
+            name: registration.name,
+            already_registered: false,
+        })
+    }
+
     async fn register_session_with_origin(
         &self,
         session: &DiscoveredSession,
@@ -499,6 +849,23 @@ impl Core {
             None,
         )
         .await
+    }
+
+    fn automatic_activation_enabled(&self, session: &DiscoveredSession) -> bool {
+        !self.store.read(|store| {
+            store.codex_thread_held(
+                &session.target,
+                session.updated_at_ms,
+                crate::relay::state::now_ms(),
+            )
+        }) && (auto_activation::activation_applies(
+            &self.store.read(auto_activation::ActivationSettings::of),
+            session.target.kind,
+        ) || crate::relay::repositories::matched(
+            &self.forced_repositories(),
+            session.directory.as_deref(),
+        )
+        .is_some())
     }
 
     async fn register_session_authorized(
@@ -519,6 +886,7 @@ impl Core {
             if is_managed(target.kind) {
                 self.verify_managed_registration_authority(target).await?;
             }
+            self.recover_desktop_owner_soon(&existing);
             return self.answer_registered(existing, raw_name, _changing).await;
         }
         // A session a spawn here has started is that spawn's agent: its own
@@ -569,24 +937,7 @@ impl Core {
         }
         // A fleet worker answers to its fleet name; ownership is read fresh,
         // and unknown ownership gives no second identity.
-        let directory = self.plugins.sessions.clone();
-        let wanted = target.clone();
-        match tokio::task::spawn_blocking(move || directory.fleet_owned(&wanted)).await {
-            Ok(Ok(false)) => {}
-            Ok(Ok(true)) => {
-                return Err(RpcError::new(
-                    ErrorKind::Refused,
-                    "This session is already managed by this computer's relay.",
-                ))
-            }
-            Ok(Err(message)) => return Err(RpcError::new(ErrorKind::FleetUnavailable, message)),
-            Err(_) => {
-                return Err(RpcError::new(
-                    ErrorKind::FleetUnavailable,
-                    "Could not verify whether this session is already managed by this computer's relay.",
-                ))
-            }
-        }
+        self.verify_not_fleet_owned(target).await?;
         let name = match raw_name {
             Some(raw) => normalize_name(raw).ok_or_else(name_rules)?,
             None => suggested_name(session),
@@ -613,24 +964,41 @@ impl Core {
             runtime_admission
         };
         if candidate.is_some()
-            && (!still_admitted
-                || !(auto_activation::activation_applies(
-                    &self.store.read(auto_activation::ActivationSettings::of),
-                    target.kind,
-                ) || crate::relay::repositories::matched(
-                    &self.forced_repositories(),
-                    session.directory.as_deref(),
-                )
-                .is_some()))
+            && self.store.read(|s| {
+                s.codex_thread_held(target, session.updated_at_ms, crate::relay::state::now_ms())
+            })
         {
+            return Err(RpcError::new(
+                ErrorKind::Refused,
+                "This session was taken off the relay and has no new activity since.",
+            ));
+        }
+        if candidate.is_some() && (!still_admitted || !self.automatic_activation_enabled(session)) {
             return Err(RpcError::new(
                 ErrorKind::Refused,
                 "Automatic admission is disabled or its runtime proof expired.",
             ));
         }
+        let retry_admission = candidate.cloned();
         let mut candidate = name;
         let mut attempt = 1;
         let registration = loop {
+            if attempt > 1 {
+                if let Some(automatic) = retry_admission.clone() {
+                    let directory = self.plugins.sessions.clone();
+                    let current = tokio::task::spawn_blocking(move || {
+                        directory.automatic_candidate_current(&automatic)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !current || !self.automatic_activation_enabled(session) {
+                        return Err(RpcError::new(
+                            ErrorKind::Refused,
+                            "Automatic admission is disabled or its runtime proof expired.",
+                        ));
+                    }
+                }
+            }
             let result = if let Some(holder) = self
                 .store
                 .read(|s| s.name_holder(&candidate, target).cloned())
@@ -656,6 +1024,7 @@ impl Core {
                         auto_activated,
                         &workspace,
                         route_binding.clone(),
+                        None,
                     )
                     .await;
                 self.release_name(&candidate);
@@ -797,14 +1166,26 @@ impl Core {
         auto_activated: bool,
         workspace: &workspace::Workspace,
         route_binding: Option<String>,
+        relink: Option<(&Registration, &AgentOwner)>,
     ) -> Result<Registration, RpcError> {
-        let owner = self.agent_owner();
+        let owner = if let Some((_, owner)) = relink {
+            Some(owner.clone())
+        } else {
+            self.registration_owner_for_session(session, workspace)
+                .await?
+        };
         let repository = self.repository_label(session.directory.as_deref());
         let (agent, gate) = match workspace.gate_url.as_deref() {
             // A gate-only install enrols at relaygate with the device token;
             // there is no workspace key to register with.
             Some(gate_url) => {
-                let (issued, enrolment) = self.enrol_at_gate(gate_url, name).await?;
+                let (issued, enrolment) = self
+                    .enrol_at_gate(
+                        gate_url,
+                        name,
+                        owner.as_ref().map(|owner| owner.user_id.as_str()),
+                    )
+                    .await?;
                 let agent = crate::relay::sdk_gaps::RegisteredAgent {
                     // relaygate's answer names no agent: it is the name asked for.
                     name: name.to_string(),
@@ -854,6 +1235,7 @@ impl Core {
             }
         };
         let registration = Registration {
+            owner_input_generation: None,
             name: agent.name.clone(),
             agent_id: agent.id.clone(),
             target: session.target.clone(),
@@ -877,46 +1259,105 @@ impl Core {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            registered_target: None,
             gate,
             control_url: workspace.control_url.clone(),
         };
-        let mut spawned = false;
-        let saved = self.store.update(|store| {
-            // A spawn saved its registration for this session meanwhile:
-            // the session is that agent, so this one is never added.
-            if store
-                .registration_for(&registration.target)
-                .is_some_and(|existing| existing.spawn.is_some())
-            {
-                spawned = true;
-                return false;
-            }
-            let added = store.add(registration.clone(), agent.token.clone());
-            if added {
-                if let Some(owner) = owner.as_ref().filter(|owner| owner.workspace_id.is_some()) {
-                    store
-                        .agent_owners
-                        .insert(registration.agent_id.clone(), owner.clone());
+        let same_owner = relink.is_none_or(|(_, owner)| self.agent_owner().as_ref() == Some(owner));
+        let saved = self.store.update_latest(|store| {
+            // Another process may have registered the target during the
+            // network request. Keep its registration and clean up ours.
+            let added = if let Some((expected, owner)) = relink {
+                if !same_owner || !store.cloud.as_ref().is_some_and(|cloud| {
+                    cloud.account_workspace_id == owner.workspace_id
+                        && cloud.base_url == workspace.base_url && cloud.key == workspace.key
+                }) {
+                    return Err(RpcError::new(ErrorKind::Refused, "The signed-in workspace changed during relink. Connect the intended workspace and retry."));
                 }
-                if let Some(repository) = &repository {
-                    store
-                        .agent_repositories
-                        .insert(registration.agent_id.clone(), repository.clone());
+                if !store.registration_for(&registration.target).is_some_and(|current| {
+                    current.agent_id == expected.agent_id && current.base_url == expected.base_url
+                        && current.workspace_key == expected.workspace_key
+                        && current.display_name() == expected.display_name()
+                        && current.archived_at.is_none() && current.spawn.is_none()
+                        && current.gate.is_none() && current.webhook.is_none()
+                        && current.integrations.as_ref().is_none_or(|entries| entries.is_empty())
+                }) {
+                    return Err(busy());
                 }
+                let current = store.registration_for(&registration.target).expect("checked above");
+                // Preferences can change while the registration request is in
+                // flight. Carry the latest values from this locked store read.
+                let mut replacement = registration.clone();
+                replacement.mcp = current.mcp.clone();
+                replacement.reply_with_final_answer = current.reply_with_final_answer;
+                store.add_relinked(replacement, agent.token.clone())
+            } else {
+                if let Some(existing) = store.registration_for(&registration.target) {
+                    return Err(if existing.spawn.is_some() { spawned_session() } else { busy() });
+                }
+                store.add(registration.clone(), agent.token.clone())
+            };
+            if !added {
+                return Err(RpcError::new(
+                    ErrorKind::Conflict,
+                    format!("@{} is already used by another session here. Turn that one off first, or choose another name.", agent.name),
+                ));
             }
-            added
+            if let Some(owner) = &owner {
+                store.agent_owners.insert(registration.agent_id.clone(), owner.clone());
+            }
+            if let Some(repository) = &repository {
+                store.agent_repositories.insert(registration.agent_id.clone(), repository.clone());
+            }
+            Ok(store.registration_named(&registration.name)
+                .expect("Store::add inserted the registration").clone())
         });
         let undo = || async {
+            if self.store.read(|store| {
+                store
+                    .credential_for_agent_id(&agent.id)
+                    .is_some_and(|(current, _)| current.base_url == registration.base_url)
+                    || (relink.is_none()
+                        && registration.gate.is_none()
+                        && store.registrations.iter().any(|current| {
+                            current.base_url == registration.base_url
+                                && current.answers_to(&agent.name)
+                        }))
+            }) {
+                return;
+            }
             if registration.gate.is_some() {
                 self.undo_gate_enrolment(&workspace.base_url, &agent.token, &agent.name, &agent.id)
                     .await;
+            } else if relink.is_some() {
+                let cleanup = PendingCleanup {
+                    agent_id: Some(agent.id.clone()),
+                    kind: CleanupKind::Agent,
+                    name: agent.name.clone(),
+                    base_url: workspace.base_url.clone(),
+                    workspace_key: workspace.key.clone(),
+                };
+                let result = client::delete_agent_if_id(
+                    &cleanup.base_url,
+                    &cleanup.workspace_key,
+                    &cleanup.name,
+                    &agent.id,
+                )
+                .await;
+                let scope = self.relaycast_scope(&cleanup.base_url, &cleanup.workspace_key);
+                self.observe_relaycast_write_result(&scope, &result);
+                if result.is_err() {
+                    let _ = self
+                        .store
+                        .remember(|store| store.add_pending_cleanup(cleanup));
+                }
             } else {
                 self.delete_or_retry(&workspace.base_url, &workspace.key, &agent.name)
                     .await;
             }
         };
         match saved {
-            Ok(true) => {
+            Ok(Ok(registration)) => {
                 if registration.gate.is_some() {
                     self.forget_gate_renewal(&registration.name);
                     // relaygate's register takes no metadata: it follows.
@@ -925,16 +1366,9 @@ impl Core {
                 }
                 Ok(registration)
             }
-            Ok(false) if spawned => {
+            Ok(Err(error)) => {
                 undo().await;
-                Err(spawned_session())
-            }
-            Ok(false) => {
-                undo().await;
-                Err(RpcError::new(
-                    ErrorKind::Conflict,
-                    format!("@{} is already used by another session here. Turn that one off first, or choose another name.", agent.name),
-                ))
+                Err(error)
             }
             Err(error) => {
                 // Without its token on disk the agent would outlive this
@@ -961,6 +1395,7 @@ impl Core {
         if result.is_err() {
             let _ = self.store.remember(|store| {
                 store.add_pending_cleanup(PendingCleanup {
+                    agent_id: None,
                     kind: CleanupKind::Agent,
                     name: name.into(),
                     base_url: base_url.into(),
@@ -1015,12 +1450,25 @@ impl Core {
         // Re-read before the removal: the name may have been taken again
         // since the cleanup was recorded, and that agent is kept.
         let kept = self.store.read(|s| {
+            if let Some(agent_id) = cleanup.agent_id.as_deref() {
+                return s
+                    .credential_for_agent_id(agent_id)
+                    .is_some_and(|(row, _)| row.base_url == cleanup.base_url);
+            }
             s.registrations
                 .iter()
                 .any(|r| r.answers_to(&cleanup.name) && r.base_url == cleanup.base_url)
         });
         let result = if kept {
             Ok(())
+        } else if let Some(agent_id) = cleanup.agent_id.as_deref() {
+            client::delete_agent_if_id(
+                &cleanup.base_url,
+                &cleanup.workspace_key,
+                &cleanup.name,
+                agent_id,
+            )
+            .await
         } else {
             client::delete_agent(&cleanup.base_url, &cleanup.workspace_key, &cleanup.name).await
         };
@@ -1037,6 +1485,7 @@ impl Core {
         if result.is_err() {
             let _ = self.store.remember(|store| {
                 store.add_pending_cleanup(PendingCleanup {
+                    agent_id: None,
                     kind: CleanupKind::Channel,
                     name: name.into(),
                     base_url: base_url.into(),
@@ -1328,6 +1777,10 @@ impl Core {
             settings.remove(crate::relay::delegation::SETTING);
             settings.remove(crate::relay::delegation::SPAWN_SETTING);
         }
+        // Likewise naming the spawn node (`spawn::settings::NODE_NAME_GATE_ONLY`).
+        if self.node_name_unavailable().is_some() {
+            settings.remove(crate::relay::spawn::settings::NODE_NAME);
+        }
         settings.extend(self.store.read(crate::relay::question::settings::values));
         for extension in &self.plugins.settings {
             settings.extend(extension.get());
@@ -1395,7 +1848,21 @@ impl Core {
                     return Err(RpcError::setting_refused(reason.to_string()));
                 }
             }
-            if !known.contains_key(key) && !write_only(key) && !leader_approvals && !delegated {
+            // Naming the spawn node likewise: only clearing it is taken.
+            let node_name = key == crate::relay::spawn::settings::NODE_NAME;
+            if let Some(reason) = self.node_name_unavailable().filter(|_| node_name) {
+                // A name is refused; clearing it, or a value of the wrong
+                // type, takes the usual path.
+                if value.as_str().is_some_and(|name| !name.trim().is_empty()) {
+                    return Err(RpcError::setting_refused(reason.to_string()));
+                }
+            }
+            if !known.contains_key(key)
+                && !write_only(key)
+                && !leader_approvals
+                && !delegated
+                && !node_name
+            {
                 return Err(RpcError::invalid_params(format!(
                     "There is no setting named {key}."
                 )));
@@ -1438,8 +1905,8 @@ impl Core {
                 if write_only(key) || is_list_setting(key) {
                     // A one-time default, not a choice to record: once it has
                     // written, the tool's own settings name the value, which the
-                    // default pass already leaves alone. The Claude folders are
-                    // a list no default pass touches.
+                    // default pass already leaves alone. The Claude folders and
+                    // Codex homes are lists no default pass touches.
                     for extension in &self.plugins.settings {
                         if let Some(result) = extension.set(key, value) {
                             result.map_err(RpcError::setting_refused)?;
@@ -1481,6 +1948,14 @@ impl Core {
             }
         }
         applied?;
+        // Whether a shared Codex home can host an agent decides whether the
+        // spawn node offers Codex (`Spawner::offered`): it is checked again.
+        if changes
+            .keys()
+            .any(|key| crate::relay::codex_dirs::is_home_setting(key))
+        {
+            self.sync_spawn_node_soon();
+        }
         Ok(self.settings())
     }
 
@@ -1684,13 +2159,23 @@ impl Core {
             .map(|candidate| (candidate.session.target.clone(), candidate))
             .collect();
         let moved = self.follow_cleared(&cleared);
+        // A Codex thread taken off the relay stays off until it shows new
+        // activity; replayed or stopped-turn writes keep it held.
+        let now_ms = crate::relay::state::now_ms();
+        self.store.read(|store| {
+            found.retain(|target, candidate| {
+                !store.codex_thread_held(target, candidate.session.updated_at_ms, now_ms)
+            })
+        });
         let now = chrono::Utc::now();
         let now_text = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let mut failures = Vec::new();
 
         // An agent joins and stays by itself only while its session uploads.
-        let eligible = super::admission::admit(self, &mut found, &moved, &mut failures).await;
+        let mut eligible = super::admission::admit(self, &mut found, &moved, &mut failures).await;
         found.retain(|target, _| !moved.contains(target));
+        // One build on this computer keeps each session on the relay.
+        self.yield_held_sessions(&mut eligible, &live).await;
         let marked_before = self.store.read(present_registration_names);
         let due = match self.reconcile_discovered_registrations(
             &all,
@@ -1868,7 +2353,7 @@ impl Core {
                 ),
             ));
         };
-        let queue = client::deliveries(&registration.base_url, &token)
+        let page = client::deliveries_up_to(&registration.base_url, &token, client::QUEUE_PAGE)
             .await
             .map_err(|e| {
                 relaycast_error(
@@ -1877,7 +2362,7 @@ impl Core {
                 )
             })?;
         let pending = self.store.read(|store| {
-            queue
+            page.items
                 .iter()
                 .filter(|d| d.is_pending() && !store.was_handled(&d.id))
                 .count()
@@ -1885,11 +2370,11 @@ impl Core {
         // One read is the oldest slice, not the whole queue. Handled
         // entries can fill that slice and hide a later message, so an
         // empty count on a full page is not an empty queue.
-        if pending == 0 && queue.len() >= client::QUEUE_PAGE as usize {
+        if pending == 0 && !page.complete_order(client::QUEUE_PAGE) {
             return Err(RpcError::new(
                 ErrorKind::Refused,
                 format!(
-                    "Could not read @{}'s messages. The queue page was full, so a later message may still be waiting.",
+                    "Could not read @{}'s messages. The queue page was full or malformed, so a message may still be waiting.",
                     registration.name
                 ),
             ));
@@ -2127,6 +2612,7 @@ mod tests {
             (SessionKind::Devin, "Devin session"),
             (SessionKind::CursorCli, "Cursor CLI session"),
             (SessionKind::Copilot, "Copilot chat"),
+            (SessionKind::Antigravity, "Antigravity session"),
             (SessionKind::OpenClaw, "OpenClaw agent"),
             (SessionKind::Hermes, "Hermes"),
             (SessionKind::Pi, "Pi session"),
@@ -2200,6 +2686,7 @@ mod tests {
 
     fn automatic_registration(name: &str, id: &str, registered_at: &str) -> Registration {
         Registration {
+            owner_input_generation: None,
             name: name.into(),
             agent_id: format!("agent-{name}"),
             target: Target::new(SessionKind::Codex, id),
@@ -2223,6 +2710,7 @@ mod tests {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            registered_target: None,
             gate: None,
             control_url: None,
         }
@@ -3222,5 +3710,259 @@ mod tests {
         off.insert(SHOW_RELAY_MESSAGES.into(), json!(false));
         core.set_settings(&off).unwrap();
         assert!(core.store.read(Store::hides_relay_messages), "hidden again");
+    }
+
+    #[tokio::test]
+    async fn released_aliases_retire_only_their_native_pins_and_free_capacity() {
+        use crate::relay::delivery::policy::Delivery;
+        use crate::relay::owner_input::Intent;
+        use crate::relay::store::{RetiredAlias, REMEMBERED_DELIVERIES};
+
+        for expired in [true, false] {
+            let (core, _temp) = test_core();
+            let mut registration = automatic_registration("worker", THREAD, "now");
+            registration.base_url = "http://127.0.0.1:1".into();
+            registration.workspace_key = Some(Secret::new("saved-workspace-key"));
+            let alias = |name: &str| AgentAlias {
+                owner_input_generation: None,
+                name: name.into(),
+                agent_id: format!("id-{name}"),
+                token: Secret::new(format!("token-{name}")),
+                registered_at: chrono::Utc::now().to_rfc3339(),
+                gate: None,
+            };
+            let gone = alias("gone");
+            let current = alias("current");
+            let forwarding = alias("forwarding");
+            registration.alias = Some(current.clone());
+            registration.retired_aliases = Some(vec![
+                RetiredAlias {
+                    alias: gone.clone(),
+                    retired_at: (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339(),
+                },
+                RetiredAlias {
+                    alias: forwarding.clone(),
+                    retired_at: chrono::Utc::now().to_rfc3339(),
+                },
+            ]);
+            let pin = |id: usize, recipient: &str| Intent {
+                terminal: None,
+                owner_input_generation: None,
+                delivery_id: format!("d-{id}"),
+                recipient_id: recipient.into(),
+                base_url: registration.base_url.clone(),
+                target: registration.target.clone(),
+                message_id: format!("m-{id}"),
+                sender_id: Some("owner".into()),
+            };
+            let mut pins: Vec<_> = (0..REMEMBERED_DELIVERIES - 4)
+                .map(|i| pin(i, &gone.agent_id))
+                .collect();
+            let mut kept = vec![
+                pin(REMEMBERED_DELIVERIES, &registration.agent_id),
+                pin(REMEMBERED_DELIVERIES + 1, &current.agent_id),
+                pin(REMEMBERED_DELIVERIES + 2, &forwarding.agent_id),
+                pin(REMEMBERED_DELIVERIES + 3, &gone.agent_id),
+            ];
+            kept[3].base_url = "https://other-workspace.example".into();
+            pins.extend(kept.clone());
+            core.store
+                .update(|store| {
+                    assert!(store.add(registration.clone(), Secret::new("canonical-token")));
+                    store.owner_input_intents = Some(pins);
+                })
+                .unwrap();
+            let delivery = Delivery {
+                id: "new-after-release".into(),
+                message_id: "m-new-after-release".into(),
+                sender_id: Some("owner".into()),
+                ..Default::default()
+            };
+            assert!(
+                !core.pin_native_input(&registration, &delivery),
+                "journal starts full"
+            );
+            let before = core.store.snapshot();
+            let (stale_writer, _) = Core::new(core.config.clone());
+            if expired {
+                core.retry_name_markers().await;
+            } else {
+                core.forget_removed_alias(&registration.name, &gone.name);
+            }
+            let retired = core.store.snapshot();
+            assert_eq!(retired.owner_input_intents.as_ref().unwrap(), &kept);
+            assert!(retired.credential_for_agent_id(&gone.agent_id).is_none());
+            for (ours, theirs) in [(&before, &retired), (&retired, &before)] {
+                assert_eq!(
+                    Store::merged(&before, ours, theirs).owner_input_intents,
+                    Some(kept.clone())
+                );
+            }
+            // An actual stale process saves after alias release, then a new
+            // process reloads. Neither may resurrect the abandoned pins.
+            stale_writer
+                .store
+                .remember(|store| {
+                    store.pending_name_markers = Some(vec!["unrelated-dirty-marker".into()])
+                })
+                .unwrap();
+            let (restarted, _) = Core::new(core.config.clone());
+            assert_eq!(
+                restarted.store.read(|s| s.owner_input_intents.clone()),
+                Some(kept)
+            );
+            assert!(
+                restarted.pin_native_input(&registration, &delivery),
+                "alias release frees native admission capacity"
+            );
+            if expired {
+                assert!(retired
+                    .pending_cleanups
+                    .iter()
+                    .flatten()
+                    .any(|cleanup| cleanup.name == gone.name));
+            }
+        }
+    }
+
+    /// Signed in as `owner` of the Cloud workspace `cloud-workspace`.
+    struct BoundOwner;
+    impl crate::relay::cloud_session::CloudAccess for BoundOwner {
+        fn account(&self) -> Option<crate::relay::cloud_session::CloudAccount> {
+            Some(crate::relay::cloud_session::CloudAccount {
+                site_url: "https://agentrelay.example".into(),
+                workspace_id: "cloud-workspace".into(),
+                user_id: Some("owner".into()),
+            })
+        }
+        fn agent_owner(&self) -> Option<AgentOwner> {
+            Some(AgentOwner {
+                user_id: "owner".into(),
+                workspace_id: Some("cloud-workspace".into()),
+            })
+        }
+        fn request(
+            &self,
+            _: &'static str,
+            _: String,
+            _: Option<Value>,
+        ) -> futures_util::future::BoxFuture<
+            '_,
+            Result<Value, crate::relay::cloud_session::CloudError>,
+        > {
+            Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    /// The signed-in owner counts for a Desktop registration only through the
+    /// saved Cloud binding of the very workspace it goes to: the same
+    /// Relaycast workspace, gate and (for a workspace-key install) key.
+    #[test]
+    fn a_desktop_owner_counts_only_for_the_workspace_its_binding_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(temp.path().join("core.sock"))
+                .unwrap(),
+            home: temp.path().into(),
+            app_data_dir: temp.path().join("app-data"),
+            env: std::collections::BTreeMap::new(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: crate::relay::push::PushTiming::default(),
+            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+        };
+        let plugins = crate::relay::daemon::Plugins {
+            cloud: Arc::new(BoundOwner),
+            ..crate::relay::daemon::Plugins::default()
+        };
+        let (core, _signals) = Core::with_plugins(config, plugins);
+        let workspace = crate::relay::workspace::Workspace {
+            key: Secret::new("rk_live_here"),
+            base_url: "https://cast.test".into(),
+            workspace_id: Some("rw_here".into()),
+            source: crate::relay::workspace::WorkspaceSource::Cloud,
+            control_url: None,
+            gate_url: None,
+        };
+        let binding = crate::relay::store::CloudWorkspace {
+            key: Secret::new("rk_live_here"),
+            base_url: "https://cast.test".into(),
+            workspace_id: Some("rw_here".into()),
+            account_workspace_id: Some("cloud-workspace".into()),
+            ..Default::default()
+        };
+        let owner = |saved: crate::relay::store::CloudWorkspace,
+                     workspace: &crate::relay::workspace::Workspace| {
+            core.store
+                .update(|store| store.cloud = Some(saved))
+                .unwrap();
+            core.desktop_registration_owner(workspace)
+                .map_err(|error| error.data.kind)
+        };
+        let bound = Some(AgentOwner {
+            user_id: "owner".into(),
+            workspace_id: Some("cloud-workspace".into()),
+        });
+
+        assert_eq!(owner(binding.clone(), &workspace), Ok(bound.clone()));
+        let unbound = crate::relay::store::CloudWorkspace {
+            account_workspace_id: None,
+            ..binding.clone()
+        };
+        assert_eq!(owner(unbound, &workspace), Err(ErrorKind::NotSignedIn));
+        let another_workspace = crate::relay::store::CloudWorkspace {
+            workspace_id: Some("rw_elsewhere".into()),
+            ..binding.clone()
+        };
+        assert_eq!(
+            owner(another_workspace, &workspace),
+            Err(ErrorKind::NotSignedIn)
+        );
+        let another_key = crate::relay::store::CloudWorkspace {
+            key: Secret::new("rk_live_elsewhere"),
+            ..binding.clone()
+        };
+        assert_eq!(
+            owner(another_key.clone(), &workspace),
+            Err(ErrorKind::NotSignedIn)
+        );
+        let with_gate = crate::relay::store::CloudWorkspace {
+            gate_url: Some("https://gate.test".into()),
+            ..binding.clone()
+        };
+        assert_eq!(
+            owner(with_gate.clone(), &workspace),
+            Err(ErrorKind::NotSignedIn)
+        );
+
+        // A gate-only install enrols with its device token, so a leftover
+        // key in its binding does not matter; the gate itself must match.
+        let gate_only = crate::relay::workspace::Workspace {
+            gate_url: crate::relay::workspace::validated_base_url("https://gate.test"),
+            ..workspace.clone()
+        };
+        assert_eq!(
+            owner(
+                crate::relay::store::CloudWorkspace {
+                    key: Secret::new("rk_live_elsewhere"),
+                    ..with_gate.clone()
+                },
+                &gate_only
+            ),
+            Ok(bound)
+        );
+        assert_eq!(
+            owner(binding.clone(), &gate_only),
+            Err(ErrorKind::NotSignedIn)
+        );
+
+        // No saved binding at all: sign-in has not finished.
+        core.store.update(|store| store.cloud = None).unwrap();
+        assert_eq!(
+            core.desktop_registration_owner(&workspace)
+                .map_err(|error| error.data.kind),
+            Err(ErrorKind::NotSignedIn)
+        );
     }
 }

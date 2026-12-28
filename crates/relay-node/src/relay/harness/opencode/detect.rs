@@ -1,7 +1,9 @@
 //! Whether OpenCode can be spawned here: its command line, and a version
 //! whose server Agent Relay drives. OpenCode 1's server is what the managed
-//! OpenCode route speaks (`opencode_existing`); OpenCode 2 changed it (Paseo
-//! keeps a second adapter for it), and versions before 1.0 lack parts of it.
+//! OpenCode route speaks (`opencode_existing`); OpenCode 2 changed it, and
+//! the route reaches it through its OpenCode 2 translation
+//! (`opencode_existing::V2Http`). Versions before 1.0 lack parts of OpenCode
+//! 1's server, and a later major is a server Agent Relay does not know.
 //!
 //! Successful version reads are kept until the installed file changes.
 //! A failed or unreadable version probe expires, so a cold-start timeout
@@ -9,6 +11,7 @@
 
 use crate::relay::codex::runner::{RunOutcome, SystemRunner};
 use crate::relay::existing_session::platform::PermissionsExt;
+use crate::relay::opencode_existing::Api;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -96,10 +99,20 @@ pub fn supported(output: Option<&str>) -> Result<(), String> {
         0 => Err(format!(
             "OpenCode {version} is too old to spawn: Agent Relay drives the server of OpenCode 1.0 and later (opencode serve). Update OpenCode, then try again."
         )),
-        1 => Ok(()),
+        1 | 2 => Ok(()),
         _ => Err(format!(
-            "OpenCode {version} cannot be spawned yet: Agent Relay drives the server of OpenCode 1, and OpenCode {major} changed it. Install OpenCode 1 to spawn OpenCode agents here."
+            "OpenCode {version} cannot be spawned yet: Agent Relay drives the servers of OpenCode 1 and 2, and OpenCode {major} changed it. Install OpenCode 2 to spawn OpenCode agents here."
         )),
+    }
+}
+
+/// The server OpenCode with this `--version` output runs: OpenCode 2's for
+/// a 2.x version, else OpenCode 1's (the only other one `supported` lets
+/// through).
+pub fn api(output: Option<&str>) -> Api {
+    match output.and_then(parse_version) {
+        Some((2, _, _)) => Api::V2,
+        _ => Api::V1,
     }
 }
 

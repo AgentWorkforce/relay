@@ -1,0 +1,10 @@
+{
+  "number": 2554,
+  "title": "fix(relay-node): admit and deliver source-backed cloud sessions with fresh authority",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-28T11:45:38Z",
+  "mergeCommit": "d093865b630d481ee1c995cb6477071ac8bba0ee",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

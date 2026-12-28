@@ -29,6 +29,9 @@ pub enum StatusRead {
     /// Not on the relay yet, but automatic activation is on: the core puts
     /// the session on the relay by itself within seconds.
     Joining,
+    /// Another build on this computer puts the session on the relay by
+    /// itself; that build's hook tells the chat, and this one says nothing.
+    Elsewhere,
     /// On the relay, with the name, address and access status reported.
     OnRelay {
         name: String,
@@ -37,6 +40,9 @@ pub enum StatusRead {
         /// Desktop syncs to Cloud. Same as `address` unless renamed.
         link_address: String,
         mcp: McpAccess,
+        /// It joined a hosted Relay Connect room, so asks its owner through
+        /// that room's seat (`owner_questions_via_connect`).
+        connect_joined: bool,
     },
     Again,
     Unknown,
@@ -99,6 +105,7 @@ pub fn read_status(http_status: u16, body: &[u8]) -> StatusRead {
                 // registered one.
                 link_address: session["link_address"].as_str().unwrap_or(address).into(),
                 mcp: McpAccess::parse(session["mcp"].as_str()),
+                connect_joined: session["owner_questions_via_connect"] == true,
             };
         }
         // Only when the core says this session will join: automatic
@@ -106,6 +113,9 @@ pub fn read_status(http_status: u16, body: &[u8]) -> StatusRead {
         // session's folder is excluded from it.
         if !on_relay && session["auto_activates"].as_bool() == Some(true) {
             return StatusRead::Joining;
+        }
+        if !on_relay && session["activated_elsewhere"].as_bool() == Some(true) {
+            return StatusRead::Elsewhere;
         }
         // Registered sessions always retain their identity preamble above.
         // The optional flag also distinguishes an unknown initial policy from
@@ -172,6 +182,32 @@ pub fn has_person(table: &dyn ProcessTable, start: i32) -> bool {
         .is_some_and(|pid| crate::relay::claude::is_interactive_process(table, pid))
 }
 
+/// Whether the Claude Code process `claude` is a person's chat that an app
+/// drives as a structured `stream-json` run: a chat in Claude's desktop
+/// app, Conductor, T3 Code or a top-level Paseo chat. [`has_person`] rightly
+/// takes such a run for automation from its command line alone, but a
+/// person is typing in it, so the SessionStart hook asks them as it would
+/// in a terminal. The answer comes from the chat's live entry in Claude
+/// Code's session `registry` and the same checks the directory uses to
+/// decide which Claude sessions may join (`is_conductor_chat`,
+/// `is_app_hosted_chat`); `uid` is this user's. A `claude -p` or SDK run a
+/// chat starts from its tools is still automation.
+pub fn is_hosted_chat(
+    table: &dyn ProcessTable,
+    claude: i32,
+    registry: &crate::relay::claude::Registry,
+    uid: u32,
+) -> bool {
+    registry
+        .sessions
+        .iter()
+        .find(|session| session.pid == claude)
+        .is_some_and(|session| {
+            crate::relay::claude::is_conductor_chat(table, uid, session, &registry.sessions)
+                || crate::relay::claude::is_app_hosted_chat(table, session, registry)
+        })
+}
+
 /// What the hook prints. A session on the relay gets the preamble alone.
 /// An unregistered session is told how it could join only when a person
 /// is there to ask (`interactive`), and only when self-registration is on
@@ -189,9 +225,18 @@ pub fn hook_output(
         address,
         link_address,
         mcp,
+        connect_joined,
     }) = &status
     {
-        let context = hosted_mcp::preamble(name, address, link_address, *mcp, socket, probe);
+        let context = hosted_mcp::preamble(
+            name,
+            address,
+            link_address,
+            *mcp,
+            socket,
+            probe,
+            *connect_joined,
+        );
         return json!({
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
@@ -222,6 +267,10 @@ pub fn hook_output(
         }
         _ => return json!({}),
     };
+    let agent = format!(
+        "{agent} After this session joins Agent Relay, follow this owner-inbox guidance. {}",
+        hosted_mcp::OWNER_RULE_IF_AVAILABLE
+    );
     json!({
         "systemMessage": person,
         "hookSpecificOutput": {
