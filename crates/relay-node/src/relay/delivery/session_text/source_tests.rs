@@ -1425,3 +1425,47 @@ async fn incumbent_pair_pauses_before_push_and_poll_and_resumes_once() {
     f.core.drain_native_fixture(first).await;
     assert_eq!(f.routes.peer.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn incumbent_cancelled_socket_keeps_blocking_cloud_permit() {
+    let f = with_fence(SessionKind::ClaudeTerminal, false, false, true).await;
+    let spec = &f.core.config.env["AGENT_RELAY_INCUMBENT_FENCE"];
+    let digest = spec.split_once(':').unwrap().0;
+    let gate = f._home.path().join("gate.json");
+    let state = |draining: bool| {
+        std::fs::write(
+            &gate,
+            json!({"generation":2,"paused":draining,"draining":draining,"binding_sha256":digest})
+                .to_string(),
+        )
+        .unwrap()
+    };
+    state(false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/request", listener.local_addr().unwrap());
+    let core = f.core.clone();
+    let r = f.registration.clone();
+    let client = tokio::spawn(crate::relay::incumbent::socket_request(async move {
+        let _permit = core.incumbent_admission(&r).unwrap().unwrap();
+        let _ =
+            crate::relay::cloud_http::send("POST", url, None, None, Duration::from_secs(10)).await;
+    }));
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    state(true);
+    assert!(f.core.incumbent_admission(&f.registration).is_err());
+    client.abort();
+    assert!(client.await.unwrap_err().is_cancelled());
+    let lock = std::fs::File::open(f._home.path().join("binding.json")).unwrap();
+    assert!(fs2::FileExt::try_lock_exclusive(&lock).is_err());
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

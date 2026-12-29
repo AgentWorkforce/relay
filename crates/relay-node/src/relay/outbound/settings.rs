@@ -58,6 +58,7 @@ impl Outbound {
         if request.method == "GET" {
             return Ok(json!({"settings": describe(&self.core.settings())}));
         }
+        let _permit = self.target_permit(&session.target)?;
         let fields = payload(request, Purpose::Json)?;
         let changes = checked(fields)?;
         let by = self.settings_caller(&session);

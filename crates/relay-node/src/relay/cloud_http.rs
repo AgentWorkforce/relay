@@ -349,7 +349,9 @@ pub async fn send_with_retry_after(
     body: Option<Value>,
     timeout: Duration,
 ) -> Result<(Answer, Option<Duration>), Unreachable> {
+    let permit = crate::relay::incumbent::retained_permit();
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let encoded = body
             .as_ref()
             .map(|body| serde_json::to_vec(body).unwrap_or_default());
@@ -395,7 +397,9 @@ pub async fn send(
     body: Option<Value>,
     timeout: Duration,
 ) -> Result<Answer, Unreachable> {
+    let permit = crate::relay::incumbent::retained_permit();
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         send_blocking(method, &url, bearer.as_deref(), body.as_ref(), timeout)
     })
     .await

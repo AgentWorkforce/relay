@@ -9,6 +9,23 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
+
+// A socket request may launch a roster read or blocking Cloud operation
+// that outlives it. Capture a clone before spawning, so cancellation cannot
+// release the lock while that work is still queued or running.
+pub(crate) type Permit = Option<Arc<File>>;
+tokio::task_local! {
+    static REQUEST: std::cell::OnceCell<Arc<File>>;
+}
+
+pub(crate) async fn socket_request<T>(operation: impl std::future::Future<Output = T>) -> T {
+    REQUEST.scope(std::cell::OnceCell::new(), operation).await
+}
+
+pub(crate) fn retained_permit() -> Permit {
+    REQUEST.try_with(|slot| slot.get().cloned()).ok().flatten()
+}
 
 const ENV: &str = "AGENT_RELAY_INCUMBENT_FENCE";
 
@@ -34,14 +51,27 @@ struct State {
     binding_sha256: String,
     generation: u64,
     paused: bool,
+    #[serde(default)]
+    draining: bool,
 }
 
 impl Core {
-    pub(crate) fn incumbent_admission(
-        &self,
-        registration: &Registration,
-    ) -> Result<Option<File>, ()> {
-        admit(self.config.env.get(ENV).map(String::as_str), registration)
+    pub(crate) fn incumbent_admission(&self, registration: &Registration) -> Result<Permit, ()> {
+        admit(
+            self.config.env.get(ENV).map(String::as_str),
+            &registration.target,
+            Some(registration),
+        )
+    }
+
+    /// Protect a hook or a self-service operation even if its registration
+    /// disappeared while the native session was still live.
+    pub(crate) fn incumbent_target_admission(&self, target: &Target) -> Result<Permit, ()> {
+        let Some(spec) = self.config.env.get(ENV) else {
+            return Ok(None);
+        };
+        let current = self.store.read(|s| s.registration_for(target).cloned());
+        admit(Some(spec), target, current.as_ref())
     }
 }
 
@@ -51,7 +81,11 @@ fn bounded(file: &File) -> Result<Vec<u8>, ()> {
     (bytes.len() <= 8192).then_some(bytes).ok_or(())
 }
 
-fn admit(spec: Option<&str>, registration: &Registration) -> Result<Option<File>, ()> {
+fn admit(
+    spec: Option<&str>,
+    target: &Target,
+    registration: Option<&Registration>,
+) -> Result<Permit, ()> {
     let Some(spec) = spec else {
         return Ok(None);
     };
@@ -78,6 +112,13 @@ fn admit(spec: Option<&str>, registration: &Registration) -> Result<Option<File>
     {
         return Err(());
     }
+    let Some(registration) = registration else {
+        return if target == &binding.target {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    };
     // Match broadly, reopen narrowly. Rename, rotation and target drift
     // must never turn a covered registration into an unguarded writer.
     if !registration.answers_to(&binding.name)
@@ -100,11 +141,24 @@ fn admit(spec: Option<&str>, registration: &Registration) -> Result<Option<File>
     {
         return Err(());
     }
+    let open_generation = || {
+        let state = File::open(path.with_file_name("gate.json")).map_err(|_| ())?;
+        let gate: State = serde_json::from_slice(&bounded(&state)?).map_err(|_| ())?;
+        if gate.binding_sha256 != digest || gate.generation == 0 || gate.paused || gate.draining {
+            return Err(());
+        }
+        Ok(gate.generation)
+    };
+    // Avoid even transient new readers once drain begins. Recheck under
+    // the lock to reject a racing pause or a complete pause/resume cycle.
+    let generation = open_generation()?;
     fs2::FileExt::try_lock_shared(&file).map_err(|_| ())?;
-    let state = File::open(path.with_file_name("gate.json")).map_err(|_| ())?;
-    let gate: State = serde_json::from_slice(&bounded(&state)?).map_err(|_| ())?;
-    if gate.binding_sha256 != digest || gate.generation == 0 || gate.paused {
+    if open_generation()? != generation {
         return Err(());
     }
+    let file = Arc::new(file);
+    let _ = REQUEST.try_with(|slot| {
+        slot.get_or_init(|| file.clone());
+    });
     Ok(Some(file))
 }

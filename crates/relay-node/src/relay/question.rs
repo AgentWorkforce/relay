@@ -892,6 +892,9 @@ impl Core {
         if !self.store.read(settings::on) || asked.questions.is_empty() {
             return Escalation::Off;
         }
+        let Ok(_permit) = self.incumbent_admission(registration) else {
+            return Escalation::Failed("This registration is held for handoff.".into());
+        };
         // An answer the session could never take strands the question: it
         // is asked in the session instead.
         if asked.via == Via::Session && !self.answer_reaches(registration).await {

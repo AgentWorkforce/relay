@@ -254,6 +254,9 @@ impl Outbound {
             {
                 return Err(OutboundError::not_a_session());
             }
+            let _permit = core
+                .incumbent_target_admission(&target)
+                .map_err(Self::held)?;
             if refresh && inbox.take_discovery_refresh(&thread) {
                 core.request_codex_discovery();
             }
@@ -286,7 +289,6 @@ impl Outbound {
                 }
                 return Ok(answer);
             }
-            let target = crate::relay::store::Target::new(SessionKind::Codex, thread.clone());
             let shown = !turn.is_empty() && !injector.relay_started_turn(&target, &turn);
             let conductor = inbox.answer(
                 &thread,

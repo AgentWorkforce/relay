@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from incumbent_gate import transition
@@ -30,9 +31,18 @@ class Interlock(unittest.TestCase):
             with path.open("rb") as reader:
                 fcntl.flock(reader, fcntl.LOCK_SH)
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    proc.wait(timeout=0.15)
-                self.assertFalse(json.loads(gate.read_text())["paused"])
+                deadline = time.monotonic() + 5
+                while not json.loads(gate.read_text()).get("draining"):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                self.assertIsNone(proc.poll())
+                self.assertTrue(json.loads(gate.read_text())["paused"])
+                # Losing the operator during drain keeps admission closed.
+                proc.kill()
+                proc.communicate(timeout=5)
+                with self.assertRaises(ValueError):
+                    transition(path, digest, 3, False)
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
             out, _ = proc.communicate(timeout=5)
             self.assertEqual(proc.returncode, 0)
             self.assertTrue(json.loads(out)["paused"])

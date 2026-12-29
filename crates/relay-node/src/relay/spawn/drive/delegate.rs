@@ -295,6 +295,9 @@ impl Core {
                                 DelegateTry::Skip => continue,
                                 DelegateTry::Stop => return,
                             };
+                        let Ok(_permit) = core.incumbent_admission(registration) else {
+                            return;
+                        };
                         let base_url = &registration.base_url;
                         if send_approval_dm_keyed(
                             base_url,

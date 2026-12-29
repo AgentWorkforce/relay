@@ -582,6 +582,9 @@ impl Core {
         requester: Option<SpawnRequester>,
         approvable: bool,
     ) -> bool {
+        let Ok(_permit) = self.incumbent_admission(registration) else {
+            return false;
+        };
         let spawner = approvable
             .then(|| permission_requester(registration))
             .flatten();
@@ -658,6 +661,9 @@ impl Core {
                             LeaderTry::Send(name) => name,
                             LeaderTry::Skip => continue,
                             LeaderTry::Stop => return,
+                        };
+                        let Ok(_permit) = core.incumbent_admission(registration) else {
+                            return;
                         };
                         let base_url = &registration.base_url;
                         if send_approval_dm(base_url, token, reference, text, &name, id)

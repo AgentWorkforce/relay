@@ -7,12 +7,18 @@ the guard and both service definitions retain the same configuration on
 restart. Without the environment variable, core behavior is unchanged.
 
 This interlock gates ordinary push and queue delivery, native retries,
-automatic answers and local socket requests that use registration
-authorization. Paused messages stay upstream, subject to the upstream
-retention limit. No messages are replayed by the operator tool. The guard
-does not stop the session, revoke credentials, or fence Connect, independent
-cloud clients, existing provider jobs, registration changes or new processes.
-It cannot prove exclusive ownership on its own.
+automatic replies, question escalation, Codex stop-hook intake, approval
+messages and local socket requests that use registration authorization.
+It also guards setup, settings writes and registration changes requested by
+the registered session through that socket. Paused messages stay upstream
+subject to the upstream retention limit. The operator tool never replays them.
+
+The guard does not stop the session or revoke credentials. Separately
+freeze Connect, independent cloud clients, existing provider jobs, external
+registration changes and new processes. A native harness can still act on
+work already handed to it. Drain staged offers, running turns and outstanding
+approval requests, then verify native receipts and confirm no new activity
+before transferring ownership. The interlock alone cannot prove exclusivity.
 
 ## Prepare the binding
 
@@ -49,12 +55,18 @@ with the reviewed path, digest and current generation.
 python3 scripts/incumbent_gate.py "$binding" "$digest" "$generation" pause
 ```
 
-Initialize once with generation 0 and pause. The tool waits for admitted
-work to release the lock, compares the generation and digest, and atomically
-persists the next state. Retain its returned receipt. On timeout or uncertain
-outcome inspect the file and verify state before retrying. Never edit the gate
-by hand. Confirm both running cores use the binding and test both registration
-paths against a controlled message before trusting the hold.
+Initialize once with generation 0 and pause. The tool serializes operators
+on `operator.lock`, verifies the generation and digest, then persists
+`draining: true` at the current generation. New admissions stop before
+the tool waits for existing operations to release the binding lock. Only
+then does it publish the next generation and return the receipt.
+
+Retain that receipt. A draining state is an incomplete pause. If interrupted
+during drain, repeat the pause with the same expected generation. A resume
+cannot reopen an incomplete pause. Inspect the file before retrying any
+uncertain outcome and never edit the gate by hand. Verify both cores use the
+binding and test both registration paths with controlled messages before
+trusting the hold.
 
 Keep authenticated provider journaling active. Record both queue inventories
 and event cursors independently, compare all pending IDs against retained

@@ -9769,16 +9769,12 @@ async fn shared_codex_witness_refusals_keep_legacy_wire_errors_and_distinct_reas
     h.stop().await;
 }
 
-#[tokio::test]
-async fn incumbent_pause_survives_restart_and_blocks_socket_send() {
+async fn restart_paused(h: &mut Harness, name: &str) {
     use sha2::{Digest, Sha256};
-    let mut h = Harness::start().await;
-    h.register(IN_CLAUDE, json!({"name":"claude-test","mcp":"none"}))
-        .await;
     let r = h.core.store.read(|s| {
         s.registrations
             .iter()
-            .find(|r| r.name == "claude-test")
+            .find(|r| r.name == name)
             .unwrap()
             .clone()
     });
@@ -9803,6 +9799,52 @@ async fn incumbent_pause_survives_restart_and_blocks_socket_send() {
     )
     .unwrap();
     h.restart_after(|_| {}).await;
+}
+
+#[tokio::test]
+async fn incumbent_copilot_hook_cannot_forward_owner_questions() {
+    let mut h = Harness::start().await;
+    let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed149";
+    let chat = session(SessionKind::Copilot, sid, "/fixture/copilot-vscode");
+    h.sessions.0.lock().unwrap().push(chat.clone());
+    h.sessions.call_from(4500, chat.clone());
+    h.core
+        .register_session(&chat, Some("copilot-owner-test"), None, false)
+        .await
+        .unwrap();
+    restart_paused(&mut h, "copilot-owner-test").await;
+    eventually("workspace after restart", || h.core.workspace().is_some()).await;
+    let reply = h.call(4500, "POST", "/copilot/hook", json!({
+        "sessionId":sid,"relayEvent":"before","toolName":"ask_user",
+        "toolArgs":{"question":r#"ask_owner_question {"question":"Which scope?","severity":"urgent","idempotency_key":"scope"}"#}
+    })).await.unwrap();
+    assert_eq!(reply["permissionDecision"], "deny");
+    assert_eq!(
+        reply["permissionDecisionReason"],
+        "This registration is held for handoff."
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn incumbent_pause_survives_restart_and_blocks_socket_send() {
+    let mut h = Harness::start().await;
+    h.register(IN_CLAUDE, json!({"name":"claude-test","mcp":"none"}))
+        .await;
+    restart_paused(&mut h, "claude-test").await;
+    h.core
+        .store
+        .update(|s| {
+            s.extras.question_escalation = Some(true);
+            s.extras.question_escalation_inbox = Some("triage".into());
+        })
+        .unwrap();
+    let result=h.call(IN_CLAUDE, "POST","/claude/question",json!({
+        "session_id":CLAUDE,"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion",
+        "tool_input":{"questions":[{"question":"Which?","header":"Pick","options":[{"label":"A","description":""}],"multiSelect":false}]}
+    })).await.unwrap();
+    assert_eq!(result["escalated"], false);
+    assert_eq!(result["error"], "This registration is held for handoff.");
     assert_eq!(
         code(
             h.call(
@@ -9816,5 +9858,33 @@ async fn incumbent_pause_survives_restart_and_blocks_socket_send() {
         (409, "registration_held".into())
     );
     assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn incumbent_roster_timeout_retains_permit_until_cache_refresh() {
+    let mut h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    restart_paused(&mut h, "codex-api").await;
+    let gate = h.home.join("gate.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&gate).unwrap()).unwrap();
+    state["generation"] = json!(2);
+    state["paused"] = json!(false);
+    std::fs::write(&gate, state.to_string()).unwrap();
+    let release = h.fake.hold("GET /v1/agents");
+    let result = h.call(IN_CODEX, "GET", "/agents", Value::Null).await;
+    assert_eq!(code(result), (504, "relaycast_slow".into()));
+    assert_eq!(h.fake.held("GET /v1/agents"), 1);
+    state["draining"] = json!(true);
+    state["paused"] = json!(true);
+    std::fs::write(&gate, state.to_string()).unwrap();
+    let lock = std::fs::File::open(h.home.join("binding.json")).unwrap();
+    assert!(fs2::FileExt::try_lock_exclusive(&lock).is_err());
+    release.send(true).unwrap();
+    eventually("roster permit released", || {
+        fs2::FileExt::try_lock_exclusive(&lock).is_ok()
+    })
+    .await;
+    drop(lock);
     h.stop().await;
 }

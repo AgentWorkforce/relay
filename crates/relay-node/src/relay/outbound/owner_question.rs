@@ -392,6 +392,7 @@ impl Outbound {
         target: &Target,
         body: Value,
     ) -> Result<Value, OutboundError> {
+        let _permit = self.target_permit(target)?;
         let workspace = self
             .core
             .workspace()
@@ -423,6 +424,7 @@ impl Outbound {
         if registration.missing_since.is_some() {
             return Err(OutboundError::not_registered());
         }
+        let _permit = self.registration_permit(&registration)?;
         self.admit(&registration.target.key())?;
         let cloud = &self.core.plugins.cloud;
         let generation = cloud.identity_sync_generation();

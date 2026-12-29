@@ -496,7 +496,7 @@ type AuthorizedSession = (
     DiscoveredSession,
     Registration,
     Secret,
-    Option<std::fs::File>,
+    crate::relay::incumbent::Permit,
 );
 
 impl Outbound {
@@ -543,7 +543,7 @@ impl Outbound {
         // Boxed: every route's state lives on the heap, so a caller (a
         // connection task, a test driving many requests) holds only a
         // pointer instead of the largest route's whole state machine.
-        Box::pin(self.route(pid, uid, request)).await
+        crate::relay::incumbent::socket_request(Box::pin(self.route(pid, uid, request))).await
     }
 
     async fn route(&self, pid: i32, uid: u32, request: &Request) -> Result<Value, OutboundError> {
@@ -1930,6 +1930,30 @@ impl Outbound {
         self.core.close_connect(joined, code);
     }
 
+    fn held(_: ()) -> OutboundError {
+        OutboundError::new(
+            409,
+            "registration_held",
+            "This registration is held for handoff.",
+        )
+    }
+    fn registration_permit(
+        &self,
+        registration: &Registration,
+    ) -> Result<crate::relay::incumbent::Permit, OutboundError> {
+        self.core
+            .incumbent_admission(registration)
+            .map_err(Self::held)
+    }
+    fn target_permit(
+        &self,
+        target: &crate::relay::store::Target,
+    ) -> Result<crate::relay::incumbent::Permit, OutboundError> {
+        self.core
+            .incumbent_target_admission(target)
+            .map_err(Self::held)
+    }
+
     /// The caller's session, its registration and the token it acts with.
     async fn authorize(&self, pid: i32, uid: u32) -> Result<AuthorizedSession, OutboundError> {
         let session = self.identify(pid, uid).await?;
@@ -1948,13 +1972,7 @@ impl Outbound {
                         format!("@{} has no token in this app.", registration.name),
                     )
                 })?;
-        let permit = self.core.incumbent_admission(&registration).map_err(|_| {
-            OutboundError::new(
-                409,
-                "registration_held",
-                "This registration is held for handoff.",
-            )
-        })?;
+        let permit = self.registration_permit(&registration)?;
         Ok((session, registration, token, permit))
     }
 
@@ -2538,6 +2556,7 @@ impl Outbound {
             }
         };
         let session = self.identify(pid, uid).await?;
+        let _permit = self.target_permit(&session.target)?;
         if !is_supported_kind(session.target.kind) {
             return Err(OutboundError::new(
                 400,
@@ -2620,6 +2639,7 @@ impl Outbound {
             )
         })?;
         let session = self.identify(pid, uid).await?;
+        let _permit = self.target_permit(&session.target)?;
         if !is_supported_kind(session.target.kind) || !self.core.allows_self_registration() {
             return Err(OutboundError::new(403, "not_allowed", "This chat cannot register itself on Agent Relay. Check its Desktop integration and self-registration setting."));
         }
@@ -2653,6 +2673,7 @@ impl Outbound {
         let Some(registration) = registration else {
             return Ok(json!({"registered": false, "already_unregistered": true}));
         };
+        let _permit = self.registration_permit(&registration)?;
         self.core
             .unregister(&registration.name)
             .await
@@ -2887,7 +2908,9 @@ impl Outbound {
         let core = self.core.clone();
         let clock = self.clock.clone();
         let (cache_key, base, key) = (cache_key.to_string(), base.to_string(), key.clone());
+        let permit = crate::relay::incumbent::retained_permit();
         let task = tokio::spawn(async move {
+            let _permit = permit;
             let result = async {
                 let workspace = core.relaycast_scope(&base, &key);
                 if !core.relaycast_poll_allowed(&workspace) {
@@ -2955,6 +2978,7 @@ impl Outbound {
     ) -> Result<Value, OutboundError> {
         let session = self.identify(pid, uid).await?;
         self.admit(&session.target.key())?;
+        let _permit = self.target_permit(&session.target)?;
         self.setup.handle(&session, route, request).await
     }
 }

@@ -233,6 +233,9 @@ async fn forward(core: &Core, reference: &str, ticket: &Ticket) -> bool {
     else {
         return false;
     };
+    let Ok(_permit) = core.incumbent_admission(&current) else {
+        return false;
+    };
     let Some(response) = description::reply_options(
         reference,
         ticket.request.allows(Decision::Accept),
