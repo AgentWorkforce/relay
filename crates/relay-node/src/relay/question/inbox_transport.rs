@@ -180,15 +180,17 @@ fn settled(answer: &Result<Value, CloudError>) -> bool {
     )
 }
 
-/// Why a failed read means the item is gone for good: the inbox answers a
-/// cancelled item's read with 410, so the question closes now rather than
-/// at its expiry. Any other failure, 404 included (it cannot tell a gone
-/// item from one this agent may not see yet), is read again later.
+/// Why a failed read means the item is gone for good: the control plane
+/// refuses a cancelled item's read with 410 `question_cancelled`, so the
+/// question closes now rather than at its expiry. Any other failure, a 410
+/// without that code (a proxy's, say) or a 404 included, is read again later.
 fn gone(error: &CloudError) -> Option<String> {
     match error {
-        CloudError::Status { status: 410, .. } => {
-            Some("the inbox no longer has it (HTTP 410)".into())
-        }
+        CloudError::Status {
+            status: 410,
+            code: Some(code),
+            ..
+        } if code == "question_cancelled" => Some("it is cancelled".into()),
         _ => None,
     }
 }
@@ -1238,15 +1240,20 @@ mod tests {
     }
 
     #[test]
-    fn only_a_gone_item_closes_the_question_on_a_failed_read() {
-        let status = |status| CloudError::Status {
+    fn only_a_cancelled_item_closes_the_question_on_a_failed_read() {
+        let status = |status, code: Option<&str>| CloudError::Status {
             status,
             message: None,
-            code: None,
+            code: code.map(Into::into),
         };
-        assert!(gone(&status(410)).is_some());
+        assert!(gone(&status(410, Some("question_cancelled"))).is_some());
+        assert!(gone(&status(410, None)).is_none(), "a 410 without the code");
+        assert!(gone(&status(410, Some("binding_gone"))).is_none());
         for transient in [404, 409, 429, 500, 503] {
-            assert!(gone(&status(transient)).is_none(), "{transient}");
+            assert!(
+                gone(&status(transient, Some("question_cancelled"))).is_none(),
+                "{transient}"
+            );
         }
         assert!(gone(&CloudError::SignedOut).is_none());
         assert!(gone(&CloudError::Rejected).is_none());
