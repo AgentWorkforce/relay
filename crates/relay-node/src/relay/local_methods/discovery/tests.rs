@@ -107,6 +107,88 @@ fn timestamp_only_updates_keep_the_current_presentation_and_order() {
     assert_eq!(core.session_snapshot.lock().unwrap().1, vec![claude, codex]);
 }
 
+/// A provider whose answer waits for the test.
+struct Held {
+    asked: std::sync::atomic::AtomicBool,
+    answer: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl crate::relay::sessions::SessionDirectory for Held {
+    fn sessions(&self) -> Vec<DiscoveredSession> {
+        self.asked.store(true, SeqCst);
+        // Later passes find the sender gone and do not wait.
+        let _ = self.answer.lock().unwrap().recv();
+        vec![row(SessionKind::ClaudeTerminal, "slow")]
+    }
+}
+fn held(home: &std::path::Path) -> (Arc<Held>, Arc<Core>, std::sync::mpsc::Sender<()>) {
+    let (answer, waiting) = std::sync::mpsc::channel();
+    let provider = Arc::new(Held {
+        asked: Default::default(),
+        answer: Mutex::new(waiting),
+    });
+    let core = with_plugins(
+        home,
+        Plugins {
+            sessions: provider.clone(),
+            ..Default::default()
+        },
+    );
+    (provider, core, answer)
+}
+/// Without the clock, which one of the tests has stopped.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[tokio::test]
+async fn a_list_is_said_to_be_complete_only_with_every_providers_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let (provider, core, answer) = held(home.path());
+    let watching = tokio::spawn(super::super::watch(core.clone()));
+    // From the first moment, before the watch has run at all.
+    assert!(cached_sessions_list(&core).await.discovering);
+    until("it is asked", || provider.asked.load(SeqCst)).await;
+    assert!(cached_sessions_list(&core).await.discovering);
+    drop(answer);
+    let listed = loop {
+        let listed = cached_sessions_list(&core).await;
+        if !listed.discovering {
+            break listed;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    assert_eq!(listed.sessions.len(), 1);
+    watching.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_that_hangs_holds_the_first_list_only_so_long() {
+    let home = tempfile::tempdir().unwrap();
+    let (provider, core, answer) = held(home.path());
+    let watching = tokio::spawn(super::super::watch(core.clone()));
+    until("it is asked", || provider.asked.load(SeqCst)).await;
+    tokio::time::advance(FIRST_PASS_LIMIT - Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(cached_sessions_list(&core).await.discovering);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    until("it stops waiting", || {
+        !core.session_snapshot.discovering.load(SeqCst)
+    })
+    .await;
+    assert!(cached_sessions_list(&core).await.sessions.is_empty());
+    drop(answer);
+    until("the late sessions follow", || {
+        core.session_snapshot.lock().unwrap().1.len() == 1
+    })
+    .await;
+    watching.abort();
+}
+
 #[tokio::test]
 async fn session_status_reaches_the_existing_wire_without_registration_or_provider_io_on_read() {
     use crate::relay::{

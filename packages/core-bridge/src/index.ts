@@ -113,3 +113,15 @@ export {
   type InboxSettled,
   type InboxSettleState,
 } from './service-callers.js';
+export {
+  watchSessions,
+  type CoreState,
+  type CoreUnavailableReason,
+  type Session,
+  type SessionNavigation,
+  type SessionTarget,
+  type SessionWorkState,
+  type SessionWorkStatus,
+  type SessionWatcher,
+  type WatchSessionsOptions,
+} from './observe.js';

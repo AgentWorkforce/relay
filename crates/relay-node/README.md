@@ -19,6 +19,8 @@ with what they add through its plugins.
 
 - [`docs/relay-core.md`](docs/relay-core.md): the daemon, its bridge
   contract, delivery and the relay-send socket.
+- [`docs/observe.md`](docs/observe.md): `agent-relay-node observe`, for tools
+  that show sessions and what each is doing.
 
 For a headless server joining the same Cloud workspace as Desktop, use the
 [account-aware Linux service setup](../../docs/headless-server.md). The
