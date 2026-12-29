@@ -699,6 +699,8 @@ describe('registerCloudCommands', () => {
           if (input.objectKey === 'code/archive.tgz') {
             return createTarBuffer({
               'lib/helper.txt': 'helper from main archive',
+              // Compresses more than 1000:1, tar's default limit.
+              'lib/zeros.txt': '\0'.repeat(8 * 1024 * 1024),
             });
           }
           if (input.objectKey === 'paths/shared.tgz') {
@@ -800,6 +802,9 @@ describe('registerCloudCommands', () => {
       expect(workflowFile).toBe('version: "0.1.0"\nname: cloud-worker-test\nsteps: []\n');
       expect(fs.readFileSync(path.join(path.dirname(workflowPath), 'lib', 'helper.txt'), 'utf-8')).toBe(
         'helper from main archive'
+      );
+      expect(fs.statSync(path.join(path.dirname(workflowPath), 'lib', 'zeros.txt')).size).toBe(
+        8 * 1024 * 1024
       );
       expect(
         fs.readFileSync(path.join(path.dirname(workflowPath), 'paths', 'shared_path', 'shared.txt'), 'utf-8')
