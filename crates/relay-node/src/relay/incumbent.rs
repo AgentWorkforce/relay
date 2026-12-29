@@ -180,6 +180,31 @@ fn admit(
 }
 
 #[cfg(test)]
+pub(crate) fn test_gate(
+    config: &mut super::daemon::Config,
+    registration: &Registration,
+) -> impl Fn(bool, u64) + use<> {
+    use serde_json::json;
+    let path = config.home.join("binding.json");
+    let bytes = json!({
+        "name":registration.name, "target":registration.target,
+        "routes":[
+            {"agent_id":registration.agent_id,"base_url":registration.base_url,"registered_at":registration.registered_at},
+            {"agent_id":"other","base_url":"https://other.invalid","registered_at":registration.registered_at}
+        ]
+    }).to_string();
+    std::fs::write(&path, &bytes).unwrap();
+    let digest = format!("{:x}", Sha256::digest(bytes.as_bytes()));
+    config
+        .env
+        .insert(ENV.into(), format!("{digest}:{}", path.display()));
+    move |paused, generation| {
+        let state = json!({"binding_sha256": digest, "paused":paused, "generation":generation});
+        std::fs::write(path.with_file_name("gate.json"), state.to_string()).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

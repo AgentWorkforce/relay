@@ -1956,6 +1956,17 @@ impl Outbound {
 
     /// The caller's session, its registration and the token it acts with.
     async fn authorize(&self, pid: i32, uid: u32) -> Result<AuthorizedSession, OutboundError> {
+        let (session, registration, token) = self.authenticate_session(pid, uid).await?;
+        let permit = self.registration_permit(&registration)?;
+        Ok((session, registration, token, permit))
+    }
+
+    /// Identity only. New work and outbound writes must use authorize.
+    async fn authenticate_session(
+        &self,
+        pid: i32,
+        uid: u32,
+    ) -> Result<(DiscoveredSession, Registration, Secret), OutboundError> {
         let session = self.identify(pid, uid).await?;
         let registration = self
             .core
@@ -1972,8 +1983,7 @@ impl Outbound {
                         format!("@{} has no token in this app.", registration.name),
                     )
                 })?;
-        let permit = self.registration_permit(&registration)?;
-        Ok((session, registration, token, permit))
+        Ok((session, registration, token))
     }
 
     fn admit(&self, session_key: &str) -> Result<(), OutboundError> {

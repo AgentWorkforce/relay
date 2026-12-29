@@ -133,6 +133,8 @@ jobs:
             echo "::error::The relay node depends on relayhistory."
             exit 1
           fi
+      - name: Test incumbent gate locking and recovery
+        run: python3 -B -m unittest discover -s scripts -p test_incumbent_gate.py
       - name: The library build really is without relay-cli
         run: |
           features="$(cargo tree --locked --no-default-features --depth 0 -f '{f}')"

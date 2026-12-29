@@ -29,16 +29,21 @@ struct Fixture {
 }
 
 async fn fixture(sdk: bool) -> Fixture {
+    fixture_with_gate(sdk, false).await.0
+}
+
+async fn fixture_with_gate(sdk: bool, guarded: bool) -> (Fixture, Option<impl Fn(bool, u64)>) {
     let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     let owner = server.seed_agent("owner", "human", json!({}));
     let agent = server.seed_agent("claude-route-test", "agent", json!({}));
     let home = tempfile::tempdir().unwrap();
-    let config = fixture_config(home.path());
+    let mut config = fixture_config(home.path());
     let registration: Registration = serde_json::from_value(json!({
         "name":agent.name,"agentID":agent.id,"target":{"kind":"claude-terminal", "id":"00000000-0000-4000-8000-000000000011"},
         "title":"Claude","baseURL":server.base_url,"workspaceKey":fake_relaycast::WORKSPACE_KEY,
         "registeredAt":"2026-10-24T00:00:00Z"
     })).unwrap();
+    let gate = guarded.then(|| crate::relay::incumbent::test_gate(&mut config, &registration));
     let sessions: Arc<dyn SessionDirectory> = if sdk {
         let local = LocalConfig::from_env(&|_| None, home.path());
         std::fs::create_dir_all(local.claude.registry()).unwrap();
@@ -136,14 +141,70 @@ async fn fixture(sdk: bool) -> Fixture {
         text: Some("Continue".into()),
         ..Default::default()
     };
-    Fixture {
-        _home: home,
-        _server: server,
-        core,
-        registration,
-        delivery,
-        inbox,
+    (
+        Fixture {
+            _home: home,
+            _server: server,
+            core,
+            registration,
+            delivery,
+            inbox,
+        },
+        gate,
+    )
+}
+
+#[tokio::test]
+async fn incumbent_pause_records_existing_lease_but_defers_answer_until_resume() {
+    let (f, gate) = fixture_with_gate(false, true).await;
+    let gate = gate.unwrap();
+    gate(false, 1);
+    let bridge = Outbound::new(f.core.clone(), Arc::new(NoDirect));
+    let uid = crate::relay::peer::current_uid();
+    assert!(matches!(
+        f.core
+            .deliver_mobile_owner(&f.registration, &f.delivery, "Continue")
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    let poll = request("poll", json!({"version":"2.1.310"}));
+    let submit = bridge.handle(4100, uid, &poll).await.unwrap();
+    assert_eq!(submit["action"], "submit");
+    gate(true, 2);
+    let ack = request(
+        "ack",
+        json!({"lease_id":submit["lease_id"],"outcome":"started"}),
+    );
+    assert!(bridge.handle(4102, uid, &ack).await.is_err());
+    assert_eq!(
+        bridge.handle(4100, uid, &ack).await.unwrap(),
+        json!({"accepted":true})
+    );
+    assert!(bridge.handle(4100, uid, &ack).await.is_err());
+    let answer = request(
+        "result",
+        json!({"control_token":submit["control_token"],"turn_id":"turn-1","text":"Done","reason":"answer"}),
+    );
+    for req in [&poll, &answer] {
+        assert_eq!(
+            bridge.handle(4100, uid, req).await.unwrap_err().code,
+            "registration_held"
+        );
     }
+    let sent = || {
+        f._server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.body["text"] == "Done")
+            .count()
+    };
+    assert_eq!(sent(), 0);
+    gate(false, 3);
+    assert_eq!(
+        bridge.handle(4100, uid, &answer).await.unwrap(),
+        json!({"accepted":true})
+    );
+    assert_eq!(sent(), 1);
 }
 
 #[tokio::test]

@@ -1369,6 +1369,8 @@ impl Core {
     async fn drain(self: &Arc<Core>, name: &str) -> Option<QueueRead> {
         let (registration, token) = self.agent_credential(name)?;
         let Ok(_permit) = self.incumbent_admission(&registration) else {
+            // A skipped poll must remain due on the next tick after resume.
+            self.delivery.lock().unwrap().last_queue_poll.remove(name);
             return None;
         };
         // An absent registration's queue is never read, not even by a retry

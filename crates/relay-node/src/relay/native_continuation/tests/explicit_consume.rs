@@ -636,8 +636,13 @@ async fn consume_alias(forwarding: bool) {
 #[tokio::test]
 async fn native_consumption_core_recovers_lost_response_after_recipient_restart_without_reinjection(
 ) {
-    let (home, server, core, native, registration, mut delivery, cloud) =
+    let (home, server, core, native, mut registration, mut delivery, cloud) =
         fixture_kind("codex").await;
+    // A pinned binding requires the canonical Codex session ID shape.
+    registration.target.id = "00000000-0000-4000-8000-000000000011".into();
+    core.store
+        .update(|store| store.registrations[0] = registration.clone())
+        .unwrap();
     server.set_native_settlement(true);
     native.receipts.store(true, Ordering::SeqCst);
     let (delivery_id, message_id) = server.send_dm("owner", "native", "full synthetic input");
@@ -730,8 +735,11 @@ async fn native_consumption_core_recovers_lost_response_after_recipient_restart_
     // Reopen the same recipient journal in a new Core. It does not need a
     // live helper/process to retry evidence that was genuinely admitted.
     server.drop_responses(&format!("POST {path}"), false);
+    let mut config = config(home.path());
+    let gate = crate::relay::incumbent::test_gate(&mut config, &registration);
+    gate(true, 1);
     let (restarted, _) = Core::with_plugins(
-        config(home.path()),
+        config,
         Plugins {
             cloud,
             injector: native.clone(),
@@ -744,6 +752,15 @@ async fn native_consumption_core_recovers_lost_response_after_recipient_restart_
             .read(|s| s.native_reads.clone().unwrap().remove(0)),
         queued
     );
+    restarted.retry_native_consumptions().await;
+    assert_eq!(server.calls("POST", &path).len(), first_writes.len());
+    assert_eq!(
+        restarted
+            .store
+            .read(|s| s.native_reads.clone().unwrap().remove(0)),
+        queued
+    );
+    gate(false, 2);
     restarted.retry_native_consumptions().await;
     assert!(restarted
         .store

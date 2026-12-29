@@ -1405,7 +1405,20 @@ async fn incumbent_pair_pauses_before_push_and_poll_and_resumes_once() {
     f._server
         .queue(&first.name, "dm", None, "requester", "queued");
     f.core.handle_native_fixture(&f.requester, first).await;
+    f.core
+        .delivery
+        .lock()
+        .unwrap()
+        .last_queue_poll
+        .insert(first.name.clone(), std::time::Instant::now());
     f.core.drain_native_fixture(first).await;
+    assert!(!f
+        .core
+        .delivery
+        .lock()
+        .unwrap()
+        .last_queue_poll
+        .contains_key(&first.name));
     assert!(f._server.calls("GET", "/v1/deliveries").is_empty());
     assert!(f.routes.peer.lock().unwrap().is_empty());
     write(false, 2);

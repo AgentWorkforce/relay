@@ -13,6 +13,13 @@ It also guards setup, settings writes and registration changes requested by
 the registered session through that socket. Paused messages stay upstream
 subject to the upstream retention limit. The operator tool never replays them.
 
+Claude may acknowledge an existing mobile lease during a pause. After
+session, runtime and owner verification, the local journal records that
+lease's one-time outcome. Queue reads, new leases, native read receipts and
+outgoing answers still require admission. Reconcile outstanding leases,
+running turns and pending answer retries separately before transfer. A
+recorded lease outcome alone does not prove the owner received an answer.
+
 The guard does not stop the session or revoke credentials. Separately
 freeze Connect, independent cloud clients, existing provider jobs, external
 registration changes and new processes. A native harness can still act on
