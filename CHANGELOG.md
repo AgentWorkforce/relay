@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Gate relay-node source changes with Rust-Oleum (#2316, willwashburn, 2026-12-29)
 - Restore changelog history and finish the contribution cutover (#2446, AgentRelayBot, 2026-12-29)
 
 ### Fixed
