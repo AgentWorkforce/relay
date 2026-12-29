@@ -115,7 +115,12 @@ function failureReason(error: unknown): string {
 export type EnsureReleaseBinaryResult =
   | { status: 'present'; version: string }
   | { status: 'installed'; asset: string }
-  | { status: 'failed'; reason: string };
+  | {
+      status: 'failed';
+      reason: string;
+      /** The downloaded file itself is no good, so the same download fails again. */
+      rejected?: true;
+    };
 
 /** One release binary to put in place: where it comes from and what it is called. */
 export interface EnsureReleaseBinaryInput {
@@ -173,6 +178,7 @@ export async function ensureReleaseBinary(
     if (actual !== expected) {
       return {
         status: 'failed',
+        rejected: true,
         reason: `SHA-256 mismatch for ${asset} (expected ${expected}, got ${actual})`,
       };
     }
@@ -188,7 +194,11 @@ export async function ensureReleaseBinary(
     const runs = await input.readVersion(temp);
     signal?.throwIfAborted();
     if (runs !== version) {
-      return { status: 'failed', reason: `the downloaded ${asset} does not run on this machine` };
+      return {
+        status: 'failed',
+        rejected: true,
+        reason: `the downloaded ${asset} does not run on this machine`,
+      };
     }
     fs.renameSync(temp, target);
     temp = undefined;
@@ -300,12 +310,15 @@ export interface ObserveBinaryInput {
   signal?: AbortSignal;
 }
 
+/** How soon a large download is repeated after its file could not be saved, as on a full disk. */
+const SAVE_AGAIN_MS = 10 * 60_000;
+
 /**
  * Why a binary that did download could not be used, by where it came from and
- * goes. It would be the same next time, and it is large: not fetched again
- * while this process runs.
+ * goes, and until when it is not fetched again. It is large, so callers that
+ * retry often must not download it each time.
  */
-const rejected = new Map<string, string>();
+const unusable = new Map<string, { reason: string; until: number }>();
 
 /**
  * An `agent-relay-node` at least as new as this package: `AGENT_RELAY_NODE_PATH`,
@@ -340,8 +353,8 @@ export async function ensureObserveBinary(
   const asset = relayNodeAssetName(version, platform);
   const url = asset ? relayNodeAssetUrl(version, asset) : undefined;
   const attempt = `${url} ${own}`;
-  const before = rejected.get(attempt);
-  if (before) return { reason: before };
+  const before = unusable.get(attempt);
+  if (before && Date.now() < before.until) return { reason: before.reason };
   const download = input.download ?? fetchDownload;
   let fetched = false;
   const result = await ensureReleaseBinary({
@@ -363,6 +376,9 @@ export async function ensureObserveBinary(
     signal,
   });
   if (result.status !== 'failed') return { binary: own };
-  if (fetched && !signal?.aborted) rejected.set(attempt, result.reason);
+  if (fetched && !signal?.aborted) {
+    const until = result.rejected ? Infinity : Date.now() + SAVE_AGAIN_MS;
+    unusable.set(attempt, { reason: result.reason, until });
+  }
   return { reason: result.reason };
 }

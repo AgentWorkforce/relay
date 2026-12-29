@@ -262,6 +262,26 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
       await expect(find({ download })).resolves.toEqual({ binary });
     });
 
+    it('downloads again, but not at once, when the file could not be saved', async () => {
+      const { createHash } = await import('node:crypto');
+      const body = Buffer.from(`#!${process.execPath}\nconsole.log('agent-relay-node 2.0.0')`);
+      const digest = createHash('sha256').update(body).digest('hex');
+      const download = vi.fn(async (url: string) => (url.endsWith('.sha256') ? Buffer.from(digest) : body));
+      const blocked = path.join(dir, 'observe');
+      fs.writeFileSync(blocked, '');
+      await expect(find({ download })).resolves.toEqual({ reason: expect.any(String) });
+      fs.rmSync(blocked);
+      await expect(find({ download })).resolves.toEqual({ reason: expect.any(String) });
+      expect(download).toHaveBeenCalledTimes(2);
+      const later = Date.now() + 11 * 60_000;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(later);
+      try {
+        await expect(find({ download })).resolves.toEqual({ binary: path.join(blocked, 'agent-relay-node') });
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
     it('says why it has none, and downloads nothing with install: false', async () => {
       await expect(find()).resolves.toEqual({
         reason: 'no release asset agent-relay-node-2.0.0-linux-x64.sha256',
