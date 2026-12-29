@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(broker): validate delivery sizes against recipient wire limits (#2002, Akarshkushwaha, 2026-12-29)
 - fix(relay-node): close a harness question when its owner-inbox item is cancelled (#2593, miyaontherelay, 2026-12-29)
 - fix(relay-node): preserve approval state across partial queue reads (#2263, ayush585, 2026-12-29)
 
