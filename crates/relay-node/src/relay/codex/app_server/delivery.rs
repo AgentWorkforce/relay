@@ -35,7 +35,7 @@ pub fn send_if_loaded(
 /// validate the Cloud assertion before invoking this; the message body or
 /// sender-supplied metadata is never authority for this option.
 /// Kept dormant until Cloud publishes the post-send attestation route.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn send_if_loaded_fast(
     stream: &mut dyn ProxyStream,
     thread: &str,
@@ -58,7 +58,7 @@ pub(crate) fn send_if_loaded_fast(
 /// The same dormant Fast path, with an optional exact accepted-turn receipt
 /// for a future authenticated delta publisher. Missing `result.turn.id`
 /// preserves the ordinary delivery result but produces no receipt.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn send_if_loaded_fast_with_receipt(
     stream: &mut dyn ProxyStream,
     thread: &str,

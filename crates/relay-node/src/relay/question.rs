@@ -1028,7 +1028,7 @@ impl Core {
                     .is_none_or(|key| *key == workspace.key)
         });
         match workspace {
-            Some(workspace) => sdk_gaps::workspace_http(&workspace),
+            Some(workspace) => sdk_gaps::workspace_http(&workspace).map_err(|error| *error),
             None => sdk_gaps::http(acting_base, acting_token),
         }
         .map_err(|error| format!("the workspace is unreachable: {error}"))

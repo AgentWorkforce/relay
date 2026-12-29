@@ -105,7 +105,6 @@ pub trait CodexRoutes: Send + Sync {
     }
     /// Reserved for an exact Cloud-attested owner voice delivery. Implementers
     /// must not infer authorization from the message text or Relaycast data.
-    #[allow(dead_code)]
     fn native_window_fast(
         &self,
         _thread: &str,
@@ -146,7 +145,6 @@ pub trait CodexRoutes: Send + Sync {
     }
     /// Emits a receipt only when the exact window confirms a turn ID. The
     /// default can still deliver, but cannot authorize delta publication.
-    #[allow(dead_code)]
     fn native_window_fast_with_receipt(
         &self,
         thread: &str,

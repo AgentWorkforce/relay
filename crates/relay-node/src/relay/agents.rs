@@ -281,6 +281,17 @@ fn is_name_taken(error: &relaycast::RelayError) -> bool {
         if code == "agent_already_exists" || *status == 409)
 }
 
+struct NewRegistration<'a> {
+    session: &'a DiscoveredSession,
+    name: &'a str,
+    description: Option<&'a str>,
+    added_by_session: bool,
+    auto_activated: bool,
+    workspace: &'a workspace::Workspace,
+    route_binding: Option<String>,
+    relink: Option<(&'a Registration, &'a AgentOwner)>,
+}
+
 impl Core {
     /// A trusted host can request a global pass, but cannot name the chat
     /// to register. Coalesce signals and leave network work off hook calls.
@@ -810,16 +821,16 @@ impl Core {
         let name = existing.display_name();
         self.claim_name(name)?;
         let result = self
-            .create_registration(
+            .create_registration(NewRegistration {
                 session,
                 name,
-                None,
-                true,
-                existing.auto_activated == Some(true),
-                &workspace,
+                description: None,
+                added_by_session: true,
+                auto_activated: existing.auto_activated == Some(true),
+                workspace: &workspace,
                 route_binding,
-                Some((&existing, &owner)),
-            )
+                relink: Some((&existing, &owner)),
+            })
             .await;
         self.release_name(name);
         let registration = result?;
@@ -1016,16 +1027,16 @@ impl Core {
                 Err(error)
             } else {
                 let result = self
-                    .create_registration(
+                    .create_registration(NewRegistration {
                         session,
-                        &candidate,
+                        name: &candidate,
                         description,
                         added_by_session,
                         auto_activated,
-                        &workspace,
-                        route_binding.clone(),
-                        None,
-                    )
+                        workspace: &workspace,
+                        route_binding: route_binding.clone(),
+                        relink: None,
+                    })
                     .await;
                 self.release_name(&candidate);
                 result
@@ -1156,18 +1167,20 @@ impl Core {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn create_registration(
         &self,
-        session: &DiscoveredSession,
-        name: &str,
-        description: Option<&str>,
-        added_by_session: bool,
-        auto_activated: bool,
-        workspace: &workspace::Workspace,
-        route_binding: Option<String>,
-        relink: Option<(&Registration, &AgentOwner)>,
+        request: NewRegistration<'_>,
     ) -> Result<Registration, RpcError> {
+        let NewRegistration {
+            session,
+            name,
+            description,
+            added_by_session,
+            auto_activated,
+            workspace,
+            route_binding,
+            relink,
+        } = request;
         let owner = if let Some((_, owner)) = relink {
             Some(owner.clone())
         } else {

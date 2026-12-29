@@ -463,7 +463,6 @@ impl Session {
 
     /// Dormant until Cloud can attest a person voice request for this exact
     /// delivered message. Never infer this from the text or Relaycast data.
-    #[allow(dead_code)]
     pub(crate) fn start_turn_fast(
         &mut self,
         thread: &str,

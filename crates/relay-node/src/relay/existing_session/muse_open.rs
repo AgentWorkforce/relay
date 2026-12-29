@@ -246,21 +246,33 @@ impl super::Adapter for MuseCourierAdapter {
     }
 }
 
+/// Inputs for one courier-backed delivery into an open Muse session.
+pub struct Delivery<'a> {
+    pub journal_dir: &'a Path,
+    pub courier: Arc<dyn Courier>,
+    pub receipts: Arc<dyn Receipts>,
+    pub target: &'a Target,
+    pub delivery_id: &'a str,
+    pub message_id: &'a str,
+    pub text: &'a str,
+    pub timeout: Duration,
+}
+
 /// One delivery into an open Muse session through a courier, with the shared
 /// journal's dedupe and never-resend guarantees. `delivery_id` is the relay
 /// message id, so a double send is never a second turn and an in-doubt send is
 /// never resent.
-#[allow(clippy::too_many_arguments)]
-pub fn deliver(
-    journal_dir: &Path,
-    courier: Arc<dyn Courier>,
-    receipts: Arc<dyn Receipts>,
-    target: &Target,
-    delivery_id: &str,
-    message_id: &str,
-    text: &str,
-    timeout: Duration,
-) -> Outcome {
+pub fn deliver(delivery: Delivery<'_>) -> Outcome {
+    let Delivery {
+        journal_dir,
+        courier,
+        receipts,
+        target,
+        delivery_id,
+        message_id,
+        text,
+        timeout,
+    } = delivery;
     // The courier is a Unix PTY process; nothing is journaled or sent on
     // Windows, where Muse is reported unavailable.
     if !super::platform::SUPPORTED {
@@ -1859,16 +1871,16 @@ mod tests {
                 courier_session: "courier-1".into(),
                 ..FakeCourier::default()
             });
-            let outcome = deliver(
-                &journal_dir(tmp.path()),
-                courier.clone(),
-                Arc::new(FakeReceipts { admit }),
-                &target(tmp.path()),
-                "relay-msg-1",
-                "relay-msg-1",
-                "hello",
-                Duration::from_secs(1),
-            );
+            let outcome = deliver(Delivery {
+                journal_dir: &journal_dir(tmp.path()),
+                courier: courier.clone(),
+                receipts: Arc::new(FakeReceipts { admit }),
+                target: &target(tmp.path()),
+                delivery_id: "relay-msg-1",
+                message_id: "relay-msg-1",
+                text: "hello",
+                timeout: Duration::from_secs(1),
+            });
             assert_eq!(
                 *courier.released.lock().unwrap(),
                 vec!["courier-1".to_string()],
@@ -1885,29 +1897,29 @@ mod tests {
             courier_session: "courier-1".into(),
             ..FakeCourier::default()
         });
-        let outcome = deliver(
-            &journal_dir(tmp.path()),
-            courier.clone(),
-            Arc::new(FakeReceipts { admit: true }),
-            &t,
-            "relay-msg-timeout",
-            "relay-msg-timeout",
-            "hello",
-            DELIVERY_TIMEOUT,
-        );
+        let outcome = deliver(Delivery {
+            journal_dir: &journal_dir(tmp.path()),
+            courier: courier.clone(),
+            receipts: Arc::new(FakeReceipts { admit: true }),
+            target: &t,
+            delivery_id: "relay-msg-timeout",
+            message_id: "relay-msg-timeout",
+            text: "hello",
+            timeout: DELIVERY_TIMEOUT,
+        });
         assert!(matches!(outcome, Outcome::Delivered { .. }), "{outcome:?}");
         assert_eq!(courier.sent.lock().unwrap().len(), 1);
         // The coordinator's bound still refuses anything longer.
-        let refused = deliver(
-            &journal_dir(tmp.path()),
-            courier.clone(),
-            Arc::new(FakeReceipts { admit: true }),
-            &t,
-            "relay-msg-too-long",
-            "relay-msg-too-long",
-            "hello",
-            super::super::coordinator::MAX_INJECT_TIMEOUT + Duration::from_secs(1),
-        );
+        let refused = deliver(Delivery {
+            journal_dir: &journal_dir(tmp.path()),
+            courier: courier.clone(),
+            receipts: Arc::new(FakeReceipts { admit: true }),
+            target: &t,
+            delivery_id: "relay-msg-too-long",
+            message_id: "relay-msg-too-long",
+            text: "hello",
+            timeout: super::super::coordinator::MAX_INJECT_TIMEOUT + Duration::from_secs(1),
+        });
         assert_eq!(refused, Outcome::Refused(Failure::ProviderRefused));
         assert_eq!(courier.sent.lock().unwrap().len(), 1);
     }
@@ -1921,16 +1933,16 @@ mod tests {
             ..FakeCourier::default()
         });
         let receipts = Arc::new(FakeReceipts { admit: true });
-        let outcome = deliver(
-            &journal_dir(tmp.path()),
-            courier.clone(),
+        let outcome = deliver(Delivery {
+            journal_dir: &journal_dir(tmp.path()),
+            courier: courier.clone(),
             receipts,
-            &t,
-            "relay-msg-1",
-            "relay-msg-1",
-            "hello from the relay",
-            Duration::from_secs(5),
-        );
+            target: &t,
+            delivery_id: "relay-msg-1",
+            message_id: "relay-msg-1",
+            text: "hello from the relay",
+            timeout: Duration::from_secs(5),
+        });
         assert_eq!(
             outcome,
             Outcome::Delivered {
@@ -1953,16 +1965,16 @@ mod tests {
             ..FakeCourier::default()
         });
         let args = || {
-            deliver(
-                &journal_dir(tmp.path()),
-                courier.clone(),
-                Arc::new(FakeReceipts { admit: true }),
-                &t,
-                "relay-msg-1",
-                "relay-msg-1",
-                "hi",
-                Duration::from_secs(5),
-            )
+            deliver(Delivery {
+                journal_dir: &journal_dir(tmp.path()),
+                courier: courier.clone(),
+                receipts: Arc::new(FakeReceipts { admit: true }),
+                target: &t,
+                delivery_id: "relay-msg-1",
+                message_id: "relay-msg-1",
+                text: "hi",
+                timeout: Duration::from_secs(5),
+            })
         };
         assert!(matches!(args(), Outcome::Delivered { .. }));
         // Same relay message id again: replayed from the journal, courier not
@@ -1979,29 +1991,29 @@ mod tests {
             courier_session: "courier-1".into(),
             ..FakeCourier::default()
         });
-        let outcome = deliver(
-            &journal_dir(tmp.path()),
-            courier.clone(),
-            Arc::new(FakeReceipts { admit: false }),
-            &t,
-            "relay-msg-1",
-            "relay-msg-1",
-            "hi",
-            Duration::from_secs(1),
-        );
+        let outcome = deliver(Delivery {
+            journal_dir: &journal_dir(tmp.path()),
+            courier: courier.clone(),
+            receipts: Arc::new(FakeReceipts { admit: false }),
+            target: &t,
+            delivery_id: "relay-msg-1",
+            message_id: "relay-msg-1",
+            text: "hi",
+            timeout: Duration::from_secs(1),
+        });
         assert!(matches!(outcome, Outcome::InDoubt(_)));
         assert_eq!(courier.sent.lock().unwrap().len(), 1);
         // A later attempt for the same message never forwards again.
-        let again = deliver(
-            &journal_dir(tmp.path()),
-            courier.clone(),
-            Arc::new(FakeReceipts { admit: true }),
-            &t,
-            "relay-msg-1",
-            "relay-msg-1",
-            "hi",
-            Duration::from_secs(1),
-        );
+        let again = deliver(Delivery {
+            journal_dir: &journal_dir(tmp.path()),
+            courier: courier.clone(),
+            receipts: Arc::new(FakeReceipts { admit: true }),
+            target: &t,
+            delivery_id: "relay-msg-1",
+            message_id: "relay-msg-1",
+            text: "hi",
+            timeout: Duration::from_secs(1),
+        });
         assert!(matches!(again, Outcome::InDoubt(_)));
         assert_eq!(courier.sent.lock().unwrap().len(), 1);
     }
@@ -2014,31 +2026,31 @@ mod tests {
             unavailable: true,
             ..FakeCourier::default()
         });
-        let outcome = deliver(
-            &journal_dir(tmp.path()),
-            courier.clone(),
-            Arc::new(FakeReceipts { admit: false }),
-            &t,
-            "relay-msg-1",
-            "relay-msg-1",
-            "hi",
-            Duration::from_secs(1),
-        );
+        let outcome = deliver(Delivery {
+            journal_dir: &journal_dir(tmp.path()),
+            courier: courier.clone(),
+            receipts: Arc::new(FakeReceipts { admit: false }),
+            target: &t,
+            delivery_id: "relay-msg-1",
+            message_id: "relay-msg-1",
+            text: "hi",
+            timeout: Duration::from_secs(1),
+        });
         assert!(matches!(outcome, Outcome::Retry(_)));
         // Retry claim wrote nothing durable, so a real send can still happen.
-        let ok = deliver(
-            &journal_dir(tmp.path()),
-            Arc::new(FakeCourier {
+        let ok = deliver(Delivery {
+            journal_dir: &journal_dir(tmp.path()),
+            courier: Arc::new(FakeCourier {
                 courier_session: "courier-1".into(),
                 ..FakeCourier::default()
             }),
-            Arc::new(FakeReceipts { admit: true }),
-            &t,
-            "relay-msg-1",
-            "relay-msg-1",
-            "hi",
-            Duration::from_secs(1),
-        );
+            receipts: Arc::new(FakeReceipts { admit: true }),
+            target: &t,
+            delivery_id: "relay-msg-1",
+            message_id: "relay-msg-1",
+            text: "hi",
+            timeout: Duration::from_secs(1),
+        });
         assert!(matches!(ok, Outcome::Delivered { .. }));
     }
 
@@ -2072,16 +2084,16 @@ mod tests {
             owner_id: "tester".into(),
             owner_uid: unsafe { libc::getuid() },
         };
-        let outcome = deliver(
-            &journal,
-            courier.clone(),
+        let outcome = deliver(Delivery {
+            journal_dir: &journal,
+            courier: courier.clone(),
             receipts,
-            &t,
-            "live-relay-msg-1",
-            "live-relay-msg-1",
-            "Relay courier live test: this message was delivered by the probe.",
-            Duration::from_secs(30),
-        );
+            target: &t,
+            delivery_id: "live-relay-msg-1",
+            message_id: "live-relay-msg-1",
+            text: "Relay courier live test: this message was delivered by the probe.",
+            timeout: Duration::from_secs(30),
+        });
         println!("LIVE COURIER OUTCOME: {outcome:?}");
         // A short test process must not exit while the production linger
         // thread still owns its courier. Wait for the target's terminal event

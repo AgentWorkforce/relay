@@ -263,7 +263,7 @@ impl CodexRouter {
 
     /// The same native-window receipt and owner checks with an explicit
     /// per-turn fast tier. Production uses the deadline-bearing variant.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn inject_native_existing_fast_guarded(
         &self,
         thread: &str,
@@ -277,7 +277,7 @@ impl CodexRouter {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn inject_native_existing_fast_guarded_with_receipt(
         &self,
         thread: &str,

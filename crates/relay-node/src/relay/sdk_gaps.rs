@@ -99,16 +99,16 @@ pub fn http(base_url: &str, credential: &Secret) -> relaycast::Result<HttpClient
 
 /// An SDK HTTP client for `route`'s workspace-key calls: Relaycast for a
 /// workspace key, the Control broker for a node-scoped one.
-#[allow(clippy::result_large_err)] // the SDK's own error type
-pub fn route_http(route: &WorkspaceRoute) -> relaycast::Result<HttpClient> {
-    http(&route.base(), &route.credential)
+pub(crate) fn route_http(route: &WorkspaceRoute) -> Result<HttpClient, Box<relaycast::RelayError>> {
+    http(&route.base(), &route.credential).map_err(Box::new)
 }
 
 /// [`route_http`] for `workspace`'s own route. Use it for the calls Control
 /// brokers for a node-scoped credential: `GET /v1/workspace`,
 /// `GET /v1/nodes[/{name}]`, `POST /v1/nodes`, `GET /v1/agents[/{name}]`.
-#[allow(clippy::result_large_err)] // the SDK's own error type
-pub fn workspace_http(workspace: &Workspace) -> relaycast::Result<HttpClient> {
+pub(crate) fn workspace_http(
+    workspace: &Workspace,
+) -> Result<HttpClient, Box<relaycast::RelayError>> {
     route_http(&workspace.route())
 }
 

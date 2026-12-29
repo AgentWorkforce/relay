@@ -526,7 +526,10 @@ pub(crate) fn consuming_turn(thread: &str, call: &str, spawned: &Spawned) -> Opt
 /// `clientUserMessageId`. The caller must verify the person, workspace and
 /// pinned session before invoking this; the watcher never treats message
 /// metadata or text as authorization. No production caller exists yet.
-#[allow(dead_code)] // Awaiting the verified Cloud intent and host turn-ID integration.
+#[expect(
+    dead_code,
+    reason = "awaiting the verified Cloud intent and host turn-ID integration"
+)]
 pub(crate) fn arm_answer(thread: &str, turn: &str, message_id: &str, request_id: &str) -> bool {
     shared()
         .answers
@@ -537,7 +540,10 @@ pub(crate) fn arm_answer(thread: &str, turn: &str, message_id: &str, request_id:
 
 /// Take advisory deltas for the exact request. An ingress must authorize its
 /// consumer separately; this internal seam cannot publish to a person.
-#[allow(dead_code)] // Awaiting the caller-scoped Cloud stream ingress.
+#[expect(
+    dead_code,
+    reason = "awaiting the caller-scoped Cloud stream ingress"
+)]
 pub(crate) fn take_answer(
     thread: &str,
     turn: &str,

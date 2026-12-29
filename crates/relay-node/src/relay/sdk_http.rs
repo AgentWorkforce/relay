@@ -51,7 +51,7 @@ pub fn client(options: ClientOptions) -> relaycast::Result<HttpClient> {
 /// The transport [`client`] builds for `options`, under the same checks, for
 /// a call the SDK cannot decode ([`super::diagnostic_http::HttpClient::get_broker`]).
 pub(crate) fn guarded_transport(options: &ClientOptions) -> relaycast::Result<reqwest::Client> {
-    super::node_credential::check_destination(options)?;
+    super::node_credential::check_destination(options).map_err(|error| *error)?;
     environment_is_safe()?;
     transport_for(
         super::websocket_tls::client_config(),

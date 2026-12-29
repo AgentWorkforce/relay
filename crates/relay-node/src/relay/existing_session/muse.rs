@@ -133,25 +133,27 @@ pub struct MuseMspAdapter {
     transport: Arc<dyn ControlTransport>,
 }
 
+/// Identity and dependencies needed to construct a [`MuseMspAdapter`].
+pub struct MuseMspConfig {
+    pub workspace_id: String,
+    pub owner_id: String,
+    pub owner_uid: u32,
+    pub endpoint_id: String,
+    pub auth_id: String,
+    pub authority: Arc<dyn Authority>,
+    pub transport: Arc<dyn ControlTransport>,
+}
+
 impl MuseMspAdapter {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        workspace_id: String,
-        owner_id: String,
-        owner_uid: u32,
-        endpoint_id: String,
-        auth_id: String,
-        authority: Arc<dyn Authority>,
-        transport: Arc<dyn ControlTransport>,
-    ) -> Self {
+    pub fn new(config: MuseMspConfig) -> Self {
         Self {
-            workspace_id,
-            owner_id,
-            owner_uid,
-            endpoint_id,
-            auth_id,
-            authority,
-            transport,
+            workspace_id: config.workspace_id,
+            owner_id: config.owner_id,
+            owner_uid: config.owner_uid,
+            endpoint_id: config.endpoint_id,
+            auth_id: config.auth_id,
+            authority: config.authority,
+            transport: config.transport,
         }
     }
 
@@ -1390,15 +1392,15 @@ mod tests {
         let transport = Arc::new(RecordingTransport {
             calls: Mutex::new(vec![]),
         });
-        let adapter = MuseMspAdapter::new(
-            "rw_expected".into(),
-            "owner-1".into(),
-            current_uid(),
-            "muse-host-generation-1".into(),
-            "account:principal-1".into(),
-            Arc::new(FixedAuthority(true)),
-            transport.clone(),
-        );
+        let adapter = MuseMspAdapter::new(MuseMspConfig {
+            workspace_id: "rw_expected".into(),
+            owner_id: "owner-1".into(),
+            owner_uid: current_uid(),
+            endpoint_id: "muse-host-generation-1".into(),
+            auth_id: "account:principal-1".into(),
+            authority: Arc::new(FixedAuthority(true)),
+            transport: transport.clone(),
+        });
         let directory = tempfile::tempdir().unwrap();
         let mut bound = binding(&directory.path().join("control.sock"));
         bound.endpoint_id = "stale-host".into();
@@ -2002,15 +2004,15 @@ mod tests {
             .unwrap(),
         );
         let bound = manager.binding().clone();
-        let adapter = Arc::new(MuseMspAdapter::new(
-            bound.workspace_id.clone(),
-            bound.owner_id.clone(),
-            bound.owner_uid,
-            bound.endpoint_id.clone(),
-            bound.auth_id.clone(),
-            Arc::new(FixedAuthority(true)),
-            Arc::new(SystemControlTransport),
-        ));
+        let adapter = Arc::new(MuseMspAdapter::new(MuseMspConfig {
+            workspace_id: bound.workspace_id.clone(),
+            owner_id: bound.owner_id.clone(),
+            owner_uid: bound.owner_uid,
+            endpoint_id: bound.endpoint_id.clone(),
+            auth_id: bound.auth_id.clone(),
+            authority: Arc::new(FixedAuthority(true)),
+            transport: Arc::new(SystemControlTransport),
+        }));
         let coordinator = super::super::Coordinator::new(
             super::super::Gate::enabled([Provider::Muse]),
             Journal::new(directory.path().join("journal")).unwrap(),

@@ -616,6 +616,16 @@ fn person_channel(name: &str) -> String {
     format!("@{name}")
 }
 
+struct ConversationLookup<'a> {
+    http: &'a crate::relay::diagnostic_http::HttpClient,
+    identity: &'a PersonIdentity,
+    scope: &'a WorkspaceScope,
+    peer: &'a Endpoint,
+    miss_key: &'a (String, String, String),
+    preferred: Option<&'a str>,
+    conversations: Vec<Listed>,
+}
+
 impl Core {
     /// The identity in memory, when it belongs to the account signed in
     /// now. Anything read for another account is forgotten.
@@ -1074,14 +1084,13 @@ impl Core {
     /// Once a pause starts, by an earlier read of the same pass or anyone
     /// else's, the read is refused without reaching Relaycast: the recheck
     /// a pass was admitted with ends with the first pacing answer.
-    #[allow(clippy::result_large_err)] // the SDK's own error type
     async fn person_read<T>(
         &self,
         scope: &WorkspaceScope,
         read: impl Future<Output = relaycast::Result<T>>,
-    ) -> relaycast::Result<T> {
+    ) -> Result<T, Box<relaycast::RelayError>> {
         if let Some(wait) = self.relaycast_backoff.pause_left(scope) {
-            return Err(relaycast::RelayError::Api {
+            return Err(Box::new(relaycast::RelayError::Api {
                 code: PAUSED.into(),
                 message: "the workspace's Relaycast pause has not ended".into(),
                 status: 429,
@@ -1089,7 +1098,7 @@ impl Core {
                 attempts: 0,
                 retry_after_ms: Some(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
                 details: None,
-            });
+            }));
         }
         let result = read.await;
         match &result {
@@ -1098,7 +1107,7 @@ impl Core {
             }
             result => self.observe_relaycast_result(scope, result),
         }
-        result
+        result.map_err(Box::new)
     }
 
     /// The signed-in account's Relaycast workspace key: the workspace your
@@ -1230,19 +1239,21 @@ impl Core {
         };
         let (mut conversations, mut kept) = self
             .listed_conversations(&http, identity, &scope, false)
-            .await?;
+            .await
+            .map_err(|error| *error)?;
         let (selected, newest) = loop {
             let found = self
-                .select_conversation(
-                    &http,
+                .select_conversation(ConversationLookup {
+                    http: &http,
                     identity,
-                    &scope,
+                    scope: &scope,
                     peer,
-                    &miss_key,
-                    preferred.as_deref(),
+                    miss_key: &miss_key,
+                    preferred: preferred.as_deref(),
                     conversations,
-                )
-                .await?;
+                })
+                .await
+                .map_err(|error| *error)?;
             if found.0.is_some() || !kept {
                 break found;
             }
@@ -1252,7 +1263,8 @@ impl Core {
             self.messaging.lock().unwrap().drop_listing();
             (conversations, kept) = self
                 .listed_conversations(&http, identity, &scope, true)
-                .await?;
+                .await
+                .map_err(|error| *error)?;
         };
         let Some(selected) = selected else {
             if peer.is_address() {
@@ -1279,7 +1291,8 @@ impl Core {
                     &scope,
                     sdk_gaps::dm_messages(&http, &selected, HISTORY_LIMIT, before),
                 )
-                .await?
+                .await
+                .map_err(|error| *error)?
             }
         };
         // Reading the history is not reading it on Relaycast: an app that
@@ -1309,17 +1322,19 @@ impl Core {
 
     /// The conversation `peer` names among `conversations` (the one
     /// `preferred` first), and its newest page when the lookup read it.
-    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     async fn select_conversation(
         &self,
-        http: &crate::relay::diagnostic_http::HttpClient,
-        identity: &PersonIdentity,
-        scope: &WorkspaceScope,
-        peer: &Endpoint,
-        miss_key: &(String, String, String),
-        preferred: Option<&str>,
-        mut conversations: Vec<Listed>,
-    ) -> relaycast::Result<(Option<String>, Option<Vec<Value>>)> {
+        lookup: ConversationLookup<'_>,
+    ) -> Result<(Option<String>, Option<Vec<Value>>), Box<relaycast::RelayError>> {
+        let ConversationLookup {
+            http,
+            identity,
+            scope,
+            peer,
+            miss_key,
+            preferred,
+            mut conversations,
+        } = lookup;
         // The conversation proved before first, then those whose other side
         // goes by the address's name: an address is `<name>@<machine>`, so
         // the conversation it names is almost always one of them, and the
@@ -1549,7 +1564,10 @@ impl Core {
         }
         // Each detail read is observed on its own: an overload answer
         // pauses the workspace, and the reads not yet sent are refused.
-        let value = self.person_read(scope, sdk_gaps::message(http, id)).await?;
+        let value = self
+            .person_read(scope, sdk_gaps::message(http, id))
+            .await
+            .map_err(|error| *error)?;
         if value["id"] != id {
             return Err(relaycast::RelayError::InvalidResponse(
                 "incorrect message thread metadata".into(),
@@ -1566,14 +1584,13 @@ impl Core {
     /// Your 1:1 conversations as listed, from the listing kept for this
     /// identity and token unless `fresh`, or from Relaycast; and whether
     /// they came from the kept listing.
-    #[allow(clippy::result_large_err)] // the SDK's own error type
     async fn listed_conversations(
         &self,
         http: &crate::relay::diagnostic_http::HttpClient,
         identity: &PersonIdentity,
         scope: &WorkspaceScope,
         fresh: bool,
-    ) -> relaycast::Result<(Vec<Listed>, bool)> {
+    ) -> Result<(Vec<Listed>, bool), Box<relaycast::RelayError>> {
         let key: ListingKey = (
             self.plugins
                 .cloud
@@ -1619,6 +1636,7 @@ impl Core {
             let scope = self.person_scope(&identity);
             self.person_read(&scope, sdk_gaps::dm_conversations(&http))
                 .await
+                .map_err(|error| *error)
         };
         let (identity, listing) = match list(identity.clone()).await {
             Err(error) if error.is_auth_rejection() => {

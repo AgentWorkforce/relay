@@ -1125,16 +1125,16 @@ mod tests {
             mcp,
             store_of(root),
         );
-        deliver(
-            &root.join("journal"),
-            Arc::new(courier),
-            Arc::new(receipts),
-            &target(root),
+        deliver(crate::relay::existing_session::muse_open::Delivery {
+            journal_dir: &root.join("journal"),
+            courier: Arc::new(courier),
+            receipts: Arc::new(receipts),
+            target: &target(root),
             delivery_id,
-            delivery_id,
-            "please ack",
+            message_id: delivery_id,
+            text: "please ack",
             timeout,
-        )
+        })
     }
 
     #[test]

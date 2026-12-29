@@ -109,6 +109,7 @@ impl HttpClient {
                 .map(|seconds| seconds.saturating_mul(1_000));
             let body = response.bytes().await?;
             super::node_credential::broker_data(status, &body, request_id, retry_after_ms)
+                .map_err(|error| *error)
         })
         .await
     }

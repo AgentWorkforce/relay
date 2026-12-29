@@ -46,7 +46,7 @@ rust_roots = ["src"]
 "src/relay/codex/app_server/transcript.rs" = 795
 "src/relay/codex/app_server/watch.rs" = 572
 "src/relay/codex/processes.rs" = 760
-"src/relay/codex/router.rs" = 692
+"src/relay/codex/router.rs" = 690
 "src/relay/codex/router/native.rs" = 564
 "src/relay/codex/runner.rs" = 580
 "src/relay/codex/stop_hook.rs" = 593
@@ -682,29 +682,8 @@ rust_roots = ["src"]
 "src/relay/websocket_tls.rs::client_builder" = 1
 
 [baseline.allow]
-"src/relay/agents.rs::Core::create_registration" = 1
-"src/relay/codex/app_server/delivery.rs::send_if_loaded_fast" = 1
-"src/relay/codex/app_server/delivery.rs::send_if_loaded_fast_with_receipt" = 1
 "src/relay/codex/app_server/watch.rs::arm_answer" = 1
 "src/relay/codex/app_server/watch.rs::take_answer" = 1
-"src/relay/codex/ipc.rs::Session::start_turn_fast" = 1
-"src/relay/codex/router.rs::native_window_fast" = 1
-"src/relay/codex/router.rs::native_window_fast_with_receipt" = 1
-"src/relay/codex/router/hosts.rs::window_native_turn_fast" = 1
-"src/relay/codex/router/hosts.rs::window_native_turn_fast_with_receipt" = 1
-"src/relay/codex/router/native.rs::CodexRouter::inject_native_existing_fast_guarded" = 1
-"src/relay/codex/router/native.rs::CodexRouter::inject_native_existing_fast_guarded_with_receipt" = 1
-"src/relay/existing_session/muse.rs::MuseMspAdapter::new" = 1
-"src/relay/existing_session/muse_open.rs::deliver" = 1
-"src/relay/messaging.rs::Core::listed_conversations" = 1
-"src/relay/messaging.rs::Core::person_read" = 1
-"src/relay/messaging.rs::Core::select_conversation" = 2
-"src/relay/node_credential.rs::broker_data" = 1
-"src/relay/node_credential.rs::check_destination" = 1
-"src/relay/op_sender/journal.rs::Outbox::send" = 1
-"src/relay/sdk_gaps.rs::route_http" = 1
-"src/relay/sdk_gaps.rs::workspace_http" = 1
-"src/relay/spawn/node/enroll.rs::workspace_http" = 1
 
 [baseline.bare_panic]
 "src/cli/connect.rs::complete_create" = 4
@@ -878,30 +857,6 @@ rust_roots = ["src"]
 "src/relay/transport/windows.rs::BlockingStream::set_write_timeout" = 1
 "src/relay/transport/windows.rs::BlockingStream::write" = 1
 
-[baseline.bare_allow]
-"src/relay/agents.rs::Core::create_registration" = 1
-"src/relay/codex/app_server/delivery.rs::send_if_loaded_fast" = 1
-"src/relay/codex/app_server/delivery.rs::send_if_loaded_fast_with_receipt" = 1
-"src/relay/codex/app_server/watch.rs::arm_answer" = 1
-"src/relay/codex/app_server/watch.rs::take_answer" = 1
-"src/relay/codex/ipc.rs::Session::start_turn_fast" = 1
-"src/relay/codex/router.rs::native_window_fast" = 1
-"src/relay/codex/router.rs::native_window_fast_with_receipt" = 1
-"src/relay/codex/router/hosts.rs::window_native_turn_fast" = 1
-"src/relay/codex/router/hosts.rs::window_native_turn_fast_with_receipt" = 1
-"src/relay/codex/router/native.rs::CodexRouter::inject_native_existing_fast_guarded" = 1
-"src/relay/codex/router/native.rs::CodexRouter::inject_native_existing_fast_guarded_with_receipt" = 1
-"src/relay/existing_session/muse.rs::MuseMspAdapter::new" = 1
-"src/relay/existing_session/muse_open.rs::deliver" = 1
-"src/relay/messaging.rs::Core::listed_conversations" = 1
-"src/relay/messaging.rs::Core::person_read" = 1
-"src/relay/messaging.rs::Core::select_conversation" = 2
-"src/relay/node_credential.rs::broker_data" = 1
-"src/relay/node_credential.rs::check_destination" = 1
-"src/relay/sdk_gaps.rs::route_http" = 1
-"src/relay/sdk_gaps.rs::workspace_http" = 1
-"src/relay/spawn/node/enroll.rs::workspace_http" = 1
-
 [baseline.pub_wrapper]
 "src/relay/agents.rs::KeyedLocks::get" = 2
 "src/relay/claude/session_hook.rs::ClaudeSessionHookSettings::with_probe_alias" = 1
@@ -928,10 +883,8 @@ rust_roots = ["src"]
 "src/relay/existing_session/grok.rs::SystemAuthority::new" = 1
 "src/relay/existing_session/grok.rs::inspect_session" = 1
 "src/relay/existing_session/muse.rs::HostManager::bind" = 1
-"src/relay/existing_session/muse.rs::MuseMspAdapter::new" = 2
 "src/relay/existing_session/muse.rs::SystemAuthority::new" = 1
 "src/relay/existing_session/muse_open.rs::MuseCourierAdapter::new" = 2
-"src/relay/existing_session/muse_open.rs::deliver" = 2
 "src/relay/harness.rs::HarnessContext::system" = 1
 "src/relay/harness.rs::Registry::new" = 1
 "src/relay/harness/extension.rs::Extension::new" = 1

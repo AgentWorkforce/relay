@@ -97,6 +97,17 @@ pub struct Outbox {
     sync: SyncDir,
 }
 
+/// Collaborators and request identity for [`Outbox::send`].
+pub struct SendRequest<'a> {
+    pub states: &'a SenderStates,
+    pub keys: &'a KeyStore,
+    pub agent: &'a str,
+    pub path: &'a str,
+    pub body: &'a Value,
+    pub request_key: &'a str,
+    pub client: &'a Client,
+}
+
 impl Outbox {
     pub fn new(private_dir: &Path) -> Outbox {
         Outbox::with_sync(private_dir, sync_dir)
@@ -144,22 +155,18 @@ impl Outbox {
         (self.sync)(&self.dir).map_err(|_| SendError::Storage)
     }
 
-    /// Sends (or resolves) the protected request identified by `agent` and
-    /// `request_key`, journaling it first.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "states, keys and client are separate collaborators and the other four identify one request; grouping them would rewrite every journal test before this API has a production caller"
-    )]
-    pub fn send(
-        &self,
-        states: &SenderStates,
-        keys: &KeyStore,
-        agent: &str,
-        path: &str,
-        body: &Value,
-        request_key: &str,
-        client: &Client,
-    ) -> Result<Receipt, SendError> {
+    /// Sends (or resolves) the protected request identified by `request.agent`
+    /// and `request.request_key`, journaling it first.
+    pub fn send(&self, request: SendRequest<'_>) -> Result<Receipt, SendError> {
+        let SendRequest {
+            states,
+            keys,
+            agent,
+            path,
+            body,
+            request_key,
+            client,
+        } = request;
         let owner = lock_actor(states, agent)?;
         // Everything read below must be durable, not merely visible: the
         // journal, the actor's state and its keys.
@@ -358,7 +365,15 @@ mod tests {
         let (folder, states, keys, client) = enrolled(&url);
         let outbox = Outbox::new(folder.path());
         assert_eq!(
-            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-1", &client),
+            outbox.send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-1",
+                client: &client,
+            }),
             Err(SendError::NotAccepted)
         );
         // A restart: fresh handles on the same directory.
@@ -369,15 +384,15 @@ mod tests {
             Outbox::new(folder.path()),
         );
         let receipt = outbox2
-            .send(
-                &states2,
-                &keys2,
-                "local-1",
-                "/v1/dm",
-                &dm(),
-                "op-1",
-                &client,
-            )
+            .send(SendRequest {
+                states: &states2,
+                keys: &keys2,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-1",
+                client: &client,
+            })
             .unwrap();
         let sent = dm_requests(&seen);
         assert_eq!(sent.len(), 2);
@@ -390,15 +405,15 @@ mod tests {
         // Accepted: answered from the journal, no network.
         assert_eq!(
             outbox2
-                .send(
-                    &states2,
-                    &keys2,
-                    "local-1",
-                    "/v1/dm",
-                    &dm(),
-                    "op-1",
-                    &client
-                )
+                .send(SendRequest {
+                    states: &states2,
+                    keys: &keys2,
+                    agent: "local-1",
+                    path: "/v1/dm",
+                    body: &dm(),
+                    request_key: "op-1",
+                    client: &client,
+                })
                 .unwrap(),
             receipt
         );
@@ -417,7 +432,15 @@ mod tests {
         let (folder, states, keys, client) = enrolled(&url);
         let outbox = Outbox::with_sync(folder.path(), failing);
         assert_eq!(
-            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-2", &client),
+            outbox.send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-2",
+                client: &client,
+            }),
             Err(SendError::Storage)
         );
         assert!(dm_requests(&seen).is_empty());
@@ -430,14 +453,30 @@ mod tests {
         let (folder, states, keys, client) = enrolled(&url);
         let outbox = Outbox::new(folder.path());
         assert!(outbox
-            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-3", &client)
+            .send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-3",
+                client: &client,
+            })
             .is_err());
         *drop.lock().unwrap() = false;
         states
             .set_approved_ref("local-1", Some("another-approval"))
             .unwrap();
         assert_eq!(
-            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-3", &client),
+            outbox.send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-3",
+                client: &client,
+            }),
             Err(SendError::Unconfigured)
         );
         assert_eq!(
@@ -455,24 +494,40 @@ mod tests {
         let (folder, states, keys, client) = enrolled(&url);
         let outbox = Outbox::new(folder.path());
         outbox
-            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-4", &client)
+            .send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-4",
+                client: &client,
+            })
             .unwrap();
         let other = serde_json::json!({"to": "worker", "text": "different", "mode": "wait"});
         assert_eq!(
-            outbox.send(&states, &keys, "local-1", "/v1/dm", &other, "op-4", &client),
+            outbox.send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &other,
+                request_key: "op-4",
+                client: &client,
+            }),
             Err(SendError::Refused(Refusal::IdempotencyReused))
         );
         assert_eq!(dm_requests(&seen).len(), 1);
         let reply = serde_json::json!({"text": "x"});
-        let stale = outbox.send(
-            &states,
-            &keys,
-            "local-1",
-            "/v1/messages/9/replies",
-            &reply,
-            "op-5",
-            &client,
-        );
+        let stale = outbox.send(SendRequest {
+            states: &states,
+            keys: &keys,
+            agent: "local-1",
+            path: "/v1/messages/9/replies",
+            body: &reply,
+            request_key: "op-5",
+            client: &client,
+        });
         assert_eq!(stale, Err(SendError::Refused(Refusal::Stale)));
         let replies = |s: &Arc<Mutex<Vec<Seen>>>| {
             s.lock()
@@ -483,15 +538,15 @@ mod tests {
         };
         assert_eq!(replies(&seen), 1);
         assert_eq!(
-            outbox.send(
-                &states,
-                &keys,
-                "local-1",
-                "/v1/messages/9/replies",
-                &reply,
-                "op-5",
-                &client
-            ),
+            outbox.send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/messages/9/replies",
+                body: &reply,
+                request_key: "op-5",
+                client: &client,
+            }),
             stale
         );
         assert_eq!(replies(&seen), 1, "a recorded refusal is not resent");
@@ -503,7 +558,15 @@ mod tests {
         let (folder, states, keys, client) = enrolled(&url);
         let outbox = Outbox::new(folder.path());
         outbox
-            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-6", &client)
+            .send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-6",
+                client: &client,
+            })
             .unwrap();
         let key_file = std::fs::read(folder.path().join("op-sender-keys/local-1.pkcs8")).unwrap();
         let key_b64 = STANDARD.encode(&key_file);
@@ -521,14 +584,30 @@ mod tests {
         let (folder, states, keys, client) = enrolled(&url);
         let outbox = Outbox::new(folder.path());
         assert!(outbox
-            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-7", &client)
+            .send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-7",
+                client: &client,
+            })
             .is_err());
         // A second server on another origin: it must see nothing at all.
         let (other_url, other_seen, _c) = engine(Arc::default(), true);
         let other = Client::loopback_for_tests(&other_url, "at_test");
         assert_ne!(other.origin(), client.origin());
         assert_eq!(
-            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-7", &other),
+            outbox.send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-7",
+                client: &other,
+            }),
             Err(SendError::Unconfigured)
         );
         assert!(
@@ -559,7 +638,15 @@ mod tests {
         let (folder, states, keys, client) = enrolled(&url);
         let outbox = Outbox::new(folder.path());
         assert_eq!(
-            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-8", &client),
+            outbox.send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-8",
+                client: &client,
+            }),
             Err(SendError::Refused(Refusal::RateLimited))
         );
         *limited.lock().unwrap() = false;
@@ -569,15 +656,15 @@ mod tests {
             Outbox::new(folder.path()),
         );
         let receipt = outbox2
-            .send(
-                &states2,
-                &keys2,
-                "local-1",
-                "/v1/dm",
-                &dm(),
-                "op-8",
-                &client,
-            )
+            .send(SendRequest {
+                states: &states2,
+                keys: &keys2,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-8",
+                client: &client,
+            })
             .unwrap();
         let sent = dm_requests(&seen);
         assert_eq!(sent.len(), 2);
@@ -585,15 +672,15 @@ mod tests {
         assert_eq!(created.lock().unwrap().len(), 1, "accepted once");
         assert_eq!(
             outbox2
-                .send(
-                    &states2,
-                    &keys2,
-                    "local-1",
-                    "/v1/dm",
-                    &dm(),
-                    "op-8",
-                    &client
-                )
+                .send(SendRequest {
+                    states: &states2,
+                    keys: &keys2,
+                    agent: "local-1",
+                    path: "/v1/dm",
+                    body: &dm(),
+                    request_key: "op-8",
+                    client: &client,
+                })
                 .unwrap(),
             receipt
         );
@@ -627,7 +714,15 @@ mod tests {
         let states = SenderStates::with_sync(folder.path(), state_sync);
         let outbox = Outbox::new(folder.path());
         assert!(outbox
-            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-9", &client)
+            .send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-9",
+                client: &client,
+            })
             .is_err());
         *drop.lock().unwrap() = false;
         // The operator disables the ref durably, then re-enables it, but the
@@ -651,7 +746,15 @@ mod tests {
         );
         let before = seen.lock().unwrap().len();
         assert_eq!(
-            outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-9", &client),
+            outbox.send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-9",
+                client: &client,
+            }),
             Err(SendError::Storage)
         );
         assert_eq!(
@@ -671,27 +774,27 @@ mod tests {
         let (folder, states, keys, client) = enrolled(&url);
         let outbox = Outbox::new(folder.path());
         let reply = serde_json::json!({"text": "x"});
-        let first = outbox.send(
-            &states,
-            &keys,
-            "local-1",
-            "/v1/messages/8/replies",
-            &reply,
-            "op-10",
-            &client,
-        );
+        let first = outbox.send(SendRequest {
+            states: &states,
+            keys: &keys,
+            agent: "local-1",
+            path: "/v1/messages/8/replies",
+            body: &reply,
+            request_key: "op-10",
+            client: &client,
+        });
         assert_eq!(first, Err(SendError::OriginalUnavailable));
         let sends = seen.lock().unwrap().len();
         assert_eq!(
-            outbox.send(
-                &states,
-                &keys,
-                "local-1",
-                "/v1/messages/8/replies",
-                &reply,
-                "op-10",
-                &client
-            ),
+            outbox.send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/messages/8/replies",
+                body: &reply,
+                request_key: "op-10",
+                client: &client,
+            }),
             first
         );
         assert_eq!(
@@ -723,12 +826,28 @@ mod tests {
             let (folder, states, keys, client) = enrolled(&url);
             let outbox = Outbox::new(folder.path());
             outbox
-                .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-11", &client)
+                .send(SendRequest {
+                    states: &states,
+                    keys: &keys,
+                    agent: "local-1",
+                    path: "/v1/dm",
+                    body: &dm(),
+                    request_key: "op-11",
+                    client: &client,
+                })
                 .unwrap();
             change_engine_ids(folder.path(), workspace, actor);
             let before = seen.lock().unwrap().len();
             assert_eq!(
-                outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-11", &client),
+                outbox.send(SendRequest {
+                    states: &states,
+                    keys: &keys,
+                    agent: "local-1",
+                    path: "/v1/dm",
+                    body: &dm(),
+                    request_key: "op-11",
+                    client: &client,
+                }),
                 Err(SendError::Unconfigured),
                 "accepted {workspace:?} {actor:?}"
             );
@@ -739,13 +858,29 @@ mod tests {
             let (folder, states, keys, client) = enrolled(&url);
             let outbox = Outbox::new(folder.path());
             assert!(outbox
-                .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-12", &client)
+                .send(SendRequest {
+                    states: &states,
+                    keys: &keys,
+                    agent: "local-1",
+                    path: "/v1/dm",
+                    body: &dm(),
+                    request_key: "op-12",
+                    client: &client,
+                })
                 .is_err());
             *drop.lock().unwrap() = false;
             change_engine_ids(folder.path(), workspace, actor);
             let before = seen.lock().unwrap().len();
             assert_eq!(
-                outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-12", &client),
+                outbox.send(SendRequest {
+                    states: &states,
+                    keys: &keys,
+                    agent: "local-1",
+                    path: "/v1/dm",
+                    body: &dm(),
+                    request_key: "op-12",
+                    client: &client,
+                }),
                 Err(SendError::Unconfigured),
                 "pending {workspace:?} {actor:?}"
             );
@@ -763,7 +898,15 @@ mod tests {
         let (folder, states, keys, client) = enrolled(&url);
         let outbox = Outbox::new(folder.path());
         outbox
-            .send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-13", &client)
+            .send(SendRequest {
+                states: &states,
+                keys: &keys,
+                agent: "local-1",
+                path: "/v1/dm",
+                body: &dm(),
+                request_key: "op-13",
+                client: &client,
+            })
             .unwrap();
         let file = std::fs::read_dir(folder.path().join("op-sender-outbox"))
             .unwrap()
@@ -786,7 +929,15 @@ mod tests {
             corrupt(&mut entry);
             std::fs::write(&file, serde_json::to_vec(&entry).unwrap()).unwrap();
             assert_eq!(
-                outbox.send(&states, &keys, "local-1", "/v1/dm", &dm(), "op-13", &client),
+                outbox.send(SendRequest {
+                    states: &states,
+                    keys: &keys,
+                    agent: "local-1",
+                    path: "/v1/dm",
+                    body: &dm(),
+                    request_key: "op-13",
+                    client: &client,
+                }),
                 Err(SendError::Storage)
             );
         }

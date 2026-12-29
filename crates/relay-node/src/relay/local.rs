@@ -2066,16 +2066,16 @@ impl LocalInjector {
                     Arc::new(muse_open::SystemReceipts::new(&open.store)),
                 )
             };
-        match muse_open::deliver(
-            journal,
+        match muse_open::deliver(muse_open::Delivery {
+            journal_dir: journal,
             courier,
             receipts,
-            &target,
+            target: &target,
             delivery_id,
             message_id,
-            &text,
-            muse_open::DELIVERY_TIMEOUT,
-        ) {
+            text: &text,
+            timeout: muse_open::DELIVERY_TIMEOUT,
+        }) {
             crate::relay::existing_session::Outcome::Delivered { .. } => InjectOutcome::Delivered,
             crate::relay::existing_session::Outcome::Retry(_) if hosted => {
                 InjectOutcome::Retry("Paseo could not take this message.".into())

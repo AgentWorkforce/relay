@@ -44,7 +44,7 @@ pub struct WorkspaceInfo {
 /// longer sends.
 /// A node-scoped credential asks its Control broker.
 pub async fn workspace_info(workspace: &Workspace) -> relaycast::Result<WorkspaceInfo> {
-    let http = sdk_gaps::workspace_http(workspace)?;
+    let http = sdk_gaps::workspace_http(workspace).map_err(|error| *error)?;
     let info = sdk_gaps::workspace_identity(&http).await?;
     Ok(WorkspaceInfo {
         id: info.id,
