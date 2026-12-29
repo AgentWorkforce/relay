@@ -180,6 +180,19 @@ fn settled(answer: &Result<Value, CloudError>) -> bool {
     )
 }
 
+/// Why a failed read means the item is gone for good: the inbox answers a
+/// cancelled item's read with 410, so the question closes now rather than
+/// at its expiry. Any other failure, 404 included (it cannot tell a gone
+/// item from one this agent may not see yet), is read again later.
+fn gone(error: &CloudError) -> Option<String> {
+    match error {
+        CloudError::Status { status: 410, .. } => {
+            Some("the inbox no longer has it (HTTP 410)".into())
+        }
+        _ => None,
+    }
+}
+
 /// How often the items left open on disk are looked at again.
 #[cfg(not(test))]
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
@@ -709,10 +722,17 @@ signed in"
                 }
                 let mut body = owner_inbox::read_body(item);
                 prove(&mut body, registration, token);
-                let Ok(view) = post(self.plugins.cloud.as_ref(), bound, body).await else {
-                    // Unreachable or refused for now: looked at again later.
-                    failing = failing.saturating_add(1);
-                    continue;
+                let view = match post(self.plugins.cloud.as_ref(), bound, body).await {
+                    Ok(view) => view,
+                    Err(error) => {
+                        if let Some(why) = gone(&error) {
+                            closed = Some(why);
+                            break;
+                        }
+                        // Unreachable or refused for now: looked at again later.
+                        failing = failing.saturating_add(1);
+                        continue;
+                    }
                 };
                 failing = 0;
                 match owner_inbox::status(&questions[index], &view) {
@@ -1215,6 +1235,21 @@ mod tests {
             Delivered::Done
         ));
         assert_eq!(records().get(&gone).map(|r| r.state), Some(State::Expired));
+    }
+
+    #[test]
+    fn only_a_gone_item_closes_the_question_on_a_failed_read() {
+        let status = |status| CloudError::Status {
+            status,
+            message: None,
+            code: None,
+        };
+        assert!(gone(&status(410)).is_some());
+        for transient in [404, 409, 429, 500, 503] {
+            assert!(gone(&status(transient)).is_none(), "{transient}");
+        }
+        assert!(gone(&CloudError::SignedOut).is_none());
+        assert!(gone(&CloudError::Rejected).is_none());
     }
 
     #[test]
