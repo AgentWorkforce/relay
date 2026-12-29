@@ -54,6 +54,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// The list is re-read on change; this notices a core that stopped answering.
 const REREAD_EVERY: Duration = Duration::from_secs(30);
 const ANSWER_WITHIN: Duration = Duration::from_secs(20);
+/// Requests a tool may have waiting. More would only pile up.
+const REQUESTS_MOST: usize = 256;
 /// After stdin closes, a tool still reading gets the last lines.
 const FLUSH_WITHIN: Duration = Duration::from_secs(1);
 const RETRY_FIRST: Duration = Duration::from_millis(500);
@@ -137,11 +139,11 @@ pub fn run(choice: CoreChoice, socket: Option<&Path>) -> Result<()> {
 }
 
 /// Stdin's lines, on a thread of their own; both channels close at EOF or at
-/// a line longer than a bridge request may be. Unbounded, so that requests
-/// nobody handles yet cannot hide the EOF behind them.
-fn stdin_lines() -> (mpsc::UnboundedReceiver<String>, watch::Receiver<()>) {
+/// a line longer than a bridge request may be. More than [`REQUESTS_MOST`]
+/// waiting ends them too: waiting for room would hide the EOF.
+fn stdin_lines() -> (mpsc::Receiver<String>, watch::Receiver<()>) {
     use std::io::{BufRead, Read};
-    let (lines, receiver) = mpsc::unbounded_channel();
+    let (lines, receiver) = mpsc::channel(REQUESTS_MOST);
     let (reading, open) = watch::channel(());
     std::thread::spawn(move || {
         let _reading = reading;
@@ -151,7 +153,7 @@ fn stdin_lines() -> (mpsc::UnboundedReceiver<String>, watch::Receiver<()>) {
             let read = (&mut input)
                 .take(MAX_FRAME_BYTES as u64 + 1)
                 .read_line(&mut line);
-            if !matches!(read, Ok(1..=MAX_FRAME_BYTES)) || lines.send(line).is_err() {
+            if !matches!(read, Ok(1..=MAX_FRAME_BYTES)) || lines.try_send(line).is_err() {
                 return;
             }
         }
@@ -505,7 +507,7 @@ struct Observe {
 struct Done;
 
 impl Observe {
-    async fn stream(mut self, mut requests: mpsc::UnboundedReceiver<String>) -> Result<()> {
+    async fn stream(mut self, mut requests: mpsc::Receiver<String>) -> Result<()> {
         let mut retry = RETRY_FIRST;
         // Until when only the core that was lost is tried again.
         let mut grace: Option<Instant> = None;
@@ -582,7 +584,7 @@ impl Observe {
         &mut self,
         mut link: Link,
         list: Value,
-        requests: &mut mpsc::UnboundedReceiver<String>,
+        requests: &mut mpsc::Receiver<String>,
     ) -> std::result::Result<(Missing, Source), Done> {
         self.connected(&link).await?;
         self.sessions(list).await?;

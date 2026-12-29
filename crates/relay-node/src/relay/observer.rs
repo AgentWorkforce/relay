@@ -32,7 +32,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The observer's data directory, beside the desktop app's. The name makes
 /// it a profile build (`outbound::Build`), which owns no shared integration.
@@ -106,15 +106,13 @@ pub(crate) async fn run(
 /// A client that connects as the observer stops is closed unanswered and
 /// starts another, as after any lost connection.
 async fn retire(core: Arc<Core>, idle: Duration) {
-    let mut last_seen = Instant::now();
-    while !core.stopping() {
-        if core.bridge_clients.load(SeqCst) > 0 {
-            last_seen = Instant::now();
-        } else if last_seen.elapsed() >= idle {
+    let mut clients = core.bridge_clients.subscribe();
+    while clients.wait_for(|count| *count == 0).await.is_ok() {
+        // Any client since, however brief, starts the wait over.
+        if tokio::time::timeout(idle, clients.changed()).await.is_err() {
             core.request_shutdown();
             return;
         }
-        tokio::time::sleep(idle.min(Duration::from_secs(1))).await;
     }
 }
 
@@ -123,14 +121,14 @@ pub(crate) struct OpenConnection(Arc<Core>);
 
 impl OpenConnection {
     pub(crate) fn new(core: Arc<Core>) -> OpenConnection {
-        core.bridge_clients.fetch_add(1, SeqCst);
+        core.bridge_clients.send_modify(|count| *count += 1);
         OpenConnection(core)
     }
 }
 
 impl Drop for OpenConnection {
     fn drop(&mut self) {
-        self.0.bridge_clients.fetch_sub(1, SeqCst);
+        self.0.bridge_clients.send_modify(|count| *count -= 1);
     }
 }
 
@@ -175,6 +173,23 @@ mod tests {
             .expect("it retires")
             .unwrap();
         assert!(*stopping.borrow());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_brief_client_starts_the_wait_over() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core(home.path());
+        let _stopping = core.shutdown_requested();
+        let started = tokio::time::Instant::now();
+        let retiring = tokio::spawn(retire(core.clone(), IDLE));
+        tokio::time::sleep(IDLE - Duration::from_millis(800)).await;
+        let client = OpenConnection::new(core.clone());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(client);
+        let gone = started.elapsed();
+        retiring.await.unwrap();
+        assert!(core.stopping());
+        assert!(started.elapsed() >= gone + IDLE);
     }
 
     #[test]

@@ -267,7 +267,7 @@ pub struct Core {
     /// `observer::METHODS` and nothing shared with other cores is written.
     pub(crate) observer: std::sync::atomic::AtomicBool,
     /// Bridge connections open now; an observer stops once it has none.
-    pub(crate) bridge_clients: std::sync::atomic::AtomicUsize,
+    pub(crate) bridge_clients: tokio::sync::watch::Sender<usize>,
     /// The spawn node, while spawns are on (`relay::spawn`).
     pub(crate) spawn_node: tokio::sync::Mutex<Option<crate::relay::spawn::node::SpawnNode>>,
     /// The workspace's leaders, read on first need (`relay::leaders`).

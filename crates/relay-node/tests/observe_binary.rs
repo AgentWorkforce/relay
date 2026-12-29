@@ -91,6 +91,16 @@ impl Drop for Running {
     }
 }
 
+impl Running {
+    fn ends(&mut self, otherwise: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "{otherwise}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 struct Observe {
     child: Running,
     stdin: Option<ChildStdin>,
@@ -359,11 +369,26 @@ fn it_stops_with_stdin_even_when_its_output_is_not_read() {
     std::thread::sleep(Duration::from_millis(500));
     assert!(child.0.try_wait().unwrap().is_none());
     drop(stdin);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while child.0.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "it waits for its reader");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    child.ends("it waits for its reader");
+}
+
+/// Nor do requests pile up without end.
+#[test]
+fn it_stops_when_too_many_requests_wait() {
+    let home = Home::new();
+    let mut child = Running(
+        home.command(&["observe", "--core", "existing"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = child.0.stdin.take().unwrap();
+    let request = json!({ "id": "x".repeat(8 * 1024) }).to_string();
+    // Fails once `observe` has gone.
+    let _ = (0..2000).try_for_each(|_| writeln!(stdin, "{request}"));
+    child.ends("it takes requests without end");
 }
 
 /// Hermes is only asked whether its API answers, so an observer lists it.
