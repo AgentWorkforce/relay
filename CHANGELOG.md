@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(deps): upgrade tar to 8 and patch css-what and parse5 (#2545, willwashburn, 2026-12-29)
 - fix(connect): poll for approval without waiting for the browser (#2426, DivyamTalwar, 2026-12-29)
 - fix(cli): show safe cloud failure details (#1848, OmkarBansod02, 2026-12-29)
 - fix(relay-node): stop quadratic process scans on Windows (#2143, tcaselli, 2026-12-29)
