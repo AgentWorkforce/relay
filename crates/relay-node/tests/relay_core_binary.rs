@@ -283,7 +283,7 @@ fn stock_listener(home: &std::path::Path) -> std::os::unix::net::UnixListener {
     production
 }
 
-const COPILOT_PROFILE_NOT_RUNNING: &[u8] = b"[copilot-hook] The selected Agent Relay profile is not running: it has no session socket. Start or restart that profile, then retry.\n";
+const COPILOT_PROFILE_NOT_RUNNING: &str = "[Agent Relay] The Agent Relay app for this Copilot setup is not running, so this chat is not connected to Agent Relay. Open the app to connect this chat. (Build: acme)\n";
 
 /// A profile build that is not running (no pointer and no socket of its
 /// own): its hooks stay quiet and successful, never ask Agent Relay, and
@@ -294,15 +294,11 @@ fn copilot_profile_that_is_not_running_reports_recovery_without_contacting_produ
     let home = tempfile::tempdir().unwrap();
     let production = stock_listener(home.path());
 
-    for (event, stderr) in [("start", COPILOT_PROFILE_NOT_RUNNING), ("before", b"")] {
+    for (event, stderr) in [("start", COPILOT_PROFILE_NOT_RUNNING), ("before", "")] {
         let output = run_copilot_profile_hook(home.path(), event);
         assert_eq!(output.status.code(), Some(0), "{event}");
         assert_eq!(output.stdout, b"", "{event}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            String::from_utf8_lossy(stderr),
-            "{event}"
-        );
+        assert_eq!(String::from_utf8_lossy(&output.stderr), stderr, "{event}");
     }
     assert_eq!(
         production.accept().err().map(|err| err.kind()),
@@ -357,7 +353,7 @@ fn copilot_profile_hook_without_a_pointer_asks_its_own_default_socket() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !stderr.contains(String::from_utf8_lossy(COPILOT_PROFILE_NOT_RUNNING).trim_end()),
+        !stderr.contains(COPILOT_PROFILE_NOT_RUNNING.trim_end()),
         "{stderr}"
     );
     assert_eq!(
