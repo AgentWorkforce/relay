@@ -5,11 +5,9 @@ import { describe, expect, it, vi } from 'vitest';
  * Gated proof for issue #1430.
  *
  * These arms live here, under `packages/cli`, rather than beside the other
- * placement tests in `packages/sdk/src/messaging/placement.test.mts`, because
- * the root vitest config — the only JS suite CI runs — excludes
- * `packages/sdk/**`. The load-bearing arms have to sit in a suite that actually
- * runs, or a later refactor reverts the fix with CI green, which is the very
- * failure shape this change exists to prevent.
+ * placement tests in `packages/sdk/src/messaging/placement.test.mts`. They were
+ * placed here when the root vitest config excluded `packages/sdk/**`. The
+ * assertions stay with the CLI requester they cover.
  *
  * Every arm is a deterministic requester-level fixture. None of them touches a
  * real node, and none of them passes merely because a node replied correctly —
