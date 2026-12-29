@@ -673,7 +673,7 @@ impl Core {
             || self
                 .owner_input_unsaved
                 .lock()
-                .expect("unsaved pin lock holder panicked")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&(
                     registration.base_url.clone(),
                     registration.agent_id.clone(),
@@ -736,7 +736,7 @@ impl Core {
         // save without leaving the rejected pin in the transactional store.
         self.owner_input_unsaved
             .lock()
-            .expect("unsaved pin lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key.clone());
         let saved = matches!(
             self.store.update_latest(|store| {
@@ -785,7 +785,7 @@ impl Core {
             let _ = fence::clear(&self.config.app_data_dir, &intent);
             self.owner_input_unsaved
                 .lock()
-                .expect("unsaved pin lock holder panicked")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&key);
         }
         pinned

@@ -1012,7 +1012,7 @@ impl OpenCodeInjector {
         if let Some(variant) = &options.reasoning_effort {
             payload["variant"] = json!(variant);
         }
-        let body = serde_json::to_vec(&payload).unwrap();
+        let body = payload.to_string().into_bytes();
         let prompt = format!("{base}/session/{}/prompt_async", request.binding.session_id);
         // All provider reads are complete. Recheck the core's current owner,
         // scope and opt-in at the last boundary before mutating this session.
@@ -1356,27 +1356,22 @@ impl OpenCodeInjector {
                 None,
                 Duration::from_secs(10),
             );
-            match user.as_ref().map(|user| user.status) {
-                Some(401 | 403) => return Outcome::InDoubt(Failure::AuthenticationRefused),
-                Some(200) => {
-                    match user_message_state(&user.as_ref().unwrap().body, request, user_message_id)
-                    {
-                        UserMessageState::Matched => {
-                            return self.complete(request, user_message_id)
-                        }
-                        // OpenCode can publish the message envelope before its
-                        // parts are materialized. Keep polling the exact
-                        // deterministic id; a temporary empty envelope is neither
-                        // acceptance nor a mismatch.
-                        UserMessageState::Pending => {}
-                        UserMessageState::Mismatch => {
-                            return Outcome::InDoubt(Failure::SessionMismatch)
-                        }
+            match user.as_ref().map(|user| (user.status, user.body.as_slice())) {
+                Some((401 | 403, _)) => return Outcome::InDoubt(Failure::AuthenticationRefused),
+                Some((200, body)) => match user_message_state(body, request, user_message_id) {
+                    UserMessageState::Matched => return self.complete(request, user_message_id),
+                    // OpenCode can publish the message envelope before its
+                    // parts are materialized. Keep polling the exact
+                    // deterministic id; a temporary empty envelope is neither
+                    // acceptance nor a mismatch.
+                    UserMessageState::Pending => {}
+                    UserMessageState::Mismatch => {
+                        return Outcome::InDoubt(Failure::SessionMismatch)
                     }
-                }
+                },
                 // Not there yet, or a transient failure: keep reading until
                 // the deadline, never sending again.
-                Some(404) | Some(429) | Some(500..=599) | None => {}
+                Some((404 | 429 | 500..=599, _)) | None => {}
                 Some(_) => return Outcome::InDoubt(Failure::ProviderRefused),
             }
             self.clock.sleep(Duration::from_millis(250));

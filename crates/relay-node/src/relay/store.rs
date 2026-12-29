@@ -602,9 +602,11 @@ impl DesktopIdentityClear {
             .iter()
             .map(|field| format!("{}:{field}", field.len()))
             .collect::<String>();
-        let mut bytes: [u8; 16] = Sha256::digest(material.as_bytes())[..16]
-            .try_into()
-            .expect("SHA-256 has sixteen prefix bytes");
+        let digest = Sha256::digest(material.as_bytes());
+        let mut bytes = [0u8; 16];
+        for (dst, src) in bytes.iter_mut().zip(digest.iter()) {
+            *dst = *src;
+        }
         // RFC 9562 version 8: an application-defined UUID with the standard
         // variant, carrying this deterministic SHA-256 prefix.
         bytes[6] = (bytes[6] & 0x0f) | 0x80;
@@ -2883,7 +2885,13 @@ impl StoreHandle {
     }
 
     pub fn read<T>(&self, read: impl FnOnce(&Store) -> T) -> T {
-        read(&self.inner.lock().unwrap().store)
+        read(
+            &self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .store,
+        )
     }
 
     pub fn snapshot(&self) -> Store {
@@ -2898,7 +2906,10 @@ impl StoreHandle {
     }
 
     fn update_now<T>(&self, change: impl FnOnce(&mut Store) -> T) -> Result<T, StoreError> {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = state.store.clone();
         let result = change(&mut state.store);
         if state.store == before {
@@ -2927,7 +2938,10 @@ impl StoreHandle {
     /// the save fails: for delivery records, where forgetting that a message
     /// was injected would inject it again. A later `flush` makes it durable.
     pub fn remember<T>(&self, change: impl FnOnce(&mut Store) -> T) -> Result<T, StoreError> {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = change(&mut state.store);
         drop(state);
         self.flush().map(|_| result)
@@ -2939,7 +2953,10 @@ impl StoreHandle {
     }
 
     fn flush_now(&self) -> Result<(), StoreError> {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let error_before = state.error();
         let store = state.store.clone();
         let outcome = match state.file.save(&store) {
@@ -2961,12 +2978,22 @@ impl StoreHandle {
     /// Changes the launched agents' relaygate registrations, which live in
     /// memory alone: nothing is saved.
     pub fn launch_gates<T>(&self, change: impl FnOnce(&mut LaunchGates) -> T) -> T {
-        change(&mut self.inner.lock().unwrap().store.launch_gates)
+        change(
+            &mut self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .store
+                .launch_gates,
+        )
     }
 
     /// Why the store could not be saved last time, or could not be read.
     pub fn error(&self) -> Option<String> {
-        self.inner.lock().unwrap().error()
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .error()
     }
 }
 

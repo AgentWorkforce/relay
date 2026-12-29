@@ -176,7 +176,7 @@ impl KeyedLocks {
     pub(crate) fn get(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(key.into())
             .or_default()
             .clone()
@@ -548,7 +548,12 @@ impl Core {
     }
 
     pub(crate) fn claim_name(&self, name: &str) -> Result<(), RpcError> {
-        if self.claiming.lock().unwrap().insert(name.into()) {
+        if self
+            .claiming
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.into())
+        {
             Ok(())
         } else {
             Err(RpcError::new(
@@ -580,7 +585,10 @@ impl Core {
     }
 
     pub(crate) fn release_name(&self, name: &str) {
-        self.claiming.lock().unwrap().remove(name);
+        self.claiming
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
     }
 
     /// Puts the session `target` names on the relay, if discovery finds it.
@@ -1287,17 +1295,24 @@ impl Core {
                 }) {
                     return Err(RpcError::new(ErrorKind::Refused, "The signed-in workspace changed during relink. Connect the intended workspace and retry."));
                 }
-                if !store.registration_for(&registration.target).is_some_and(|current| {
-                    current.agent_id == expected.agent_id && current.base_url == expected.base_url
-                        && current.workspace_key == expected.workspace_key
-                        && current.display_name() == expected.display_name()
-                        && current.archived_at.is_none() && current.spawn.is_none()
-                        && current.gate.is_none() && current.webhook.is_none()
-                        && current.integrations.as_ref().is_none_or(|entries| entries.is_empty())
-                }) {
+                let Some(current) = store.registration_for(&registration.target) else {
+                    return Err(busy());
+                };
+                if !(current.agent_id == expected.agent_id
+                    && current.base_url == expected.base_url
+                    && current.workspace_key == expected.workspace_key
+                    && current.display_name() == expected.display_name()
+                    && current.archived_at.is_none()
+                    && current.spawn.is_none()
+                    && current.gate.is_none()
+                    && current.webhook.is_none()
+                    && current
+                        .integrations
+                        .as_ref()
+                        .is_none_or(|entries| entries.is_empty()))
+                {
                     return Err(busy());
                 }
-                let current = store.registration_for(&registration.target).expect("checked above");
                 // Preferences can change while the registration request is in
                 // flight. Carry the latest values from this locked store read.
                 let mut replacement = registration.clone();
@@ -1322,8 +1337,15 @@ impl Core {
             if let Some(repository) = &repository {
                 store.agent_repositories.insert(registration.agent_id.clone(), repository.clone());
             }
-            Ok(store.registration_named(&registration.name)
-                .expect("Store::add inserted the registration").clone())
+            store
+                .registration_named(&registration.name)
+                .cloned()
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorKind::Internal,
+                        format!("@{} was not found after saving.", agent.name),
+                    )
+                })
         });
         let undo = || async {
             if self.store.read(|store| {
@@ -1908,7 +1930,10 @@ impl Core {
         // `connect_detected_tools` is saved under the lock the default pass
         // reads it under, so a pass either finishes before an opt-out is
         // answered or sees it.
-        let _changing = self.integration_settings.lock().unwrap();
+        let _changing = self
+            .integration_settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let write = self.save_store_settings(changes)?;
         let applied = (|| -> Result<(), RpcError> {
             for (key, value) in changes {
@@ -1976,7 +2001,12 @@ impl Core {
     pub fn agents_list(&self) -> Agents {
         let store = self.store.snapshot();
         let status = self.status();
-        let errors = self.delivery.lock().unwrap().queue_errors.clone();
+        let errors = self
+            .delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue_errors
+            .clone();
         let stalls = self.inbox_stalls();
         // An archived agent is listed as archived while its removal is
         // pending, never as still on the relay.
@@ -2044,7 +2074,12 @@ impl Core {
                 machine_address: Some(r.machine_address(&self.machine_prefix)),
             })
             .collect();
-        for (name, (registration, token)) in self.retiring.lock().unwrap().iter() {
+        for (name, (registration, token)) in self
+            .retiring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
             if !targets.iter().any(|t| &t.agent == name) {
                 targets.push(PushTarget {
                     agent: name.clone(),
@@ -2151,7 +2186,10 @@ impl Core {
                 .unwrap_or_else(|e| e.into_inner()) =
                 Some((std::time::Instant::now(), live.clone()));
             // Relay Connect credentials follow the same running sessions.
-            self.connect.lock().unwrap().observe_live_targets(live);
+            self.connect
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_live_targets(live);
         } else {
             *self
                 .runtime_presence
@@ -2257,7 +2295,10 @@ impl Core {
             // so every device sees the change at once. Each change stays
             // pending until Relaycast confirms it, retried every pass.
             {
-                let mut pending = self.presence_pending.lock().unwrap();
+                let mut pending = self
+                    .presence_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 for name in &gone {
                     pending.insert(name.to_string(), "idle");
                 }

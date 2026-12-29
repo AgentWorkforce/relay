@@ -290,11 +290,7 @@ impl Permit {
 
     /// The plugin's own value, or the permit back when it is another type.
     pub fn downcast<T: std::any::Any>(self) -> Result<Box<T>, Permit> {
-        if self.0.is::<T>() {
-            Ok(self.0.downcast::<T>().unwrap_or_else(|_| unreachable!()))
-        } else {
-            Err(self)
-        }
+        self.0.downcast::<T>().map_err(Permit)
     }
 }
 

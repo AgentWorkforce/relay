@@ -1525,7 +1525,7 @@ impl LocalInjector {
         let cached = self
             .fleet_codex
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&target.key())
             .map(|cached| cached.binding.clone());
         if exact_names.is_empty() && catalog_names.is_empty() && cached.is_none() {
@@ -1557,12 +1557,11 @@ impl LocalInjector {
                 Err(FleetCodexBindingError::Refused(reason)) => refused = Some(reason),
             }
         }
-        match bound.as_slice() {
-            [binding] => FleetCodexResolution::Bound(binding.clone()),
-            [] if unavailable.is_some() => FleetCodexResolution::Unavailable(unavailable.unwrap()),
-            [] if refused.is_some() => FleetCodexResolution::Refused(refused.unwrap()),
-            [] if cached.is_some() => {
-                let binding = cached.unwrap();
+        match (bound.as_slice(), unavailable, refused, cached) {
+            ([binding], _, _, _) => FleetCodexResolution::Bound(binding.clone()),
+            ([], Some(reason), _, _) => FleetCodexResolution::Unavailable(reason),
+            ([], None, Some(reason), _) => FleetCodexResolution::Refused(reason),
+            ([], None, None, Some(binding)) => {
                 if catalog_names.contains(&binding.worker_name) {
                     FleetCodexResolution::Unavailable(
                         "The fleet Codex worker is restarting its provider process.".into(),
@@ -1588,10 +1587,12 @@ impl LocalInjector {
                     }
                 }
             }
-            [] if !catalog_names.is_empty() => FleetCodexResolution::Unavailable(
-                "The fleet broker has not published this local Codex worker yet.".into(),
-            ),
-            [] => FleetCodexResolution::NotManaged,
+            ([], None, None, None) if !catalog_names.is_empty() => {
+                FleetCodexResolution::Unavailable(
+                    "The fleet broker has not published this local Codex worker yet.".into(),
+                )
+            }
+            ([], None, None, None) => FleetCodexResolution::NotManaged,
             _ => FleetCodexResolution::Refused(
                 "More than one fleet worker claims this Codex thread.".into(),
             ),
@@ -1858,7 +1859,7 @@ impl LocalInjector {
                 let cancelled = Arc::new(AtomicBool::new(false));
                 self.managed_cancellations
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .insert(key.clone(), cancelled.clone());
                 let request = opencode_existing::Request {
                     binding: &binding,
@@ -1870,7 +1871,10 @@ impl LocalInjector {
                     cancelled: &cancelled,
                 };
                 let outcome = injector.inject(&request);
-                self.managed_cancellations.lock().unwrap().remove(&key);
+                self.managed_cancellations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
                 match outcome {
                     opencode_existing::Outcome::Completed { .. } => InjectOutcome::Delivered,
                     opencode_existing::Outcome::Waiting(_) => {
@@ -2271,12 +2275,12 @@ impl Injector for LocalInjector {
         let pinned = self
             .input_route_pins
             .lock()
-            .expect("route pin lock holder panicked")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
         if pinned && not_submitted {
             self.input_stores
                 .lock()
-                .expect("input store lock holder panicked")
+                .unwrap_or_else(|e| e.into_inner())
                 .retain(|(original, _)| *original != key);
         }
     }
@@ -2285,11 +2289,11 @@ impl Injector for LocalInjector {
         let key = (target.key(), message_id.into());
         self.input_route_pins
             .lock()
-            .expect("route pin lock holder panicked")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
         self.input_stores
             .lock()
-            .expect("input store lock holder panicked")
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|(original, _)| *original != key);
     }
 
@@ -2489,7 +2493,12 @@ impl Injector for LocalInjector {
             SessionKind::OpenCode | SessionKind::OpenCodeOpen
         ) {
             let key = format!("{}\0{message_id}", target.key());
-            if let Some(cancelled) = self.managed_cancellations.lock().unwrap().get(&key) {
+            if let Some(cancelled) = self
+                .managed_cancellations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
                 cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }

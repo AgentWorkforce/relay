@@ -227,7 +227,10 @@ impl Core {
                     not_before: Instant::now(),
                 };
                 cleanup.wait_after(&error);
-                self.gate_cleanups.lock().unwrap().push(cleanup);
+                self.gate_cleanups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(cleanup);
             }
             self.hub.activity(
                 Level::Warning,
@@ -302,7 +305,10 @@ impl Core {
         let name = cleanup.name.clone();
         if self.claim_name(&name).is_err() {
             cleanup.not_before = Instant::now() + RENEW_RETRY;
-            self.gate_cleanups.lock().unwrap().push(cleanup);
+            self.gate_cleanups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(cleanup);
             return;
         }
         let failed = {
@@ -313,7 +319,10 @@ impl Core {
         self.release_name(&name);
         if let Some(error) = failed {
             cleanup.wait_after(&error);
-            self.gate_cleanups.lock().unwrap().push(cleanup);
+            self.gate_cleanups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(cleanup);
             self.hub.activity(
                 Level::Warning,
                 format!("@{name} could not be removed from relaygate yet: {error}."),
@@ -404,7 +413,10 @@ impl Core {
     /// without a gate, so this does nothing there.
     pub(crate) async fn retry_gate_cleanups(&self) {
         let due: Vec<GateCleanup> = {
-            let mut cleanups = self.gate_cleanups.lock().unwrap();
+            let mut cleanups = self
+                .gate_cleanups
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if cleanups.is_empty() {
                 return;
             }
@@ -505,13 +517,21 @@ impl Core {
 
     /// Why `name`'s last renewal failed, if it did.
     pub(crate) fn gate_error(&self, name: &str) -> Option<String> {
-        self.gate_renewals.lock().unwrap().errors.get(name).cloned()
+        self.gate_renewals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .errors
+            .get(name)
+            .cloned()
     }
 
     /// Forgets a gate agent's renewal state: it was registered anew or
     /// removed.
     pub(crate) fn forget_gate_renewal(&self, name: &str) {
-        let mut renewals = self.gate_renewals.lock().unwrap();
+        let mut renewals = self
+            .gate_renewals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         renewals.not_before.remove(name);
         renewals.stopped.remove(name);
         renewals.errors.remove(name);
@@ -570,7 +590,10 @@ impl Core {
     /// and why it failed. Foreground enrolments honour it as well as the
     /// background renewal.
     pub(crate) fn person_renewal_wait(&self, channel: &str) -> Option<(Duration, Option<String>)> {
-        let renewals = self.gate_renewals.lock().unwrap();
+        let renewals = self
+            .gate_renewals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let wait = renewals
             .not_before
             .get(channel)?
@@ -589,7 +612,10 @@ impl Core {
             .retry_after_secs
             .map(Duration::from_secs)
             .unwrap_or(RENEW_RETRY);
-        let mut renewals = self.gate_renewals.lock().unwrap();
+        let mut renewals = self
+            .gate_renewals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         renewals.not_before.insert(channel.into(), wait_until(wait));
         if stop {
             renewals.stopped.insert(channel.into());
@@ -626,7 +652,10 @@ impl Core {
     }
 
     fn may_renew(&self, name: &str) -> bool {
-        let renewals = self.gate_renewals.lock().unwrap();
+        let renewals = self
+            .gate_renewals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         !renewals.stopped.contains(name)
             && renewals
                 .not_before
@@ -677,7 +706,13 @@ impl Core {
             None if !gate.due(chrono::Utc::now()) => return Renewal::NotRenewed,
             _ => {}
         }
-        if self.gate_renewals.lock().unwrap().stopped.contains(name) {
+        if self
+            .gate_renewals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped
+            .contains(name)
+        {
             return Renewal::Stopped;
         }
         if !self.may_renew(name) {
@@ -685,7 +720,7 @@ impl Core {
         }
         self.gate_renewals
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .not_before
             .insert(name.into(), Instant::now() + RENEW_SPACING);
         // A launched agent's registration has no recovery proof: it is
@@ -792,7 +827,10 @@ impl Core {
             }
         }
         {
-            let mut renewals = self.gate_renewals.lock().unwrap();
+            let mut renewals = self
+                .gate_renewals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             renewals.errors.remove(name);
         }
         // The push channel restarts with the new token.
@@ -849,7 +887,7 @@ impl Core {
         let waiting = self
             .gate_renewals
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .patch_not_before
             .get(base)
             .is_some_and(|at| *at > Instant::now());
@@ -900,7 +938,10 @@ impl Core {
             // Worked out before the lock is taken; an earlier wait still
             // running is never shortened by a later, shorter answer.
             let until = wait_until(retry_after.unwrap_or(RENEW_RETRY));
-            let mut renewals = self.gate_renewals.lock().unwrap();
+            let mut renewals = self
+                .gate_renewals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             keep_later(&mut renewals.patch_not_before, base, until);
         }
         result.map(drop).map_err(|error| match error {
@@ -934,7 +975,10 @@ impl Core {
     fn renewal_failed(&self, name: &str, message: String, wait: Option<Duration>, stop: bool) {
         {
             let until = wait.map(wait_until);
-            let mut renewals = self.gate_renewals.lock().unwrap();
+            let mut renewals = self
+                .gate_renewals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(until) = until {
                 renewals.not_before.insert(name.into(), until);
             }

@@ -316,7 +316,11 @@ async fn forward_events(
                 // and the new receiver resumes right after it.
                 let (resumed, snapshot) = core.hub().resync();
                 events = resumed;
-                if !topics.lock().unwrap().contains(&Topic::Status) {
+                if !topics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(&Topic::Status)
+                {
                     continue;
                 }
                 snapshot
@@ -327,7 +331,10 @@ async fn forward_events(
         let wanted = if shutdown {
             *greeted.borrow()
         } else {
-            topics.lock().unwrap().contains(&event.topic)
+            topics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&event.topic)
         };
         if wanted && lines.send(event.notification().to_string()).await.is_err() {
             return;
@@ -447,7 +454,10 @@ async fn dispatch(
     match name {
         method::Subscribe::NAME => {
             answer::<method::Subscribe, _>(raw, |request| async move {
-                let mut topics = session.topics.lock().unwrap();
+                let mut topics = session
+                    .topics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 topics.extend(request.topics);
                 Ok(Subscribed {
                     topics: sorted(&topics),
@@ -458,7 +468,10 @@ async fn dispatch(
         }
         method::Unsubscribe::NAME => {
             answer::<method::Unsubscribe, _>(raw, |request| async move {
-                let mut topics = session.topics.lock().unwrap();
+                let mut topics = session
+                    .topics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for topic in request.topics {
                     topics.remove(&topic);
                 }
@@ -616,7 +629,13 @@ async fn extension_call(
 }
 
 fn to_line(response: &Response) -> String {
-    serde_json::to_string(response).unwrap()
+    serde_json::to_string(response).unwrap_or_else(|_| {
+        let error = RpcError::new(ErrorKind::Internal, "Response could not be encoded.");
+        let fallback = Response::err(response.id.clone(), error);
+        serde_json::to_string(&fallback).unwrap_or_else(|_| {
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Response could not be encoded.","data":{"kind":"internal","retryable":false}}}"#.to_string()
+        })
+    })
 }
 
 #[cfg(test)]

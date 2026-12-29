@@ -631,7 +631,10 @@ impl Core {
     /// now. Anything read for another account is forgotten.
     pub(crate) fn current_identity(&self) -> Option<PersonIdentity> {
         let key = self.plugins.cloud.account().map(|a| account_key(&a));
-        let mut state = self.messaging.lock().unwrap();
+        let mut state = self
+            .messaging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match (&state.identity, key) {
             (Some((owner, identity)), Some(key)) if *owner == key => Some(identity.clone()),
             (None, _) => None,
@@ -738,7 +741,10 @@ impl Core {
             base_url,
         };
         {
-            let mut state = self.messaging.lock().unwrap();
+            let mut state = self
+                .messaging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state
                 .identity
                 .as_ref()
@@ -835,12 +841,20 @@ impl Core {
 
     /// Whether relaygate rejected `token`, your identity's `rg_` token.
     fn person_token_refused(&self, token: &Secret) -> bool {
-        self.messaging.lock().unwrap().refused.as_ref() == Some(token)
+        self.messaging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refused
+            .as_ref()
+            == Some(token)
     }
 
     /// Whether your identity's `rg_` token (gate-only) is due for renewal.
     pub(crate) fn person_gate_due(&self) -> bool {
-        let state = self.messaging.lock().unwrap();
+        let state = self
+            .messaging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state
             .gate
             .as_ref()
@@ -849,7 +863,10 @@ impl Core {
 
     /// Whether your identity's `rg_` token (gate-only) has expired.
     fn person_gate_expired(&self) -> bool {
-        let state = self.messaging.lock().unwrap();
+        let state = self
+            .messaging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state
             .gate
             .as_ref()
@@ -858,7 +875,10 @@ impl Core {
 
     /// The renewal key of your gate identity, `@name`, when it is held.
     pub(crate) fn person_gate_channel(&self) -> Option<String> {
-        let state = self.messaging.lock().unwrap();
+        let state = self
+            .messaging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.gate.as_ref()?;
         state
             .identity
@@ -892,7 +912,10 @@ impl Core {
         let lock = self.gate_locks.get(&channel);
         let _enrolling = lock.lock().await;
         if let Some(refused) = refused {
-            let mut state = self.messaging.lock().unwrap();
+            let mut state = self
+                .messaging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state
                 .identity
                 .as_ref()
@@ -937,7 +960,10 @@ impl Core {
             base_url: gate_url.to_owned(),
         };
         {
-            let mut state = self.messaging.lock().unwrap();
+            let mut state = self
+                .messaging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state
                 .identity
                 .as_ref()
@@ -979,7 +1005,10 @@ impl Core {
     /// A reply arrived for you, or your socket came up: any open
     /// conversation re-reads, and exact-address lookups may now find proof.
     pub(crate) fn person_woke(&self) {
-        self.messaging.lock().unwrap().forget_misses(None);
+        self.messaging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_misses(None);
         self.hub.invalidated(Listing::Messages);
     }
 
@@ -1040,7 +1069,7 @@ impl Core {
         let mut state = self
             .messaging
             .lock()
-            .expect("messaging lock holder panicked");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(conversation) = &sent.conversation_id {
             state.conversations.insert(
                 (identity.name.clone(), endpoint.key()),
@@ -1174,7 +1203,7 @@ impl Core {
                 // Nothing read with the refused token is used again.
                 self.messaging
                     .lock()
-                    .expect("messaging lock holder panicked")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .drop_listing();
                 let fresh = self
                     .person_identity_refused_as(expect, &identity.token)
@@ -1209,11 +1238,17 @@ impl Core {
             // listing is read, not taken from the kept copy, so its request
             // meets the same refusal and the caller gets it, not a lookup
             // over an older listing.
-            self.messaging.lock().unwrap().drop_listing();
+            self.messaging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drop_listing();
         }
         if self.new_person_deliveries(pending.as_deref().unwrap_or_default()) {
             // Any incoming DM can be the proof an earlier lookup lacked.
-            self.messaging.lock().unwrap().forget_misses(None);
+            self.messaging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .forget_misses(None);
         }
         let workspace = self
             .plugins
@@ -1223,7 +1258,10 @@ impl Core {
             .unwrap_or_default();
         let miss_key = (workspace, identity.name.clone(), peer.key());
         let preferred = {
-            let mut state = self.messaging.lock().unwrap();
+            let mut state = self
+                .messaging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if peer.is_address() {
                 if let Some(missed) = state.misses.get(&miss_key) {
                     if missed.elapsed() < EXACT_MISS_TTL {
@@ -1260,7 +1298,10 @@ impl Core {
             // A kept listing can be up to LISTING_TTL old and miss a
             // conversation started since: an empty answer, and a miss, rest
             // only on a listing this call read.
-            self.messaging.lock().unwrap().drop_listing();
+            self.messaging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drop_listing();
             (conversations, kept) = self
                 .listed_conversations(&http, identity, &scope, true)
                 .await
@@ -1270,14 +1311,17 @@ impl Core {
             if peer.is_address() {
                 self.messaging
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .misses
                     .insert(miss_key, Instant::now());
             }
             return Ok(Vec::new());
         };
         {
-            let mut state = self.messaging.lock().unwrap();
+            let mut state = self
+                .messaging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.misses.remove(&miss_key);
             state
                 .conversations
@@ -1307,7 +1351,10 @@ impl Core {
     /// `key` names within [`PROOF_TTL`] and still has the agent it proved
     /// as a participant.
     fn proven(&self, key: &(String, String, String), id: &str, candidate: &Value) -> bool {
-        let state = self.messaging.lock().unwrap();
+        let state = self
+            .messaging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(proven) = state.proven.get(key) else {
             return false;
         };
@@ -1356,7 +1403,7 @@ impl Core {
             let proven = self
                 .messaging
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .proven
                 .get(miss_key)
                 .map(|p| p.conversation.clone());
@@ -1377,7 +1424,10 @@ impl Core {
                         .iter()
                         .filter_map(|c| text(&c.conversation["id"]))
                         .collect();
-                    let mut state = self.messaging.lock().unwrap();
+                    let mut state = self
+                        .messaging
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if state.checked.len() >= DETAILS_KEPT {
                         state.checked.clear();
                     }
@@ -1411,7 +1461,7 @@ impl Core {
                     let unchanged = self
                         .messaging
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .checked
                         .get(miss_key)
                         .and_then(|checked| checked.get(&id))
@@ -1464,21 +1514,25 @@ impl Core {
                         older = Some(page);
                     }
                     if let Some((agent_id, _)) = proof {
-                        self.messaging.lock().unwrap().proven.insert(
-                            miss_key.clone(),
-                            Proven {
-                                conversation: id.clone(),
-                                agent_id,
-                                at: Instant::now(),
-                            },
-                        );
+                        self.messaging
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .proven
+                            .insert(
+                                miss_key.clone(),
+                                Proven {
+                                    conversation: id.clone(),
+                                    agent_id,
+                                    at: Instant::now(),
+                                },
+                            );
                         selected = Some(id);
                         newest = Some(first);
                         break;
                     }
                     self.messaging
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .checked
                         .entry(miss_key.clone())
                         .or_default()
@@ -1559,7 +1613,13 @@ impl Core {
             identity.token.clone(),
             id.to_string(),
         );
-        if let Some(cached) = self.messaging.lock().unwrap().details.get(&key) {
+        if let Some(cached) = self
+            .messaging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .details
+            .get(&key)
+        {
             return Ok(cached.clone());
         }
         // Each detail read is observed on its own: an overload answer
@@ -1573,7 +1633,10 @@ impl Core {
                 "incorrect message thread metadata".into(),
             ));
         }
-        let mut state = self.messaging.lock().unwrap();
+        let mut state = self
+            .messaging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.details.len() >= DETAILS_KEPT {
             state.details.clear();
         }
@@ -1602,7 +1665,10 @@ impl Core {
             identity.token.clone(),
         );
         let drops = {
-            let mut state = self.messaging.lock().unwrap();
+            let mut state = self
+                .messaging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !fresh {
                 if let Some(kept) = state.kept_listing(&key) {
                     return Ok((kept, true));
@@ -1621,7 +1687,7 @@ impl Core {
         // may have changed it: this answer is returned, not kept.
         self.messaging
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keep_listing(key, &listed, drops);
         Ok((listed, false))
     }

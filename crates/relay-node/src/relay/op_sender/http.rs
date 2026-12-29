@@ -159,7 +159,7 @@ impl Client {
         body: &impl serde::Serialize,
         expected: &[u16],
     ) -> Result<serde_json::Map<String, Value>, TransportError> {
-        let bytes = serde_json::to_vec(body).expect("request always serializes");
+        let bytes = serde_json::to_vec(body).map_err(|_| TransportError::Unavailable)?;
         self.post(path, &bytes, &[], expected)
     }
 }
@@ -412,7 +412,7 @@ impl ProtectedSend {
         if key.public_key() != incarnation.runtime_public_key {
             return Err(SendError::Unconfigured);
         }
-        let bytes = serde_json::to_vec(body).expect("body always serializes");
+        let bytes = body.to_string().into_bytes();
         let intent = Intent::new(
             &incarnation.workspace_id,
             &incarnation.agent_id,

@@ -141,7 +141,7 @@ impl Outbox {
 
     /// Durably replaces one entry; only then may the caller go on.
     fn save(&self, path: &Path, entry: &Entry) -> Result<(), SendError> {
-        let bytes = serde_json::to_vec(entry).expect("entry always serializes");
+        let bytes = serde_json::to_vec(entry).map_err(|_| SendError::Storage)?;
         let temp = path.with_extension(format!("tmp-{}", crate::relay::store::random_uuid()));
         if write_private(&self.dir, &temp, &bytes, self.sync).is_err() {
             // The temporary copy holds the exact body: never left behind.
@@ -174,7 +174,7 @@ impl Outbox {
         states.settle().map_err(|_| SendError::Storage)?;
         keys.settle().map_err(|_| SendError::Storage)?;
         let file = self.path(agent, request_key)?;
-        let body_bytes = serde_json::to_vec(body).expect("body always serializes");
+        let body_bytes = body.to_string().into_bytes();
         let mut entry = match self.load(&file)? {
             Some(entry) => {
                 // A corrupted entry is a storage failure, never mistaken

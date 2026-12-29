@@ -122,7 +122,8 @@ impl OpenCodeConfig {
 
     /// The plugin as written to disk, with this computer's runtime directory.
     pub fn plugin_source(&self) -> String {
-        let runtime = serde_json::to_string(&self.runtime.to_string_lossy()).unwrap();
+        let runtime =
+            serde_json::Value::from(self.runtime.to_string_lossy().into_owned()).to_string();
         PLUGIN_SOURCE
             .replace("__RUNTIME__", &runtime)
             .replace("__VERSION__", &PLUGIN_VERSION.to_string())

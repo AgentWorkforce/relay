@@ -588,7 +588,7 @@ impl Core {
         let live: HashSet<Target> = self
             .session_snapshot
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .1
             .iter()
             .filter(|session| session.live)

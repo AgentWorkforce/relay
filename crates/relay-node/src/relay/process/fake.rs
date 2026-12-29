@@ -74,24 +74,33 @@ pub struct FakeProcesses {
 
 impl FakeProcesses {
     pub fn insert(&self, pid: i32, process: FakeProcess) {
-        self.processes.lock().unwrap().insert(pid, process);
+        self.processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid, process);
     }
 
     /// A copy of the fake process `pid`, to change and insert again.
     pub fn process_record(&self, pid: i32) -> Option<FakeProcess> {
         self.processes
             .lock()
-            .expect("a test panicked while editing the fake processes")
+            .unwrap_or_else(|e| e.into_inner())
             .get(&pid)
             .cloned()
     }
 
     pub fn remove(&self, pid: i32) {
-        self.processes.lock().unwrap().remove(&pid);
+        self.processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
     }
 
     pub fn trust(&self, executable: impl Into<PathBuf>) {
-        self.trusted_codex.lock().unwrap().insert(executable.into());
+        self.trusted_codex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(executable.into());
     }
 
     pub fn trust_cursor(&self, executable: impl Into<PathBuf>) {
@@ -102,13 +111,20 @@ impl FakeProcesses {
     }
 
     fn with<T>(&self, pid: i32, read: impl FnOnce(&FakeProcess) -> T) -> Option<T> {
-        self.processes.lock().unwrap().get(&pid).map(read)
+        self.processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pid)
+            .map(read)
     }
 }
 
 impl ProcessTable for FakeProcesses {
     fn process_gone(&self, pid: i32) -> bool {
-        self.gone.lock().unwrap().contains(&pid)
+        self.gone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid)
     }
 
     fn zombie(&self, pid: i32) -> bool {
@@ -130,7 +146,13 @@ impl ProcessTable for FakeProcesses {
         }
     }
     fn all_pids(&self) -> Vec<i32> {
-        let mut pids: Vec<i32> = self.processes.lock().unwrap().keys().copied().collect();
+        let mut pids: Vec<i32> = self
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect();
         pids.sort_unstable();
         pids
     }
@@ -138,7 +160,7 @@ impl ProcessTable for FakeProcesses {
         if let Some(sequence) = self
             .executable_sequence
             .lock()
-            .expect("a test panicked while editing the executable sequence")
+            .unwrap_or_else(|e| e.into_inner())
             .get_mut(&pid)
         {
             if sequence.len() > 1 {
@@ -153,7 +175,11 @@ impl ProcessTable for FakeProcesses {
     fn is_trusted_codex(&self, executable: &Path) -> bool {
         // `codex`, or `codex.exe` on Windows.
         executable.file_stem().is_some_and(|name| name == "codex")
-            && self.trusted_codex.lock().unwrap().contains(executable)
+            && self
+                .trusted_codex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(executable)
     }
     fn is_trusted_vscode(&self, _pid: i32, executable: &Path) -> bool {
         self.trusted_vscode
@@ -162,12 +188,15 @@ impl ProcessTable for FakeProcesses {
             .contains(executable)
     }
     fn is_trusted_copilot(&self, _pid: i32, executable: &Path) -> bool {
-        self.trusted_copilot.lock().unwrap().contains(executable)
+        self.trusted_copilot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(executable)
     }
     fn is_trusted_copilot_bundle(&self, bundle: &Path) -> bool {
         self.trusted_copilot_bundles
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .contains(bundle)
     }
     fn is_trusted_antigravity(&self, _pid: i32, executable: &Path) -> bool {
@@ -212,7 +241,7 @@ impl ProcessTable for FakeProcesses {
     fn is_trusted_native_read_helper(&self, _pid: i32, executable: &Path) -> bool {
         self.trusted_native_read_helpers
             .lock()
-            .expect("a test panicked while editing the trusted helpers")
+            .unwrap_or_else(|e| e.into_inner())
             .contains(executable)
     }
     /// A Grok CLI by its executable's name, or listed in `trusted_grok`:
@@ -286,7 +315,7 @@ impl ProcessTable for FakeProcesses {
         if let Some(sequence) = self
             .opened_files_sequence
             .lock()
-            .expect("a test panicked while editing the opened files sequence")
+            .unwrap_or_else(|e| e.into_inner())
             .get_mut(&pid)
         {
             if sequence.len() > 1 {

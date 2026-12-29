@@ -299,7 +299,12 @@ impl Core {
         let Some(message_id) = string(&frame["msg_id"]).or_else(|| string(&message["id"])) else {
             return;
         };
-        let admission = self.delivery.lock().unwrap().person_alerts.admit(
+        let admission = self
+            .delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .person_alerts
+            .admit(
             &identity.agent_id,
             sender,
             message_id,

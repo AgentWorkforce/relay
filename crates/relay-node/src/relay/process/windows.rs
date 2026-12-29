@@ -88,7 +88,10 @@ struct OpenFilesSlot<'a>(&'a OpenFilesWalks);
 
 impl OpenFilesWalks {
     fn acquire(&self, deadline: Instant) -> Result<OpenFilesSlot<'_>, OpenFilesError> {
-        let mut active = self.active.lock().expect("holders only count and wait");
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *active >= MAX_OPEN_FILES_WALKS {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -96,7 +99,7 @@ impl OpenFilesWalks {
             active = self
                 .available
                 .wait_timeout(active, remaining)
-                .expect("holders only count and wait")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
         if Instant::now() >= deadline {
@@ -112,7 +115,11 @@ impl OpenFilesWalks {
 
 impl Drop for OpenFilesSlot<'_> {
     fn drop(&mut self) {
-        *self.0.active.lock().expect("holders only count and wait") -= 1;
+        *self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
         self.0.available.notify_one();
     }
 }

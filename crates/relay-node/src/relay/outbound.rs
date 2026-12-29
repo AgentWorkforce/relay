@@ -187,11 +187,18 @@ pub enum Reclaimed {
 
 impl ServingPath {
     pub fn get(&self) -> Option<PathBuf> {
-        self.0.lock().unwrap().path.clone()
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .path
+            .clone()
     }
 
     fn set(&self, path: Option<PathBuf>) {
-        let mut serving = self.0.lock().unwrap();
+        let mut serving = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         serving.path = path;
         if serving.path.is_none() {
             serving.pointer = None;
@@ -199,7 +206,10 @@ impl ServingPath {
     }
 
     fn start(&self, path: &Path, pointer: &Path, identity: Option<Identity>) {
-        let mut serving = self.0.lock().unwrap();
+        let mut serving = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         serving.path = Some(path.to_path_buf());
         serving.pointer = Some((pointer.to_path_buf(), identity));
     }
@@ -207,7 +217,7 @@ impl ServingPath {
     fn pointer_identity(&self) -> Option<Identity> {
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pointer
             .as_ref()
             .and_then(|(_, identity)| *identity)
@@ -219,7 +229,10 @@ impl ServingPath {
     /// replaced or removed it. Only this build's pointer file is ever
     /// written; another build's pointer is never read or touched.
     pub fn reclaim_pointer(&self) -> Reclaimed {
-        let mut serving = self.0.lock().unwrap();
+        let mut serving = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Serving {
             path: Some(socket),
             pointer: Some((pointer, identity)),
@@ -1025,7 +1038,7 @@ impl Outbound {
             .core
             .connect
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .begin_join_attempt(&session.target, &request_hash)
             .map_err(|_| {
                 OutboundError::new(
@@ -1079,7 +1092,7 @@ impl Outbound {
                     self.core
                         .connect
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clear_join_attempt(&session.target, &idempotency_key);
                 }
                 return Err(error);
@@ -1237,7 +1250,7 @@ impl Core {
                 let idempotency_key = self
                     .connect
                     .lock()
-                    .expect("connect lock holder panicked")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .begin_join_attempt(target, &request_hash)
                     .map_err(|_| {
                         OutboundError::new(
@@ -1279,7 +1292,7 @@ impl Core {
                         if error.status < 500 && error.status != 429 {
                             self.connect
                                 .lock()
-                                .expect("connect lock holder panicked")
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .clear_join_attempt(target, &idempotency_key);
                         }
                         return Err(match error.code.as_str() {
@@ -1578,7 +1591,7 @@ impl Outbound {
             .core
             .connect
             .lock()
-            .expect("connect lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .claim_for(&session.target)
             .ok_or_else(|| {
                 OutboundError::new(
@@ -1628,7 +1641,7 @@ impl Outbound {
             .core
             .connect
             .lock()
-            .expect("connect lock holder panicked");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let active = connect.sessions.contains_key(&session.target.key())
             || connect.has_join_attempt(&session.target);
         // An Antigravity conversation takes Connect messages only through the
@@ -1761,7 +1774,7 @@ impl Outbound {
                 .core
                 .connect
                 .lock()
-                .expect("connect lock holder panicked")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .begin_control_send(slot, &control_send_hash(to, text));
             match start {
                 Ok(ControlSendStart::Send) => {}
@@ -1796,7 +1809,7 @@ impl Outbound {
                 self.core
                     .connect
                     .lock()
-                    .expect("connect lock holder panicked")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .finish_control_send(slot, answer);
             }
         }
@@ -1954,7 +1967,10 @@ impl Outbound {
 
     fn admit(&self, session_key: &str) -> Result<(), OutboundError> {
         let now = (self.clock)();
-        let mut sent = self.sent.lock().unwrap();
+        let mut sent = self
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let recent = sent.entry(session_key.to_string()).or_default();
         while recent
             .front()
@@ -2346,31 +2362,43 @@ impl Outbound {
                 .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
                 .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))?;
         }
+        #[derive(Clone, Copy)]
+        enum SendDestination<'a> {
+            Channel(&'a str),
+            Direct(&'a Endpoint),
+        }
+        let destination = match (&channel, &endpoint) {
+            (Some(channel), None) => SendDestination::Channel(channel.as_str()),
+            (None, Some(endpoint)) => SendDestination::Direct(endpoint),
+            _ => return Err(recipient_error()),
+        };
         let base = &registration.base_url;
-        let (channel, endpoint, reply_to, attachments, registration) =
-            (&channel, &endpoint, &reply_to, &attachments, &registration);
+        let (reply_to, attachments, registration) = (&reply_to, &attachments, &registration);
         let owner_approval = &owner_approval;
         let send = |key: Option<String>, token: Secret| async move {
             // A delegate's owner approval goes to Relaycast beside the text,
             // exactly as the session gave it (`relay::delegation`).
             if let Some(approval) = owner_approval {
                 use client::ApprovalDestination;
-                let destination = match (channel, endpoint) {
-                    (Some(channel), _) => ApprovalDestination::Channel(channel),
-                    (None, Some(endpoint)) => ApprovalDestination::Direct(endpoint),
-                    (None, None) => unreachable!("one send destination is required"),
+                let (approval_dest, channel_name) = match destination {
+                    SendDestination::Channel(channel) => {
+                        (ApprovalDestination::Channel(channel), Some(channel))
+                    }
+                    SendDestination::Direct(endpoint) => {
+                        (ApprovalDestination::Direct(endpoint), None)
+                    }
                 };
                 let sent = client::send_with_owner_approval(
                     base,
                     &token,
-                    destination,
+                    approval_dest,
                     text,
                     attachments,
                     approval,
                     key.clone(),
                 )
                 .await;
-                return match (sent, channel) {
+                return match (sent, channel_name) {
                     (Err(error), Some(channel)) if channels::not_a_member(&error) => {
                         client::join_channel(base, &token, channel).await?;
                         self.leave_as_forwarder(registration, channel).await;
@@ -2388,12 +2416,12 @@ impl Outbound {
                     (sent, _) => sent,
                 };
             }
-            if let Some(channel) = channel {
-                self.post(registration, &token, channel, text, attachments, key)
-                    .await
-            } else {
-                let endpoint = endpoint.as_ref().expect("a direct-message endpoint");
-                match (reply_to, attachments.is_empty()) {
+            match destination {
+                SendDestination::Channel(channel) => {
+                    self.post(registration, &token, channel, text, attachments, key)
+                        .await
+                }
+                SendDestination::Direct(endpoint) => match (reply_to, attachments.is_empty()) {
                     (Some(parent), _) => client::reply(base, &token, parent, text, key).await,
                     (None, true) => client::send_dm(base, &token, endpoint, text, key).await,
                     (None, false) => {
@@ -2407,7 +2435,7 @@ impl Outbound {
                         )
                         .await
                     }
-                }
+                },
             }
         };
         send_trace::mark(send_trace::Stage::Writing);
@@ -2443,14 +2471,14 @@ impl Outbound {
             result => result,
         };
         send_trace::mark(send_trace::Stage::Receipt);
-        let sent = self.settle(sent, registration, endpoint).await?;
-        let mut answer = match (&channel, &endpoint) {
-            (Some(channel), _) => json!({
+        let sent = self.settle(sent, registration, &endpoint).await?;
+        let mut answer = match destination {
+            SendDestination::Channel(channel) => json!({
                 "from": registration.name,
                 "channel": channel,
                 "message_id": sent.message_id,
             }),
-            (None, Some(endpoint)) => {
+            SendDestination::Direct(endpoint) => {
                 let mut answer = json!({
                     "from": registration.name,
                     // The caller's requested recipient. For a reply this is
@@ -2476,7 +2504,6 @@ impl Outbound {
                 }
                 answer
             }
-            _ => unreachable!("one send destination is required"),
         };
         if !attached.is_empty() {
             answer["attachments"] = attached
@@ -2821,7 +2848,10 @@ impl Outbound {
         include_idle: bool,
     ) -> Result<RosterAnswer, OutboundError> {
         let (last, read) = {
-            let mut rosters = self.rosters.lock().unwrap();
+            let mut rosters = self
+                .rosters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let last = rosters.cached.get(&cache_key).cloned();
             if let Some(cached) = &last {
                 if cached.expires > (self.clock)() {
@@ -2898,7 +2928,9 @@ impl Outbound {
                 read.map_err(|e| OutboundError::relaycast(&e))
             }
             .await;
-            let mut rosters = rosters.lock().unwrap();
+            let mut rosters = rosters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             rosters.reading.remove(&cache_key);
             let items = result?;
             let fetched_at_ms = now_ms();

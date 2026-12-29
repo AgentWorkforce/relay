@@ -610,14 +610,10 @@ impl CodexStopHookSettings {
     /// older copy up to date, and trusts it.
     fn install(&self) -> Result<(), String> {
         let mut value = self.read()?;
-        if !value.is_object() {
+        let Some(root) = value.as_object_mut() else {
             return Err("~/.codex/hooks.json is not a JSON object.".into());
-        }
-        let hooks = value
-            .as_object_mut()
-            .expect("an object")
-            .entry("hooks")
-            .or_insert_with(|| json!({}));
+        };
+        let hooks = root.entry("hooks").or_insert_with(|| json!({}));
         let Some(hooks) = hooks.as_object_mut() else {
             return Err("~/.codex/hooks.json has a `hooks` that is not an object.".into());
         };

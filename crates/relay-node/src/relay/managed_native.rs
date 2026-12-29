@@ -141,14 +141,14 @@ impl Input {
                 // Download results and local fetch hints may change on retry.
                 // Bind the stored message, independently of rendered input.
                 content_digest: hash(
-                    serde_json::to_vec(&serde_json::json!([
+                    serde_json::json!([
                         d.text,
                         d.attachments
                             .iter()
                             .map(|a| (&a.file_id, &a.filename, &a.content_type, a.size_bytes))
                             .collect::<Vec<_>>()
-                    ]))
-                    .expect("message metadata is serializable"),
+                    ])
+                    .to_string(),
                 ),
             },
         }

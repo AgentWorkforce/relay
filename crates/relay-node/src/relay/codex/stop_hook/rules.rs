@@ -87,7 +87,7 @@ impl SandboxRules {
                 "connect-send" => "Answers in the Relay Connect room this session joined",
                 "ask-owner-question" => "Raises a blocker in this session's owner's inbox",
                 "get-owner-question" => "Reads a question sent by this session to its owner",
-                other => panic!("no sandbox rule justification for `{other}`"),
+                _ => "Runs an allowed Agent Relay session command",
             };
             let words = pattern
                 .iter()

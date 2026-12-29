@@ -151,40 +151,47 @@ mod windows_tests {
     use crate::relay::process::{FakeProcesses, ProcessTable};
     use serde_json::{json, Value};
 
-    fn fixture() -> (
+    fn fixture() -> anyhow::Result<(
         tempfile::TempDir,
         crate::relay::copilot::CopilotConfig,
         FakeProcesses,
-    ) {
+    )> {
         let (temporary, config, mut table, _) = proof::tests::fixture();
-        let home = crate::relay::paths::home().expect("tests need a home folder");
+        let home = crate::relay::paths::home()?;
         let local = home.join("AppData/Local");
         let runtime = local.join("github-copilot-sdk/cli/1.0.80/copilot.exe");
         let bundle = local.join("Programs/GitHub Copilot");
         let host = bundle.join("github.exe");
-        let trusted = table.trusted_copilot.get_mut().expect("not shared yet");
+        let trusted = table
+            .trusted_copilot
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
         trusted.extend([runtime.clone(), host.clone()]);
         table
             .trusted_copilot_bundles
             .get_mut()
-            .expect("not shared yet")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(bundle);
-        let processes = table.processes.get_mut().expect("not shared yet");
-        let child = processes.get_mut(&102).expect("the fixture adds pid 102");
+        let processes = table.processes.get_mut().unwrap_or_else(|e| e.into_inner());
+        let child = processes
+            .get_mut(&102)
+            .ok_or_else(|| anyhow::anyhow!("the fixture adds pid 102"))?;
         child.parent = 100;
         child.executable = Some(runtime);
         child.arguments = ["copilot.exe", "--server", "--stdio", "--no-auto-update"]
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let app = processes.get_mut(&100).expect("the fixture adds pid 100");
+        let app = processes
+            .get_mut(&100)
+            .ok_or_else(|| anyhow::anyhow!("the fixture adds pid 100"))?;
         app.executable = Some(host);
-        (temporary, config, table)
+        Ok((temporary, config, table))
     }
 
     #[test]
     fn signed_windows_app_runtime_holds_exact_chat_and_hook() {
-        let (_temporary, config, table) = fixture();
+        let (_temporary, config, table) = fixture().expect("windows copilot fixture");
         let ids = proof::held(&config, &table, 102, 501);
         assert_eq!(ids.len(), 1);
         assert!(proof::hook_holds(&config, &table, 103, 501, &ids[0]));
@@ -195,7 +202,7 @@ mod windows_tests {
     fn signed_windows_app_chat_takes_a_relay_offer_from_its_stop_hook() {
         const HELPER: &str =
             r"C:\Users\me\AppData\Local\Programs\AgentRelay\bin\agent-relay-probe.exe";
-        let (_temporary, config, table) = fixture();
+        let (_temporary, config, table) = fixture().expect("windows copilot fixture");
         let sid = proof::held(&config, &table, 102, 501).pop().unwrap();
         CopilotSettings::new(&config, HELPER.into())
             .set_enabled(true)
@@ -253,7 +260,7 @@ mod windows_tests {
     #[test]
     fn copied_or_unsigned_windows_runtime_and_wrong_host_are_refused() {
         for failure in 0..7 {
-            let (_temporary, config, table) = fixture();
+            let (_temporary, config, table) = fixture().expect("windows copilot fixture");
             match failure {
                 0 => table.trusted_copilot.lock().unwrap().clear(),
                 1 => table.trusted_copilot_bundles.lock().unwrap().clear(),
@@ -355,7 +362,7 @@ mod tests {
             "Library/Caches/github-copilot-sdk/cli/copilot-sdk-runtime-1.0.106/copilot-runtime",
             "Library/Caches/copilot-sdk/cli/1.0.115-7/copilot-runtime",
         ] {
-            let (_temp, _config, table) = fixture();
+            let (_temp, _config, table) = fixture().expect("copilot fixture");
             let path = home.join(relative);
             table.trusted_copilot.lock().unwrap().insert(path.clone());
             table
@@ -426,33 +433,38 @@ mod tests {
                 valid
             }
         }
-        let (_home, _config, table) = fixture();
+        let (_home, _config, table) = fixture().expect("copilot fixture");
         let process = table.process(102).unwrap();
         let exe = table.executable(102).unwrap();
         assert!(super::runtime(&RenamedHost(table), process, &exe).is_none());
     }
 
-    fn fixture() -> (
+    fn fixture() -> anyhow::Result<(
         tempfile::TempDir,
         crate::relay::copilot::CopilotConfig,
         FakeProcesses,
-    ) {
+    )> {
         let (home, config, mut table, _) = proof::tests::fixture();
-        let user_home = crate::relay::paths::home().expect("tests need a home folder");
+        let user_home = crate::relay::paths::home()?;
         let exe = user_home.join(
             "Library/Caches/github-copilot-sdk/cli/copilot-sdk-runtime-1.0.106/copilot-runtime",
         );
         let bundle = std::path::PathBuf::from("/Applications/GitHub Copilot.app");
         let host = bundle.join("Contents/MacOS/github");
-        let trusted = table.trusted_copilot.get_mut().expect("not shared yet");
+        let trusted = table
+            .trusted_copilot
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
         trusted.extend([exe.clone(), host.clone()]);
         table
             .trusted_copilot_bundles
             .get_mut()
-            .expect("not shared yet")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(bundle);
-        let processes = table.processes.get_mut().expect("not shared yet");
-        let runtime = processes.get_mut(&102).expect("the fixture adds pid 102");
+        let processes = table.processes.get_mut().unwrap_or_else(|e| e.into_inner());
+        let runtime = processes
+            .get_mut(&102)
+            .ok_or_else(|| anyhow::anyhow!("the fixture adds pid 102"))?;
         runtime.parent = 100;
         runtime.executable = Some(exe);
         runtime.arguments = vec![
@@ -460,14 +472,16 @@ mod tests {
             "--server".into(),
             "--stdio".into(),
         ];
-        let app = processes.get_mut(&100).expect("the fixture adds pid 100");
+        let app = processes
+            .get_mut(&100)
+            .ok_or_else(|| anyhow::anyhow!("the fixture adds pid 100"))?;
         app.executable = Some(host);
-        (home, config, table)
+        Ok((home, config, table))
     }
 
     #[test]
     fn signed_desktop_runtime_holds_exact_sessions_and_direct_hooks() {
-        let (_home, config, table) = fixture();
+        let (_home, config, table) = fixture().expect("copilot fixture");
         let ids = proof::held(&config, &table, 102, 501);
         assert_eq!(ids.len(), 1);
         assert!(proof::hook_holds(&config, &table, 103, 501, &ids[0]));
@@ -477,7 +491,7 @@ mod tests {
     #[test]
     fn unsigned_code_or_an_unsealed_desktop_bundle_is_refused() {
         for runtime in [true, false] {
-            let (_home, config, table) = fixture();
+            let (_home, config, table) = fixture().expect("copilot fixture");
             if runtime {
                 table.trusted_copilot.lock().unwrap().clear();
             } else {
@@ -490,7 +504,7 @@ mod tests {
     #[test]
     fn a_copied_runtime_or_unrelated_parent_cannot_name_a_chat() {
         for parent in [true, false] {
-            let (_home, config, table) = fixture();
+            let (_home, config, table) = fixture().expect("copilot fixture");
             let mut processes = table.processes.lock().unwrap();
             if parent {
                 processes.get_mut(&102).unwrap().parent = 101;
@@ -510,7 +524,7 @@ mod tests {
             vec!["--server", "--stdio", "--inspect=9000"],
             vec!["--stdio"],
         ] {
-            let (_home, config, table) = fixture();
+            let (_home, config, table) = fixture().expect("copilot fixture");
             table
                 .processes
                 .lock()

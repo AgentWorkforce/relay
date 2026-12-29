@@ -1629,10 +1629,9 @@ impl Core {
         let expires_at_ms = if direct_from(delivery, Some(&owner_id)) {
             None
         } else {
-            let user = account
-                .user_id
-                .as_ref()
-                .expect("the account was filtered on a non-empty user_id");
+            let Some(user) = account.user_id.as_ref() else {
+                return Err(unselected("Native input requires a signed-in owner."));
+            };
             let binding = crate::relay::cloud_session::OwnerInputBinding {
                 workspace_id: account.workspace_id.clone(),
                 owner_user_id: user.clone(),

@@ -420,14 +420,14 @@ impl CodexRouter {
     /// can only be consumed after that.
     fn remember(&self, message_id: &str) {
         let now = (self.now)();
-        let mut handed_off = self.handed_off.lock().unwrap();
+        let mut handed_off = self.handed_off.lock().unwrap_or_else(|e| e.into_inner());
         handed_off.insert(message_id.to_string(), now);
         handed_off.retain(|_, at| now.saturating_duration_since(*at) < HANDOFF_MEMORY);
     }
 
     fn remember_once(&self, message_id: &str) {
         let now = (self.now)();
-        let mut handed_off = self.handed_off.lock().unwrap();
+        let mut handed_off = self.handed_off.lock().unwrap_or_else(|e| e.into_inner());
         handed_off.entry(message_id.to_string()).or_insert(now);
         handed_off.retain(|_, at| now.saturating_duration_since(*at) < HANDOFF_MEMORY);
     }
@@ -436,14 +436,14 @@ impl CodexRouter {
         let now = (self.now)();
         self.handed_off
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(message_id)
             .is_some_and(|at| now.saturating_duration_since(*at) < HANDOFF_GRACE)
     }
 
     fn missing_handoff_outcome(&self, message_id: &str) -> InjectOutcome {
         let now = (self.now)();
-        let mut handed_off = self.handed_off.lock().unwrap();
+        let mut handed_off = self.handed_off.lock().unwrap_or_else(|e| e.into_inner());
         match handed_off.get(message_id).copied() {
             Some(at) if now.saturating_duration_since(at) >= HANDOFF_GRACE => {
                 handed_off.remove(message_id);
@@ -462,7 +462,10 @@ impl CodexRouter {
     }
 
     fn forget(&self, message_id: &str) {
-        self.handed_off.lock().unwrap().remove(message_id);
+        self.handed_off
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(message_id);
     }
 
     fn delivered(&self, thread: &str, message_id: &str, message_ref: &str) -> InjectOutcome {
@@ -890,7 +893,12 @@ impl SystemCodexRoutes {
             .and_then(|m| m.modified())
             .ok();
         let key = (executable.to_path_buf(), modified);
-        if let Some(known) = self.queue_support.lock().unwrap().get(&key) {
+        if let Some(known) = self
+            .queue_support
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return *known;
         }
         let arguments = ["queue".to_string(), "--help".to_string()];
@@ -903,7 +911,10 @@ impl SystemCodexRoutes {
         ) else {
             return false;
         };
-        self.queue_support.lock().unwrap().insert(key, code == 0);
+        self.queue_support
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, code == 0);
         code == 0
     }
 }

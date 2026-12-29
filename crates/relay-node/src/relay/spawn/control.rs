@@ -222,7 +222,9 @@ fn resolve(core: &Core, context: &CallContext, raw: &Value) -> Result<Resolved, 
             if caller.token.expose().is_empty() || segment(&caller.agent_id).is_err() {
                 return Err(refused());
             }
-            let plugin = plugin.unwrap_or_else(|| unreachable!("only a plugin binds"));
+            let Some(plugin) = plugin else {
+                return Err(unbound());
+            };
             Ok(Resolved::External { caller, plugin })
         }
         ConnectionCaller::Refused(error) => Err(error),
@@ -767,10 +769,9 @@ async fn invoke_as(
     // The calling session's own identity, for the task tree; the node
     // verifies it against Relaycast's record of who invoked the spawn.
     if let Some(input) = session_provenance(caller, params) {
-        body["input"]
-            .as_object_mut()
-            .expect("the input is an object")
-            .extend(input);
+        if let Some(object) = body["input"].as_object_mut() {
+            object.extend(input);
+        }
     }
     let result: Value = http
         .post(

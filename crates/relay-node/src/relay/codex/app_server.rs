@@ -453,10 +453,9 @@ fn start_turn(
             .is_some_and(|message| message.contains("serviceTierForTurn"))
     {
         turn["id"] = json!(TURN_FALLBACK_ID);
-        turn["params"]
-            .as_object_mut()
-            .unwrap()
-            .remove("serviceTierForTurn");
+        if let Some(params) = turn["params"].as_object_mut() {
+            params.remove("serviceTierForTurn");
+        }
         client
             .send(&turn, turn_deadline)
             .map_err(|_| TurnError::InDoubt("Codex did not confirm the fallback turn".into()))?;

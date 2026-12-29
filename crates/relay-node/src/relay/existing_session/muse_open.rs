@@ -458,7 +458,7 @@ impl PrivateStore {
                 std::thread::sleep(Duration::from_millis(25));
             }
         }
-        Err(last.expect("a failed private-store removal records its error"))
+        Err(last.unwrap_or_else(|| std::io::Error::other("private-store removal failed")))
     }
 }
 
@@ -510,16 +510,17 @@ struct PendingPrivateDir {
 
 #[cfg(unix)]
 impl PendingPrivateDir {
-    fn finish(mut self, directory: std::fs::File) -> CreatedPrivateDir {
+    fn finish(mut self, directory: std::fs::File) -> std::io::Result<CreatedPrivateDir> {
         self.armed = false;
-        CreatedPrivateDir {
-            parent: self
-                .parent
-                .take()
-                .expect("pending directory has its parent"),
+        let parent = self
+            .parent
+            .take()
+            .ok_or_else(|| std::io::Error::other("pending private directory lost its parent"))?;
+        Ok(CreatedPrivateDir {
+            parent,
             directory,
             name: self.name.clone(),
-        }
+        })
     }
 
     fn disarm(mut self) {
@@ -620,7 +621,7 @@ fn private_unique_child(
             if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } == -1 {
                 return Err(std::io::Error::last_os_error());
             }
-            return Ok(pending.finish(directory));
+            return pending.finish(directory);
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::AlreadyExists {
@@ -1409,7 +1410,7 @@ impl Drop for SystemCourier {
 impl Courier for SystemCourier {
     fn release(&self, courier_session: &str) {
         let courier = {
-            let mut in_flight = self.in_flight.lock().unwrap();
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             let index = in_flight
                 .iter()
                 .position(|courier| courier.session_id_holder == courier_session);
@@ -1422,7 +1423,7 @@ impl Courier for SystemCourier {
 
     fn forward(&self, workspace: &Path, target_session: &str, text: &str) -> Forwarded {
         let key = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-        let mut in_flight = self.in_flight.lock().unwrap();
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         Self::reap_exited(&mut in_flight);
         match self.launch(&key, target_session, text) {
             Some(courier) => {

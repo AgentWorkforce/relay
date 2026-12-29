@@ -431,7 +431,10 @@ impl Core {
 
     /// The workspace last discovered.
     pub fn workspace(&self) -> Option<Workspace> {
-        self.workspace.lock().unwrap().clone()
+        self.workspace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn hub(&self) -> &Hub {
@@ -558,7 +561,10 @@ impl Core {
             Err(refusal) => (None, Some(refusal.activity())),
         };
         let new_problem = {
-            let mut reported = self.discovery_problem.lock().unwrap();
+            let mut reported = self
+                .discovery_problem
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let new = problem.is_some() && *reported != problem;
             *reported = problem.clone();
             new
@@ -567,7 +573,7 @@ impl Core {
             self.hub.activity(Level::Warning, problem.clone());
         }
         let changed = {
-            let mut current = self.workspace.lock().unwrap();
+            let mut current = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
             let changed = *current != found;
             *current = found.clone();
             changed
@@ -858,7 +864,7 @@ pub fn serve_with(options: ServeOptions, build: PluginBuilder) -> Result<()> {
             watch_connect_idle(core.clone());
         }
         if options.exit_on_stdin_eof {
-            watch_stdin(core.clone());
+            watch_stdin(core.clone())?;
         }
         if options.observer {
             return crate::relay::observer::run(
@@ -1137,7 +1143,7 @@ pub(crate) async fn stop_on_signals(core: Arc<Core>, signals: Option<StopSignals
 
 /// A hosting app holds the daemon's stdin; its closing (the app quit or
 /// crashed) stops the daemon.
-fn watch_stdin(core: Arc<Core>) {
+fn watch_stdin(core: Arc<Core>) -> Result<()> {
     std::thread::Builder::new()
         .name("relay-core-stdin".into())
         .spawn(move || {
@@ -1147,7 +1153,8 @@ fn watch_stdin(core: Arc<Core>) {
             while matches!(stdin.read(&mut buffer), Ok(read) if read > 0) {}
             core.request_shutdown();
         })
-        .expect("spawn the stdin watcher");
+        .context("spawn the stdin watcher")?;
+    Ok(())
 }
 
 /// Only a core explicitly started for Connect may retire itself. A signed-in
@@ -1161,7 +1168,12 @@ fn watch_connect_idle(core: Arc<Core>) {
             }
             let shared = core.plugins.cloud.account().is_some()
                 || core.store.read(|store| !store.registrations.is_empty());
-            let active = !core.connect.lock().unwrap().sessions.is_empty();
+            let active = !core
+                .connect
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .is_empty();
             if core
                 .connect_lifetime
                 .retire_if_idle(active, shared, std::time::Instant::now())

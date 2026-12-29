@@ -215,12 +215,11 @@ fn safe_label(value: Option<&Value>, fallback: &str) -> String {
 }
 
 fn mcp_description(params: &Value) -> String {
-    if !mcp_tool_approval(params) {
+    let (true, Some(meta)) = (mcp_tool_approval(params), mcp_meta(params)) else {
         return "An MCP server requests confirmation or input, possibly for third-party access."
             .into();
-    }
+    };
     let server = safe_label(params.get("serverName"), "unknown");
-    let meta = mcp_meta(params).expect("tool approval has metadata");
     let tool = safe_label(meta.get("tool_name"), "unknown");
     let mut arguments: Vec<String> = meta
         .get("tool_params_display")

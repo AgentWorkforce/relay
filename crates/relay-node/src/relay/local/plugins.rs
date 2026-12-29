@@ -667,9 +667,9 @@ mod tests {
     use crate::relay::paths::CorePaths;
     use std::time::Duration;
 
-    fn config(home: &Path) -> Config {
-        Config {
-            paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
+    fn config(home: &Path) -> anyhow::Result<Config> {
+        Ok(Config {
+            paths: CorePaths::for_socket(home.join("core.sock"))?,
             home: home.to_path_buf(),
             app_data_dir: home.join(crate::relay::app_store::APP_ID),
             env: [
@@ -684,7 +684,7 @@ mod tests {
             rediscover_every: Duration::from_secs(3600),
             push_timing: Default::default(),
             delivery_timing: Default::default(),
-        }
+        })
     }
 
     #[test]
@@ -693,8 +693,13 @@ mod tests {
         let agent_dir = home.path().join(".pi/agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
 
-        let managed =
-            plugins_with_options(&config(home.path()), None, None, false, Default::default());
+        let managed = plugins_with_options(
+            &config(home.path()).expect("test socket path"),
+            None,
+            None,
+            false,
+            Default::default(),
+        );
         assert!(!agent_dir.join("extensions").exists());
         let pi_extension = managed
             .settings
@@ -702,7 +707,7 @@ mod tests {
             .find_map(|s| s.get().get("pi_extension").cloned());
         assert_eq!(pi_extension, Some(serde_json::Value::Bool(false)));
 
-        plugins_with(&config(home.path()), None);
+        plugins_with(&config(home.path()).expect("test socket path"), None);
         assert!(agent_dir.join("extensions/agent-relay.js").is_file());
     }
 
@@ -715,7 +720,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let agent_dir = home.path().join(".pi/agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
-        let mut profile = config(home.path());
+        let mut profile = config(home.path()).expect("test socket path");
         profile.app_data_dir = home.path().join("com.agentrelay.desktop.devaws");
         let plugins = plugins_with(&profile, None);
         assert!(!agent_dir.join("extensions").exists());
@@ -733,7 +738,7 @@ mod tests {
     fn a_profile_build_installs_its_codex_join_hook_for_its_own_mcp_entry() {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join(".codex")).unwrap();
-        let mut profile = config(home.path());
+        let mut profile = config(home.path()).expect("test socket path");
         profile.app_data_dir = home.path().join("com.agentrelay.desktop.alpha");
         profile.paths =
             CorePaths::for_socket(home.path().join("core.com.agentrelay.desktop.alpha.sock"))

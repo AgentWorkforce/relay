@@ -89,32 +89,7 @@ impl Outbound {
                 ));
             }
             let path = format!("/v1/messages/{message_id}/deliveries");
-            let aliases = registration.alias_credential().into_iter();
-            let retired = registration.retired_credentials();
-            let original = std::iter::once((registration.clone(), token));
-            let credentials = aliases.chain(original).chain(retired);
-            let mut not_found = None;
-            let mut auth_rejected = None;
-            for (sender, token) in credentials {
-                let http = crate::relay::sdk_gaps::http(&sender.base_url, &token)
-                    .map_err(|error| OutboundError::relaycast(&error))?;
-                match http.get(&path, None, None).await {
-                    Ok(snapshot) => return Ok(snapshot),
-                    Err(error) if error.is_auth_rejection() => {
-                        auth_rejected.get_or_insert_with(|| OutboundError::relaycast(&error));
-                    }
-                    Err(error) => {
-                        let error = OutboundError::relaycast(&error);
-                        if error.status != 404 {
-                            return Err(error);
-                        }
-                        not_found.get_or_insert(error);
-                    }
-                }
-            }
-            return Err(not_found
-                .or(auth_rejected)
-                .expect("the original credential is always tried"));
+            return sent_message_deliveries(&path, &registration, token).await;
         }
         let kept = DeliveredTexts::under(&self.core.config.app_data_dir);
         let record = message_pointer::lookup(&kept, &session.target.key(), query, now_ms())
@@ -207,4 +182,76 @@ impl Outbound {
         // ordinary settlement loop submits this exact event to the Engine.
         Ok(json!({"consume_queued": true}))
     }
+}
+
+enum DeliveryAttempt {
+    Fatal(OutboundError),
+    NotFound(OutboundError),
+    AuthRejected(OutboundError),
+}
+
+async fn try_deliveries(
+    path: &str,
+    sender: &crate::relay::store::Registration,
+    token: &crate::relay::workspace::Secret,
+) -> Result<Value, DeliveryAttempt> {
+    let http = crate::relay::sdk_gaps::http(&sender.base_url, token)
+        .map_err(|error| DeliveryAttempt::Fatal(OutboundError::relaycast(&error)))?;
+    match http.get(path, None, None).await {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error) if error.is_auth_rejection() => {
+            Err(DeliveryAttempt::AuthRejected(OutboundError::relaycast(
+                &error,
+            )))
+        }
+        Err(error) => {
+            let error = OutboundError::relaycast(&error);
+            if error.status != 404 {
+                Err(DeliveryAttempt::Fatal(error))
+            } else {
+                Err(DeliveryAttempt::NotFound(error))
+            }
+        }
+    }
+}
+
+async fn sent_message_deliveries(
+    path: &str,
+    registration: &crate::relay::store::Registration,
+    token: crate::relay::workspace::Secret,
+) -> Result<Value, OutboundError> {
+    let (first, rest): (_, Vec<_>) = match registration.alias_credential() {
+        Some(alias) => (
+            alias,
+            std::iter::once((registration.clone(), token))
+                .chain(registration.retired_credentials())
+                .collect(),
+        ),
+        None => (
+            (registration.clone(), token),
+            registration.retired_credentials().collect(),
+        ),
+    };
+    let mut fallback = match try_deliveries(path, &first.0, &first.1).await {
+        Ok(snapshot) => return Ok(snapshot),
+        Err(DeliveryAttempt::Fatal(error)) => return Err(error),
+        Err(error) => error,
+    };
+    for (sender, token) in rest {
+        match try_deliveries(path, &sender, &token).await {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(DeliveryAttempt::Fatal(error)) => return Err(error),
+            Err(DeliveryAttempt::NotFound(error)) => {
+                if matches!(fallback, DeliveryAttempt::AuthRejected(_)) {
+                    fallback = DeliveryAttempt::NotFound(error);
+                }
+            }
+            Err(DeliveryAttempt::AuthRejected(_)) => {}
+        }
+    }
+    Err(match fallback {
+        DeliveryAttempt::Fatal(error)
+        | DeliveryAttempt::NotFound(error)
+        | DeliveryAttempt::AuthRejected(error) => error,
+    })
 }

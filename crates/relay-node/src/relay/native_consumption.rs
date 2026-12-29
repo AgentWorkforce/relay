@@ -39,13 +39,13 @@ fn input_recipient_current(store: &Store, registration: &Registration) -> bool {
 fn recipient_retirement_key(base: &str, recipient: &str, session: &str) -> String {
     // Names are reusable; recipient IDs are immutable within one origin.
     // A new origin or recipient ID is a distinct scope for the same session.
-    let scope = serde_json::to_vec(&(
+    let scope = serde_json::json!([
         "relay.native-read-recipient-retirement.v1",
         base,
         recipient,
         session,
-    ))
-    .expect("string tuple serializes");
+    ])
+    .to_string();
     format!("{:x}", Sha256::digest(scope))
 }
 
@@ -514,20 +514,19 @@ impl Core {
             if current != registration
                 && std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes")
             {
-                let a = serde_json::to_value(current).expect("the store saves it as JSON");
-                let b = serde_json::to_value(registration).expect("the store saves it as JSON");
-                let fields: BTreeSet<_> = a
-                    .as_object()
-                    .expect("a struct serializes to an object")
-                    .keys()
-                    .chain(
-                        b.as_object()
-                            .expect("a struct serializes to an object")
-                            .keys(),
-                    )
-                    .filter(|key| a[*key] != b[*key])
-                    .collect();
-                eprintln!("native QA: changed registration fields: {fields:?}");
+                if let (Ok(a), Ok(b)) = (
+                    serde_json::to_value(current),
+                    serde_json::to_value(registration),
+                ) {
+                    if let (Some(a_obj), Some(b_obj)) = (a.as_object(), b.as_object()) {
+                        let fields: BTreeSet<_> = a_obj
+                            .keys()
+                            .chain(b_obj.keys())
+                            .filter(|key| a[*key] != b[*key])
+                            .collect();
+                        eprintln!("native QA: changed registration fields: {fields:?}");
+                    }
+                }
             }
         }
         let Some((current, token)) =
@@ -705,10 +704,9 @@ impl Core {
             {
                 continue;
             }
-            let text = binding
-                .input_text
-                .as_ref()
-                .expect("eligible rows were filtered on input_text.is_some()");
+            let Some(text) = binding.input_text.as_ref() else {
+                continue;
+            };
             if text_digest(text) != binding.text_sha256 {
                 continue;
             }
@@ -800,15 +798,11 @@ impl Core {
             {
                 continue;
             }
-            let result = sdk_gaps::consume_native_delivery(
-                &http,
-                &binding.delivery_id,
-                attempt
-                    .consumption
-                    .as_ref()
-                    .expect("pending rows were filtered on consumption.is_some()"),
-            )
-            .await;
+            let Some(consumption) = attempt.consumption.as_ref() else {
+                continue;
+            };
+            let result =
+                sdk_gaps::consume_native_delivery(&http, &binding.delivery_id, consumption).await;
             self.observe_relaycast_write_result(&scope, &result);
             if result.is_ok_and(|record| confirms_consumption(&record, &attempt)) {
                 let _ = self.store.update(|store| {

@@ -55,7 +55,7 @@ impl RecoveredInput {
         binding.input_text = Some(text.into());
         Some(Self {
             handover_confirmed: true,
-            scope: authority_scope(registration),
+            scope: authority_scope(registration)?,
             attempt,
             binding,
         })
@@ -69,7 +69,7 @@ impl RecoveredInput {
         account: &CloudAccount,
     ) -> bool {
         self.valid()
-            && self.scope == authority_scope(registration)
+            && authority_scope(registration).as_deref() == Some(&self.scope)
             && self.attempt.base_url == registration.base_url
             && self.attempt.recipient_id == registration.agent_id
             && self.attempt.session_id == registration.target.id
@@ -99,7 +99,7 @@ impl RecoveredInput {
     pub(super) fn install(&self, store: &mut Store, registration: &Registration) -> bool {
         if !self.handover_confirmed
             || !self.valid()
-            || self.scope != authority_scope(registration)
+            || authority_scope(registration).as_deref() != Some(&self.scope)
             || registration.target.kind != crate::relay::store::SessionKind::Codex
             || !input_recipient_current(store, registration)
             || self.attempt.base_url != registration.base_url
@@ -136,17 +136,16 @@ impl RecoveredInput {
 fn journal_root(core: &Core) -> PathBuf {
     core.config.app_data_dir.join("native-input-recovery")
 }
-fn authority_scope(registration: &Registration) -> String {
-    text_digest(
-        &serde_json::to_string(&(
-            "relay.native-input-authority.v1",
-            &registration.base_url,
-            &registration.agent_id,
-            &registration.target,
-            &registration.gate,
-        ))
-        .expect("strings and derived plain structs always serialize"),
-    )
+fn authority_scope(registration: &Registration) -> Option<String> {
+    serde_json::to_string(&(
+        "relay.native-input-authority.v1",
+        &registration.base_url,
+        &registration.agent_id,
+        &registration.target,
+        &registration.gate,
+    ))
+    .ok()
+    .map(|encoded| text_digest(&encoded))
 }
 // A pending original must fence the delivery even after its target changes.
 // The original session/gate remains frozen in the entry, never in its lookup.
@@ -154,8 +153,13 @@ fn journal_path(core: &Core, base: &str, recipient: &str, delivery: &str) -> Pat
     journal_root(core).join(journal_name(base, recipient, delivery))
 }
 fn journal_name(base: &str, recipient: &str, delivery: &str) -> String {
-    let key = serde_json::to_string(&("relay.native-input-recovery.v1", base, recipient, delivery))
-        .expect("a tuple of strings always serializes");
+    let key = serde_json::json!([
+        "relay.native-input-recovery.v1",
+        base,
+        recipient,
+        delivery
+    ])
+    .to_string();
     format!("{}.json", text_digest(&key))
 }
 fn failed(path: &Path, error: impl std::fmt::Display) -> StoreError {
@@ -265,7 +269,7 @@ impl Core {
             self.write_input_recovery(&path, &entry)?;
             self.native_unsaved_inputs
                 .lock()
-                .expect("unsaved input lock holder panicked")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(path.clone(), entry);
             Ok(true)
         };
@@ -319,7 +323,7 @@ impl Core {
                 let _ = std::fs::remove_file(&path);
                 self.native_unsaved_inputs
                     .lock()
-                    .expect("unsaved input lock holder panicked")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&path);
             }
             InjectOutcome::Delivered => {}
@@ -327,7 +331,7 @@ impl Core {
                 let memory = self
                     .native_unsaved_inputs
                     .lock()
-                    .expect("unsaved input lock holder panicked")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&path)
                     .cloned();
                 if let Ok(Some(mut entry)) = memory.map(Some).map(Ok).unwrap_or_else(|| load(&path))
@@ -343,7 +347,7 @@ impl Core {
                         entry.binding.ingress_seal = seal;
                         self.native_unsaved_inputs
                             .lock()
-                            .expect("unsaved input lock holder panicked")
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(path.clone(), entry.clone());
                         let _ = self.write_input_recovery(&path, &entry);
                     }
@@ -394,7 +398,7 @@ impl Core {
         let memory = self
             .native_unsaved_inputs
             .lock()
-            .expect("unsaved input lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&path)
             .cloned();
         let mut entry = match memory.map(Some).map(Ok).unwrap_or_else(|| load(&path))? {
@@ -419,7 +423,7 @@ impl Core {
         // payload also survives a publication failure in this running Core.
         self.native_unsaved_inputs
             .lock()
-            .expect("unsaved input lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(path.clone(), entry.clone());
         let _ = self.write_input_recovery(&path, &entry);
         self.install_recovered_input(&path, &entry, registration)
@@ -434,7 +438,7 @@ impl Core {
         if !self.native_account_current(&entry.binding.account()) {
             return Ok(false);
         }
-        if entry.scope != authority_scope(registration)
+        if authority_scope(registration).as_deref() != Some(&entry.scope)
             || !self
                 .store
                 .read(|store| input_recipient_current(store, registration))
@@ -454,7 +458,7 @@ impl Core {
             let _ = std::fs::remove_file(path);
             self.native_unsaved_inputs
                 .lock()
-                .expect("unsaved input lock holder panicked")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(path);
             self.plugins
                 .injector
@@ -471,7 +475,7 @@ impl Core {
         resume_delivery: Option<&Delivery>,
     ) -> RecoveredInput {
         if entry.handover_confirmed
-            || entry.scope != authority_scope(registration)
+            || authority_scope(registration).as_deref() != Some(&entry.scope)
             || !self.native_account_current(&entry.binding.account())
             || !self
                 .store
@@ -536,7 +540,7 @@ impl Core {
         confirmed.handover_confirmed = true;
         self.native_unsaved_inputs
             .lock()
-            .expect("unsaved input lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(path.into(), confirmed.clone());
         let _ = self.write_input_recovery(path, &confirmed);
         confirmed
@@ -558,7 +562,7 @@ impl Core {
         let memory = self
             .native_unsaved_inputs
             .lock()
-            .expect("unsaved input lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&path)
             .cloned();
         match memory.map(Some).map(Ok).unwrap_or_else(|| load(&path)) {
@@ -589,7 +593,7 @@ impl Core {
         paths.extend(
             self.native_unsaved_inputs
                 .lock()
-                .expect("unsaved input lock holder panicked")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .keys()
                 .cloned(),
         );
@@ -607,7 +611,7 @@ impl Core {
             let memory = self
                 .native_unsaved_inputs
                 .lock()
-                .expect("unsaved input lock holder panicked")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&path)
                 .cloned();
             let Ok(Some(entry)) = memory.map(Some).map(Ok).unwrap_or_else(|| load(&path)) else {

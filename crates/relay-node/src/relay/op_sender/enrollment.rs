@@ -301,7 +301,8 @@ impl SenderStates {
         _owner: &ActorLock,
     ) -> Result<(), EnrollError> {
         let path = self.path(agent)?;
-        let bytes = serde_json::to_vec(state).expect("state always serializes");
+        let bytes = serde_json::to_vec(state)
+            .map_err(|_| EnrollError::State("OP sender state could not be saved"))?;
         let temp = path.with_extension(format!("tmp-{}", crate::relay::store::random_uuid()));
         super::write_private(&self.dir, &temp, &bytes, self.sync)
             .map_err(|_| EnrollError::State("OP sender state could not be saved"))?;
@@ -486,51 +487,58 @@ fn run_steps(
         runtime_public_key: pending.runtime_public_key.clone(),
         expected_current_id: pending.expected_current_id.clone(),
     };
-    if pending.challenge.is_none() {
-        let challenge = transport
-            .challenge(&request)
-            .map_err(EnrollError::Transport)?;
-        for (value, field) in [
-            (&challenge.challenge_id, "challenge_id"),
-            (&challenge.challenge, "challenge"),
-            (&challenge.workspace_id, "workspace_id"),
-            (&challenge.agent_id, "agent_id"),
-        ] {
-            bounded(value, field)?;
+    let challenge = match pending.challenge.clone() {
+        Some(challenge) => challenge,
+        None => {
+            let challenge = transport
+                .challenge(&request)
+                .map_err(EnrollError::Transport)?;
+            for (value, field) in [
+                (&challenge.challenge_id, "challenge_id"),
+                (&challenge.challenge, "challenge"),
+                (&challenge.workspace_id, "workspace_id"),
+                (&challenge.agent_id, "agent_id"),
+            ] {
+                bounded(value, field)?;
+            }
+            pending.challenge = Some(challenge.clone());
+            state.pending = Some(pending.clone());
+            states.save(agent, &state, owner)?;
+            challenge
         }
-        pending.challenge = Some(challenge);
-        state.pending = Some(pending.clone());
-        states.save(agent, &state, owner)?;
-    }
-    let challenge = pending.challenge.clone().expect("set above");
-    if pending.signature.is_none() {
-        let key = keys
-            .load(agent)?
-            .ok_or(EnrollError::State("runtime key is missing"))?;
-        if key.public_key() != pending.runtime_public_key {
-            return Err(EnrollError::State(
-                "runtime key changed under a pending operation",
-            ));
+    };
+    let signature = match pending.signature.clone() {
+        Some(signature) => signature,
+        None => {
+            let key = keys
+                .load(agent)?
+                .ok_or(EnrollError::State("runtime key is missing"))?;
+            if key.public_key() != pending.runtime_public_key {
+                return Err(EnrollError::State(
+                    "runtime key changed under a pending operation",
+                ));
+            }
+            let signature = key.sign_enrollment(&EnrollmentProof {
+                operation: operation.as_str(),
+                workspace_id: &challenge.workspace_id,
+                agent_id: &challenge.agent_id,
+                enrollment_request_id: &pending.enrollment_request_id,
+                approved_enrollment_ref: &pending.approved_enrollment_ref,
+                expected_current_id: pending.expected_current_id.as_deref(),
+                challenge_id: &challenge.challenge_id,
+                challenge: &challenge.challenge,
+            })?;
+            pending.signature = Some(signature.clone());
+            state.pending = Some(pending.clone());
+            states.save(agent, &state, owner)?;
+            signature
         }
-        let signature = key.sign_enrollment(&EnrollmentProof {
-            operation: operation.as_str(),
-            workspace_id: &challenge.workspace_id,
-            agent_id: &challenge.agent_id,
-            enrollment_request_id: &pending.enrollment_request_id,
-            approved_enrollment_ref: &pending.approved_enrollment_ref,
-            expected_current_id: pending.expected_current_id.as_deref(),
-            challenge_id: &challenge.challenge_id,
-            challenge: &challenge.challenge,
-        })?;
-        pending.signature = Some(signature);
-        state.pending = Some(pending.clone());
-        states.save(agent, &state, owner)?;
-    }
+    };
     let issued = transport
         .enroll(&EnrollRequest {
             request,
             challenge_id: challenge.challenge_id.clone(),
-            signature: pending.signature.clone().expect("set above"),
+            signature,
         })
         .map_err(EnrollError::Transport)?;
     if issued.workspace_id != challenge.workspace_id || issued.agent_id != challenge.agent_id {

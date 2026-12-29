@@ -829,7 +829,7 @@ pub fn run(command: RelayCommands) -> Result<()> {
             "Name exactly one of --to, --address or --channel.",
         )),
         RelayCommands::AskOwnerQuestion { .. } | RelayCommands::GetOwnerQuestion { .. } => {
-            unreachable!("owner question commands are handled by session_command")
+            Err(user_error("Owner question commands require a session socket."))
         }
         RelayCommands::Serve {
             socket,

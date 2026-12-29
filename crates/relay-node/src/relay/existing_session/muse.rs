@@ -659,7 +659,11 @@ impl HostManager {
                 failure: WireFailure::RequestConflict,
             };
         }
-        let outcome = self.engine.lock().unwrap().submit(
+        let outcome = self
+            .engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .submit(
             &self.binding.session_id,
             &frame.command_id,
             &frame.request_hash,

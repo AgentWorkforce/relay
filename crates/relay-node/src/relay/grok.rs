@@ -647,11 +647,11 @@ fn split_inline_entries(body: &str) -> Vec<&str> {
 
 /// `line`, a one-line `cli = { ... }`, with `use_leader` set to `flag`:
 /// replaced where present, else added first.
-fn with_inline_use_leader(line: &str, flag: &str) -> String {
-    let (head, value) = line.split_once('=').expect("an inline table line");
+fn with_inline_use_leader(line: &str, flag: &str) -> Option<String> {
+    let (head, value) = line.split_once('=')?;
     let value = value.trim_start();
-    let inner = &value[1..];
-    let end = inner.find('}').expect("a closed inline table");
+    let inner = value.strip_prefix('{')?;
+    let end = inner.find('}')?;
     let (body, tail) = (&inner[..end], &inner[end + 1..]);
     let entries: Vec<String> = split_inline_entries(body)
         .into_iter()
@@ -669,12 +669,12 @@ fn with_inline_use_leader(line: &str, flag: &str) -> String {
     {
         entries.insert(0, format!("use_leader = {flag}"));
     }
-    format!(
+    Some(format!(
         "{} = {{ {} }}{}",
         head.trim_end(),
         entries.join(", "),
         tail.trim_end()
-    )
+    ))
 }
 
 /// The comment a `key = value` line ends with, including its `#`, when the
@@ -741,7 +741,7 @@ pub fn with_use_leader(text: &str, enabled: bool) -> Result<String, Ambiguous> {
             lines[index] = format!(
                 "{}{}",
                 indent_of(&lines[index]),
-                with_inline_use_leader(lines[index].trim_start(), flag)
+                with_inline_use_leader(lines[index].trim_start(), flag).ok_or(Ambiguous)?
             );
         }
         None if !enabled => return Ok(text.to_string()),

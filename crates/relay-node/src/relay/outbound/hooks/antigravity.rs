@@ -116,7 +116,7 @@ impl Outbound {
                 self.core
                     .connect
                     .lock()
-                    .expect("connect lock holder panicked")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .sessions
                     .contains_key(&Target::new(SessionKind::Antigravity, sid).key())
             });

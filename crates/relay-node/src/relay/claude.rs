@@ -721,19 +721,20 @@ pub struct PeerFrames {
 /// {"message":{"content":"…","role":"user"},"msg_id":…,"priority":"next","type":"user","uuid":…}
 /// ```
 pub fn peer_frames(token: &str, message_id: &str, text: &str) -> Result<PeerFrames, String> {
-    let line = |value: Value| {
-        let mut bytes = serde_json::to_vec(&value).expect("JSON values serialize");
+    let line = |value: Value| -> Result<Vec<u8>, String> {
+        let mut bytes = serde_json::to_vec(&value)
+            .map_err(|error| format!("could not encode message frame: {error}"))?;
         bytes.push(b'\n');
-        bytes
+        Ok(bytes)
     };
-    let auth = line(json!({"type": "auth", "token": token}));
+    let auth = line(json!({"type": "auth", "token": token}))?;
     let message = line(json!({
         "type": "user",
         "msg_id": message_id,
         "uuid": random_uuid().to_uppercase(),
         "priority": "next",
         "message": {"role": "user", "content": text},
-    }));
+    }))?;
     if auth.len() > MAX_LINE_BYTES {
         return Err("the session's inbox key is too long to send".into());
     }
@@ -1136,7 +1137,11 @@ fn json_support() -> &'static Mutex<HashMap<CapabilityKey, bool>> {
 pub fn supports_json_result(runner: &dyn CommandRunner, claude: &Path) -> bool {
     let modified = std::fs::metadata(claude).and_then(|m| m.modified()).ok();
     let key = (claude.to_path_buf(), modified);
-    if let Some(known) = json_support().lock().unwrap().get(&key) {
+    if let Some(known) = json_support()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
         return *known;
     }
     let RunOutcome::Exited {
@@ -1146,7 +1151,10 @@ pub fn supports_json_result(runner: &dyn CommandRunner, claude: &Path) -> bool {
         return false;
     };
     let supported = advertises_json_result(&String::from_utf8_lossy(&stdout));
-    json_support().lock().unwrap().insert(key, supported);
+    json_support()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, supported);
     supported
 }
 

@@ -313,8 +313,8 @@ mod tests {
         table: FakeProcesses,
     }
 
-    fn world() -> World {
-        let temp = tempfile::tempdir().unwrap();
+    fn world() -> std::io::Result<World> {
+        let temp = tempfile::tempdir()?;
         let pi = PiConfig {
             flavor: Flavor::Pi,
             runtime: temp.path().join("desktop/pi"),
@@ -327,68 +327,79 @@ mod tests {
             agent_dir: temp.path().join("omp-agent"),
             enabled: true,
         };
-        World {
+        Ok(World {
             _temp: temp,
             pi,
             omp,
             table: FakeProcesses::default(),
-        }
+        })
     }
 
-    fn private_dir(path: &Path) {
-        fs::create_dir_all(path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    fn private_dir(path: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
     }
 
     /// The extension in `pid` (started at `start`) binding session `id` in
     /// a new instance directory; the process holds only that registry.
-    fn start(world: &World, config: &PiConfig, pid: i32, start: u64, instance: &str) {
-        private_dir(&config.runtime);
+    fn start(
+        world: &World,
+        config: &PiConfig,
+        pid: i32,
+        start: u64,
+        instance: &str,
+    ) -> std::io::Result<()> {
+        private_dir(&config.runtime)?;
         let directory = config.runtime.join(instance);
-        private_dir(&directory);
+        private_dir(&directory)?;
         let path = directory.join("session.json");
         let registry = serde_json::json!({"version":1,"pid":pid,"sessionId":ID,
             "instance":instance,"cwd":"/work/invented","title":"Invented task",
             "nativeContinuation":1});
-        atomic_write(&path, registry.to_string().as_bytes()).unwrap();
+        atomic_write(&path, registry.to_string().as_bytes())?;
         world.table.insert(
             pid,
             FakeProcess {
                 uid: current_uid(),
                 start,
-                open_files: vec![path.canonicalize().unwrap()],
+                open_files: vec![path.canonicalize()?],
                 ..FakeProcess::default()
             },
         );
+        Ok(())
     }
 
     /// The process `pid` exited, as the kernel reports.
     fn exit(world: &World, pid: i32) {
+        world
+            .table
+            .gone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pid);
         world.table.remove(pid);
-        world.table.gone.lock().unwrap().insert(pid);
     }
 
     /// The process `pid` closed its registry, as `/reload` does.
     fn release(world: &World, pid: i32) {
-        world
+        if let Some(process) = world
             .table
             .processes
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(&pid)
-            .unwrap()
-            .open_files = vec![PathBuf::from("/dev/null")];
+        {
+            process.open_files = vec![PathBuf::from("/dev/null")];
+        }
     }
 
-    fn registration(config: &PiConfig, world: &World) -> Registration {
-        let reference = binding(config, &world.table, current_uid(), ID)
-            .unwrap()
-            .reference;
+    fn registration(config: &PiConfig, world: &World) -> Option<Registration> {
+        let reference = binding(config, &world.table, current_uid(), ID)?.reference;
         serde_json::from_value(serde_json::json!({"name":"pi-invented","agentID":"a-1",
             "target":{"kind":config.flavor.kind().as_str(),"id":ID},
             "baseURL":"https://cast.agentrelay.com",
             "registeredAt":"2026-10-20T00:00:00Z","routeBinding":reference}))
-        .unwrap()
+        .ok()
     }
 
     fn deliver(world: &World, config: &PiConfig, r: &Registration, id: &str) -> InjectOutcome {
@@ -414,15 +425,21 @@ mod tests {
 
     /// What the extension does once Pi's history shows the message: it is
     /// recorded, with the turn's final answer.
-    fn answer(config: &PiConfig, instance: &str, message_id: &str, text: &str) {
-        let mut saved = record(config, instance, message_id).unwrap();
+    fn answer(
+        config: &PiConfig,
+        instance: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let mut saved = record(config, instance, message_id).ok_or("missing record")?;
         saved.state = "recorded".into();
         saved.answer = Some(text.into());
         let path = config
             .runtime
             .join(instance)
             .join(format!("{}.json", key(message_id)));
-        atomic_write(&path, &serde_json::to_vec(&saved).unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&saved).map_err(|e| e.to_string())?;
+        atomic_write(&path, &bytes).map_err(|e| e.to_string())
     }
 
     fn successor(config: &PiConfig, instance: &str) -> bool {
@@ -431,17 +448,17 @@ mod tests {
 
     #[test]
     fn after_reload_delivery_follows_the_new_instance_of_the_same_process() {
-        let world = world();
-        start(&world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, &world);
+        let world = world().unwrap();
+        start(&world, &world.pi, 900, 5, OLD).unwrap();
+        let r = registration(&world.pi, &world).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-1"),
             InjectOutcome::Accepted(_)
         ));
-        answer(&world.pi, OLD, "m-1", "first invented answer");
+        answer(&world.pi, OLD, "m-1", "first invented answer").unwrap();
         // `/reload`: the same process, a new instance directory.
         release(&world, 900);
-        start(&world, &world.pi, 900, 5, NEW);
+        start(&world, &world.pi, 900, 5, NEW).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-2"),
             InjectOutcome::Accepted(_)
@@ -459,14 +476,14 @@ mod tests {
             final_answer(&world.pi, uid, &r, &MessageRef::of("m-1")).as_deref(),
             Some("first invented answer")
         );
-        answer(&world.pi, NEW, "m-2", "second invented answer");
+        answer(&world.pi, NEW, "m-2", "second invented answer").unwrap();
         assert_eq!(
             final_answer(&world.pi, uid, &r, &MessageRef::of("m-2")).as_deref(),
             Some("second invented answer")
         );
         // And again after a second reload.
         release(&world, 900);
-        start(&world, &world.pi, 900, 5, THIRD);
+        start(&world, &world.pi, 900, 5, THIRD).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-3"),
             InjectOutcome::Accepted(_)
@@ -483,36 +500,36 @@ mod tests {
         let accepts = |world: &World, config: &PiConfig, r: &Registration| {
             crate::relay::pi::accepts_live(config, &world.table, current_uid(), r)
         };
-        let world = world();
-        start(&world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, &world);
+        let world = world().unwrap();
+        start(&world, &world.pi, 900, 5, OLD).unwrap();
+        let r = registration(&world.pi, &world).unwrap();
         assert!(accepts(&world, &world.pi, &r));
         // `/reload` before anything was delivered: no successor link yet,
         // but the pin's holder let it go, so the new instance speaks for it.
         release(&world, 900);
-        start(&world, &world.pi, 900, 5, NEW);
+        start(&world, &world.pi, 900, 5, NEW).unwrap();
         assert!(accepts(&world, &world.pi, &r));
         // And after a resume in a new process.
         exit(&world, 900);
-        start(&world, &world.pi, 901, 6, THIRD);
+        start(&world, &world.pi, 901, 6, THIRD).unwrap();
         assert!(accepts(&world, &world.pi, &r));
 
         // A second process claiming the session while the pin's holder
         // still runs is refused.
-        let world = self::world();
-        start(&world, &world.omp, 900, 5, OLD);
-        let r = registration(&world.omp, &world);
-        start(&world, &world.omp, 902, 7, NEW);
+        let world = self::world().unwrap();
+        start(&world, &world.omp, 900, 5, OLD).unwrap();
+        let r = registration(&world.omp, &world).unwrap();
+        start(&world, &world.omp, 902, 7, NEW).unwrap();
         assert!(!accepts(&world, &world.omp, &r));
     }
 
     #[test]
     fn after_a_restart_delivery_follows_the_new_process() {
-        let world = world();
-        start(&world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, &world);
+        let world = world().unwrap();
+        start(&world, &world.pi, 900, 5, OLD).unwrap();
+        let r = registration(&world.pi, &world).unwrap();
         exit(&world, 900);
-        start(&world, &world.pi, 901, 6, NEW);
+        start(&world, &world.pi, 901, 6, NEW).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-1"),
             InjectOutcome::Accepted(_)
@@ -522,10 +539,10 @@ mod tests {
 
     #[test]
     fn an_old_pid_now_naming_another_process_is_gone() {
-        let world = world();
-        start(&world, &world.omp, 900, 5, OLD);
-        let r = registration(&world.omp, &world);
-        start(&world, &world.omp, 902, 7, NEW);
+        let world = world().unwrap();
+        start(&world, &world.omp, 900, 5, OLD).unwrap();
+        let r = registration(&world.omp, &world).unwrap();
+        start(&world, &world.omp, 902, 7, NEW).unwrap();
         world.table.insert(
             900,
             FakeProcess {
@@ -543,13 +560,13 @@ mod tests {
 
     #[test]
     fn an_old_holder_still_alive_keeps_the_pin() {
-        let world = world();
-        start(&world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, &world);
+        let world = world().unwrap();
+        start(&world, &world.pi, 900, 5, OLD).unwrap();
+        let r = registration(&world.pi, &world).unwrap();
         let old = world.table.processes.lock().unwrap()[&900].clone();
         // A second process binds the same session while the first still
         // holds it: no binding is unique, and nothing is delivered.
-        start(&world, &world.pi, 901, 6, NEW);
+        start(&world, &world.pi, 901, 6, NEW).unwrap();
         world.table.insert(900, old.clone());
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-1"),
@@ -578,12 +595,12 @@ mod tests {
 
     #[test]
     fn two_live_holders_get_nothing() {
-        let world = world();
-        start(&world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, &world);
+        let world = world().unwrap();
+        start(&world, &world.pi, 900, 5, OLD).unwrap();
+        let r = registration(&world.pi, &world).unwrap();
         exit(&world, 900);
-        start(&world, &world.pi, 901, 6, NEW);
-        start(&world, &world.pi, 902, 7, THIRD);
+        start(&world, &world.pi, 901, 6, NEW).unwrap();
+        start(&world, &world.pi, 902, 7, THIRD).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-1"),
             InjectOutcome::Waiting(_)
@@ -595,28 +612,28 @@ mod tests {
 
     #[test]
     fn an_omp_registration_never_follows_a_pi_binding() {
-        let world = world();
-        start(&world, &world.omp, 900, 5, OLD);
-        let r = registration(&world.omp, &world);
+        let world = world().unwrap();
+        start(&world, &world.omp, 900, 5, OLD).unwrap();
+        let r = registration(&world.omp, &world).unwrap();
         exit(&world, 900);
         // The same session id, bound by Pi's extension.
-        start(&world, &world.pi, 901, 6, NEW);
+        start(&world, &world.pi, 901, 6, NEW).unwrap();
         assert!(matches!(
             deliver(&world, &world.omp, &r, "m-1"),
             InjectOutcome::Waiting(_)
         ));
         assert!(!successor(&world.omp, OLD));
         // Nor is a Pi pin followed under Oh My Pi's runtime.
-        let pi = registration(&world.pi, &world);
+        let pi = registration(&world.pi, &world).unwrap();
         assert!(chain(&world.omp, current_uid(), &pi).is_empty());
         assert!(record(&world.pi, NEW, "m-1").is_none());
     }
 
     #[test]
     fn queued_messages_move_once_across_a_rebind() {
-        let world = world();
-        start(&world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, &world);
+        let world = world().unwrap();
+        start(&world, &world.pi, 900, 5, OLD).unwrap();
+        let r = registration(&world.pi, &world).unwrap();
         // m-1 waits for Pi to be idle; m-2 was already handed to Pi.
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-1"),
@@ -632,7 +649,7 @@ mod tests {
         atomic_write(&claimed, &serde_json::to_vec(&saved).unwrap()).unwrap();
 
         release(&world, 900);
-        start(&world, &world.pi, 900, 5, NEW);
+        start(&world, &world.pi, 900, 5, NEW).unwrap();
         // Any delivery follows the session, and takes the queue with it.
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-3"),
@@ -662,7 +679,7 @@ mod tests {
         assert_eq!(record(&world.pi, NEW, "m-2").unwrap().state, "claimed");
 
         // Recorded in the new directory, each settles exactly once.
-        answer(&world.pi, NEW, "m-1", "an invented answer");
+        answer(&world.pi, NEW, "m-1", "an invented answer").unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-1"),
             InjectOutcome::Delivered
@@ -682,13 +699,13 @@ mod tests {
 
     #[test]
     fn a_holder_that_cannot_be_read_is_not_gone() {
-        let world = world();
-        start(&world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, &world);
+        let world = world().unwrap();
+        start(&world, &world.pi, 900, 5, OLD).unwrap();
+        let r = registration(&world.pi, &world).unwrap();
         // No process information, without the kernel saying it exited.
         let old = world.table.processes.lock().unwrap()[&900].clone();
         world.table.remove(900);
-        start(&world, &world.pi, 901, 6, NEW);
+        start(&world, &world.pi, 901, 6, NEW).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-1"),
             InjectOutcome::Waiting(_)
@@ -711,9 +728,9 @@ mod tests {
 
     #[test]
     fn a_queued_owner_message_moves_on_its_own_retry() {
-        let world = world();
-        start(&world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, &world);
+        let world = world().unwrap();
+        start(&world, &world.pi, 900, 5, OLD).unwrap();
+        let r = registration(&world.pi, &world).unwrap();
         let native = |id| {
             send_native(
                 &world.pi,
@@ -727,7 +744,7 @@ mod tests {
         assert!(matches!(native("m-1"), InjectOutcome::Accepted(_)));
         assert_eq!(record(&world.pi, OLD, "m-1").unwrap().version, 2);
         exit(&world, 900);
-        start(&world, &world.pi, 901, 6, NEW);
+        start(&world, &world.pi, 901, 6, NEW).unwrap();
         // Its retry alone brings it to the new process, once.
         assert!(matches!(native("m-1"), InjectOutcome::Accepted(_)));
         assert_eq!(record(&world.pi, NEW, "m-1").unwrap().state, "pending");
@@ -745,13 +762,13 @@ mod tests {
 
     #[test]
     fn a_saved_choice_without_a_message_moves_too() {
-        let world = world();
-        start(&world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, &world);
+        let world = world().unwrap();
+        start(&world, &world.pi, 900, 5, OLD).unwrap();
+        let r = registration(&world.pi, &world).unwrap();
         let name = format!("{}.native-choice", key("m-9"));
         atomic_write(&world.pi.runtime.join(OLD).join(&name), b"not decodable").unwrap();
         exit(&world, 900);
-        start(&world, &world.pi, 901, 6, NEW);
+        start(&world, &world.pi, 901, 6, NEW).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-1"),
             InjectOutcome::Accepted(_)
@@ -764,9 +781,9 @@ mod tests {
 
     #[test]
     fn a_recorded_message_still_waiting_for_its_answer_moves() {
-        let world = world();
-        start(&world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, &world);
+        let world = world().unwrap();
+        start(&world, &world.pi, 900, 5, OLD).unwrap();
+        let r = registration(&world.pi, &world).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-1"),
             InjectOutcome::Accepted(_)
@@ -779,7 +796,7 @@ mod tests {
         )
         .unwrap();
         release(&world, 900);
-        start(&world, &world.pi, 900, 5, NEW);
+        start(&world, &world.pi, 900, 5, NEW).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-2"),
             InjectOutcome::Accepted(_)
@@ -787,7 +804,7 @@ mod tests {
         assert_eq!(record(&world.pi, NEW, "m-1").unwrap().state, "recorded");
         assert_eq!(record(&world.pi, OLD, "m-1").unwrap().state, "moved");
         // The new extension writes the answer; it is found once.
-        answer(&world.pi, NEW, "m-1", "a late invented answer");
+        answer(&world.pi, NEW, "m-1", "a late invented answer").unwrap();
         assert_eq!(
             final_answer(&world.pi, current_uid(), &r, &MessageRef::of("m-1")).as_deref(),
             Some("a late invented answer")
@@ -796,15 +813,15 @@ mod tests {
 
     #[test]
     fn an_interrupted_move_resumes_across_another_restart() {
-        let world = world();
-        start(&world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, &world);
+        let world = world().unwrap();
+        start(&world, &world.pi, 900, 5, OLD).unwrap();
+        let r = registration(&world.pi, &world).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-1"),
             InjectOutcome::Accepted(_)
         ));
         exit(&world, 900);
-        start(&world, &world.pi, 901, 6, NEW);
+        start(&world, &world.pi, 901, 6, NEW).unwrap();
         // The link was saved, then the core stopped before anything moved.
         let new = binding(&world.pi, &world.table, current_uid(), ID).unwrap();
         let link = Successor {
@@ -819,7 +836,7 @@ mod tests {
         .unwrap();
         // And the second process exited too before any delivery.
         exit(&world, 901);
-        start(&world, &world.pi, 902, 7, THIRD);
+        start(&world, &world.pi, 902, 7, THIRD).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-2"),
             InjectOutcome::Accepted(_)
@@ -835,12 +852,12 @@ mod tests {
 
     #[test]
     fn a_chain_at_its_limit_follows_no_further() {
-        let world = world();
-        private_dir(&world.pi.runtime);
+        let world = world().unwrap();
+        private_dir(&world.pi.runtime).unwrap();
         let instance = |i: usize| format!("{i:032x}");
         let reference = |i: usize| format!("pi:{}:1:{}", 2000 + i, instance(i));
         for i in 0..MAX_LINKS {
-            private_dir(&world.pi.runtime.join(instance(i)));
+            private_dir(&world.pi.runtime.join(instance(i))).unwrap();
             world.table.gone.lock().unwrap().insert(2000 + i as i32);
             if i + 1 < MAX_LINKS {
                 let link = Successor {
@@ -860,7 +877,7 @@ mod tests {
             "registeredAt":"2026-10-20T00:00:00Z","routeBinding":reference(0)}))
         .unwrap();
         assert_eq!(chain(&world.pi, current_uid(), &r).len(), MAX_LINKS);
-        start(&world, &world.pi, 901, 6, NEW);
+        start(&world, &world.pi, 901, 6, NEW).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-1"),
             InjectOutcome::Refused(_)
@@ -871,43 +888,46 @@ mod tests {
 
     /// A move from the first process to the second copied `m-1` but stopped
     /// before retiring the first copy; the second process then claimed it.
-    fn interrupted_copy_then(world: &World, state: &str, answer: Option<&str>) -> Registration {
-        start(world, &world.pi, 900, 5, OLD);
-        let r = registration(&world.pi, world);
-        assert!(matches!(
+    fn interrupted_copy_then(
+        world: &World,
+        state: &str,
+        answer: Option<&str>,
+    ) -> Result<Registration, String> {
+        start(world, &world.pi, 900, 5, OLD).map_err(|e| e.to_string())?;
+        let r = registration(&world.pi, world).ok_or("missing registration")?;
+        if !matches!(
             deliver(world, &world.pi, &r, "m-1"),
             InjectOutcome::Accepted(_)
-        ));
+        ) {
+            return Err("expected accepted delivery".into());
+        }
         exit(world, 900);
-        start(world, &world.pi, 901, 6, NEW);
-        let new = binding(&world.pi, &world.table, current_uid(), ID).unwrap();
+        start(world, &world.pi, 901, 6, NEW).map_err(|e| e.to_string())?;
+        let new = binding(&world.pi, &world.table, current_uid(), ID)
+            .ok_or("missing successor binding")?;
         let link = Successor {
             version: 1,
             session_id: ID.into(),
             reference: new.reference,
         };
-        atomic_write(
-            &world.pi.runtime.join(OLD).join(SUCCESSOR),
-            &serde_json::to_vec(&link).unwrap(),
-        )
-        .unwrap();
-        let mut copy = record(&world.pi, OLD, "m-1").unwrap();
+        let link_bytes = serde_json::to_vec(&link).map_err(|e| e.to_string())?;
+        atomic_write(&world.pi.runtime.join(OLD).join(SUCCESSOR), &link_bytes)
+            .map_err(|e| e.to_string())?;
+        let mut copy = record(&world.pi, OLD, "m-1").ok_or("missing old record")?;
         copy.state = state.into();
         copy.answer = answer.map(str::to_owned);
-        atomic_write(
-            &config_path(&world.pi, NEW, "m-1"),
-            &serde_json::to_vec(&copy).unwrap(),
-        )
-        .unwrap();
+        let copy_bytes = serde_json::to_vec(&copy).map_err(|e| e.to_string())?;
+        atomic_write(&config_path(&world.pi, NEW, "m-1"), &copy_bytes)
+            .map_err(|e| e.to_string())?;
         exit(world, 901);
-        start(world, &world.pi, 902, 7, THIRD);
-        r
+        start(world, &world.pi, 902, 7, THIRD).map_err(|e| e.to_string())?;
+        Ok(r)
     }
 
     #[test]
     fn a_stale_older_copy_never_overrides_a_newer_claim() {
-        let world = world();
-        let r = interrupted_copy_then(&world, "claimed", None);
+        let world = world().unwrap();
+        let r = interrupted_copy_then(&world, "claimed", None).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-2"),
             InjectOutcome::Accepted(_)
@@ -921,8 +941,8 @@ mod tests {
 
     #[test]
     fn a_stale_older_copy_never_hides_a_newer_answer() {
-        let world = world();
-        let r = interrupted_copy_then(&world, "recorded", Some("an invented answer"));
+        let world = world().unwrap();
+        let r = interrupted_copy_then(&world, "recorded", Some("an invented answer")).unwrap();
         assert!(matches!(
             deliver(&world, &world.pi, &r, "m-2"),
             InjectOutcome::Accepted(_)

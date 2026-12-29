@@ -151,13 +151,19 @@ impl Setup {
     }
 
     fn set_error(&self, error: Option<DefaultsError>) {
-        let mut current = self.defaults_error.lock().unwrap();
+        let mut current = self
+            .defaults_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.errors_set.fetch_add(1, Ordering::SeqCst);
         *current = error;
     }
 
     fn clear_error_if(&self, code: &str) {
-        let mut error = self.defaults_error.lock().unwrap();
+        let mut error = self
+            .defaults_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if error.as_ref().is_some_and(|e| e.code == code) {
             *error = None;
         }
@@ -228,7 +234,11 @@ impl Setup {
         // An explicit setup choice, like one made in Settings: recorded once
         // Claude's settings change, so the on-by-default pass never reverses
         // it and a failed write is not kept.
-        let _changing = self.core.integration_settings.lock().unwrap();
+        let _changing = self
+            .core
+            .integration_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.core.with_integration_choice(
             crate::relay::claude_settings::SETTING,
             || self.set_direct_unrecorded(enabled),
@@ -339,7 +349,10 @@ impl Setup {
             if !setup.activation_outstanding().await {
                 // An activation that failed while this check ran reported
                 // a newer error this check knows nothing about.
-                let mut error = setup.defaults_error.lock().unwrap();
+                let mut error = setup
+                    .defaults_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if setup.errors_set.load(Ordering::SeqCst) == began
                     && error
                         .as_ref()
@@ -403,7 +416,10 @@ impl Setup {
     /// Sets direct delivery and automatic activation unless the bootstrap
     /// is closed (`None`); `Some` carries the first failure.
     fn apply_local_defaults(&self) -> Option<Option<OutboundError>> {
-        let _changing = self.defaults.lock().unwrap();
+        let _changing = self
+            .defaults
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.defaults_applied() {
             return None;
         }
@@ -461,7 +477,10 @@ impl Setup {
             return;
         }
         if failure.is_none() {
-            let _changing = self.defaults.lock().unwrap();
+            let _changing = self
+                .defaults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             failure = self.complete_bootstrap().err();
         }
         // Only this step's own error is cleared: a route may have recorded
@@ -532,14 +551,20 @@ impl Setup {
                 self.set_sharing(mode)
                     .await
                     .map_err(|error| OutboundError::from_rpc(&error, "sharing_failed"))?;
-                let _changing = self.defaults.lock().unwrap();
+                let _changing = self
+                    .defaults
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.complete_bootstrap()?;
                 Ok(json!({ "sharing_mode": mode }))
             }
             "POST /setup/auto-activate" => {
                 let enabled = enabled()?;
                 {
-                    let _changing = self.defaults.lock().unwrap();
+                    let _changing = self
+                        .defaults
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.set_auto_activate(enabled)?;
                     self.complete_bootstrap()?;
                 }
@@ -566,7 +591,10 @@ impl Setup {
                     ));
                 }
                 {
-                    let _changing = self.defaults.lock().unwrap();
+                    let _changing = self
+                        .defaults
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.set_direct_default()?;
                 }
                 self.clear_error_if("managed_policy");
@@ -578,7 +606,10 @@ impl Setup {
             "POST /setup/direct-delivery" => {
                 let enabled = enabled()?;
                 {
-                    let _changing = self.defaults.lock().unwrap();
+                    let _changing = self
+                        .defaults
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     self.set_direct(enabled)?;
                     self.complete_bootstrap()?;
                 }
@@ -778,7 +809,12 @@ impl Setup {
         if let Some(reused) = account["reused_login"].as_bool() {
             result["reused_login"] = json!(reused);
         }
-        if let Some(error) = self.defaults_error.lock().unwrap().clone() {
+        if let Some(error) = self
+            .defaults_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
             result["defaults_error"] = json!({"code": error.code, "message": error.message});
         }
         result

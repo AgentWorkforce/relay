@@ -2267,11 +2267,16 @@ impl ConnectState {
     ) -> std::io::Result<()> {
         self.pending.remove(&ledger);
         self.pending_delivery.remove(&ledger);
-        if !self.failures.contains_key(&ledger) {
-            self.handled.entry(ledger.clone()).or_insert(outcome);
-        }
+        let settled = if let Some(handled) = self.handled.get(&ledger).copied() {
+            SettledOutcome::Handled(handled)
+        } else if let Some(failed) = self.failures.get(&ledger).copied() {
+            SettledOutcome::Failed(failed)
+        } else {
+            self.handled.insert(ledger.clone(), outcome);
+            SettledOutcome::Handled(outcome)
+        };
         if !self.outcomes.iter().any(|record| record.ledger == ledger) {
-            let outcome = match self.settled(&ledger).unwrap() {
+            let outcome = match settled {
                 SettledOutcome::Handled(HandledOutcome::Delivered) => {
                     ConnectDeliveryOutcome::Injected
                 }
@@ -2292,11 +2297,15 @@ impl ConnectState {
     ) -> std::io::Result<()> {
         self.pending.remove(&ledger);
         self.pending_delivery.remove(&ledger);
-        if !self.handled.contains_key(&ledger) {
-            self.failures.entry(ledger.clone()).or_insert(outcome);
-        }
+        let settled = if let Some(handled) = self.handled.get(&ledger).copied() {
+            SettledOutcome::Handled(handled)
+        } else if let Some(failed) = self.failures.get(&ledger).copied() {
+            SettledOutcome::Failed(failed)
+        } else {
+            self.failures.insert(ledger.clone(), outcome);
+            SettledOutcome::Failed(outcome)
+        };
         if !self.outcomes.iter().any(|record| record.ledger == ledger) {
-            let settled = self.settled(&ledger).unwrap();
             let (public, unavailable) = match settled {
                 SettledOutcome::Handled(HandledOutcome::Delivered) => {
                     (ConnectDeliveryOutcome::Injected, false)
@@ -2531,7 +2540,7 @@ impl Core {
     pub(crate) fn connect_for(&self, target: &Target) -> Option<ConnectSession> {
         self.connect
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sessions
             .get(&target.key())
             .cloned()
@@ -2547,7 +2556,7 @@ impl Core {
     ) -> Result<(), OutboundError> {
         self.connect
             .lock()
-            .expect("connect lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(adopted)
             .map_err(|_| {
                 OutboundError::new(
@@ -2568,13 +2577,16 @@ impl Core {
     pub(crate) fn connect_delivery_public(&self, session: &ConnectSession) -> Option<Value> {
         self.connect
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .delivery_public(&session.agent_id)
     }
 
     pub(crate) fn remove_connect(&self, target: &Target, agent_id: &str) -> bool {
         let (removed, pending) = {
-            let mut state = self.connect.lock().unwrap();
+            let mut state = self
+                .connect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let pending = state.cancellable_pending_for(agent_id);
             let removed = state
                 .remove(target, Some(agent_id), false)
@@ -2597,7 +2609,10 @@ impl Core {
         agent_id: &str,
     ) -> std::io::Result<Option<ConnectSession>> {
         let (removed, pending) = {
-            let mut state = self.connect.lock().unwrap();
+            let mut state = self
+                .connect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let pending = state.cancellable_pending_for(agent_id);
             let removed = state.remove(target, Some(agent_id), true)?;
             (removed, pending)
@@ -2656,7 +2671,7 @@ impl Core {
         let saved = self
             .connect
             .lock()
-            .expect("connect lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sessions
             .get(&session.target.key())
             .filter(|saved| saved.agent_id == session.agent_id)
@@ -2682,7 +2697,7 @@ impl Core {
             && self
                 .connect
                 .lock()
-                .expect("connect lock holder panicked")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .expiry_retry_pending(&session.agent_id, now.timestamp_millis())
         {
             return ExpiryCheck::Open(Box::new(session));
@@ -2711,7 +2726,7 @@ impl Core {
                     Ok(ConnectAvailability::Active) => {
                         self.connect
                             .lock()
-                            .expect("connect lock holder panicked")
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .record_expiry_check(
                                 &session.agent_id,
                                 Some(Utc::now().timestamp_millis() + CONNECT_EXPIRY_RETRY_MS),
@@ -2736,7 +2751,7 @@ impl Core {
         let unreachable = matches!(&answer, Err(error) if !terminal_connect_error(error));
         self.connect
             .lock()
-            .expect("connect lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record_expiry_check(
                 &session.agent_id,
                 unreachable.then(|| now.timestamp_millis() + CONNECT_EXPIRY_RETRY_MS),
@@ -2749,7 +2764,7 @@ impl Core {
                 let updated = self
                     .connect
                     .lock()
-                    .expect("connect lock holder panicked")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .set_expiry(&session.target, &session.agent_id, &at);
                 match updated {
                     Ok(Some(updated)) => ExpiryCheck::Open(Box::new(updated)),
@@ -2801,7 +2816,7 @@ impl Core {
         let sessions: Vec<_> = self
             .connect
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sessions
             .values()
             .cloned()
@@ -2828,7 +2843,7 @@ impl Core {
             let started = self
                 .connect
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .start_origin_pass(&origin, Utc::now().timestamp_millis());
             if !started {
                 continue;
@@ -2840,7 +2855,7 @@ impl Core {
                     let gated = core
                         .connect
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .origin_gated(&origin, Utc::now().timestamp_millis());
                     if gated {
                         break;
@@ -2891,7 +2906,7 @@ impl Core {
             if !self.connect_target_reachable(&session.target).await {
                 self.connect
                     .lock()
-                    .expect("connect lock holder panicked")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .forget_heartbeat(&session.agent_id);
                 return;
             }
@@ -2917,7 +2932,10 @@ impl Core {
             } else {
                 let heartbeat_due = {
                     let now = crate::relay::state::now_ms();
-                    let state = self.connect.lock().expect("connect lock holder panicked");
+                    let state = self
+                        .connect
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     heartbeat_due(
                         state.last_heartbeat_ms.get(&session.agent_id).copied(),
                         now,
@@ -2927,7 +2945,7 @@ impl Core {
                 if heartbeat_due && self.relaycast_write_allowed(&workspace) {
                     self.connect
                         .lock()
-                        .expect("connect lock holder panicked")
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .last_heartbeat_ms
                         .insert(session.agent_id.clone(), crate::relay::state::now_ms());
                     let result = client::heartbeat(&session.base_url, &session.token).await;
@@ -2992,7 +3010,10 @@ impl Core {
                 }
                 let ledger = format!("{}:{}", session.agent_id, delivery.id);
                 let settled = {
-                    let state = &mut *self.connect.lock().expect("connect lock holder panicked");
+                    let state = &mut *self
+                        .connect
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.settled(&ledger).map(|outcome| {
                         let detail = state
                             .handled_detail(&ledger)
@@ -3063,7 +3084,7 @@ impl Core {
                 if let Some(sender) = sender.filter(|_| !session.is_control_room()) {
                     self.connect
                         .lock()
-                        .expect("connect lock holder panicked")
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .observe_participant(&session, sender);
                 }
                 if let Decision::Skip(_) = policy::decide(&delivery, None, None) {
@@ -3080,14 +3101,17 @@ impl Core {
                 if self
                     .connect
                     .lock()
-                    .expect("connect lock holder panicked")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remember_pending(ledger.clone(), delivery.message_id.clone())
                     .is_err()
                 {
                     break;
                 }
                 let (pending_action, already_accepted) = {
-                    let state = self.connect.lock().expect("connect lock holder panicked");
+                    let state = self
+                        .connect
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let ttl_ms = connect_handoff_ttl_ms(
                         self.config
                             .env
@@ -3192,7 +3216,7 @@ impl Core {
                         if self
                             .connect
                             .lock()
-                            .expect("connect lock holder panicked")
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remember_handled(
                                 ledger,
                                 recorded_message_id,
@@ -3223,7 +3247,7 @@ impl Core {
                         if self
                             .connect
                             .lock()
-                            .expect("connect lock holder panicked")
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remember_handled(
                                 ledger,
                                 recorded_message_id,
@@ -3254,7 +3278,7 @@ impl Core {
                         if self
                             .connect
                             .lock()
-                            .expect("connect lock holder panicked")
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remember_failed(
                                 ledger,
                                 recorded_message_id,
@@ -3277,7 +3301,7 @@ impl Core {
                         let remembered = self
                             .connect
                             .lock()
-                            .expect("connect lock holder panicked")
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remember_unaccepted_attempt(
                                 &ledger,
                                 recorded_message_id,
@@ -3303,7 +3327,7 @@ impl Core {
                         let remembered = self
                             .connect
                             .lock()
-                            .expect("connect lock holder panicked")
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remember_unaccepted_attempt(
                                 &ledger,
                                 recorded_message_id,
@@ -3331,7 +3355,7 @@ impl Core {
                         let changed = self
                             .connect
                             .lock()
-                            .expect("connect lock holder panicked")
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remember_accepted(&ledger, behind_turn, reason);
                         match changed {
                             Ok(changed) => {
@@ -3357,7 +3381,7 @@ impl Core {
                         if self
                             .connect
                             .lock()
-                            .expect("connect lock holder panicked")
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .remember_handled(
                                 ledger,
                                 recorded_message_id,
@@ -3490,7 +3514,7 @@ impl Core {
             && error.code != "connect_internal_error");
         self.connect
             .lock()
-            .expect("connect lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record_origin_result(
                 &session.base_url,
                 unreachable,
@@ -3530,7 +3554,7 @@ impl Core {
         if self
             .connect
             .lock()
-            .expect("connect lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .control_not_before_ms
             .get(&session.agent_id)
             .is_some_and(|after| *after > now)
@@ -3560,7 +3584,10 @@ impl Core {
             .as_ref()
             .is_ok_and(|inbox| !inbox.deliveries.is_empty());
         {
-            let mut state = self.connect.lock().expect("connect lock holder panicked");
+            let mut state = self
+                .connect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match pause_ms {
                 Some(ms) => {
                     state

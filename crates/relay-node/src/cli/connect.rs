@@ -276,7 +276,10 @@ fn trusted_socket(socket: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(socket.to_path_buf()))
 }
 fn save(path: &Path, state: &HostState) -> Result<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| error("Could not save the Connect host state."))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     // Windows keeps the profile's owner-only access list (see `platform::fs`).
     #[cfg(unix)]
     {
@@ -857,9 +860,18 @@ fn complete_create(
         );
         save(path, state)?;
     }
-    let link = state.link.as_deref().unwrap();
-    let claim = state.host_claim.as_ref().unwrap().expose();
-    let joined = match services.join(link, state.name.as_deref(), claim) {
+    let link = state
+        .link
+        .as_deref()
+        .ok_or_else(|| error("Cloud returned no invite link."))?
+        .to_owned();
+    let claim = state
+        .host_claim
+        .as_ref()
+        .ok_or_else(|| error("Cloud returned no private host claim."))?
+        .expose()
+        .to_owned();
+    let joined = match services.join(&link, state.name.as_deref(), &claim) {
         Err(cause)
             if cause
                 .downcast_ref::<SocketError>()
@@ -874,11 +886,16 @@ fn complete_create(
                     .ok_or_else(|| error("Cloud returned no replacement host claim."))?,
             ));
             save(path, state)?;
-            services.join(
-                state.link.as_deref().unwrap(),
-                state.name.as_deref(),
-                state.host_claim.as_ref().unwrap().expose(),
-            )?
+            let link = state
+                .link
+                .as_deref()
+                .ok_or_else(|| error("Cloud returned no invite link."))?;
+            let claim = state
+                .host_claim
+                .as_ref()
+                .ok_or_else(|| error("Cloud returned no replacement host claim."))?
+                .expose();
+            services.join(link, state.name.as_deref(), claim)?
         }
         result => result?,
     };
@@ -1131,7 +1148,7 @@ fn run_inner(command: Command) -> Result<()> {
                         .ok_or_else(|| error("This coding session has no hosted Connect room."))?;
                     complete_extend(&path, &mut state, minutes, &mut LiveHost(&socket))?
                 }
-                _ => unreachable!(),
+                _ => return Err(error("Unexpected Connect host command.")),
             }
         }
     };

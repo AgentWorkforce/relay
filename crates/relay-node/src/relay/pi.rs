@@ -673,14 +673,19 @@ fn send_with(
         let published = atomic_write_guarded(&path, &bytes, &|| {
             if let Some(admit) = admit {
                 if let Err(outcome) = admit.check() {
-                    *failure.lock().expect("only this assignment locks it") = Some(outcome);
+                    *failure
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
                     return false;
                 }
             }
             true
         })
         .ok()?;
-        if let Some(outcome) = failure.into_inner().expect("its only holder just assigns") {
+        if let Some(outcome) = failure
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             return Some(outcome);
         }
         if !published {

@@ -515,7 +515,7 @@ impl Core {
         if let Some(before) = self
             .owner_input_before_mobile_journal
             .lock()
-            .expect("an earlier test hook panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
             before();
@@ -591,7 +591,7 @@ impl Core {
                 if let Some(before) = self
                     .owner_input_before_mobile_commit
                     .lock()
-                    .expect("an earlier test hook panicked")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
                 {
                     before();

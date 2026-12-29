@@ -246,7 +246,7 @@ impl Core {
     pub(crate) fn peer_handoff_selected(&self, delivery: &Delivery) -> bool {
         self.delivery
             .lock()
-            .expect("delivery lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retries
             .get(&delivery.id)
             .is_some_and(|retry| retry.handed_over)
@@ -524,7 +524,10 @@ impl Core {
                 token,
                 current.as_ref().map(|(active, key)| (active, key)),
             ) {
-                self.delivery.lock().unwrap().queue_read_succeeded(
+                self.delivery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .queue_read_succeeded(
                     &registration.name,
                     pending,
                     started,
@@ -1165,7 +1168,10 @@ impl Core {
 
     fn enqueue(&self, name: &str, delivery: Option<Delivery>) {
         let start = {
-            let mut state = self.delivery.lock().unwrap();
+            let mut state = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let line = state.lines.entry(name.into()).or_default();
             match delivery {
                 Some(delivery) => {
@@ -1197,7 +1203,10 @@ impl Core {
             )),
         };
         let queue_error = {
-            let mut state = self.delivery.lock().unwrap();
+            let mut state = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.devin_offers.forget_agent(name);
             state.queue_errors.remove(name);
             state.integration_retries.remove(name);
@@ -1214,7 +1223,10 @@ impl Core {
     async fn pump(self: Arc<Core>, name: String) {
         loop {
             let work = {
-                let mut state = self.delivery.lock().unwrap();
+                let mut state = self
+                    .delivery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // After shutdown nothing new starts; what is left stays in
                 // Relaycast's queue for the next start.
                 if self.stopping() {
@@ -1245,7 +1257,10 @@ impl Core {
                 }
                 Work::Drain(number) => {
                     let read = self.drain(&name).await;
-                    let mut state = self.delivery.lock().unwrap();
+                    let mut state = self
+                        .delivery
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let Some(line) = state.lines.get_mut(&name) else {
                         continue;
                     };
@@ -1276,7 +1291,13 @@ impl Core {
     /// an agent's alias, and an alias being renamed away from.
     pub fn agent_credential(&self, name: &str) -> Option<(Registration, Secret)> {
         let current = self.store.read(|store| store.credential_named(name));
-        current.or_else(|| self.retiring.lock().unwrap().get(name).cloned())
+        current.or_else(|| {
+            self.retiring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(name)
+                .cloned()
+        })
     }
 
     /// Ignore acknowledgements queued by a socket for a retired credential.
@@ -1289,7 +1310,7 @@ impl Core {
         {
             self.delivery
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .presence_confirmed(&target.agent, sent_at);
         }
     }
@@ -1381,7 +1402,7 @@ impl Core {
             // no-op consume this agent's safety-net interval.
             self.delivery
                 .lock()
-                .expect("delivery lock holder panicked")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .last_queue_poll
                 .remove(name);
             return None;
@@ -1403,7 +1424,7 @@ impl Core {
         let unsaved_before_read: Vec<_> = self
             .owner_input_unsaved
             .lock()
-            .expect("unsaved pin lock holder panicked")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter(|(base, recipient, _)| {
                 base == &registration.base_url && recipient == &registration.agent_id
@@ -1454,7 +1475,7 @@ impl Core {
                     let mut unsaved = self
                         .owner_input_unsaved
                         .lock()
-                        .expect("unsaved pin lock holder panicked");
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     for key in unsaved_before_read {
                         if !queued.contains(key.2.as_str()) {
                             unsaved.remove(&key);
@@ -1508,7 +1529,10 @@ impl Core {
 
     fn set_queue_error(&self, name: &str, error: Option<String>) {
         let first = {
-            let mut state = self.delivery.lock().unwrap();
+            let mut state = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match error {
                 Some(error) => state.queue_errors.insert(name.into(), error),
                 None => state.queue_errors.remove(name),
@@ -1545,7 +1569,10 @@ impl Core {
             return;
         }
         let waiting = {
-            let mut state = self.delivery.lock().unwrap();
+            let mut state = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match state.retries.get_mut(&delivery.id) {
                 Some(retry) if retry.after > Instant::now() => true,
                 // This pass decides again whether it holds later messages
@@ -1909,7 +1936,10 @@ impl Core {
                 // session usually clears in seconds), and it expires there if
                 // the session never comes back.
                 let (units, read_now) = {
-                    let mut state = self.delivery.lock().unwrap();
+                    let mut state = self
+                        .delivery
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let failures = state
                         .retries
                         .get(&delivery.id)
@@ -2024,7 +2054,10 @@ impl Core {
         };
         self.note_waiting(registration, delivery, outcome);
         let read_now = {
-            let mut state = self.delivery.lock().unwrap();
+            let mut state = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let delay = self.config.delivery_timing.retry_unit.mul_f64(5.0);
             let mut retry = Retry::new(&registration.name, Instant::now() + delay, 0, delivery);
             match outcome {
@@ -2058,7 +2091,10 @@ impl Core {
         let Some(order) = SendOrder::of(delivery) else {
             return false;
         };
-        let state = self.delivery.lock().unwrap();
+        let state = self
+            .delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state
             .retries
             .get(&delivery.id)
@@ -2211,7 +2247,10 @@ impl Core {
 
     pub(crate) fn record_activity(&self, entry: DeliveryActivity) {
         {
-            let mut state = self.delivery.lock().unwrap();
+            let mut state = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.activity.push_front(entry);
             state.activity.truncate(ACTIVITY_KEPT);
         }
@@ -2220,7 +2259,10 @@ impl Core {
 
     /// Recent delivery outcomes, newest first.
     pub fn activity_list(&self, limit: Option<usize>) -> Vec<DeliveryActivity> {
-        let state = self.delivery.lock().unwrap();
+        let state = self
+            .delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state
             .activity
             .iter()
@@ -2249,13 +2291,25 @@ impl Core {
 
     /// Waits until every agent's line of work has stopped.
     pub(crate) async fn deliveries_stopped(&self) {
-        while !self.delivery.lock().unwrap().lines.is_empty() {
+        while !self
+            .delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lines
+            .is_empty()
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
     fn poll_interval(&self) -> Duration {
-        if !self.connect.lock().unwrap().sessions.is_empty() {
+        if !self
+            .connect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .is_empty()
+        {
             return self.config.delivery_timing.fast_poll;
         }
         // Only a present registration has a push channel; an absent one's
@@ -2324,7 +2378,10 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn reached_retry_checkpoint(&self, id: &str, stage: RetryCheckpoint) {
         let notify = {
-            let mut state = self.delivery.lock().unwrap();
+            let mut state = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state
                 .retry_checkpoint
                 .as_ref()
@@ -2371,7 +2428,7 @@ impl Core {
                 .or_else(|| {
                     self.retiring
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .values()
                         .find(|(r, _)| r.agent_id == pending.agent_id)
                         .cloned()
@@ -2413,7 +2470,10 @@ impl Core {
         self.retry_gate_cleanups().await;
         self.renew_due_gate_registrations();
         let clean_integrations = {
-            let mut state = self.delivery.lock().unwrap();
+            let mut state = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let due = state
                 .last_integration_cleanup
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
@@ -2433,7 +2493,7 @@ impl Core {
             .collect();
         self.delivery
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_heartbeat
             .retain(|name, _| names.contains(name.as_str()));
         self.poll_registration_queues(&present);
@@ -2558,7 +2618,11 @@ impl Core {
                     self.config.delivery_timing,
                 );
                 if !is_due(
-                    &self.delivery.lock().unwrap().last_heartbeat,
+                    &self
+                        .delivery
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .last_heartbeat,
                     &registration.name,
                     interval,
                     Instant::now(),
@@ -2570,7 +2634,11 @@ impl Core {
                 }
                 let allowed = self.relaycast_write_allowed(&workspace);
                 if !claim_due(
-                    &mut self.delivery.lock().unwrap().last_heartbeat,
+                    &mut self
+                        .delivery
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .last_heartbeat,
                     &registration.name,
                     interval,
                     allowed,
@@ -2605,7 +2673,10 @@ impl Core {
         let due: Vec<String> = {
             let now = Instant::now();
             let timing = self.config.delivery_timing;
-            let mut state = self.delivery.lock().unwrap();
+            let mut state = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state
                 .last_queue_poll
                 .retain(|name, _| names.contains(name.as_str()));
