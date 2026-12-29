@@ -1,0 +1,10 @@
+{
+  "number": 2593,
+  "title": "fix(relay-node): close a harness question when its owner-inbox item is cancelled",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-29T10:42:00Z",
+  "mergeCommit": "1ef42ae168894cfb7aff7e2a3439a9906b905a12",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
