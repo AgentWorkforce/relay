@@ -42,6 +42,7 @@ import {
 } from '../lib/agent-removal.js';
 import {
   classifySpawnFailure,
+  FleetSpawnError,
   mayStillBeRunning,
   nameTakenSpawnError,
   pendingSpawnError,
@@ -59,7 +60,6 @@ import {
   resolveAgentToken,
   resolveWorkspaceSelection,
   persistWorkspaceRelaycastTarget,
-  resolveWorkspaceKeyWithSource,
   resolveWorkspaceTransport,
   type SdkClientOptions,
 } from '../lib/sdk-client.js';
@@ -249,8 +249,15 @@ function throwForTerminalSpawnFailure(invocation: Record<string, unknown>, name:
 
 // Keep placement codes, receipts and cleanup behavior intact while explaining
 // why releasing a process alone does not make its Relaycast name reusable.
-async function runFleetSpawn(deps: SdkCommandDeps, fn: () => Promise<void>): Promise<void> {
+async function runFleetSpawn(
+  deps: SdkCommandDeps,
+  fn: () => Promise<void>,
+  options: Record<string, unknown> = {}
+): Promise<void> {
   await runSdk(deps, async () => {
+    const selection = resolveAgentToken(sdkOptionsFromOpts(options))
+      ? undefined
+      : safeResolveFleetSelection(options);
     try {
       await fn();
     } catch (error) {
@@ -261,8 +268,31 @@ async function runFleetSpawn(deps: SdkCommandDeps, fn: () => Promise<void>): Pro
           ' in the same workspace, then retry spawning once it reports clearance. This permanently' +
           ' deletes the identity and retires its provider bindings.';
       }
-      throw error;
+      rethrowWithStoreAuthHint(selection, error);
     }
+  });
+}
+
+async function withStoreAuthHint<T>(
+  selection: ResolvedWorkspaceSelection | undefined,
+  fn: () => Promise<T>
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    rethrowWithStoreAuthHint(selection, error);
+  }
+}
+
+async function runFleetSdk(
+  deps: FleetCommandDependencies,
+  options: Record<string, unknown>,
+  fn: (selection: ResolvedWorkspaceSelection | undefined) => Promise<void>
+): Promise<void> {
+  await runSdk(deps.sdk, async () => {
+    const selection = safeResolveFleetSelection(options);
+    warnIfInferredWorkspaceSession(selection, deps.warn);
+    await withStoreAuthHint(selection, () => fn(selection));
   });
 }
 
@@ -363,8 +393,7 @@ async function runFleetNodesList(
   deps: FleetCommandDependencies,
   options: Record<string, unknown>
 ): Promise<void> {
-  await runSdk(deps.sdk, async () => {
-    warnIfInferredFromProjectSession(options, deps.warn);
+  await runFleetSdk(deps, options, async () => {
     const relay = deps.sdk.createWorkspaceRelay(sdkOptionsFromOpts(options));
     const nodes = await relay.nodes.list({
       capability: options.capability as string | undefined,
@@ -510,15 +539,21 @@ export function registerFleetCommands(
     await runSdk(deps.sdk, async () => {
       const clientOptions = sdkOptionsFromOpts(options);
       let token = resolveAgentToken(clientOptions);
+      const selection = token ? undefined : safeResolveFleetSelection(options);
+      if (!token) {
+        warnIfInferredWorkspaceSession(selection, deps.warn);
+      }
       let launcherName: string | undefined;
       let workspace: ReturnType<FleetCommandDependencies['sdk']['createWorkspaceRelay']> | undefined;
       try {
         if (!token) {
           workspace = deps.sdk.createWorkspaceRelay(clientOptions);
           const name = `fleet-status-launcher-${randomUUID().slice(0, 8)}`;
-          const launcher = await workspace.workspace.register(
-            { name, metadata: { purpose: 'fleet-spawn-status' } },
-            { strict: true }
+          const launcher = await withStoreAuthHint(selection, () =>
+            workspace!.workspace.register(
+              { name, metadata: { purpose: 'fleet-spawn-status' } },
+              { strict: true }
+            )
           );
           launcherName = name;
           token = launcher.token;
@@ -636,7 +671,7 @@ export function registerFleetCommands(
         throw new Error('--auto-place cannot be combined with --sandbox, --node, or --target-node.');
       }
       if (useSandbox || targetNode || automaticPlacement) {
-        warnIfInferredFromProjectSession(options, deps.warn);
+        warnIfInferredWorkspaceSession(safeResolveFleetSelection(options), deps.warn);
       }
       let checkoutRepository = options.checkout === true;
       const sandboxName = optionalText(options.sandboxName, 'Sandbox name');
@@ -1405,7 +1440,9 @@ export function registerFleetCommands(
       });
       throwForTerminalSpawnFailure(invocation, name);
       printJson(deps.sdk, { invocation: spawnInvocationWithPlacement(invocation) });
-    });
+    },
+    options
+    );
   });
 
   addSdkOptions(
@@ -1424,7 +1461,8 @@ export function registerFleetCommands(
       )
   ).action(async (name: string, options: Record<string, unknown>) => {
     await runSdk(deps.sdk, async () => {
-      warnIfInferredFromProjectSession(options, deps.warn);
+      const selection = safeResolveFleetSelection(options);
+      warnIfInferredWorkspaceSession(selection, deps.warn);
       const workerName = requiredText(name, 'Worker name');
       const deleteAgent = options.deleteAgent === true;
       const waitTimeoutMs =
@@ -1447,11 +1485,13 @@ export function registerFleetCommands(
       // Stop first so a failed release cannot drop bindings. Keep the roster
       // row until retirement succeeds; --owned-by cannot resolve a deleted
       // identity.
-      const released = await workspace.agents.release({
-        name: workerName,
-        reason,
-        deleteAgent: false,
-      });
+      const released = await withStoreAuthHint(selection, () =>
+        workspace.agents.release({
+          name: workerName,
+          reason,
+          deleteAgent: false,
+        })
+      );
       if (options.unsubscribeBindings === true || deleteAgent) {
         try {
           // Helper progress (`Retired ...`, `Unsubscribed ...`) must not land
@@ -1471,11 +1511,13 @@ export function registerFleetCommands(
         }
       }
       if (deleteAgent) {
-        const deleted = await workspace.agents.release({
-          name: workerName,
-          reason,
-          deleteAgent: true,
-        });
+        const deleted = await withStoreAuthHint(selection, () =>
+          workspace.agents.release({
+            name: workerName,
+            reason,
+            deleteAgent: true,
+          })
+        );
         if (waitTimeoutMs !== undefined) {
           // Construct/read on the same selected transport; unavailable credentials are uncertainty.
           const removal = await waitForAgentRemoval({
@@ -1558,19 +1600,87 @@ function optionalTextList(value: unknown, label: string): string[] | undefined {
  * `--workspace-key`/`--wk` or `RELAY_WORKSPACE_KEY` for a one-off query.
  * Resolution errors are swallowed: the SDK call below reports the real failure.
  */
-function warnIfInferredFromProjectSession(
-  options: Record<string, unknown>,
+type ResolvedWorkspaceSelection = NonNullable<ReturnType<typeof resolveWorkspaceSelection>>;
+
+function safeResolveFleetSelection(options: Record<string, unknown>): ResolvedWorkspaceSelection | undefined {
+  try {
+    return resolveWorkspaceSelection(sdkOptionsFromOpts(options));
+  } catch {
+    return undefined;
+  }
+}
+
+function isUnauthorizedApiKeyError(error: unknown, visited: WeakSet<object> = new WeakSet()): boolean {
+  if (error instanceof RelayPlacementError || error instanceof FleetSpawnError) {
+    return false;
+  }
+  if (!error || typeof error !== 'object') {
+    return (
+      typeof error === 'string' &&
+      /^(?:invalid api key|unauthorized)\b|\b(?:status|http)\s*401\b|\b401\s+unauthorized\b/i.test(
+        error.trim()
+      )
+    );
+  }
+  if (visited.has(error)) return false;
+  visited.add(error);
+  const candidate = error as {
+    statusCode?: unknown;
+    status?: unknown;
+    code?: unknown;
+    message?: unknown;
+    cause?: unknown;
+  };
+  if (candidate.statusCode === 401 || candidate.status === 401) return true;
+  if (
+    typeof candidate.code === 'string' &&
+    /^(?:unauthorized|invalid_api_key)$/i.test(candidate.code.trim())
+  ) {
+    return true;
+  }
+  if (
+    typeof candidate.message === 'string' &&
+    /^(?:invalid api key|unauthorized)\b|\b(?:status|http)\s*401\b|\b401\s+unauthorized\b/i.test(
+      candidate.message.trim()
+    )
+  ) {
+    return true;
+  }
+  return candidate.cause ? isUnauthorizedApiKeyError(candidate.cause, visited) : false;
+}
+
+function rethrowWithStoreAuthHint(selection: ResolvedWorkspaceSelection | undefined, error: unknown): never {
+  if (selection?.source === 'store' && isUnauthorizedApiKeyError(error)) {
+    const activeName = selection.workspaceName ?? 'active';
+    throw new Error(
+      `Key for active workspace "${activeName}" was rejected (${describeError(error)}); ` +
+        'pass --workspace-key/--wk or run `agent-relay workspace switch <name>`.'
+    );
+  }
+  throw error;
+}
+
+/**
+ * Warn (on stderr, so it never pollutes the JSON on stdout) when the workspace
+ * key was inferred from the project's persisted session or the machine-global
+ * active workspace rather than named explicitly. Surfacing the source lets the
+ * operator override with `--workspace-key`/`--wk` or `RELAY_WORKSPACE_KEY` for
+ * a one-off query.
+ */
+function warnIfInferredWorkspaceSession(
+  selection: ResolvedWorkspaceSelection | undefined,
   warn: (...args: unknown[]) => void
 ): void {
-  let source: string;
-  try {
-    source = resolveWorkspaceKeyWithSource(sdkOptionsFromOpts(options)).source;
-  } catch {
-    return;
-  }
-  if (source === 'project') {
+  if (!selection) return;
+  if (selection.source === 'project') {
     warn(
       'Note: using the workspace session pinned to this project. ' +
+        'Pass --workspace-key/--wk or set RELAY_WORKSPACE_KEY to override for this command.'
+    );
+  } else if (selection.source === 'store') {
+    const workspaceLabel = selection.workspaceName ? ` "${selection.workspaceName}"` : '';
+    warn(
+      `Note: using the machine-global active workspace${workspaceLabel}. ` +
         'Pass --workspace-key/--wk or set RELAY_WORKSPACE_KEY to override for this command.'
     );
   }
@@ -1589,8 +1699,7 @@ async function runFleetAgentList(
   deps: FleetCommandDependencies,
   options: Record<string, unknown>
 ): Promise<void> {
-  await runSdk(deps.sdk, async () => {
-    warnIfInferredFromProjectSession(options, deps.warn);
+  await runFleetSdk(deps, options, async (selection) => {
     const clientOptions = sdkOptionsFromOpts(options);
     const relay = deps.sdk.createWorkspaceRelay(clientOptions);
     const requestedNodeName = typeof options.node === 'string' && options.node ? options.node : undefined;
@@ -1626,8 +1735,12 @@ async function runFleetAgentList(
           ...(entry.metadata ? { metadata: entry.metadata } : {}),
         }));
       } catch (error) {
+        const activeHint =
+          selection?.source === 'store' && isUnauthorizedApiKeyError(error)
+            ? ` (active workspace "${selection.workspaceName ?? 'active'}" key rejected; pass --workspace-key/--wk or run \`agent-relay workspace switch <name>\`)`
+            : '';
         deps.warn(
-          `roster unavailable (${describeError(error)}); ` +
+          `roster unavailable (${describeError(error)})${activeHint}; ` +
             'PRESENCE column will not report roster membership.'
         );
       }
