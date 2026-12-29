@@ -104,9 +104,13 @@ command, Antigravity may ask again. Rules that deny still apply.
   and replaces its own shell with one that shows the same command is taken for
   the first chat while the real shell does not show it: before that starts, for
   example while a person is asked to allow the command, or for as long as the
-  copy runs when they refuse it. The same goes if the other chat also stops the
-  real shell's helper before the core has seen that shell. Once the core has
-  seen both, both are refused.
+  copy runs when they refuse it. The same goes if the core did not see the real
+  shell before that replaced itself, because its helper was stopped or the core
+  took more than five seconds. Once the core has seen both, both are refused.
+- A command without a ticket this core issued can still be named as another
+  chat's on macOS and Linux. That takes another chat that is running the same
+  command while the first has not recorded its own yet, or has its database
+  closed for a moment. Tickets prevent it only for the commands that get one.
 - That also lets one chat have another's command refused, by copying its
   ticket.
 - Antigravity's record of a sibling's running command that starts with `exec`

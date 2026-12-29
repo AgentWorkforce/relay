@@ -199,7 +199,7 @@ pub(super) fn name_on(
             return Err(Miss::Unproven);
         }
         let script = shell::system_powershell_command(platform, table, child.pid)
-            .and_then(|script| call::recorded_as(config, script))
+            .and_then(|script| call::recorded_as(config, &held, script))
             .ok_or(Miss::Unproven)?;
         only_chat(&|command| script.contains(&command.recorded))?
     } else if let Some(script) = shell::shell_command(table, child.pid) {
@@ -208,7 +208,7 @@ pub(super) fn name_on(
         if !contested.is_empty() {
             return Err(Miss::Unproven);
         }
-        call::recorded_as(config, script)
+        call::recorded_as(config, &held, script)
             .and_then(|script| chat_of_shell(config, kind, &held, &script, started))
             .ok_or(Miss::Unproven)?
     } else {
@@ -241,6 +241,10 @@ fn record_slack_ms(clock: StartClock) -> i64 {
 
 /// The one chat of `held` that recorded exactly one of `script`, what may have
 /// been recorded for the command line of a shell the runtime started at `started`, when that is known.
+///
+/// A chat counts only once it has recorded its command, and while the runtime
+/// has its database open. Until then another that runs the same command is
+/// taken for it; a ticket prevents that.
 fn chat_of_shell(
     config: &AntigravityConfig,
     host: Host,

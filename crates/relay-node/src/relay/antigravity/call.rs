@@ -25,7 +25,8 @@
 //! What is left is a chat that reads another's ticket and replaces its own
 //! shell with one that shows the same command while the real shell does not
 //! show it: before that starts, when it never does because the person refused
-//! the command, or when it was kept from being seen before it was replaced.
+//! the command, or when it was replaced before the core saw it, because its
+//! helper was stopped or the core was too slow.
 //!
 //! A command without a ticket is named by the rules in `caller`, as before,
 //! and so is one whose ticket this core does not know.
@@ -397,8 +398,9 @@ fn witnessed(
 /// The chat whose ticket the shell `child` of `runtime` has. None when it has
 /// none that this core knows, `Some(None)` when its ticket names nobody: two
 /// shells showed it, the shell is not the one it was issued for, or its chat
-/// has not recorded the command or is not one of `held`. A ticket that does
-/// not prove the only chat `held` leaves it to the rules in `caller`.
+/// has not recorded the command or is not one of `held`. A ticket that
+/// fails to prove the only chat `held`, without a second shell showing it,
+/// leaves that chat to the rules in `caller`.
 pub(super) fn chat_of(
     platform: Platform,
     config: &AntigravityConfig,
@@ -428,7 +430,7 @@ pub(super) fn chat_of(
         && ticket.others.is_empty()
         && ticket.runtime == runtime
         && held.contains(&ticket.sid);
-    if !proven && held == [ticket.sid.as_str()] {
+    if !proven && ticket.others.is_empty() && held == [ticket.sid.as_str()] {
         return None;
     }
     Some(proven.then(|| ticket.sid.clone()))
@@ -437,13 +439,18 @@ pub(super) fn chat_of(
 /// What a chat may have recorded for a shell's `script`: the script itself,
 /// and what follows a ticket in it. A ticket this core does not know was
 /// issued by another core or before a restart, or the chat wrote it itself,
-/// so neither text is preferred. None when this core issued the ticket: such a
-/// shell is named by it or not at all.
-pub(super) fn recorded_as(config: &AntigravityConfig, script: String) -> Option<Vec<String>> {
+/// so neither text is preferred. None when this core issued the ticket, unless
+/// to the only chat `held`: such a shell is named by it or not at all.
+pub(super) fn recorded_as(
+    config: &AntigravityConfig,
+    held: &[String],
+    script: String,
+) -> Option<Vec<String>> {
     let Some((id, command)) = presented(&script) else {
         return Some(vec![script]);
     };
-    if config.calls().known(id).is_some() {
+    let anothers = |ticket: &Ticket| held != [ticket.sid.as_str()];
+    if config.calls().known(id).is_some_and(anothers) {
         return None;
     }
     let command = command.to_owned();

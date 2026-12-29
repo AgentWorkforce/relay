@@ -141,6 +141,14 @@ impl Chats {
         self.table.insert(pid, process);
     }
 
+    /// The runtime closes `sid`'s database.
+    fn close(&self, sid: &str) {
+        let mut runtime = self.table.process_record(101).unwrap();
+        let open = runtime.opened_files.as_mut().unwrap();
+        open.retain(|file| !file.path.ends_with(format!("{sid}.db")));
+        self.table.insert(101, runtime);
+    }
+
     fn name(&self, pid: i32) -> Result<String, caller::Miss> {
         let (host, child) = (self.table.process(101).unwrap(), self.table.process(pid));
         caller::name_on(
@@ -429,6 +437,48 @@ fn a_reused_pid_is_not_the_shell_that_presented() {
     assert!(matches!(chats.name(300), Err(caller::Miss::Contested(_))));
 }
 
+/// Closing the copying chat does not settle whose a copied ticket is.
+#[cfg(unix)]
+#[test]
+fn a_copied_ticket_stays_nobodys_when_one_chat_is_left() {
+    let chats = chats(&[SID_A, SID_B]);
+    let script = chats.issue(SID_A);
+    chats.shell(300, &script);
+    chats.shell(301, &script);
+    assert_eq!(chats.present(300, &script), Some(false));
+    chats.close(SID_B);
+    let (host, held) = (chats.table.process(101).unwrap(), [SID_A.to_owned()]);
+    for pid in [300, 301] {
+        let child = chats.table.process(pid);
+        // The rule for one chat on `agy` and Windows would name it.
+        let host = (host, Host::Cli);
+        let chat = call::chat_of(
+            proof::PLATFORM,
+            &chats.config,
+            &chats.table,
+            host,
+            child,
+            &held,
+        );
+        assert_eq!(chat, Some(None));
+        assert_eq!(chats.name(pid), Err(caller::Miss::Unproven));
+    }
+}
+
+/// A ticket never costs the only chat its name.
+#[cfg(unix)]
+#[test]
+fn the_only_chat_is_named_when_its_ticket_proves_nothing() {
+    let chats = chats(&[SID_A]);
+    let script = chats.issue(SID_A);
+    chats.shell(300, &script);
+    let mut shell = chats.table.process_record(300).unwrap();
+    shell.has_terminal = false;
+    chats.table.insert(300, shell);
+    assert_eq!(chats.present(300, &script), None);
+    assert_eq!(chats.name(300).as_deref(), Ok(SID_A));
+}
+
 /// A chat that Antigravity closed is not named by its old ticket.
 #[cfg(unix)]
 #[test]
@@ -437,10 +487,7 @@ fn a_ticket_names_only_a_chat_the_runtime_still_holds() {
     let script = chats.issue(SID_A);
     chats.shell(300, &script);
     assert_eq!(chats.present(300, &script), Some(true));
-    let mut runtime = chats.table.process_record(101).unwrap();
-    let open = runtime.opened_files.as_mut().unwrap();
-    open.retain(|file| !file.path.ends_with(format!("{SID_A}.db")));
-    chats.table.insert(101, runtime);
+    chats.close(SID_A);
     assert_eq!(chats.name(300), Err(caller::Miss::Unproven));
 }
 
