@@ -144,6 +144,9 @@ struct Facts {
     /// Wall-clock microseconds since the Unix epoch taken just before the
     /// sysinfo refresh that read this entry.
     read_at: u64,
+    /// sysinfo's start time of the process, in whole seconds since the Unix
+    /// epoch.
+    started: u64,
     arguments: Vec<String>,
     environment: Option<Vec<String>>,
     cwd: Option<PathBuf>,
@@ -767,6 +770,7 @@ fn listener_table(family: u16) -> Option<Vec<u64>> {
 fn facts_of(process: &sysinfo::Process, read_at: u64) -> Option<Facts> {
     (process.start_time() != 0).then(|| Facts {
         read_at,
+        started: process.start_time(),
         arguments: process.cmd().iter().map(lossy).collect(),
         environment: (!process.environ().is_empty())
             .then(|| process.environ().iter().map(lossy).collect()),
@@ -823,7 +827,12 @@ impl SystemProcesses {
         let raw = u32::try_from(pid).ok().filter(|pid| *pid > 0)?;
         let handle = Owned::process(raw, PROCESS_QUERY_LIMITED_INFORMATION)?;
         let created = creation_micros_on(&handle)?;
-        let current = |facts: &Facts| created < facts.read_at;
+        // The wall clock can step back, which alone would let a later process
+        // pass, so the entry's own start must also be this process's
+        // (sysinfo keeps whole seconds).
+        let current = |facts: &Facts| {
+            created < facts.read_at && facts.started.abs_diff(created / 1_000_000) <= 1
+        };
         let found = cached(
             &self.windows.facts,
             || Some(read_facts(ProcessesToUpdate::All)),
@@ -833,9 +842,9 @@ impl SystemProcesses {
             return Some(read(&facts));
         }
         let pid = Pid::from_u32(raw);
-        let facts = read_facts(ProcessesToUpdate::Some(&[pid]))
-            .remove(&raw)
-            .filter(current)?;
+        // Read while the handle is held, so this is that process's own
+        // whatever the clock says.
+        let facts = read_facts(ProcessesToUpdate::Some(&[pid])).remove(&raw)?;
         let result = read(&facts);
         let mut slot = self
             .windows
