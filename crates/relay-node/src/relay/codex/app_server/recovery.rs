@@ -28,29 +28,39 @@ pub fn recover(
     interrupt: bool,
     timeout: Duration,
 ) -> Result<Recovery, TurnError> {
-    recover_checked(
-        stream,
+    let silent = SilentTurn {
         thread,
         turn,
         steer,
         message_id,
         interrupt,
-        timeout,
-        &|| true,
-    )
+    };
+    recover_checked(stream, silent, timeout, &|| true)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The silent turn to recover and what may be done to it; see [`recover`].
+pub(crate) struct SilentTurn<'a> {
+    pub thread: &'a str,
+    pub turn: &'a str,
+    pub steer: Option<&'a str>,
+    pub message_id: &'a str,
+    pub interrupt: bool,
+}
+
+/// [`recover`], asking `admit` right before each request that acts.
 pub(crate) fn recover_checked(
     stream: &mut dyn ProxyStream,
-    thread: &str,
-    turn: &str,
-    steer: Option<&str>,
-    message_id: &str,
-    interrupt: bool,
+    silent: SilentTurn<'_>,
     timeout: Duration,
     admit: &dyn Fn() -> bool,
 ) -> Result<Recovery, TurnError> {
+    let SilentTurn {
+        thread,
+        turn,
+        steer,
+        message_id,
+        interrupt,
+    } = silent;
     if steer.is_none() && !interrupt {
         return Ok(Recovery::Unsupported);
     }
@@ -235,11 +245,13 @@ mod tests {
         let checks = std::cell::Cell::new(0);
         let result = recover_checked(
             &mut server,
-            "thread",
-            "turn",
-            Some("hello"),
-            "m",
-            true,
+            SilentTurn {
+                thread: "thread",
+                turn: "turn",
+                steer: Some("hello"),
+                message_id: "m",
+                interrupt: true,
+            },
             SEND_TIMEOUT,
             &|| {
                 checks.set(checks.get() + 1);

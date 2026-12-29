@@ -15,7 +15,6 @@
 //! This milestone is the self-contained part: nothing here is wired into
 //! registration or sends yet, and no resolver, translator or enrollment is
 //! configured. Absent everything, sends stay ordinary (legacy, unknown).
-#![allow(dead_code)] // wired into enrollment and sends in the next milestone
 
 mod enrollment;
 pub use enrollment::*;
@@ -54,6 +53,8 @@ impl std::fmt::Display for ProofError {
         }
     }
 }
+
+impl std::error::Error for ProofError {}
 
 /// Visible ASCII, 1 to 255 bytes, as the wire bounds ids and request keys.
 pub(crate) fn bounded(value: &str, field: &'static str) -> Result<(), ProofError> {
@@ -214,6 +215,18 @@ pub struct SendHeaders {
     pub proof: String,
 }
 
+/// What [`RuntimeKey::sign_enrollment`] signs, besides the public key.
+pub struct EnrollmentProof<'a> {
+    pub operation: &'a str,
+    pub workspace_id: &'a str,
+    pub agent_id: &'a str,
+    pub enrollment_request_id: &'a str,
+    pub approved_enrollment_ref: &'a str,
+    pub expected_current_id: Option<&'a str>,
+    pub challenge_id: &'a str,
+    pub challenge: &'a str,
+}
+
 /// An actor's runtime key. The private half stays in this process and in
 /// its 0600 file; `Debug` never prints it.
 pub struct RuntimeKey {
@@ -267,18 +280,17 @@ impl RuntimeKey {
 
     /// The signature over an enrollment challenge (`enroll`, `renew` or
     /// `retire`). `expected_current_id` absent is signed as "".
-    #[allow(clippy::too_many_arguments)]
-    pub fn sign_enrollment(
-        &self,
-        operation: &str,
-        workspace_id: &str,
-        agent_id: &str,
-        enrollment_request_id: &str,
-        approved_enrollment_ref: &str,
-        expected_current_id: Option<&str>,
-        challenge_id: &str,
-        challenge: &str,
-    ) -> Result<String, ProofError> {
+    pub fn sign_enrollment(&self, proof: &EnrollmentProof<'_>) -> Result<String, ProofError> {
+        let EnrollmentProof {
+            operation,
+            workspace_id,
+            agent_id,
+            enrollment_request_id,
+            approved_enrollment_ref,
+            expected_current_id,
+            challenge_id,
+            challenge,
+        } = *proof;
         if !matches!(operation, "enroll" | "renew" | "retire") {
             return Err(ProofError::InvalidField("operation"));
         }
@@ -649,16 +661,16 @@ mod tests {
         let s = |k: &str| e[k].as_str().unwrap();
         assert!(e["expected_current_id"].is_null());
         let signature = key
-            .sign_enrollment(
-                s("operation"),
-                v["proof"]["workspace_id"].as_str().unwrap(),
-                v["proof"]["agent_id"].as_str().unwrap(),
-                s("enrollment_request_id"),
-                s("approved_enrollment_ref"),
-                None,
-                v["challenge_id"].as_str().unwrap(),
-                v["challenge"].as_str().unwrap(),
-            )
+            .sign_enrollment(&EnrollmentProof {
+                operation: s("operation"),
+                workspace_id: v["proof"]["workspace_id"].as_str().unwrap(),
+                agent_id: v["proof"]["agent_id"].as_str().unwrap(),
+                enrollment_request_id: s("enrollment_request_id"),
+                approved_enrollment_ref: s("approved_enrollment_ref"),
+                expected_current_id: None,
+                challenge_id: v["challenge_id"].as_str().unwrap(),
+                challenge: v["challenge"].as_str().unwrap(),
+            })
             .unwrap();
         assert_eq!(signature, v["enrollment_signature"].as_str().unwrap());
     }

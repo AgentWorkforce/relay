@@ -14,6 +14,7 @@ fn options(root: std::path::PathBuf) -> daemon::ServeOptions {
         headless: false,
         connect_ephemeral: false,
         cli_managed: true,
+        observer: false,
     }
 }
 

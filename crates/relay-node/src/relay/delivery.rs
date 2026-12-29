@@ -246,7 +246,7 @@ impl Core {
     pub(crate) fn peer_handoff_selected(&self, delivery: &Delivery) -> bool {
         self.delivery
             .lock()
-            .unwrap()
+            .expect("delivery lock holder panicked")
             .retries
             .get(&delivery.id)
             .is_some_and(|retry| retry.handed_over)
@@ -1379,7 +1379,11 @@ impl Core {
             // A periodic request may have been queued just before another
             // call established the workspace pause. Do not let that gated
             // no-op consume this agent's safety-net interval.
-            self.delivery.lock().unwrap().last_queue_poll.remove(name);
+            self.delivery
+                .lock()
+                .expect("delivery lock holder panicked")
+                .last_queue_poll
+                .remove(name);
             return None;
         }
         let held_before_read = self.claude_delivery.held_ids_for_agent(name);
@@ -1399,7 +1403,7 @@ impl Core {
         let unsaved_before_read: Vec<_> = self
             .owner_input_unsaved
             .lock()
-            .unwrap()
+            .expect("unsaved pin lock holder panicked")
             .iter()
             .filter(|(base, recipient, _)| {
                 base == &registration.base_url && recipient == &registration.agent_id
@@ -1447,7 +1451,10 @@ impl Core {
                     self.reconcile_native_fences(&native_fences_before_read, &queued);
                     // Release failed-save retry fences only for pre-read
                     // selections confirmed absent by this complete snapshot.
-                    let mut unsaved = self.owner_input_unsaved.lock().unwrap();
+                    let mut unsaved = self
+                        .owner_input_unsaved
+                        .lock()
+                        .expect("unsaved pin lock holder panicked");
                     for key in unsaved_before_read {
                         if !queued.contains(key.2.as_str()) {
                             unsaved.remove(&key);

@@ -2666,6 +2666,8 @@ struct InboxCloud {
     cancel_fails: std::sync::atomic::AtomicBool,
     /// Another account signs in while a read is answered.
     switch_on_read: std::sync::atomic::AtomicBool,
+    /// Every read is refused with this, while set.
+    read_error: Mutex<Option<crate::relay::cloud_session::CloudError>>,
 }
 
 impl InboxCloud {
@@ -2856,6 +2858,11 @@ impl crate::relay::cloud_session::CloudAccess for InboxCloud {
                 tokio::time::sleep(delay).await;
                 Ok(json!({"status": "cancelled"}))
             });
+        }
+        if kind_of(&body) == "read" {
+            if let Some(error) = self.read_error.lock().unwrap().clone() {
+                return Box::pin(async move { Err(error) });
+            }
         }
         if kind_of(&body) == "read"
             && self
@@ -3079,6 +3086,90 @@ async fn an_item_closed_in_the_inbox_tells_the_session_to_go_on() {
     // The item still open is cancelled; the closed one needs nothing.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(injector.typed().len(), 1, "told once");
+}
+
+/// An item cancelled in the inbox, whose read the control plane refuses as
+/// `question_cancelled` (410), closes the question at once rather than at
+/// its expiry; any other refusal of the read is only read again later.
+#[tokio::test]
+async fn a_read_refused_as_cancelled_tells_the_session_to_go_on() {
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-inbox-gone",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-gone"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    *cloud.read_error.lock().unwrap() = Some(crate::relay::cloud_session::CloudError::Status {
+        status: 410,
+        message: Some("The owner question was cancelled.".into()),
+        code: Some("question_cancelled".into()),
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked(&input())).await
+    else {
+        panic!("filed");
+    };
+    until("the session told", || !injector.typed().is_empty()).await;
+    assert_eq!(injector.typed(), vec![text::expired_line(&reference)]);
+    assert_eq!(state_of(&reference), Some(State::Expired));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(injector.typed().len(), 1, "told once");
+}
+
+/// A read refused for another reason (here a 410 with no cancelled code,
+/// as a proxy might send) leaves the question open, to be read again.
+#[tokio::test]
+async fn a_read_refused_otherwise_keeps_the_question_open() {
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-inbox-refused",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-refused"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    *cloud.read_error.lock().unwrap() = Some(crate::relay::cloud_session::CloudError::Status {
+        status: 410,
+        message: None,
+        code: None,
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked(&input())).await
+    else {
+        panic!("filed");
+    };
+    until("a read refused", || !cloud.calls("read").is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(injector.typed().is_empty(), "not told");
+    assert_eq!(state_of(&reference), Some(State::Open));
 }
 
 /// Several questions in one call are filed as one item each, answered

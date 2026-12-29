@@ -81,7 +81,11 @@ impl FakeProcesses {
 
     /// A copy of the fake process `pid`, to change and insert again.
     pub fn process_record(&self, pid: i32) -> Option<FakeProcess> {
-        self.processes.lock().unwrap().get(&pid).cloned()
+        self.processes
+            .lock()
+            .expect("a test panicked while editing the fake processes")
+            .get(&pid)
+            .cloned()
     }
 
     pub fn remove(&self, pid: i32) {
@@ -133,7 +137,12 @@ impl ProcessTable for FakeProcesses {
         pids
     }
     fn executable(&self, pid: i32) -> Option<PathBuf> {
-        if let Some(sequence) = self.executable_sequence.lock().unwrap().get_mut(&pid) {
+        if let Some(sequence) = self
+            .executable_sequence
+            .lock()
+            .expect("a test panicked while editing the executable sequence")
+            .get_mut(&pid)
+        {
             if sequence.len() > 1 {
                 return Some(sequence.remove(0));
             }
@@ -211,7 +220,7 @@ impl ProcessTable for FakeProcesses {
     fn is_trusted_native_read_helper(&self, _pid: i32, executable: &Path) -> bool {
         self.trusted_native_read_helpers
             .lock()
-            .unwrap()
+            .expect("a test panicked while editing the trusted helpers")
             .contains(executable)
     }
     /// A Grok CLI by its executable's name, or listed in `trusted_grok`:
@@ -282,7 +291,12 @@ impl ProcessTable for FakeProcesses {
         }
     }
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
-        if let Some(sequence) = self.opened_files_sequence.lock().unwrap().get_mut(&pid) {
+        if let Some(sequence) = self
+            .opened_files_sequence
+            .lock()
+            .expect("a test panicked while editing the opened files sequence")
+            .get_mut(&pid)
+        {
             if sequence.len() > 1 {
                 return sequence.remove(0);
             }

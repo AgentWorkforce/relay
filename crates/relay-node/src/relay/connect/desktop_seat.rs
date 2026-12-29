@@ -38,7 +38,7 @@
 //! one Relaycast offers again after a lost acknowledgement is only
 //! acknowledged.
 
-use super::control::valid_agent_name;
+use super::control::{valid_agent_name, ControlSeatRequest};
 use super::{connect_id, connect_site, log_connect_failure, ConnectSession, JoinResponse};
 use crate::relay::claude_delivery_policy::Decision;
 use crate::relay::daemon::Core;
@@ -286,7 +286,7 @@ impl Core {
             return SeatNotice::Woken;
         }
         {
-            let state = self.connect.lock().unwrap();
+            let state = self.connect.lock().expect("connect lock holder panicked");
             if state.has_join_attempt(target) {
                 return SeatNotice::Declined("join_pending".into());
             }
@@ -393,12 +393,14 @@ impl Core {
                 }
                 self.control_seat(
                     target,
-                    site,
-                    room,
-                    Some(agent_name),
-                    None,
-                    Some(seat_token),
-                    invitation,
+                    ControlSeatRequest {
+                        site,
+                        connect_id: room,
+                        name: Some(agent_name),
+                        claim: None,
+                        seat_token: Some(seat_token),
+                        invitation,
+                    },
                     None,
                 )
                 .await

@@ -2280,21 +2280,28 @@ impl Injector for LocalInjector {
         not_submitted: bool,
     ) {
         let key = (target.key(), message_id.into());
-        let pinned = self.input_route_pins.lock().unwrap().remove(&key);
+        let pinned = self
+            .input_route_pins
+            .lock()
+            .expect("route pin lock holder panicked")
+            .remove(&key);
         if pinned && not_submitted {
             self.input_stores
                 .lock()
-                .unwrap()
+                .expect("input store lock holder panicked")
                 .retain(|(original, _)| *original != key);
         }
     }
 
     fn input_store_persisted(&self, target: &Target, message_id: &str) {
         let key = (target.key(), message_id.into());
-        self.input_route_pins.lock().unwrap().remove(&key);
+        self.input_route_pins
+            .lock()
+            .expect("route pin lock holder panicked")
+            .remove(&key);
         self.input_stores
             .lock()
-            .unwrap()
+            .expect("input store lock holder panicked")
             .retain(|(original, _)| *original != key);
     }
 
@@ -2672,7 +2679,7 @@ mod opencode_reply;
 mod pi_caller;
 mod plugins;
 pub use plugins::{
-    is_development, local_config, plugins, plugins_for, plugins_with, plugins_with_options,
+    discovery_plugins, is_development, local_config, plugins, plugins_for, plugins_with, plugins_with_options,
     ClientProfile,
 };
 

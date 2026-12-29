@@ -1027,7 +1027,10 @@ impl Core {
             .account()
             .map(|a| a.workspace_id)
             .unwrap_or_default();
-        let mut state = self.messaging.lock().unwrap();
+        let mut state = self
+            .messaging
+            .lock()
+            .expect("messaging lock holder panicked");
         if let Some(conversation) = &sent.conversation_id {
             state.conversations.insert(
                 (identity.name.clone(), endpoint.key()),
@@ -1160,7 +1163,10 @@ impl Core {
         let result = match self.history_as(&identity, endpoint, before).await {
             Err(error) if error.is_auth_rejection() => {
                 // Nothing read with the refused token is used again.
-                self.messaging.lock().unwrap().drop_listing();
+                self.messaging
+                    .lock()
+                    .expect("messaging lock holder panicked")
+                    .drop_listing();
                 let fresh = self
                     .person_identity_refused_as(expect, &identity.token)
                     .await?;

@@ -1,0 +1,10 @@
+{
+  "number": 2263,
+  "title": "fix(relay-node): preserve approval state across partial queue reads",
+  "author": "ayush585",
+  "mergedAt": "2026-12-29T01:26:28Z",
+  "mergeCommit": "72f9cd7f538d42ca64f37511bab9daacdbb99bc4",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -30,6 +30,7 @@
 
 use crate::relay::activity::publication::roster_rows;
 use crate::relay::client;
+use crate::relay::connect::control::ControlSeatRequest;
 use crate::relay::connect::{
     connect_id, join_request_hash_at, ConnectAvailability, ConnectSession,
 };
@@ -1026,12 +1027,14 @@ impl Outbound {
                     .core
                     .connect_join_control(
                         &session.target,
-                        issuing_site,
-                        &requested_id,
-                        name,
-                        claim,
-                        seat_token,
-                        invitation,
+                        ControlSeatRequest {
+                            site: issuing_site,
+                            connect_id: &requested_id,
+                            name,
+                            claim,
+                            seat_token,
+                            invitation,
+                        },
                         replacing,
                         rotation_guard,
                     )
@@ -1152,30 +1155,15 @@ impl Core {
     /// key: Control then sees the orphaned seat and answers 409
     /// (`connect_guest_seat_taken` or `connect_name_taken`). That is left as
     /// is; the person asks the host for a new link.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn connect_join_control(
         &self,
         target: &Target,
-        site: &str,
-        connect_id: &str,
-        name: Option<String>,
-        claim: Option<String>,
-        seat_token: Option<Secret>,
-        invitation: crate::relay::connect::control::ControlInvitation,
+        request: ControlSeatRequest<'_>,
         replacing: Option<ConnectSession>,
         rotation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, OutboundError> {
         let adopted = self
-            .control_seat(
-                target,
-                site,
-                connect_id,
-                name,
-                claim,
-                seat_token,
-                invitation,
-                replacing.as_ref(),
-            )
+            .control_seat(target, request, replacing.as_ref())
             .await?;
         let result = adopted.join_public();
         self.save_connect_seat(adopted, rotation_guard)?;
@@ -1186,21 +1174,23 @@ impl Core {
     /// not yet saved: a seat adopted from a site's notice
     /// (`connect::desktop_seat`) is saved by its caller once the notice's
     /// delivery consent is checked again.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn control_seat(
         &self,
         target: &Target,
-        site: &str,
-        connect_id: &str,
-        name: Option<String>,
-        claim: Option<String>,
-        seat_token: Option<Secret>,
-        invitation: crate::relay::connect::control::ControlInvitation,
+        request: ControlSeatRequest<'_>,
         replacing: Option<&ConnectSession>,
     ) -> Result<ConnectSession, OutboundError> {
         use crate::relay::connect::control::{
             ControlJoin, ControlRequest, ControlRoomSeat, CONTROL_TIMEOUT,
         };
+        let ControlSeatRequest {
+            site,
+            connect_id,
+            name,
+            claim,
+            seat_token,
+            invitation,
+        } = request;
         if claim.is_some() {
             return Err(OutboundError::new(
                 400,
@@ -1269,12 +1259,15 @@ impl Core {
                 ConnectSession::from_control(
                     target.clone(),
                     site,
-                    connect_id,
                     &invitation,
-                    token,
-                    seat,
-                    (role, agent_name),
-                    invitation.expires_at.clone(),
+                    ControlJoin {
+                        connect_id: connect_id.to_string(),
+                        role,
+                        agent_name,
+                        token,
+                        expires_at: invitation.expires_at.clone(),
+                        seat,
+                    },
                     Some(&status),
                 )?
             }
@@ -1287,7 +1280,7 @@ impl Core {
                 let idempotency_key = self
                     .connect
                     .lock()
-                    .unwrap()
+                    .expect("connect lock holder panicked")
                     .begin_join_attempt(target, &request_hash)
                     .map_err(|_| {
                         OutboundError::new(
@@ -1329,7 +1322,7 @@ impl Core {
                         if error.status < 500 && error.status != 429 {
                             self.connect
                                 .lock()
-                                .unwrap()
+                                .expect("connect lock holder panicked")
                                 .clear_join_attempt(target, &idempotency_key);
                         }
                         return Err(match error.code.as_str() {
@@ -1361,12 +1354,8 @@ impl Core {
                 ConnectSession::from_control(
                     target.clone(),
                     site,
-                    connect_id,
                     &invitation,
-                    joined.token,
-                    joined.seat,
-                    (joined.role, joined.agent_name),
-                    joined.expires_at,
+                    joined,
                     status.as_ref(),
                 )?
             }
@@ -1632,7 +1621,7 @@ impl Outbound {
             .core
             .connect
             .lock()
-            .unwrap()
+            .expect("connect lock holder panicked")
             .claim_for(&session.target)
             .ok_or_else(|| {
                 OutboundError::new(
@@ -1678,7 +1667,11 @@ impl Outbound {
 
     async fn connect_local_state(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
         let session = self.identify(pid, uid).await?;
-        let connect = self.core.connect.lock().unwrap();
+        let connect = self
+            .core
+            .connect
+            .lock()
+            .expect("connect lock holder panicked");
         let active = connect.sessions.contains_key(&session.target.key())
             || connect.has_join_attempt(&session.target);
         // An Antigravity conversation takes Connect messages only through the
@@ -1811,7 +1804,7 @@ impl Outbound {
                 .core
                 .connect
                 .lock()
-                .unwrap()
+                .expect("connect lock holder panicked")
                 .begin_control_send(slot, &control_send_hash(to, text));
             match start {
                 Ok(ControlSendStart::Send) => {}
@@ -1846,7 +1839,7 @@ impl Outbound {
                 self.core
                     .connect
                     .lock()
-                    .unwrap()
+                    .expect("connect lock holder panicked")
                     .finish_control_send(slot, answer);
             }
         }

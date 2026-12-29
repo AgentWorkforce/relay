@@ -1181,6 +1181,8 @@ pub struct SystemProcesses {
     #[cfg(target_os = "macos")]
     aside_signatures: macos_signing::SignatureCache,
     #[cfg(windows)]
+    windows: windows::Cache,
+    #[cfg(windows)]
     windows_signatures: windows_signing::SignatureCache,
 }
 

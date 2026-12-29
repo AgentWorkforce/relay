@@ -56,6 +56,15 @@ pub(crate) enum Failure {
     Refused(&'static str),
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NotOwner(reason) | Self::Waiting(reason) | Self::Refused(reason)) = self;
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for Failure {}
+
 impl Failure {
     pub(crate) fn outcome(self) -> crate::relay::inject::InjectOutcome {
         use crate::relay::inject::InjectOutcome;
@@ -661,11 +670,15 @@ impl Core {
                 &Intent::new(registration, delivery),
             )
             .map_or(true, |pins| !pins.is_empty())
-            || self.owner_input_unsaved.lock().unwrap().contains(&(
-                registration.base_url.clone(),
-                registration.agent_id.clone(),
-                delivery.id.clone(),
-            ))
+            || self
+                .owner_input_unsaved
+                .lock()
+                .expect("unsaved pin lock holder panicked")
+                .contains(&(
+                    registration.base_url.clone(),
+                    registration.agent_id.clone(),
+                    delivery.id.clone(),
+                ))
     }
 
     pub(crate) fn native_input_pinned(
@@ -721,7 +734,10 @@ impl Core {
         );
         // Selection is conservative, not authority. Preserve it across a failed
         // save without leaving the rejected pin in the transactional store.
-        self.owner_input_unsaved.lock().unwrap().insert(key.clone());
+        self.owner_input_unsaved
+            .lock()
+            .expect("unsaved pin lock holder panicked")
+            .insert(key.clone());
         let saved = matches!(
             self.store.update_latest(|store| {
                 if store.was_handled(&intent.delivery_id)
@@ -736,8 +752,7 @@ impl Core {
                     .iter()
                     .cloned()
                     .collect();
-                store.owner_input_intents = Some(pending);
-                let pending = store.owner_input_intents.as_mut().unwrap();
+                let pending = store.owner_input_intents.insert(pending);
                 if pending.iter().any(|old| old.key() == intent.key()) {
                     return pending
                         .iter()
@@ -768,7 +783,10 @@ impl Core {
             });
         if pinned {
             let _ = fence::clear(&self.config.app_data_dir, &intent);
-            self.owner_input_unsaved.lock().unwrap().remove(&key);
+            self.owner_input_unsaved
+                .lock()
+                .expect("unsaved pin lock holder panicked")
+                .remove(&key);
         }
         pinned
     }

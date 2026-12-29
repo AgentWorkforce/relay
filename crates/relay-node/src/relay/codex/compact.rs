@@ -46,7 +46,9 @@ pub struct FlagLock(Mutex<()>);
 /// Held while a test owns the flag. Not `Send` (it holds a `MutexGuard`), so
 /// it is dropped on the thread that took it.
 #[cfg(test)]
-pub struct FlagGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+pub struct FlagGuard {
+    _held: std::sync::MutexGuard<'static, ()>,
+}
 
 #[cfg(test)]
 impl FlagLock {
@@ -55,7 +57,7 @@ impl FlagLock {
     pub fn lock(&'static self) -> std::sync::LockResult<FlagGuard> {
         let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         HOLDS_FLAG_LOCK.with(|holds| holds.set(true));
-        Ok(FlagGuard(held))
+        Ok(FlagGuard { _held: held })
     }
 }
 

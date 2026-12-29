@@ -220,6 +220,16 @@ pub struct ConfigDirs {
     pub refusal: Option<String>,
 }
 
+/// Set for good by [`leave_running_unrecorded`].
+static UNRECORDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process records no folder seen running: it only observes sessions,
+/// and the record belongs to the core that owns messaging. Folders already
+/// recorded are still read.
+pub(crate) fn leave_running_unrecorded() {
+    UNRECORDED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 impl ConfigDirs {
     /// Reads the spec's environment list; the file is in `relay_home`.
     pub fn from_env(
@@ -452,6 +462,9 @@ impl ConfigDirs {
         seen: &[PathBuf],
         default: Option<&Path>,
     ) -> bool {
+        if UNRECORDED.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
         let spec = self.spec;
         let mut changed = false;
         let saved = self.update(|recorded: &mut R| {

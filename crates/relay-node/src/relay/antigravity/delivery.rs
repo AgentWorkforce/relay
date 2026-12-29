@@ -21,7 +21,14 @@ pub fn send(
     message_id: &str,
     text: &str,
 ) -> InjectOutcome {
-    offer(config, table, uid, sid, binding, message_id, text, false).unwrap_or_else(|| {
+    let message = HookMessage {
+        sid,
+        binding,
+        message_id,
+        text,
+        first_text: false,
+    };
+    offer(config, table, uid, message).unwrap_or_else(|| {
         InjectOutcome::Waiting(
             "Waiting for this Antigravity conversation's next invocation or waiting stop hook."
                 .into(),
@@ -41,17 +48,14 @@ pub fn send_connect(
     message_id: &str,
     text: &str,
 ) -> InjectOutcome {
-    offer(
-        config,
-        table,
-        uid,
+    let message = HookMessage {
         sid,
-        CONNECT_BINDING,
+        binding: CONNECT_BINDING,
         message_id,
         text,
-        true,
-    )
-    .unwrap_or_else(|| {
+        first_text: true,
+    };
+    offer(config, table, uid, message).unwrap_or_else(|| {
         InjectOutcome::WaitingForTurn(
             "Waiting for this Antigravity conversation's next invocation or waiting stop hook."
                 .into(),
@@ -59,21 +63,32 @@ pub fn send_connect(
     })
 }
 
-/// The outcome of offering `message_id` to `sid`'s hooks on `binding`'s
-/// thread, or `None` once it is offered and waits for a hook. With
-/// `first_text`, the offer keeps the text it was first made with, until a
-/// hook takes it or its claim's lifetime ends (`TurnInbox::offer_kept`).
-#[allow(clippy::too_many_arguments)]
+/// A message for `sid`'s hooks on `binding`'s thread. With `first_text`, its
+/// offer keeps the text it was first made with, until a hook takes it or its
+/// claim's lifetime ends (`TurnInbox::offer_kept`).
+struct HookMessage<'a> {
+    sid: &'a str,
+    binding: &'a str,
+    message_id: &'a str,
+    text: &'a str,
+    first_text: bool,
+}
+
+/// The outcome of offering `message` to its conversation's hooks, or `None`
+/// once it is offered and waits for a hook.
 fn offer(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
     uid: u32,
-    sid: &str,
-    binding: &str,
-    message_id: &str,
-    text: &str,
-    first_text: bool,
+    message: HookMessage<'_>,
 ) -> Option<InjectOutcome> {
+    let HookMessage {
+        sid,
+        binding,
+        message_id,
+        text,
+        first_text,
+    } = message;
     if !super::proof::SUPPORTED {
         return Some(InjectOutcome::Refused(super::proof::UNSUPPORTED.into()));
     }
@@ -170,6 +185,18 @@ pub enum InputTaken {
     /// The claim could not be written, so nothing may hand it over yet.
     Unrecorded,
 }
+
+impl std::fmt::Display for InputTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            InputTaken::Hook => "a hook already took the message",
+            InputTaken::Claimed => "an earlier attempt already claimed the message",
+            InputTaken::Unrecorded => "the claim on the message could not be recorded",
+        })
+    }
+}
+
+impl std::error::Error for InputTaken {}
 
 /// Claims `message_id` of conversation `sid` for its own input, as `send`
 /// keys it. Only a new claim may be written: one an earlier attempt left

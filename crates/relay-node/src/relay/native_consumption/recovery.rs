@@ -145,7 +145,7 @@ fn authority_scope(registration: &Registration) -> String {
             &registration.target,
             &registration.gate,
         ))
-        .unwrap(),
+        .expect("strings and derived plain structs always serialize"),
     )
 }
 // A pending original must fence the delivery even after its target changes.
@@ -155,7 +155,7 @@ fn journal_path(core: &Core, base: &str, recipient: &str, delivery: &str) -> Pat
 }
 fn journal_name(base: &str, recipient: &str, delivery: &str) -> String {
     let key = serde_json::to_string(&("relay.native-input-recovery.v1", base, recipient, delivery))
-        .unwrap();
+        .expect("a tuple of strings always serializes");
     format!("{}.json", text_digest(&key))
 }
 fn failed(path: &Path, error: impl std::fmt::Display) -> StoreError {
@@ -265,7 +265,7 @@ impl Core {
             self.write_input_recovery(&path, &entry)?;
             self.native_unsaved_inputs
                 .lock()
-                .unwrap()
+                .expect("unsaved input lock holder panicked")
                 .insert(path.clone(), entry);
             Ok(true)
         };
@@ -317,14 +317,17 @@ impl Core {
                     );
                 }
                 let _ = std::fs::remove_file(&path);
-                self.native_unsaved_inputs.lock().unwrap().remove(&path);
+                self.native_unsaved_inputs
+                    .lock()
+                    .expect("unsaved input lock holder panicked")
+                    .remove(&path);
             }
             InjectOutcome::Delivered => {}
             _ => {
                 let memory = self
                     .native_unsaved_inputs
                     .lock()
-                    .unwrap()
+                    .expect("unsaved input lock holder panicked")
                     .get(&path)
                     .cloned();
                 if let Ok(Some(mut entry)) = memory.map(Some).map(Ok).unwrap_or_else(|| load(&path))
@@ -340,7 +343,7 @@ impl Core {
                         entry.binding.ingress_seal = seal;
                         self.native_unsaved_inputs
                             .lock()
-                            .unwrap()
+                            .expect("unsaved input lock holder panicked")
                             .insert(path.clone(), entry.clone());
                         let _ = self.write_input_recovery(&path, &entry);
                     }
@@ -391,7 +394,7 @@ impl Core {
         let memory = self
             .native_unsaved_inputs
             .lock()
-            .unwrap()
+            .expect("unsaved input lock holder panicked")
             .get(&path)
             .cloned();
         let mut entry = match memory.map(Some).map(Ok).unwrap_or_else(|| load(&path))? {
@@ -416,7 +419,7 @@ impl Core {
         // payload also survives a publication failure in this running Core.
         self.native_unsaved_inputs
             .lock()
-            .unwrap()
+            .expect("unsaved input lock holder panicked")
             .insert(path.clone(), entry.clone());
         let _ = self.write_input_recovery(&path, &entry);
         self.install_recovered_input(&path, &entry, registration)
@@ -449,7 +452,10 @@ impl Core {
             .is_some_and(|row| row.acceptance == entry.attempt.acceptance);
         if saved {
             let _ = std::fs::remove_file(path);
-            self.native_unsaved_inputs.lock().unwrap().remove(path);
+            self.native_unsaved_inputs
+                .lock()
+                .expect("unsaved input lock holder panicked")
+                .remove(path);
             self.plugins
                 .injector
                 .input_store_persisted(&registration.target, &entry.attempt.message_id);
@@ -530,7 +536,7 @@ impl Core {
         confirmed.handover_confirmed = true;
         self.native_unsaved_inputs
             .lock()
-            .unwrap()
+            .expect("unsaved input lock holder panicked")
             .insert(path.into(), confirmed.clone());
         let _ = self.write_input_recovery(path, &confirmed);
         confirmed
@@ -552,7 +558,7 @@ impl Core {
         let memory = self
             .native_unsaved_inputs
             .lock()
-            .unwrap()
+            .expect("unsaved input lock holder panicked")
             .get(&path)
             .cloned();
         match memory.map(Some).map(Ok).unwrap_or_else(|| load(&path)) {
@@ -580,7 +586,13 @@ impl Core {
             .map(|file| file.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
             .collect();
-        paths.extend(self.native_unsaved_inputs.lock().unwrap().keys().cloned());
+        paths.extend(
+            self.native_unsaved_inputs
+                .lock()
+                .expect("unsaved input lock holder panicked")
+                .keys()
+                .cloned(),
+        );
         paths.sort();
         paths.dedup();
         if paths.is_empty() {
@@ -595,7 +607,7 @@ impl Core {
             let memory = self
                 .native_unsaved_inputs
                 .lock()
-                .unwrap()
+                .expect("unsaved input lock holder panicked")
                 .get(&path)
                 .cloned();
             let Ok(Some(entry)) = memory.map(Some).map(Ok).unwrap_or_else(|| load(&path)) else {

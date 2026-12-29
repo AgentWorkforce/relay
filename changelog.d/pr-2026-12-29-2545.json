@@ -1,0 +1,10 @@
+{
+  "number": 2545,
+  "title": "fix(deps): upgrade tar to 8 and patch css-what and parse5",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-29T17:58:30Z",
+  "mergeCommit": "9a39a51ebd22046d073e6c1ad2d73c25565ea38e",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
