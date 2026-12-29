@@ -18,9 +18,7 @@ import {
 import {
   TOOL_IDS,
   TOOL_TARGETS,
-  codexProjectRoot,
-  codexProjectTrust,
-  codexUserConfigPath,
+  legacyCodexWarning,
   defaultRunTool,
   defaultToolContext,
   detectTools,
@@ -30,7 +28,6 @@ import {
   npxPackageSpec,
   parseToolsFlag,
   resolveMcpLaunch,
-  trustCodexProject,
   uninstallTool,
   isEphemeralPath,
   writeKeepingMode,
@@ -795,7 +792,8 @@ function saveWorkspace(
  * workspace just set up.
  */
 function globalScopeNote(setup: ServerSetup, scope: InstallScope, installed: ToolId[]): string | undefined {
-  if (scope !== 'global' || installed.length === 0 || !setup.keptActive) return undefined;
+  if ((scope !== 'global' && !installed.includes('codex')) || installed.length === 0 || !setup.keptActive)
+    return undefined;
   return (
     `In projects without their own workspace, globally set up agent tools use the active workspace "${setup.keptActive}". ` +
     `To make "${setup.workspace}" the machine-wide fallback, run: ${switchCommand(setup.workspace)}`
@@ -1081,20 +1079,46 @@ function notesFor(installed: ToolId[], scope: InstallScope, ctx: ToolContext): s
     .filter((note): note is string => Boolean(note));
 }
 
-interface AgentPlan {
-  tools: ToolId[];
-  scope: InstallScope;
+// A shared project launcher may depend on PATH. Resolve a separate user
+// launcher for Codex when the other selected tools use project files.
+function mcpPlans(
+  deps: InitCommandDependencies,
+  ctx: ToolContext,
+  tools: ToolId[],
+  scope: InstallScope,
+  launches?: ReadonlyMap<InstallScope, McpLaunch>
+) {
+  const groups = new Map<InstallScope, ToolId[]>();
+  for (const id of tools) {
+    const effective = id === 'codex' ? 'global' : scope;
+    const group = groups.get(effective) ?? [];
+    group.push(id);
+    groups.set(effective, group);
+  }
+  return Array.from(groups, ([scope, tools]) => ({
+    scope,
+    tools,
+    launch: launches?.get(scope) ?? deps.resolveLaunch(ctx, scope),
+  }));
 }
 
-function installAll(
+/** Resolve each scope's launcher up front, so a failed install changes nothing else. */
+function resolvedLaunches(
   deps: InitCommandDependencies,
-  plan: AgentPlan,
   ctx: ToolContext,
-  launch: McpLaunch
+  tools: ToolId[],
+  scope: InstallScope
+): Map<InstallScope, McpLaunch> {
+  return new Map(mcpPlans(deps, ctx, tools, scope).map(({ scope, launch }) => [scope, launch]));
+}
+
+function installGroup(
+  deps: InitCommandDependencies,
+  ctx: ToolContext,
+  { scope, tools, launch }: ReturnType<typeof mcpPlans>[number]
 ): ToolResult[] {
-  return plan.tools.map((id) =>
-    installTool(findToolTarget(id)!, launch, { ctx, scope: plan.scope, runTool: deps.runTool })
-  );
+  deps.warmLaunch(launch);
+  return tools.map((id) => installTool(findToolTarget(id)!, launch, { ctx, scope, runTool: deps.runTool }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1783,7 +1807,7 @@ const injectionScopeNote = (): string =>
  */
 function removeSupersededMcp(tools: ToolId[], ctx: ToolContext): ToolResult[] {
   return tools.flatMap((id) =>
-    (['project', 'global'] as const)
+    (id === 'codex' ? (['global'] as const) : (['project', 'global'] as const))
       .map((scope) => uninstallTool(findToolTarget(id)!, { ctx, scope }))
       .filter((result) => result.status === 'removed' || result.status === 'failed')
   );
@@ -2207,14 +2231,27 @@ async function uninstall(deps: InitCommandDependencies, o: InitOptions): Promise
   // home) there is no project scope: its paths would be the user's own global
   // configs (~/.grok/config.toml), which only the global scope may touch.
   const noProject = isHomeProjectRoot(ctx.projectRoot);
+  // Codex has only the user config, which every project shares: only the
+  // global scope removes Relay from it.
+  const codexKeptNote = () =>
+    `Codex uses your user config (${displayPath(findToolTarget('codex')!.configPath('global', ctx), ctx)}) ` +
+    `for every project, so its Relay entry was left in place. To remove it, run: ${relayCommand(
+      'init --uninstall --scope global --tools codex'
+    )}`;
   if (noProject && o.scope === 'project') {
     deps.log('Not inside a project, so there is no project scope to remove Relay from.');
+    if (o.tools?.includes('codex')) deps.log(`  ! ${codexKeptNote()}`);
     return;
   }
   const scopes: InstallScope[] = o.scope ? [o.scope] : noProject ? ['global'] : ['project', 'global'];
-  const tools = o.tools ?? [...TOOL_IDS];
+  const tools: ToolId[] = o.tools ?? [...TOOL_IDS];
+  const warning = tools.includes('codex') && legacyCodexWarning(ctx);
+  if (warning) deps.log(`  ! ${warning}`);
+  if (tools.includes('codex') && !scopes.includes('global')) deps.log(`  ! ${codexKeptNote()}`);
   const results = scopes.flatMap((scope) =>
-    tools.map((id) => uninstallTool(findToolTarget(id)!, { ctx, scope }))
+    tools
+      .filter((id) => id !== 'codex' || scope === 'global')
+      .map((id) => uninstallTool(findToolTarget(id)!, { ctx, scope }))
   );
   const shown = results.filter((result) => result.status !== 'absent');
   for (const result of shown) deps.log(describeResult(result, ctx));
@@ -2323,10 +2360,10 @@ function injectionLines(plan: DeliveryPlan, ctx: ToolContext): string[] {
 async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<void> {
   const ctx = deps.toolContext();
   const tools = o.tools ?? detectTools(ctx).map((tool) => tool.id);
-  const scope = o.scope ?? 'global';
-  // Resolve and install the MCP launcher before joining a workspace or starting
+  const scope = tools.length === 1 && tools[0] === 'codex' ? 'global' : (o.scope ?? 'global');
+  // Resolve and install the MCP launchers before joining a workspace or starting
   // a server. A failed install must leave both of those untouched.
-  const mcpLaunch = tools.length > 0 ? deps.resolveLaunch(ctx, scope) : undefined;
+  const launches = resolvedLaunches(deps, ctx, tools, scope);
   const setup = await setupServer(
     deps,
     serverChoiceFromFlags(o) ?? { mode: 'local', name: o.name, port: o.port }
@@ -2334,6 +2371,8 @@ async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<
   deps.log(setup.headline);
   for (const line of setup.details) deps.log(line);
 
+  const warning = tools.includes('codex') && legacyCodexWarning(ctx);
+  if (warning) deps.log(`  ! ${warning}`);
   const plan = await planDelivery(deps, tools, o.delivery ?? 'inject', setup, ctx);
   if (plan.injection) {
     deps.log('');
@@ -2351,18 +2390,22 @@ async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<
   }
 
   const installed: ToolId[] = [];
+  let failed = false;
   if (plan.mcp.length > 0) {
-    const launch = mcpLaunch ?? deps.resolveLaunch(ctx, scope);
-    deps.warmLaunch(launch);
-    deps.log('');
-    deps.log(
-      `Adding the Relay MCP server (${[launch.command, ...launch.args].join(' ')}) to your agent tools:`
-    );
-    for (const result of installAll(deps, { tools: plan.mcp, scope }, ctx, launch)) {
-      deps.log(`  ${describeResult(result, ctx)}`);
-      if (['installed', 'updated', 'unchanged'].includes(result.status)) installed.push(result.id);
+    const plans = mcpPlans(deps, ctx, plan.mcp, scope, launches);
+    for (const entry of plans) {
+      const { launch } = entry;
+      deps.log('');
+      deps.log(
+        `Adding the Relay MCP server (${[launch.command, ...launch.args].join(' ')}) to your agent tools:`
+      );
+      for (const result of installGroup(deps, ctx, entry)) {
+        deps.log(`  ${describeResult(result, ctx)}`);
+        if (result.status === 'failed') failed = true;
+        if (['installed', 'updated', 'unchanged'].includes(result.status)) installed.push(result.id);
+      }
+      if (launch.warning) deps.log(`  ! ${launch.warning}`);
     }
-    if (launch.warning) deps.log(`  ! ${launch.warning}`);
     for (const note of notesFor(installed, scope, ctx)) deps.log(`  ${note}`);
     const scopeNote = globalScopeNote(setup, scope, installed);
     if (scopeNote) deps.log(`  ! ${scopeNote}`);
@@ -2377,6 +2420,7 @@ async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<
   for (const line of cliFallback()) deps.log(`  ${line}`);
   deps.log('');
   for (const line of choicesSummary(o, setup, tools, scope)) deps.log(line);
+  if (failed) throw new Error('Some agent tools could not be set up.');
 }
 
 /**
@@ -2395,33 +2439,9 @@ function choicesSummary(o: InitOptions, setup: ServerSetup, tools: ToolId[], sco
     'Chosen without asking:',
     `  Server:  ${where}`,
     `  Tools:   ${toolList}${o.tools ? '' : ' (the ones installed here; --tools to choose)'}`,
-    `  Scope:   ${scope}${o.scope ? '' : ' (--scope project for this project only)'}`,
+    `  Scope:   ${scope}${tools.includes('codex') ? ' (Codex is always global)' : o.scope ? '' : ' (--scope project for this project only)'}`,
     `To choose each step yourself, run: ${relayCommand('init --interactive')}`,
   ];
-}
-
-/**
- * Codex reads a project's .codex/config.toml only once that project is
- * trusted, which `codex exec` never asks about. Offer to record the trust
- * Codex's own first-run prompt would, since it also relaxes Codex's approval
- * defaults in the project. `--yes` never trusts on the person's behalf.
- */
-async function offerCodexTrust(p: InitPrompter, ctx: ToolContext): Promise<void> {
-  if (codexProjectTrust(ctx) !== 'unset') return;
-  const root = codexProjectRoot(ctx);
-  const trust = await p.confirm({
-    message:
-      `Codex reads .codex/config.toml only in projects it trusts. Trust ${root} in Codex now? ` +
-      '(Codex asks the same on its first run here; trusted projects get its trusted approval defaults.)',
-    initialValue: true,
-  });
-  if (trust !== true) return;
-  try {
-    trustCodexProject(ctx);
-    p.info(`Codex now trusts ${root} (${displayPath(codexUserConfigPath(ctx), ctx)}).`);
-  } catch (error) {
-    p.warn((error as Error).message);
-  }
 }
 
 /** `relay init` in a terminal: ask what flags did not say. */
@@ -2494,13 +2514,19 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
 
   // d. Scope: where the MCP server goes. Injection is per user, so only the MCP route asks.
   const delivery = o.delivery ?? 'inject';
-  let scope = o.scope;
+  const warning = tools.includes('codex') && legacyCodexWarning(ctx);
+  if (warning) p.warn(warning);
+  let scope = tools.length === 1 && tools[0] === 'codex' ? ('global' as const) : o.scope;
   if (!scope && delivery === 'mcp') {
     const picked = await p.select<InstallScope>({
       message: 'Installation scope',
       initialValue: 'project',
       options: [
-        { value: 'project', label: 'Project', hint: `only in ${ctx.projectRoot}` },
+        {
+          value: 'project',
+          label: 'Project',
+          hint: tools.includes('codex') ? 'Codex is always global' : `only in ${ctx.projectRoot}`,
+        },
         { value: 'global', label: 'Global', hint: 'every project on this machine' },
       ],
     });
@@ -2509,9 +2535,10 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
   }
   const mcpScope = scope ?? 'project';
 
-  // c. Resolve an MCP launcher before the workspace is changed. Injection may
+  // c. Resolve the MCP launchers before the workspace is changed. Injection may
   // fall back to MCP, so a failed install must leave the workspace untouched.
-  const launch = tools.length > 0 ? deps.resolveLaunch(ctx, mcpScope) : undefined;
+  const launches = resolvedLaunches(deps, ctx, tools, mcpScope);
+  const plans = delivery === 'mcp' ? mcpPlans(deps, ctx, tools, mcpScope, launches) : [];
   const summary =
     delivery === 'inject'
       ? [
@@ -2521,21 +2548,21 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
           'starts in the background (or reuses, when the desktop app already runs one).',
           injectionScopeNote(),
         ]
-      : [
+      : plans.flatMap(({ tools, scope, launch }) => [
           ...tools.map((id) => {
             const target = findToolTarget(id)!;
-            return `${target.label.padEnd(18)} ${displayPath(target.configPath(mcpScope, ctx), ctx)}  (${plannedMethod(
+            return `${target.label.padEnd(18)} ${displayPath(target.configPath(scope, ctx), ctx)}  (${plannedMethod(
               target,
-              mcpScope,
+              scope,
               ctx
             )})`;
           }),
           '',
-          `Runs: ${[launch!.command, ...launch!.args].join(' ')}`,
-          `      ${launch!.reason}`,
-        ];
+          `Runs: ${[launch.command, ...launch.args].join(' ')}`,
+          `      ${launch.reason}`,
+        ]);
   p.note(summary.join('\n'), 'Installation Summary');
-  if (delivery === 'mcp' && launch?.warning) p.warn(launch.warning);
+  for (const { launch } of plans) if (launch.warning) p.warn(launch.warning);
   // `--interactive` asks to the end; `--yes` changes nothing here either.
   const proceed = await p.confirm({ message: 'Proceed with installation?', initialValue: true });
   if (proceed === CANCELLED || !proceed) return cancelled();
@@ -2574,16 +2601,17 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
 
   let results: ToolResult[] = [];
   if (plan.mcp.length > 0) {
-    const selectedLaunch = launch ?? deps.resolveLaunch(ctx, mcpScope);
-    if (delivery === 'inject' && selectedLaunch.warning) p.warn(selectedLaunch.warning);
-    deps.warmLaunch(selectedLaunch);
-    results = installAll(deps, { tools: plan.mcp, scope: mcpScope }, ctx, selectedLaunch);
+    if (delivery === 'inject') {
+      plans.push(...mcpPlans(deps, ctx, plan.mcp, mcpScope, launches));
+      for (const { launch } of plans) if (launch.warning) p.warn(launch.warning);
+    }
+    results = plans.flatMap((entry) => installGroup(deps, ctx, entry));
     p.note(results.map((result) => describeResult(result, ctx)).join('\n'), 'Relay MCP server');
   }
   const installed = results
     .filter((result) => ['installed', 'updated', 'unchanged'].includes(result.status))
     .map((result) => result.id);
-  if (mcpScope === 'project' && installed.includes('codex')) await offerCodexTrust(p, ctx);
+
   for (const note of notesFor(installed, mcpScope, ctx)) p.info(note);
   const scopeNote = globalScopeNote(setup, mcpScope, installed);
   if (scopeNote) p.warn(scopeNote);
@@ -2650,7 +2678,7 @@ export function registerInitCommand(
     )
     .option(
       '--scope <scope>',
-      'Where the Relay MCP server goes: global (default) or project (injection is always per user)',
+      'Where the Relay MCP server goes: global (default) or project (Codex MCP and injection are always per user)',
       parseScope
     )
     .option(

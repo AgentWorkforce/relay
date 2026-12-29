@@ -61,7 +61,7 @@ same way `npx skills add` does:
 ◇  Installation Summary ──────────────────────────────────────────────────╮
 │                                                                         │
 │  Claude Code        .mcp.json  (claude mcp add)                         │
-│  Codex              .codex/config.toml  (config file)                   │
+│  Codex              ~/.codex/config.toml  (codex mcp add)               │
 │                                                                         │
 │  Runs: agent-relay mcp                                                  │
 │        the agent-relay on PATH, by name, so the project file works on   │
@@ -83,21 +83,21 @@ same way `npx skills add` does:
    them. Supported: Claude Code, Codex, OpenCode, Grok CLI, Pi, Devin (the local
    CLI), and Cursor (the editor and CLI).
 3. **Scope.** _Project_ configures only this folder (files you can commit).
-   _Global_ configures every project on this machine.
+   _Global_ configures every project on this machine. Codex always uses global scope.
 4. **Install.** Relay adds its MCP server (`agent-relay mcp`) to each tool, with
    the tool's own `mcp add` command when it has one, otherwise by editing the
    tool's config file. Existing settings are kept, and running `relay init`
    again updates the entry instead of adding a second one.
 
-| Tool        | How                                             | Project                  | Global                             |
-| ----------- | ----------------------------------------------- | ------------------------ | ---------------------------------- |
-| Claude Code | `claude mcp add`                                | `.mcp.json`              | `~/.claude.json`                   |
-| Codex       | config file (project), `codex mcp add` (global) | `.codex/config.toml`     | `~/.codex/config.toml`             |
-| OpenCode    | config file                                     | `opencode.json`          | `~/.config/opencode/opencode.json` |
-| Grok CLI    | `grok mcp add`                                  | `.grok/config.toml`      | `~/.grok/config.toml`              |
-| Pi          | `pi mcp add`                                    | `.pi/mcp.json`           | `~/.pi/agent/mcp.json`             |
-| Devin       | `devin mcp add`                                 | `.devin/mcp_config.json` | `~/.config/devin/mcp_config.json`  |
-| Cursor      | config file                                     | `.cursor/mcp.json`       | `~/.cursor/mcp.json`               |
+| Tool        | How              | Project                  | Global                             |
+| ----------- | ---------------- | ------------------------ | ---------------------------------- |
+| Claude Code | `claude mcp add` | `.mcp.json`              | `~/.claude.json`                   |
+| Codex       | `codex mcp add`  | Uses global config       | `~/.codex/config.toml`             |
+| OpenCode    | config file      | `opencode.json`          | `~/.config/opencode/opencode.json` |
+| Grok CLI    | `grok mcp add`   | `.grok/config.toml`      | `~/.grok/config.toml`              |
+| Pi          | `pi mcp add`     | `.pi/mcp.json`           | `~/.pi/agent/mcp.json`             |
+| Devin       | `devin mcp add`  | `.devin/mcp_config.json` | `~/.config/devin/mcp_config.json`  |
+| Cursor      | config file      | `.cursor/mcp.json`       | `~/.cursor/mcp.json`               |
 
 When a lasting Relay launcher is on PATH, project files can use `agent-relay mcp`.
 Otherwise, init installs the exact CLI version under Relay's own folder and
@@ -108,11 +108,15 @@ init owns are replaced; entries it did not add are left in place with a warning.
 
 Claude Code asks you to approve a project `.mcp.json` server the first time it
 opens the folder. Pi reads `.pi/mcp.json` only once you trust the project, which
-it asks about on first run. Codex reads `.codex/config.toml` only when that
-exact project (its git root) is trusted in `~/.codex/config.toml`; a trusted
-parent folder does not count, and `codex exec` never asks. With
-`--interactive`, `relay init` offers to record that trust for you; otherwise
-it prints the lines to add.
+it asks about on first run.
+
+Codex installs use `$CODEX_HOME/config.toml` (default
+`~/.codex/config.toml`), even with `--scope project`. Every project shares
+that file, so `relay init --uninstall --scope project` leaves its Relay entry
+in place; `relay init --uninstall --scope global --tools codex` removes it. If Relay warns about an
+older install in the project's `.codex/config.toml`, back up that file and
+remove only the `[mcp_servers.agent-relay]` and `[mcp_servers.agent-relay.env]`
+sections marked `AGENT_RELAY_MANAGED_BY = "relay-init"`. Restart Codex.
 
 In a git repository, `relay init` keeps `.agentworkforce/relay/` (which holds
 the project's workspace key) out of `git status` through `.git/info/exclude`;
