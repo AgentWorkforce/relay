@@ -190,6 +190,7 @@ impl CodexStopHookSettings {
             checked: AtomicBool::new(false),
             owns_alias: false,
             others: None,
+            mcp_server: self.mcp_server.clone(),
         }
     }
 

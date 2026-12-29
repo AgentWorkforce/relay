@@ -297,21 +297,34 @@ impl Watch {
     /// process the app-server started for it. The first process to match
     /// binds the command; any other is refused from then on.
     pub(crate) fn vouch(&mut self, thread: &str, call: &str, spawned: &Spawned) -> bool {
+        self.vouch_diagnostic(thread, call, spawned).is_ok()
+    }
+
+    fn vouch_diagnostic(
+        &mut self,
+        thread: &str,
+        call: &str,
+        spawned: &Spawned,
+    ) -> Result<(), &'static str> {
         let Some(command) = self.running.get_mut(call) else {
-            return false;
+            return Err("codex_watch_call_not_announced");
         };
-        let matches = command.thread.eq_ignore_ascii_case(thread)
-            && (spawned.start_ms - command.started_ms).abs() <= START_SKEW_MS
-            && runs_command(&command.argv, &spawned.argv);
-        if !matches {
-            return false;
+        if !command.thread.eq_ignore_ascii_case(thread) {
+            return Err("codex_watch_thread_mismatch");
+        }
+        if (spawned.start_ms - command.started_ms).abs() > START_SKEW_MS {
+            return Err("codex_watch_start_time_mismatch");
+        }
+        if !runs_command(&command.argv, &spawned.argv) {
+            return Err("codex_watch_command_mismatch");
         }
         match command.bound {
             None => {
                 command.bound = Some((spawned.pid, spawned.start));
-                true
+                Ok(())
             }
-            Some(bound) => bound == (spawned.pid, spawned.start),
+            Some(bound) if bound == (spawned.pid, spawned.start) => Ok(()),
+            Some(_) => Err("codex_watch_already_bound"),
         }
     }
 
@@ -452,21 +465,43 @@ pub fn ensure(executable: &Path, home: &Path, sqlite_home: &Path) {
 /// (see [`Watch::vouch`]), waiting up to `wait` for the announcement. False
 /// while the watcher is not connected.
 pub fn vouch(thread: &str, call: &str, spawned: &Spawned, wait: Duration) -> bool {
+    vouch_diagnostic(thread, call, spawned, wait).is_ok()
+}
+
+pub(crate) fn vouch_diagnostic(
+    thread: &str,
+    call: &str,
+    spawned: &Spawned,
+    wait: Duration,
+) -> Result<(), &'static str> {
     if !is_call_id(call) {
-        return false;
+        return Err("codex_watch_call_id_invalid");
     }
-    let shared = shared();
+    vouch_from(shared(), thread, call, spawned, wait)
+}
+
+fn vouch_from(
+    shared: &Shared,
+    thread: &str,
+    call: &str,
+    spawned: &Spawned,
+    wait: Duration,
+) -> Result<(), &'static str> {
     let deadline = Instant::now() + wait;
     let mut watch = shared.watch.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(current) = watch.as_mut() {
             if current.running.contains_key(call) {
-                return current.vouch(thread, call, spawned);
+                return current.vouch_diagnostic(thread, call, spawned);
             }
         }
         let now = Instant::now();
         if now >= deadline {
-            return false;
+            return Err(if watch.is_none() {
+                "codex_watch_disconnected"
+            } else {
+                "codex_watch_call_not_announced"
+            });
         }
         watch = shared
             .changed

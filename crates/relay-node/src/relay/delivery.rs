@@ -431,6 +431,9 @@ pub struct DeliveryState {
     integration_retries: HashMap<String, String>,
     /// Deliveries waiting to go into their session (`stuck`).
     waiting: HashMap<String, stuck::Waited>,
+    /// When the platform verdict behind a delivery's owner delegate line
+    /// expires, by delivery id (`Core::owner_delegate_current`).
+    pub(crate) owner_delegate_expiry: HashMap<String, i64>,
     /// The last queue read's problem, per agent.
     pub(crate) queue_errors: BTreeMap<String, String>,
     activity: VecDeque<DeliveryActivity>,
@@ -1691,7 +1694,7 @@ impl Core {
         // (`relay::delegation`), before the hand-over and so before the
         // acknowledgement. In public staging an unverified approval gets a notice.
         let text = match source {
-            // Every relayed source but the verified owner's own message: the
+            // Every relayed source, including an owner carrying an approval: the
             // spawning agent's or a leader's frame keeps its line, and the
             // delegate line goes under it.
             session_text::InputSource::Peer
@@ -1699,6 +1702,12 @@ impl Core {
             | session_text::InputSource::Requester
             | session_text::InputSource::Leader
                 if !via_webhook && !via_integration =>
+            {
+                self.with_delegation(registration, delivery, token, text)
+                    .await
+            }
+            session_text::InputSource::Owner
+                if delivery.has_owner_approval && !via_webhook && !via_integration =>
             {
                 self.with_delegation(registration, delivery, token, text)
                     .await
@@ -1720,11 +1729,12 @@ impl Core {
                 })
             })
             .flatten();
-        // The command is already in `text`. Record the parent before the
-        // session can run it. A Muse courier can sit inside this call for
-        // the whole receipt window after the prompt is visible.
+        // Record the reply parent before the session can answer. Native
+        // owner DMs may have no command hint, but can still use reply_to.
+        // The command, when present, is already in `text`. A Muse courier
+        // can sit inside this call for the whole receipt window after the prompt is visible.
         let manual = hint.is_some();
-        if manual {
+        if manual || source == session_text::InputSource::Owner {
             self.authorize_dm_reply(registration, delivery);
         }
         // Whether this injection's outcome is journalled is decided before it

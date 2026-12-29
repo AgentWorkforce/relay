@@ -55,6 +55,10 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     billing: true,
 };
 
+pub(crate) mod runtimes;
+mod sessions;
+pub(super) const SESSIONS: &dyn super::runtime::BuiltinSessions = &sessions::Sessions;
+
 pub const BUILTIN: Builtin = Builtin {
     descriptor: &DESCRIPTOR,
     adapter,

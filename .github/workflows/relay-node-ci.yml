@@ -9,11 +9,15 @@ on:
     paths:
       - 'crates/relay-node/**'
       - '.github/workflows/relay-node-ci.yml'
+      # Reads what `agent-relay-node observe` prints.
+      - 'packages/core-bridge/src/observe.ts'
   push:
     branches: [main]
     paths:
       - 'crates/relay-node/**'
       - '.github/workflows/relay-node-ci.yml'
+      # Reads what `agent-relay-node observe` prints.
+      - 'packages/core-bridge/src/observe.ts'
   workflow_dispatch:
 
 # A new push to a PR replaces its earlier runs; every other run (main pushes,
@@ -218,6 +222,15 @@ jobs:
         run: bash scripts/test-omp-live.sh
       - name: Test the native Claude mobile bridge and OpenCode managed replies
         run: node --test scripts/test-claude-mobile-plugin.mjs scripts/test-opencode-managed-replies.mjs scripts/install-pi-extension.test.mjs
+      - name: Build the Node client of observe
+        working-directory: .
+        run: |
+          npm ci --ignore-scripts
+          npm run build -w packages/core-bridge
+      - name: Test the Node client against the real observe
+        run: |
+          cargo build --locked
+          node --test scripts/test-watch-sessions.mjs
 
   windows:
     name: Windows x64 build
@@ -277,11 +290,18 @@ jobs:
           relay::codex::router::native::tests::windows_t3_
           relay::codex::tests::discovery_reports_each_running_signal
           relay::codex::tests::recent_and_open_threads
+          relay::codex::processes::tests::windows_probe_reply_client_requires_no_handle_scan
           relay::codex::ipc::
           relay::local::runtime_registration::
           relay::process::windows::
           relay::process::snapshot::tests::argv_only_discovery
           relay::process::tests::writer_lock
+      # `observe` and its observer as shipped, over real named pipes.
+      - name: Test observe on Windows
+        shell: bash
+        run: |
+          cargo test --locked --test observe_binary
+          cargo test --locked --lib -- relay::observe
       # VS Code's bundled Copilot runtime: its install layout and process
       # chain, hooks run through PowerShell, the Authenticode checks against
       # real signed and unsigned files, and the journal's file identity.

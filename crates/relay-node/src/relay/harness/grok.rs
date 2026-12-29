@@ -29,6 +29,7 @@ pub use leader::{
 };
 pub(crate) use record::private_folder as grok_record_folder;
 pub(crate) use record::read as read_spawned_record;
+pub(crate) use record::turn_state;
 pub(crate) use record::write as write_spawned_record;
 pub use record::SpawnedGrok;
 

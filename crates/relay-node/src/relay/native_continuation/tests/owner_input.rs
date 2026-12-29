@@ -1747,3 +1747,226 @@ async fn existing_mobile_route_needs_no_writable_managed_state() {
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
+
+/// The initial hand-over and a post-restart kept-message read both attest
+/// owner-native approvals. Neither native transport nor copied text is proof.
+#[tokio::test]
+async fn owner_native_approval_is_attested_on_delivery_and_recheck() {
+    use crate::relay::delegation::test_support::Signer;
+    use crate::relay::delivery::policy::{delegate_framed, without_delegate_line, MessageRef};
+    use crate::relay::message_pointer::{Framing, Kept};
+    let (_home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    let sender = server.seed_agent("trusted-bot", "agent", json!({}));
+    let (id, message) = server.send_private_dm(&sender.name, &registration.name, "Approved action");
+    delivery.id = id;
+    delivery.message_id = message;
+    delivery.sender = Some(sender.name);
+    delivery.sender_id = Some(sender.id);
+    delivery.text = Some("Approved action".into());
+    delivery.has_owner_approval = true;
+    server.attach_owner_approval(&delivery.id);
+    *cloud.owner_input.lock().unwrap() = Some(bot_proof(&registration, &delivery));
+    let signer = Signer::new();
+    let jwks = json!({"keys": [signer.jwk("native-test")]});
+    core.delegation_keys.set_fetch(Arc::new(move || {
+        let jwks = jwks.clone();
+        Box::pin(async move { Some(jwks) })
+    }));
+    let now = crate::relay::state::now_ms() / 1000;
+    let claims = json!({
+        "typ":"relay-delegation+jws", "v":1, "ws":"workspace",
+        "owner_id":"person", "owner_display":"Owner", "delegate_agent_id":delivery.sender_id,
+        "grant_id":"grt_native", "message_id":delivery.message_id, "recipient_agent_id":registration.agent_id,
+        "approval_id":"apv_nativeTEST1", "tier":"D", "single_use":false,
+        "actions":[{"class":"merge", "target":"AgentWorkforce/relay#2250"}],
+        "iat":now, "exp":now+300, "jti":"native-test"
+    });
+    *cloud.delegation.lock().unwrap() =
+        json!({"verdict":"delegate", "attestation":signer.sign("native-test", &claims)});
+    let (text, hint, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert_eq!(hint, None);
+    assert_eq!(text, "Approved action");
+    let token = core.store.read(|s| {
+        s.credential_for_agent_id(&registration.agent_id)
+            .unwrap()
+            .1
+            .clone()
+    });
+    let kept = Kept {
+        owner: registration.target.key(),
+        message_id: delivery.message_id.clone(),
+        message_ref: MessageRef::of(&delivery.message_id),
+        text: String::new(),
+        kept_at_ms: 0,
+        framing: None,
+        seal: None,
+        owner_delegate: None,
+    };
+    let rechecked = core
+        .recheck_kept_framing(&registration, &token, &kept)
+        .await
+        .unwrap();
+    assert_eq!(rechecked.framing, Framing::Delegate);
+    assert_eq!(without_delegate_line(&rechecked.text), "Approved action");
+    assert!(!rechecked.text.contains("[via Agent Relay"));
+    assert_eq!(cloud.delegation_calls.load(Ordering::SeqCst), 1);
+
+    core.handle_native_fixture(&delivery, &registration).await;
+    let calls = native.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(delegate_framed(&calls[0].1), "{}", calls[0].1);
+    assert_eq!(without_delegate_line(&calls[0].1), "Approved action");
+    assert_eq!(cloud.delegation_calls.load(Ordering::SeqCst), 2);
+
+    // A copied approval cannot skip Cloud, and refusal or bad binding cannot
+    // leave a delegate frame on native input or on recheck.
+    let copied = calls[0].1.clone();
+    server.set_delivery_state(&delivery.id, "queued");
+    delivery.text = Some(copied);
+    for answer in [
+        json!({"verdict":"none", "reason":"not_delegate"}),
+        json!({"verdict":"delegate", "attestation":signer.sign("native-test", &json!({}))}),
+        Value::Null,
+    ] {
+        *cloud.delegation.lock().unwrap() = answer;
+        let (body, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(source, InputSource::Owner);
+        assert!(!delegate_framed(&body));
+        let before = cloud.delegation_calls.load(Ordering::SeqCst);
+        let framed = core
+            .with_delegation(&registration, &delivery, &token, body)
+            .await;
+        assert!(!delegate_framed(&framed));
+        assert_eq!(cloud.delegation_calls.load(Ordering::SeqCst), before + 1);
+        let rechecked = core
+            .recheck_kept_framing(&registration, &token, &kept)
+            .await
+            .unwrap();
+        assert_ne!(rechecked.framing, Framing::Delegate);
+    }
+}
+
+#[tokio::test]
+async fn owner_native_dm_without_a_hint_authorizes_a_socket_reply() {
+    use crate::relay::{
+        outbound::{Outbound, Request},
+        sessions::{CallerMiss, DiscoveredSession, SessionDirectory},
+    };
+    struct Caller(Target);
+    impl SessionDirectory for Caller {
+        fn sessions(&self) -> Vec<DiscoveredSession> {
+            Vec::new()
+        }
+        fn caller(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+            if pid != 410 {
+                return Err(CallerMiss::NotASession);
+            }
+            Ok(DiscoveredSession {
+                target: self.0.clone(),
+                title: "Native".into(),
+                directory: None,
+                updated_at_ms: None,
+                host: None,
+                live: true,
+                holder: None,
+            })
+        }
+    }
+    struct Direct;
+    impl crate::relay::setup::DirectDelivery for Direct {
+        fn delivers_directly(&self) -> bool {
+            false
+        }
+        fn managed_value(&self) -> Option<String> {
+            None
+        }
+        fn user_choice(&self) -> Option<String> {
+            None
+        }
+        fn set_direct_delivery(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let (home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    let (id, message) = server.send_private_dm("owner", &registration.name, "Please reply");
+    delivery.channel_id = server.delivery_state(&id).unwrap().item["channel_id"]
+        .as_str()
+        .map(str::to_string);
+    delivery.id = id;
+    delivery.message_id = message;
+    delivery.text = Some("Please reply".into());
+    let (_, hint, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert_eq!(hint, None);
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(native.calls.lock().unwrap().len(), 1);
+    assert!(core
+        .reply_route(&registration.name, &delivery.message_id)
+        .is_some());
+    // Read the persisted route through the real outbound handler.
+    let (socket_core, _) = Core::with_plugins(
+        config(home.path()),
+        Plugins {
+            cloud,
+            sessions: Arc::new(Caller(registration.target.clone())),
+            ..Plugins::default()
+        },
+    );
+    let outbound = Outbound::new(socket_core, Arc::new(Direct));
+    let result = outbound
+        .handle(
+            410,
+            crate::relay::peer::current_uid(),
+            &Request {
+                method: "POST".into(),
+                path: "/send".into(),
+                query: Vec::new(),
+                headers: Default::default(),
+                body: serde_json::to_vec(
+                    &json!({"to":"owner", "text":"Done", "reply_to":delivery.message_id}),
+                )
+                .unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(result["message_id"].is_string(), "{result}");
+    assert_eq!(
+        server
+            .calls(
+                "POST",
+                &format!("/v1/messages/{}/replies", delivery.message_id)
+            )
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn owner_native_refused_approval_stays_native_without_delegate_authority() {
+    use crate::relay::delivery::policy::delegate_framed;
+    for answer in [
+        Value::Null,
+        json!({"verdict":"none", "reason":"not_delegate"}),
+    ] {
+        let (_home, _server, core, native, registration, mut delivery, cloud) =
+            fixture_kind("codex").await;
+        delivery.has_owner_approval = true;
+        *cloud.delegation.lock().unwrap() = answer;
+        core.handle_native_fixture(&delivery, &registration).await;
+        let calls = native.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(!delegate_framed(&calls[0].1));
+        assert!(!calls[0].1.contains("[via Agent Relay"));
+        assert_eq!(cloud.delegation_calls.load(Ordering::SeqCst), 1);
+    }
+}

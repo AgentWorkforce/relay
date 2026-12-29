@@ -553,10 +553,15 @@ impl<'a> HomeSet<'a> {
     /// is still shared, else proven now.
     pub(super) fn hinted(&self, index: &CodexHomeIndex, thread: &str) -> Option<CodexConfig> {
         match index.get(thread) {
-            Some(HomeKey::Default) => Some(self.default.clone()),
+            Some(HomeKey::Default) => self.default_shared.then(|| self.default.clone()),
             Some(HomeKey::Home(home)) => self.other(&home).cloned(),
-            None if self.others.is_empty() => Some(self.default.clone()),
-            None => self.prove(index, thread).config(self.default),
+            None if self.others.is_empty() => self.default_shared.then(|| self.default.clone()),
+            None => match self.prove(index, thread) {
+                // Delivery can fall back to the default when no catalog
+                // matched. This read-only hint must respect sharing.
+                HomeProof::Default if !self.default_shared => None,
+                proof => proof.config(self.default),
+            },
         }
     }
 
@@ -646,6 +651,22 @@ impl OtherHomeThreads {
 }
 
 impl LocalSessions {
+    /// Immediately after discovery every non-default row already has a
+    /// binding. Avoid per-row catalog queries and implicit default bindings.
+    pub(crate) fn just_listed_homes(&self) -> impl Fn(&str) -> Option<CodexConfig> + '_ {
+        let homes = HomeSet::read(&self.config);
+        move |thread| match self.codex_home_index.get(thread) {
+            Some(HomeKey::Home(path)) => homes.other(&path).cloned(),
+            Some(HomeKey::Default) | None => homes.default_shared.then(|| homes.default.clone()),
+        }
+    }
+
+    /// Resolve only against this directory's currently shared homes.
+    pub(crate) fn rollout_homes(&self) -> impl Fn(&str) -> Option<CodexConfig> + '_ {
+        let homes = HomeSet::read(&self.config);
+        move |thread| homes.hinted(&self.codex_home_index, thread)
+    }
+
     /// One discovery pass over every shared Codex home
     /// (`docs/design/codex-multiple-homes.md`, section 2), given the
     /// default home's rows as `codex::try_discover` read them (`None` when
@@ -1066,6 +1087,10 @@ impl LocalSessions {
 }
 
 impl LocalInjector {
+    pub(crate) fn runtime_codex_home(&self, thread: &str) -> Option<CodexConfig> {
+        HomeSet::read(&self.config).hinted(&self.home_index, thread)
+    }
+
     /// Shares `index` with the session directory, keeping it beside this
     /// config's Codex home choices.
     pub fn with_codex_home_index(mut self, index: CodexHomeIndex) -> Self {

@@ -28,6 +28,8 @@ struct SignedIn {
     owner_input_pending: AtomicBool,
     owner_input_verdict: Mutex<Option<crate::relay::cloud_session::OwnerInputVerdict>>,
     user_after_owner_input: Mutex<Option<String>>,
+    delegation: Mutex<Value>,
+    delegation_calls: std::sync::atomic::AtomicUsize,
 }
 impl CloudAccess for SignedIn {
     fn attest_owner_input(
@@ -72,6 +74,9 @@ impl CloudAccess for SignedIn {
         Box::pin(async move {
             Ok(if path.ends_with("/messaging/identity/credential") {
                 json!({"identity":{"name":"owner","agentId":self.owner,"token":"at_owner","relaycastUrl":self.base}})
+            } else if path.ends_with("/messaging/delegation") {
+                self.delegation_calls.fetch_add(1, Ordering::SeqCst);
+                self.delegation.lock().unwrap().clone()
             } else {
                 Value::Null
             })
@@ -128,6 +133,8 @@ struct Native {
     peer_outcome: Mutex<Option<InjectOutcome>>,
     handoff_delivered: AtomicBool,
     handoff_probes: std::sync::atomic::AtomicUsize,
+    /// Whether each handoff probe was allowed to advance an untaken offer.
+    handoff_resumes: Mutex<Vec<bool>>,
     input_turn: Mutex<Option<String>>,
     input_store_snapshot: Mutex<Option<crate::relay::inject::InputStore>>,
     required_input_store: Mutex<Option<crate::relay::inject::InputStore>>,
@@ -149,9 +156,13 @@ impl Injector for Native {
         message: &str,
         _: &str,
         _: Option<&crate::relay::inject::InputStore>,
-        _: bool,
+        resume_untaken_offer: bool,
     ) -> Option<InjectOutcome> {
         self.handoff_probes.fetch_add(1, Ordering::SeqCst);
+        self.handoff_resumes
+            .lock()
+            .unwrap()
+            .push(resume_untaken_offer);
         (self.allowed_peer.lock().unwrap().as_deref() == Some(message)
             && self.handoff_delivered.load(Ordering::SeqCst))
         .then_some(InjectOutcome::Delivered)
@@ -339,6 +350,8 @@ async fn fixture_with_poll(kind: &str, cadence: Option<Duration>) -> Fixture {
         owner_input_pending: AtomicBool::new(false),
         owner_input_verdict: Mutex::new(None),
         user_after_owner_input: Mutex::new(None),
+        delegation: Mutex::new(Value::Null),
+        delegation_calls: Default::default(),
     });
     let mut config = config(home.path());
     if let Some(cadence) = cadence {

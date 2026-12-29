@@ -233,6 +233,30 @@ pub fn has_native_choice(
 }
 
 impl Binding {
+    /// Read only inside this process-proven extension instance.
+    pub(crate) fn idle_sample(&self, kind: SessionKind, uid: u32) -> Option<(i64, bool)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Heartbeat {
+            version: u32,
+            harness: String,
+            session_id: String,
+            instance: String,
+            idle: bool,
+            observed_at_ms: i64,
+        }
+        let value: Heartbeat = read(&self.directory.join("work.json"), uid)?;
+        let now = crate::relay::state::now_ms();
+        (value.version == 1
+            && value.harness == kind.as_str()
+            && value.instance == self.registry.instance
+            && value.session_id == self.registry.session_id
+            && value.observed_at_ms > 0
+            && value.observed_at_ms <= now
+            && self.reference.starts_with(&format!("{}:", kind.as_str())))
+        .then_some((value.observed_at_ms, value.idle))
+    }
+
     pub fn session_id(&self) -> &str {
         &self.registry.session_id
     }
@@ -921,6 +945,51 @@ mod tests {
         fs::set_permissions(&config.runtime, fs::Permissions::from_mode(0o700)).unwrap();
         drop(held);
         assert!(discover(&config, &table, current_uid()).is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pi_and_omp_discovery_keep_a_readable_registry_after_an_incomplete_scan() {
+        use crate::relay::process::{FakeProcess, FakeProcesses, OpenFilesError, ProcessSnapshot};
+        use std::sync::Arc;
+
+        let (_temp, mut config, _held, _) = fixture();
+        let registry = config
+            .runtime
+            .join("123456789012345678901234567890ab/session.json");
+        let pid = std::process::id() as i32;
+        let uid = current_uid();
+        let raw = Arc::new(FakeProcesses::default());
+        raw.insert(
+            pid,
+            FakeProcess {
+                uid,
+                open_files: vec![registry],
+                ..FakeProcess::default()
+            },
+        );
+        raw.open_files_errors
+            .lock()
+            .unwrap()
+            .insert(pid, OpenFilesError::Unavailable);
+
+        for flavor in [Flavor::Pi, Flavor::Omp] {
+            config.flavor = flavor;
+            let snapshot = ProcessSnapshot::new(raw.clone());
+            // Discovery can arrive after another consumer cached the
+            // failure of the stricter descriptor lookup.
+            assert!(matches!(
+                snapshot.scan_opened_files(pid),
+                Err(OpenFilesError::Unavailable)
+            ));
+            let rows = discover(&config, &snapshot, uid);
+            assert_eq!(rows.len(), 1, "{flavor:?}");
+            assert_eq!(rows[0].target, Target::new(flavor.kind(), ID));
+            assert_eq!(
+                snapshot.scan_open_files(pid),
+                Err(OpenFilesError::Unavailable)
+            );
+        }
     }
 
     #[test]

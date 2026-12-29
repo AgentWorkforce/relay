@@ -1,7 +1,7 @@
 //! Session discovery and kernel-authenticated caller operations.
 use super::*;
 mod mobile_claude_roots;
-mod session_activity;
+use crate::relay::harness::sessions as facets;
 
 impl SessionDirectory for LocalSessions {
     fn native_read_turn(
@@ -54,6 +54,24 @@ impl SessionDirectory for LocalSessions {
             pid,
             payload,
             still_current,
+        )
+    }
+
+    fn antigravity_hook_with_advisory(
+        &self,
+        pid: i32,
+        payload: &serde_json::Value,
+        still_current: &(dyn Fn() -> bool + Sync),
+        take: &mut dyn FnMut() -> bool,
+    ) -> Option<serde_json::Value> {
+        crate::relay::antigravity::hook_with_advisory(
+            &self.config.antigravity,
+            &*self.table,
+            self.config.uid,
+            pid,
+            payload,
+            still_current,
+            take,
         )
     }
 
@@ -213,25 +231,19 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn presentation_partitions(&self) -> Vec<SessionPartition> {
-        vec![
-            SessionPartition::Codex,
-            SessionPartition::Claude,
-            SessionPartition::Grok,
-            SessionPartition::Muse,
-            SessionPartition::Pi,
-            SessionPartition::OpenCode,
-            SessionPartition::Devin,
-            SessionPartition::Droid,
-            SessionPartition::CursorCli,
-            SessionPartition::Copilot,
-            SessionPartition::Antigravity,
-            SessionPartition::OpenClaw,
-            SessionPartition::Hermes,
-        ]
+        facets::presentation_partitions()
     }
 
     fn discover_partition(&self, partition: SessionPartition) -> Option<Vec<DiscoveredSession>> {
         self.provider_sessions(partition)
+    }
+
+    fn discover_with_owners(
+        &self,
+        partition: SessionPartition,
+        owners: &mut crate::relay::sessions::SessionOwners,
+    ) -> Option<Vec<DiscoveredSession>> {
+        self.provider_sessions_with_owners(partition, Some(owners))
     }
 
     fn refresh_presentation_authority(&self) {
@@ -254,6 +266,20 @@ impl SessionDirectory for LocalSessions {
             .find(|row| &row.target == target)
     }
 
+    fn navigation(&self, target: &Target) -> crate::relay::contract::agents::SessionNavigation {
+        use crate::relay::{contract::agents::SessionNavigation, harness::runtime};
+        let Some(provider) = runtime::catalog(target) else {
+            return SessionNavigation::unavailable();
+        };
+        if !target.is_valid()
+            || self.presentation_hides(target)
+            || self.fleet_owned(target).unwrap_or(true)
+        {
+            return SessionNavigation::unavailable();
+        }
+        provider.navigate(self, target)
+    }
+
     fn auto_activation_sessions(&self) -> Vec<DiscoveredSession> {
         let eligible = self.activation_check();
         self.fresh_sessions()
@@ -265,10 +291,16 @@ impl SessionDirectory for LocalSessions {
     /// Combine live routes with internal evidence of loaded user chats.
     fn automatic_candidates(&self) -> Vec<crate::relay::sessions::AutomaticCandidate> {
         use crate::relay::sessions::AutomaticCandidate;
+        let admitted = self.admission_check();
         let mut found: HashMap<Target, AutomaticCandidate> = self
-            .auto_activation_sessions()
+            .fresh_sessions()
             .into_iter()
-            .filter_map(AutomaticCandidate::live)
+            .filter_map(|session| {
+                let source_admitted = admitted(&session)?;
+                let mut candidate = AutomaticCandidate::live(session)?;
+                candidate.source_admitted = source_admitted;
+                Some(candidate)
+            })
             .map(|c| (c.session.target.clone(), c))
             .collect();
         for (session, proof) in self.codex_runtime_sessions() {
@@ -281,6 +313,7 @@ impl SessionDirectory for LocalSessions {
                     .or_insert(AutomaticCandidate {
                         session,
                         runtime: Some(proof),
+                        source_admitted: false,
                     });
             }
         }
@@ -292,6 +325,10 @@ impl SessionDirectory for LocalSessions {
         &self,
         candidate: &crate::relay::sessions::AutomaticCandidate,
     ) -> bool {
+        let admission = self.config.sources.remote.admission(&candidate.session);
+        if admission == Some(false) || (candidate.source_admitted && admission != Some(true)) {
+            return false;
+        }
         let Some(proof) = candidate.runtime.as_ref() else {
             // A Codex row's home may have been turned off since it was
             // read: recheck its sharing before admitting it.
@@ -392,11 +429,27 @@ impl SessionDirectory for LocalSessions {
             && !self.without_fleet_owned(vec![session.clone()]).is_empty()
     }
 
+    fn work_observations(
+        &self,
+        targets: &[Target],
+    ) -> HashMap<Target, crate::relay::session_status::WorkObservation> {
+        facets::work(self, targets)
+    }
+    /// Called on a bounded discovery worker, outside presentation locks.
+    fn timed_work_observations(
+        &self,
+        targets: &[Target],
+        started: i64,
+    ) -> std::collections::HashMap<Target, (i64, crate::relay::session_status::WorkObservation)>
+    {
+        facets::timed_work(self, targets, started)
+    }
+
     fn activity(
         &self,
         sessions: &[(Target, Option<String>)],
     ) -> HashMap<Target, crate::relay::activity::SessionActivity> {
-        self.session_activity(sessions)
+        facets::activity(self, sessions)
     }
 
     fn archived(&self, targets: &[Target]) -> HashSet<Target> {
@@ -445,14 +498,11 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn caller(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
-        // Everything under this user's OpenClaw Gateway (its Codex runtime
-        // and the shells that runs, included) is the Gateway's agent, so
-        // an inherited Codex thread tag never names the caller.
-        let target = match self.openclaw_caller(pid) {
-            Some(caller) => caller?,
-            None => self.caller_target(pid)?,
-        };
-        Ok(self.caller_row(target))
+        self.caller_for(pid, CallerUse::Session)
+    }
+
+    fn caller_for_person_guard(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+        self.caller_for(pid, CallerUse::PersonGuard)
     }
 
     fn caller_process(&self, pid: i32) -> Option<ProcessInfo> {
@@ -461,13 +511,20 @@ impl SessionDirectory for LocalSessions {
 
     fn caller_again(&self, contest: &Contest) -> Result<DiscoveredSession, CallerMiss> {
         let (caller, child) = (contest.caller, Some(contest.child));
-        let found = self
-            .antigravity_caller(caller, contest.host, child, &contest.sessions)
-            .map(|target| self.caller_row(target));
+        let found = crate::relay::antigravity::proof::lookup(&*self.table, || {
+            self.antigravity_caller(caller, contest.host, child, &contest.sessions)
+                .map(|target| self.caller_row(target))
+        });
         // Still the same caller once its row is read.
         match self.table.process(caller.pid) == Some(caller) {
             true => found,
-            false => Err(CallerMiss::Unattributed),
+            false => {
+                crate::relay::diagnostics::attribution_refused(
+                    caller.pid,
+                    "caller_recheck_process_changed",
+                );
+                Err(CallerMiss::Unattributed)
+            }
         }
     }
 
@@ -487,7 +544,8 @@ impl SessionDirectory for LocalSessions {
                 self.caller(pid),
                 Err(CallerMiss::Unattributed
                     | CallerMiss::Contested(_)
-                    | CallerMiss::CodexHistoryUnavailable)
+                    | CallerMiss::CodexHistoryUnavailable
+                    | CallerMiss::CodexWitness(_))
             )
         {
             return None;
@@ -633,6 +691,7 @@ impl SessionDirectory for LocalSessions {
 /// A caller's title when its session's own state names none.
 fn fallback_title(kind: SessionKind) -> &'static str {
     match kind {
+        SessionKind::External => "External session",
         SessionKind::Droid => "Factory Droid session",
         SessionKind::Codex => "Codex session",
         SessionKind::ClaudeTerminal | SessionKind::ClaudeCloud => "Claude Code session",
@@ -651,12 +710,24 @@ fn fallback_title(kind: SessionKind) -> &'static str {
 }
 
 impl LocalSessions {
-    /// The row for a caller's session `target`: named from the session's own
-    /// state, never by scanning every process.
+    fn caller_for(&self, pid: i32, caller_use: CallerUse) -> Result<DiscoveredSession, CallerMiss> {
+        // Everything under this user's OpenClaw Gateway is the Gateway's
+        // agent, including its Codex runtime and the shells that it runs.
+        crate::relay::antigravity::proof::lookup(&*self.table, || {
+            let target = match self.openclaw_caller(pid) {
+                Some(caller) => caller?,
+                None => self.caller_target_for(pid, caller_use)?,
+            };
+            Ok(self.caller_row(target))
+        })
+    }
+
+    /// The row for a caller's session `target`, named from its own state.
     fn caller_row(&self, target: Target) -> DiscoveredSession {
         // Named from the session's own state, never by scanning every
         // process: identifying a caller reads only its ancestry.
         let found = match target.kind {
+            SessionKind::External => None,
             SessionKind::Droid => crate::relay::droid::discover(
                 &crate::relay::droid::DroidConfig::from_local(&self.config),
                 &*self.table,
@@ -828,24 +899,35 @@ impl LocalSessions {
     /// `auto_activates`, so the SessionStart hook never promises a join
     /// activation would not make.
     fn activation_check(&self) -> impl Fn(&DiscoveredSession) -> bool + '_ {
+        let admitted = self.admission_check();
+        move |session| admitted(session).is_some()
+    }
+
+    /// An accepted row retains whether the source or local policy admitted it.
+    fn admission_check(&self) -> impl Fn(&DiscoveredSession) -> Option<bool> + '_ {
+        let local = self.local_activation_check();
+        move |session| {
+            if !session.live {
+                return None;
+            }
+            if let Some(admitted) = self.config.sources.remote.admission(session) {
+                return admitted.then_some(true);
+            }
+            local(session).then_some(false)
+        }
+    }
+
+    fn local_activation_check(&self) -> impl Fn(&DiscoveredSession) -> bool + '_ {
         let claude_registry = claude::registry(&self.config.claude, &*self.scans);
         let grok_reachable = move |session_id: &str| self.grok_open_reachable(session_id);
         move |session: &DiscoveredSession| {
             if !session.live {
                 return false;
             }
-            // A Devin Cloud row's `live` already proved this machine's
-            // sign-in can reach it — the caller proof a local lock
-            // proves for a local row — so it activates the same way,
-            // and a remote directory has nothing local to exclude, but
-            // only while its source says it may (one active recently): an
-            // untouched cloud session has nobody to talk to and would only
-            // heartbeat Relaycast. Leaving this set is what takes an
-            // automatic one off the relay after the grace period.
             if session.target.kind == SessionKind::Devin
                 && session.host.as_deref() == Some(crate::relay::devin_cloud::CLOUD_HOST)
             {
-                return self.config.sources.remote.may_join(session);
+                return false;
             }
             if let Some(admitted) = self.gateway_admits(session.target.kind) {
                 return admitted;
@@ -879,7 +961,7 @@ impl LocalSessions {
                         })
                 }
                 SessionKind::Codex => true,
-                SessionKind::ClaudeCloud => false,
+                SessionKind::External | SessionKind::ClaudeCloud => false,
                 // A Grok TUI session is live only while a leader of this
                 // user is running, the one route into it; registering it
                 // binds and proves that leader first, and a binding that

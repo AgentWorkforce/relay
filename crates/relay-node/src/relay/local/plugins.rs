@@ -311,6 +311,7 @@ pub fn plugins_with_options(
             local.codex.executable.clone(),
             stop_hook_inbox.clone(),
         )
+        .with_mcp_server(crate::relay::hosted_mcp::server_for(config))
         .with_sandbox_rules(codex::stop_hook::SandboxRules {
             probe: probe.clone(),
             socket: relay_send_socket.clone(),
@@ -483,6 +484,44 @@ pub fn plugins_with_options(
             agent_led_defaults_at_start: false,
         }),
         spawner,
+        processes: scans,
+        ..Plugins::default()
+    }
+}
+
+/// Only what finds sessions on this computer, for `serve --observer`: it
+/// reads what the agents keep, and constructs nothing that installs,
+/// refreshes or delivers.
+pub fn discovery_plugins(config: &Config, profile: Option<ClientProfile>) -> Plugins {
+    crate::relay::config_dirs::leave_running_unrecorded();
+    if profile.as_ref().is_some_and(|profile| !profile.safe) {
+        return Plugins::default();
+    }
+    let (home, env) = profile
+        .as_ref()
+        .map_or((&config.home, &config.env), |profile| {
+            (&profile.home, &profile.env)
+        });
+    let lookup = |key: &str| env.get(key).cloned();
+    let mut local = local_config(config, home, &lookup);
+    local.existing_grok = enablement::Paths::from_env(&lookup, &config.app_data_dir);
+    local
+        .antigravity
+        .set_build(outbound::Build::of(&config.app_data_dir));
+    // Whether its API answers, only read. Named by the production core's
+    // directory, where turning Hermes off is kept. OpenClaw's Gateway lists
+    // nothing before it pairs a device that may write, so it is left out.
+    local.hermes = (lookup("AGENT_RELAY_ENABLE_HERMES").as_deref() != Some("0")).then(|| {
+        crate::relay::hermes::HermesConfig::new(
+            env,
+            home,
+            &crate::relay::app_store::default_data_dir(&lookup, home),
+        )
+    });
+    let table: Arc<dyn ProcessTable> = Arc::new(SystemProcesses::default());
+    let scans: Arc<dyn ProcessTable> = Arc::new(ProcessSnapshot::new(table.clone()));
+    Plugins {
+        sessions: Arc::new(LocalSessions::new(local, table).with_scans(scans.clone())),
         processes: scans,
         ..Plugins::default()
     }
@@ -686,6 +725,42 @@ mod tests {
             .flat_map(|s| s.get().keys().cloned().collect::<Vec<_>>())
             .collect();
         assert!(!keys.iter().any(|k| k == "pi_extension"), "{keys:?}");
+    }
+
+    /// The plugins a packaged profile build starts with install its Codex
+    /// join hook for the MCP entry that profile writes, not the stock one.
+    #[test]
+    fn a_profile_build_installs_its_codex_join_hook_for_its_own_mcp_entry() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let mut profile = config(home.path());
+        profile.app_data_dir = home.path().join("com.agentrelay.desktop.alpha");
+        profile.paths =
+            CorePaths::for_socket(home.path().join("core.com.agentrelay.desktop.alpha.sock"))
+                .unwrap();
+        let plugins = plugins_with_options(&profile, None, None, false, Default::default());
+        let codex = plugins
+            .settings
+            .iter()
+            .find(|s| s.get().contains_key(codex::stop_hook::SETTING))
+            .expect("the Codex hook setting");
+        // Trusting the hook needs a real Codex; the entry is written first.
+        let _ = codex.set(codex::stop_hook::SETTING, &serde_json::Value::Bool(true));
+        let hooks: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join(".codex/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let matchers: Vec<&str> = hooks["hooks"][codex::stop_hook::QUESTION_EVENT]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|group| group["matcher"].as_str())
+            .collect();
+        assert_eq!(
+            matchers,
+            ["^(request_user_input(_async)?|mcp__agent[-_]relay[-_]alpha__join_relay)$"],
+            "{hooks}"
+        );
     }
 
     #[test]

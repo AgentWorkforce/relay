@@ -16,6 +16,9 @@ fn tail(config: &CopilotConfig, sid: &str, after: u64) -> Option<Vec<u8>> {
     file.take(8 << 20).read_to_end(&mut bytes).ok()?;
     Some(bytes)
 }
+pub(crate) fn final_message(data: &Value) -> bool {
+    data["phase"] == "final_answer" && data["toolRequests"].as_array().is_none_or(|a| a.is_empty())
+}
 fn events(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
     bytes
         .split(|b| *b == b'\n')
@@ -85,10 +88,7 @@ pub fn final_answer(config: &CopilotConfig, sid: &str, message_ref: &str) -> Opt
         let data = &event["data"];
         match event["type"].as_str()? {
             "user.message" | "abort" | "session.error" => return None,
-            "assistant.message"
-                if data["phase"] == "final_answer"
-                    && data["toolRequests"].as_array().is_none_or(|a| a.is_empty()) =>
-            {
+            "assistant.message" if final_message(data) => {
                 let text = data["content"].as_str()?.trim();
                 if !text.is_empty() {
                     answer = Some((data["turnId"].clone(), text.chars().take(10_000).collect()));

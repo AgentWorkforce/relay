@@ -247,7 +247,7 @@ mod tests {
             desktop_sync_source_id: Some(random_uuid()),
             cloud_session: Some(kept.clone()),
             cloud: Some(CloudWorkspace {
-                key: Secret::new("rk_live_cloudcloud"),
+                key: Secret::new("rk_live_cloud_cloud"),
                 base_url: DEFAULT_BASE_URL.into(),
                 workspace_id: Some("rw_cast".into()),
                 account_workspace_id: Some("workspace".into()),

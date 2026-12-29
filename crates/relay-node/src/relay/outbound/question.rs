@@ -36,11 +36,57 @@ impl Outbound {
         };
         self.admit(&session.target.key())?;
         let cwd = question_cwd(&fields, session.directory.as_deref());
-        let registration = question_registration(&fields, &session.target, |target| {
+        // A hook that handed over no whole question is refused before any
+        // look for a spawn's identity.
+        let input = fields.get("tool_input").unwrap_or(&Value::Null);
+        let questions = route_questions(&fields, session.target.kind);
+        if questions.is_empty() {
+            return Err(OutboundError::new(
+                400,
+                "question_invalid",
+                "tool_input.questions holds no question",
+            ));
+        }
+        let lookup = |target: &crate::relay::store::Target| {
             self.core
                 .store
                 .read(|store| store.registration_for(target).cloned())
-        })?;
+        };
+        // Set once every other check passed and only the store was asked.
+        let mut looked_up = false;
+        let first = question_registration(&fields, &session.target, |target| {
+            looked_up = true;
+            lookup(target)
+        });
+        // A spawned session runs its first task while its launch is still
+        // waiting for the harness's receipt, before the spawn saves its
+        // registration; Grok sends that receipt only once a question asked
+        // in the task returns. A question then is sent as the identity the
+        // spawn's intent holds for this session, with the token it holds.
+        let (registration, held) = match first {
+            Ok(registration) => (registration, None),
+            // With escalation off the question would be asked in the
+            // session anyway, so no spawn's identity is looked for.
+            Err(error) if looked_up && self.core.store.read(question::settings::on) => {
+                let app_data_dir = self.core.config.app_data_dir.clone();
+                let target = session.target.clone();
+                // The intents file is read off the async workers, and a
+                // stalled read cannot hold the route.
+                let read = tokio::task::spawn_blocking(move || {
+                    crate::relay::spawn::intents::started_unsaved(&app_data_dir, &target)
+                });
+                match tokio::time::timeout(INTENT_READ, read).await {
+                    Ok(Ok(Some((registration, token)))) => (registration, Some(token)),
+                    // The spawn may have saved its registration and ended
+                    // its intent between the two reads: one last look.
+                    _ => match lookup(&session.target) {
+                        Some(registration) => (registration, None),
+                        None => return Err(error),
+                    },
+                }
+            }
+            Err(error) => return Err(error),
+        };
         // A Pi or omp session asks through the extension, whose process is
         // the caller: its registration must speak for that live binding (pid,
         // start time and instance): pinned to it, or handed to it by a
@@ -58,15 +104,6 @@ impl Outbound {
                 ));
             }
         }
-        let input = fields.get("tool_input").unwrap_or(&Value::Null);
-        let questions = route_questions(&fields, session.target.kind);
-        if questions.is_empty() {
-            return Err(OutboundError::new(
-                400,
-                "question_invalid",
-                "tool_input.questions holds no question",
-            ));
-        }
         let asked = Asked {
             questions,
             input,
@@ -77,13 +114,18 @@ impl Outbound {
         // omp extension, which shares its time across cores) says so: the
         // question is sent only while a full send still fits in what is
         // left of it, caller checks included.
-        let Some(limit) = send_limit(&fields, arrived.elapsed()) else {
+        // All time since the question arrived (the read of a spawn's
+        // intent included) comes out of the route's own limit too.
+        let Some(limit) = send_limit(&fields, arrived.elapsed())
+            .map(|limit| limit.min(question::ROUTE_LIMIT.saturating_sub(arrived.elapsed())))
+            .filter(|limit| *limit >= MIN_SEND)
+        else {
             return Ok(serde_json::json!({"escalated": false,
                 "reason": "too little of the caller's time is left to send the question"}));
         };
         Ok(self
             .core
-            .escalate_question_within(&registration, asked, limit)
+            .escalate_question_within_as(&registration, held, asked, limit)
             .await
             .response())
     }
@@ -137,6 +179,9 @@ fn send_limit(
         .min(question::ROUTE_LIMIT);
     (left >= MIN_SEND).then_some(left)
 }
+
+/// The longest the route reads the spawn intents for a session's identity.
+const INTENT_READ: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The questions in a hook's `fields`. A hook that cut the input short
 /// (Grok's `toolInputTruncated`) does not hand over the whole question, so
@@ -536,6 +581,103 @@ mod tests {
                 sent["reason"]
             );
         }
+    }
+
+    /// A spawned session runs its first task while its launch still waits
+    /// for the harness's receipt, so its question arrives before the spawn
+    /// saves its registration, and Grok sends that receipt only once the
+    /// question returns. While the spawn's intent holds the session and its
+    /// agent, the question is sent at once as that agent. With no spawn
+    /// holding it, an unregistered session is refused at once, as before.
+    #[tokio::test]
+    async fn a_first_turn_question_from_a_spawn_in_flight_is_sent_as_its_agent() {
+        use crate::relay::question::tests::{core_with, dm_count, registration, relaycast};
+        use crate::relay::spawn::intents;
+        use crate::relay::workspace::Secret;
+        const HOOK: i32 = 4343;
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../fixtures/questions/grok-1.0.116-acp-pre-tool-use-ask-user-question.json"
+        ))
+        .unwrap();
+        let input = fixture["input"].clone();
+        let target = Target::new(SessionKind::Grok, input["session_id"].as_str().unwrap());
+        let (base, hits) = relaycast(false);
+        let asker = registration("asker-spawned", target.clone(), &base);
+        let session = crate::relay::sessions::DiscoveredSession {
+            target: target.clone(),
+            title: "Grok".into(),
+            directory: input["cwd"].as_str().map(str::to_string),
+            updated_at_ms: None,
+            host: None,
+            live: true,
+            holder: None,
+        };
+        let (core, _temp) = core_with(
+            &base,
+            &asker,
+            true,
+            crate::relay::daemon::Plugins {
+                sessions: std::sync::Arc::new(GrokCaller { pid: HOOK, session }),
+                ..crate::relay::daemon::Plugins::default()
+            },
+        );
+        // Not saved yet: the spawn is still launching.
+        core.store
+            .remember(|store| store.registrations.retain(|r| r.target != target))
+            .unwrap();
+        let outbound = Outbound::new(core.clone(), std::sync::Arc::new(NoDirect));
+        let post = super::super::Request {
+            method: "POST".into(),
+            path: "/claude/question".into(),
+            query: vec![],
+            headers: Default::default(),
+            body: serde_json::to_vec(&input).unwrap(),
+        };
+        let uid = crate::relay::peer::current_uid();
+
+        // No spawn holds the session: refused without waiting.
+        let started = std::time::Instant::now();
+        let refused = outbound.handle(HOOK, uid, &post).await.unwrap_err();
+        assert_eq!(refused.status, 404);
+        assert_eq!(refused.code, "question_session_unknown");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // A spawn that ended without saving one is no reason to wait.
+        let app_data_dir = core.config.app_data_dir.clone();
+        let mut intent = intents::tests::intent("asker-spawned");
+        intent.target = Some(target.clone());
+        intent.created_ms = chrono::Utc::now().timestamp_millis();
+        intent.ended = true;
+        intents::put(&app_data_dir, &intent).unwrap();
+        let started = std::time::Instant::now();
+        let refused = outbound.handle(HOOK, uid, &post).await.unwrap_err();
+        assert_eq!(refused.code, "question_session_unknown");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // The spawn has started the session, registered the agent at
+        // Relaycast and not saved its registration: Grok acknowledges the
+        // first task only after this question returns (seen live with
+        // Grok 1.0.116: registration saved 0.04 s after the hook gave up).
+        intent.ended = false;
+        intents::put(&app_data_dir, &intent).unwrap();
+        let refused = outbound.handle(HOOK, uid, &post).await.unwrap_err();
+        assert_eq!(refused.code, "question_session_unknown", "no agent yet");
+        intent.agent_id = Some(asker.agent_id.clone());
+        intent.token = Some(Secret::new("at_live_asker"));
+        intent.base_url = base.clone();
+        intent.workspace_key = asker.workspace_key.clone().unwrap();
+        intents::put(&app_data_dir, &intent).unwrap();
+        let started = std::time::Instant::now();
+        let sent = outbound.handle(HOOK, uid, &post).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(sent["escalated"], true, "{sent}");
+        assert_eq!(sent["inbox"], "triage");
+        assert_eq!(dm_count(&hits), 1);
+        assert!(
+            core.store
+                .read(|store| store.registration_for(&target).is_none()),
+            "the question saves no registration of its own"
+        );
     }
 
     /// Grok 1.0.116 over ACP, as Agent Relay runs it, from a live transcript

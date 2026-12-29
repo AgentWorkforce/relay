@@ -1279,7 +1279,7 @@ mod tests {
     #[cfg(not(feature = "relay-cli"))]
     #[test]
     fn without_relay_cli_only_the_cloud_sign_in_counts() {
-        let cli_key = "rk_live_cli0000000";
+        let cli_key = "rk_live_cli_key";
         let store_only = |relay: &Path| store(relay, cli_key);
         // Nothing selected but the CLI's environment key and store: no workspace.
         assert_eq!(
@@ -1475,7 +1475,7 @@ mod tests {
 
     #[test]
     fn secrets_never_print() {
-        let secret = Secret::new("rk_live_supersecret");
+        let secret = Secret::new("rk_live_super_secret");
         assert_eq!(format!("{secret:?}"), "Secret(rk_…)");
     }
 }

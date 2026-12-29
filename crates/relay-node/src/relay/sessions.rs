@@ -19,6 +19,8 @@ use std::path::PathBuf;
 pub struct AutomaticCandidate {
     pub session: DiscoveredSession,
     pub(crate) runtime: Option<crate::relay::process::CodexRuntimeProof>,
+    /// A source admitted this row; registration must obtain its current yes.
+    pub(crate) source_admitted: bool,
 }
 
 impl AutomaticCandidate {
@@ -27,6 +29,7 @@ impl AutomaticCandidate {
         session.live.then_some(Self {
             session,
             runtime: None,
+            source_admitted: false,
         })
     }
 }
@@ -48,6 +51,10 @@ pub struct DiscoveredSession {
     /// process, which is why a second one cannot resume them.
     pub holder: Option<SessionHolder>,
 }
+
+/// Private-to-discovery process identity. Never sent to session clients.
+/// The start token is provider-native and compared only for equality.
+pub type SessionOwners = std::collections::HashMap<Target, (i32, Option<String>)>;
 
 impl DiscoveredSession {
     /// The directory's last component, retained for names and Cloud records
@@ -95,9 +102,72 @@ pub enum CallerMiss {
     /// durable record. It is still an agent caller, never the person; no
     /// chat can be named without proof that the missing runtime stopped.
     CodexHistoryUnavailable,
+    /// A shared Codex transcript witness refused to attribute this caller.
+    /// Keep its reason through the socket boundary; it grants no identity.
+    CodexWitness(CodexWitnessRefusal),
     /// The nearest session around the caller is running, but its own
     /// registry file does not parse.
     Unreadable(UnreadableSessionFile),
+}
+
+/// Distinct failures of the shared stdio Codex transcript witness. These
+/// contain no command text, paths or sibling chat identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexWitnessRefusal {
+    ConflictingRollouts,
+    RecordedWithoutRollout,
+    UninspectableStore,
+    HeldChatsChanged,
+    NoOpenRollout,
+    UnreadableTranscript,
+    CommandNotSeen,
+    OtherChats,
+    AlreadyBound,
+}
+
+impl CodexWitnessRefusal {
+    /// Internal diagnostic reason, never the public wire error code. Published
+    /// clients require HTTP 403 / not_a_relay_session for these refusals.
+    pub(crate) fn diagnostic(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ConflictingRollouts => (
+                "codex_rollouts_conflict",
+                "The shared Codex host has conflicting open rollouts.",
+            ),
+            Self::RecordedWithoutRollout => (
+                "codex_recorded_rollout_unavailable",
+                "A chat held by the shared Codex host has recorded history but no open rollout.",
+            ),
+            Self::UninspectableStore => (
+                "codex_store_uninspectable",
+                "A chat held by the shared Codex host has no open rollout and its stores cannot be inspected.",
+            ),
+            Self::HeldChatsChanged => (
+                "codex_held_chats_changed",
+                "The shared Codex host changed its held chats while Agent Relay was checking the command. Retry the command.",
+            ),
+            Self::NoOpenRollout => (
+                "codex_rollout_unavailable",
+                "The calling Codex chat has no open rollout.",
+            ),
+            Self::UnreadableTranscript => (
+                "codex_transcript_unreadable",
+                "A transcript held by the shared Codex host could not be read completely.",
+            ),
+            Self::CommandNotSeen => (
+                "codex_command_not_seen",
+                "No pending call in the calling Codex chat proves this command.",
+            ),
+            Self::OtherChats => (
+                "codex_command_ambiguous",
+                "Another chat held by the shared Codex host also requested this command; the calling chat cannot be verified.",
+            ),
+            Self::AlreadyBound => (
+                "codex_command_already_bound",
+                "The pending Codex command is already bound to another process.",
+            ),
+        }
+    }
 }
 
 /// What a lookup proved about a caller that several of an agent's sessions may
@@ -117,6 +187,8 @@ pub struct Contest {
 /// its own rows; an unavailable domain keeps its previous rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionPartition {
+    Extension(crate::relay::harness::HarnessId),
+    Reports,
     Droid,
     All,
     Codex,
@@ -136,6 +208,9 @@ pub enum SessionPartition {
 impl SessionPartition {
     pub fn for_target(target: &Target) -> Self {
         match target.kind {
+            SessionKind::External => crate::relay::harness::extension::owner(target)
+                .map(Self::Extension)
+                .unwrap_or(Self::Reports),
             SessionKind::Droid => Self::Droid,
             SessionKind::Codex => Self::Codex,
             SessionKind::ClaudeTerminal | SessionKind::ClaudeCloud => Self::Claude,
@@ -153,7 +228,8 @@ impl SessionPartition {
     }
 
     pub fn contains(self, target: &Target) -> bool {
-        self == Self::All || self == Self::for_target(target)
+        let owner = Self::for_target(target);
+        self == owner || (self == Self::All && owner != Self::Reports)
     }
 }
 
@@ -202,6 +278,19 @@ pub trait SessionDirectory: Send + Sync + 'static {
         _still_current: &(dyn Fn() -> bool + Sync),
     ) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Resolve the actual advisory after proof, before committing idle.
+    fn antigravity_hook_with_advisory(
+        &self,
+        pid: i32,
+        payload: &serde_json::Value,
+        still_current: &(dyn Fn() -> bool + Sync),
+        take: &mut dyn FnMut() -> bool,
+    ) -> Option<serde_json::Value> {
+        let answer = self.antigravity_hook(pid, payload, still_current)?;
+        take();
+        Some(answer)
     }
 
     /// An Antigravity-owned sidecar may nudge an idle desktop chat whose
@@ -265,6 +354,11 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// already owns. May block; called on a blocking thread.
     fn sessions(&self) -> Vec<DiscoveredSession>;
 
+    /// Blocking. Re-resolve an exact live owner, never start a process.
+    fn navigation(&self, _target: &Target) -> crate::relay::contract::agents::SessionNavigation {
+        crate::relay::contract::agents::SessionNavigation::unavailable()
+    }
+
     /// Sessions intentionally hidden even when a stored registration exists.
     /// May block; called on a blocking thread.
     fn hidden_sessions(&self) -> std::collections::HashSet<Target> {
@@ -280,6 +374,15 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// `None` means unavailable, never an authoritative empty listing.
     fn discover_partition(&self, _partition: SessionPartition) -> Option<Vec<DiscoveredSession>> {
         Some(self.sessions())
+    }
+
+    /// Capture owner changes in the same pass as the displayed rows.
+    fn discover_with_owners(
+        &self,
+        partition: SessionPartition,
+        _owners: &mut SessionOwners,
+    ) -> Option<Vec<DiscoveredSession>> {
+        self.discover_partition(partition)
     }
 
     /// Shared fleet ownership refresh, once per cadence rather than per domain.
@@ -363,6 +466,27 @@ pub trait SessionDirectory: Send + Sync + 'static {
         false
     }
 
+    /// Local-only work signals. Runs off the RPC path; do not read task text or
+    /// publish observations. Unknown providers can omit a target.
+    fn work_observations(
+        &self,
+        _targets: &[Target],
+    ) -> std::collections::HashMap<Target, crate::relay::session_status::WorkObservation> {
+        Default::default()
+    }
+    /// Called on a bounded discovery worker, outside presentation locks.
+    fn timed_work_observations(
+        &self,
+        targets: &[Target],
+        started: i64,
+    ) -> std::collections::HashMap<Target, (i64, crate::relay::session_status::WorkObservation)>
+    {
+        self.work_observations(targets)
+            .into_iter()
+            .map(|(t, v)| (t, (started, v)))
+            .collect()
+    }
+
     /// What each of `sessions` (with its working directory, when known) is
     /// doing, from its own records (`relay::activity`). May block.
     fn activity(
@@ -405,6 +529,13 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// process says about itself. May block.
     fn caller(&self, _pid: i32) -> Result<DiscoveredSession, CallerMiss> {
         Err(CallerMiss::NotASession)
+    }
+
+    /// Caller attribution when admitting an action as the signed-in
+    /// person. Conflicting evidence can be `Unattributed` here even when
+    /// the session socket can name the exact session. May block.
+    fn caller_for_person_guard(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+        self.caller(pid)
     }
 
     /// The session of a caller that was `CallerMiss::Contested`, looked up

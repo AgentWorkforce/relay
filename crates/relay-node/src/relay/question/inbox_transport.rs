@@ -180,6 +180,21 @@ fn settled(answer: &Result<Value, CloudError>) -> bool {
     )
 }
 
+/// Why a failed read means the item is gone for good: the control plane
+/// refuses a cancelled item's read with 410 `question_cancelled`, so the
+/// question closes now rather than at its expiry. Any other failure, a 410
+/// without that code (a proxy's, say) or a 404 included, is read again later.
+fn gone(error: &CloudError) -> Option<String> {
+    match error {
+        CloudError::Status {
+            status: 410,
+            code: Some(code),
+            ..
+        } if code == "question_cancelled" => Some("it is cancelled".into()),
+        _ => None,
+    }
+}
+
 /// How often the items left open on disk are looked at again.
 #[cfg(not(test))]
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
@@ -453,6 +468,7 @@ impl Core {
             notified: false,
             items: Vec::new(),
             answered_in_session: false,
+            confirmed: None,
         };
         let fell =
             || fell_back().contains_key(&(base_key.to_string(), registration.agent_id.clone()));
@@ -708,10 +724,17 @@ signed in"
                 }
                 let mut body = owner_inbox::read_body(item);
                 prove(&mut body, registration, token);
-                let Ok(view) = post(self.plugins.cloud.as_ref(), bound, body).await else {
-                    // Unreachable or refused for now: looked at again later.
-                    failing = failing.saturating_add(1);
-                    continue;
+                let view = match post(self.plugins.cloud.as_ref(), bound, body).await {
+                    Ok(view) => view,
+                    Err(error) => {
+                        if let Some(why) = gone(&error) {
+                            closed = Some(why);
+                            break;
+                        }
+                        // Unreachable or refused for now: looked at again later.
+                        failing = failing.saturating_add(1);
+                        continue;
+                    }
                 };
                 failing = 0;
                 match owner_inbox::status(&questions[index], &view) {
@@ -777,17 +800,48 @@ signed in"
         let Some((target, agent_id, questions, via)) = take(reference) else {
             return Delivered::Done;
         };
-        let Some(registration) = self
-            .store
-            .read(|store| store.registration_for(&target).cloned())
-            .filter(|registration| registration.agent_id == agent_id)
-        else {
-            // The session is gone, or is another agent now: nobody to tell.
-            if let Some(record) = records().get_mut(reference) {
-                record.state = State::Expired;
-                record.notified = true;
+        let saved = || {
+            self.store
+                .read(|store| store.registration_for(&target).cloned())
+                .filter(|registration| registration.agent_id == agent_id)
+        };
+        let registration = match saved() {
+            Some(registration) => registration,
+            None => {
+                // A spawn that sent the question as its agent before saving
+                // its registration (`spawn::intents::started_unsaved`) still
+                // holds the session: the answer waits for that registration,
+                // until the question expires.
+                let (app_data_dir, held) = (self.config.app_data_dir.clone(), target.clone());
+                let starting = tokio::task::spawn_blocking(move || {
+                    crate::relay::spawn::intents::started_unsaved(&app_data_dir, &held)
+                })
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|(registration, _)| registration.agent_id == agent_id);
+                if starting {
+                    if reopen(reference) {
+                        self.expire_question(reference).await;
+                        return Delivered::Done;
+                    }
+                    return Delivered::Later;
+                }
+                // The spawn may have saved its registration and ended its
+                // intent between the two reads: one last look.
+                match saved() {
+                    Some(registration) => registration,
+                    None => {
+                        // The session is gone, or is another agent now:
+                        // nobody to tell.
+                        if let Some(record) = records().get_mut(reference) {
+                            record.state = State::Expired;
+                            record.notified = true;
+                        }
+                        return Delivered::Done;
+                    }
+                }
             }
-            return Delivered::Done;
         };
         let closed = |reference: &str| {
             if let Some(record) = records().get_mut(reference) {
@@ -1105,6 +1159,105 @@ filed them and nothing here reads their answer now"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An owner can answer a question a spawned agent asked as its spawn's
+    /// agent before the spawn saved its registration: the answer waits for
+    /// that registration while the spawn's intent holds the session, and is
+    /// dropped as before once nothing holds it.
+    #[tokio::test]
+    async fn an_answer_before_the_spawn_saves_its_registration_waits_for_it() {
+        use crate::relay::question::tests::{core_with, registration, relaycast};
+        use crate::relay::spawn::intents;
+        use crate::relay::store::Target;
+        let (base, _hits) = relaycast(false);
+        let target = Target::new(SessionKind::Grok, "01a2ac49-1111-7c12-84ab-3ea665a6557d");
+        let asker = registration("asker-early", target.clone(), &base);
+        let (core, _temp) = core_with(
+            &base,
+            &asker,
+            true,
+            crate::relay::daemon::Plugins::default(),
+        );
+        core.store
+            .remember(|store| store.registrations.retain(|r| r.target != target))
+            .unwrap();
+        let open = |base_key: &str| {
+            let record = Record {
+                target: target.clone(),
+                agent_id: asker.agent_id.clone(),
+                agent: asker.name.clone(),
+                inbox: owner_inbox::INBOX.into(),
+                inbox_id: String::new(),
+                base_key: base_key.into(),
+                input_hash: "early".into(),
+                expires: Instant::now() + TTL,
+                state: State::Open,
+                questions: Vec::new(),
+                via: Via::Session,
+                sending: false,
+                notified: false,
+                answered_in_session: false,
+                confirmed: None,
+                items: Vec::new(),
+            };
+            match reserve(record).unwrap() {
+                Reserved::Send { reference, .. } => {
+                    opened(&reference);
+                    reference
+                }
+                _ => panic!("not reserved"),
+            }
+        };
+        let answer = vec![text::Answer {
+            values: vec!["Yes".into()],
+            shown: "Yes".into(),
+            brief: None,
+        }];
+
+        // The spawn still holds the session as this agent: kept for later.
+        let mut intent = intents::tests::intent("asker-early");
+        intent.target = Some(target.clone());
+        intent.created_ms = chrono::Utc::now().timestamp_millis();
+        intent.agent_id = Some(asker.agent_id.clone());
+        intent.token = Some(crate::relay::workspace::Secret::new("at_live_early"));
+        intents::put(&core.config.app_data_dir, &intent).unwrap();
+        let waiting = open("question-early-1");
+        assert!(matches!(
+            core.deliver_inbox_answers(&waiting, &answer).await,
+            Delivered::Later
+        ));
+        assert_eq!(records().get(&waiting).map(|r| r.state), Some(State::Open));
+
+        // Nothing holds it any more: nobody to tell, as before.
+        intent.ended = true;
+        intents::put(&core.config.app_data_dir, &intent).unwrap();
+        let gone = open("question-early-2");
+        assert!(matches!(
+            core.deliver_inbox_answers(&gone, &answer).await,
+            Delivered::Done
+        ));
+        assert_eq!(records().get(&gone).map(|r| r.state), Some(State::Expired));
+    }
+
+    #[test]
+    fn only_a_cancelled_item_closes_the_question_on_a_failed_read() {
+        let status = |status, code: Option<&str>| CloudError::Status {
+            status,
+            message: None,
+            code: code.map(Into::into),
+        };
+        assert!(gone(&status(410, Some("question_cancelled"))).is_some());
+        assert!(gone(&status(410, None)).is_none(), "a 410 without the code");
+        assert!(gone(&status(410, Some("binding_gone"))).is_none());
+        for transient in [404, 409, 429, 500, 503] {
+            assert!(
+                gone(&status(transient, Some("question_cancelled"))).is_none(),
+                "{transient}"
+            );
+        }
+        assert!(gone(&CloudError::SignedOut).is_none());
+        assert!(gone(&CloudError::Rejected).is_none());
+    }
 
     #[test]
     fn failing_reads_back_off_but_not_near_the_end() {

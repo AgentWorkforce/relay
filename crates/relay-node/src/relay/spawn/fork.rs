@@ -474,7 +474,7 @@ mod tests {
             archived.text().starts_with("spawn_fork_not_found"),
             "{archived:?}"
         );
-        register(&core, "other", false, "rk_live_someoneelse");
+        register(&core, "other", false, "rk_live_someone_else");
         let elsewhere = core.fork_source(&request(None), "other").await.unwrap_err();
         assert!(
             elsewhere.text().starts_with("spawn_fork_not_found"),

@@ -35,6 +35,15 @@ fn read(config: &CopilotConfig, sid: &str) -> io::Result<Option<Record>> {
 pub(super) fn context_after(config: &CopilotConfig, sid: &str) -> Option<u64> {
     Some(read(config, sid).ok()??.context_after)
 }
+pub(crate) fn recorded_owner(
+    config: &CopilotConfig,
+    table: &dyn ProcessTable,
+    sid: &str,
+) -> Option<ProcessInfo> {
+    let r = read(config, sid).ok()??;
+    table.process(r.pid).filter(|p| p.start == r.start)
+}
+
 fn discovered(sid: &str, record: Record) -> DiscoveredSession {
     DiscoveredSession {
         target: Target::new(SessionKind::Copilot, sid),
