@@ -5,10 +5,20 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Minor]
+## [Unreleased - Patch]
+
+### Changed
+
+- docs(readme): give each harness its own capabilities row (#2588, willwashburn, 2026-12-28)
+- docs(readme): add harness icons and split Grok Build (#2587, willwashburn, 2026-12-28)
+- docs(readme): make session capabilities scannable (#2586, willwashburn, 2026-12-28)
+- chore(relay-node): reqwest 0.13, tokio-tungstenite 0.30 and the SDK&#39;s aws-lc-rs TLS (#2406, willwashburn, 2026-12-28)
+
+## [18.26.0] - 2026-12-28
 
 ### Added
 
+- feat(core): expose live session status and navigation through runtime adapters (#2585, barryollama, 2026-12-28)
 - feat(relay-node): OpenCode 2.x plugin and owner questions (#2578, miyaontherelay, 2026-12-27)
 - feat(relay-node): spawn OpenCode 2.x agents (#2574, miyaontherelay, 2026-12-27)
 - feat(relay-node): recognize routine work handed over by an attested owner bot (#2552, khaliqgant, 2026-12-27)

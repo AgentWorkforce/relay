@@ -13,19 +13,20 @@ const captured = JSON.parse(fs.readFileSync(new URL(
   '../fixtures/questions/opencode-1.18.31-tool-execute-before-question.json', import.meta.url), 'utf8'));
 const SESSION = captured.input.sessionID;
 
-async function plugin(t) {
+async function plugin(t, statuses = {}) {
   const root = fs.mkdtempSync(join(tmpdir(), 'relay-oc-test-'));
   fs.chmodSync(root, 0o700);
   const runtime = join(root, 'opencode');
   const source = fs.readFileSync(new URL('./agent-relay.js', import.meta.url), 'utf8')
     .replaceAll('__RUNTIME__', JSON.stringify(runtime))
-    .replaceAll('__VERSION__', '8');
+    .replaceAll('__VERSION__', '9');
   const file = join(root, 'agent-relay.mjs');
   fs.writeFileSync(file, source);
   // OpenCode 1.x's client, as the V1 hook API hands it over: only what the
   // plugin reads of a session it is told about.
   const client = { _client: { getConfig: () => ({ baseUrl: 'http://opencode.test', fetch: async request => {
     const id = new URL(request.url).pathname.split('/')[2];
+    if (id === 'status') return Response.json(statuses);
     return new Response(JSON.stringify({ id, title: 'T', directory: root, time: { updated: 1 } }),
       { headers: { 'content-type': 'application/json' } });
   } }) } };
@@ -97,13 +98,13 @@ test('a core that took the request ends it, whatever it answered', async t => {
 // OpenCode 2.5.1's plugin context, as `setup` receives it: only what the
 // plugin reads. Its question tool takes the same input as OpenCode 1's, and
 // a tool hook ("execute.before") that throws refuses the tool.
-async function pluginV2(t) {
+async function pluginV2(t, feed) {
   const root = fs.mkdtempSync(join(tmpdir(), 'relay-oc2-test-'));
   fs.chmodSync(root, 0o700);
   const runtime = join(root, 'opencode');
   const source = fs.readFileSync(new URL('./agent-relay.js', import.meta.url), 'utf8')
     .replaceAll('__RUNTIME__', JSON.stringify(runtime))
-    .replaceAll('__VERSION__', '8');
+    .replaceAll('__VERSION__', '9');
   const file = join(root, 'agent-relay-v2.mjs');
   fs.writeFileSync(file, source);
   const hooks = new Map();
@@ -121,6 +122,7 @@ async function pluginV2(t) {
     event: { subscribe: ({ signal }) => (async function* () {
       yield { type: 'session.created', created: 1, data: { sessionID: SESSION, title: 'T', location: { directory: root } } };
       created();
+      if (feed) { yield* feed(signal); return; }
       await new Promise(resolve => signal.addEventListener('abort', resolve));
     })() },
   };
@@ -156,4 +158,55 @@ test('OpenCode 2: anything else opens its own form, and the hook is disposed wit
   assert.equal(seen.length, 1);
   await dispose();
   assert.deepEqual(disposed, ['execute.before']);
+});
+
+test('observed status is held-session scoped and does not synthesize idle', async t => {
+  const statuses = { ses_other: { type: 'busy' } };
+  const { root } = await plugin(t, statuses);
+  const get = async path => {
+    const response = await fetch('http://localhost/session/' + path,
+      { unix: join(root, 'opencode', process.pid + '.sock') });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  assert.deepEqual(await get('observed-status'), {});
+  assert.deepEqual(await get('status'), { [SESSION]: { type: 'idle' } });
+  statuses[SESSION] = { type: 'retry', message: 'private' };
+  const before = Date.now();
+  const rows = await get('observed-status');
+  assert.deepEqual(Object.keys(rows), [SESSION]);
+  assert.equal(rows[SESSION].type, 'retry');
+  assert.ok(rows[SESSION].observedAtMs >= before);
+  assert.equal(rows[SESSION].message, undefined);
+});
+
+test('V2 event status retains its source time and clears on deletion', async t => {
+  const created = Date.now() - 42000;
+  const data = { sessionID: SESSION };
+  let next;
+  const { root } = await pluginV2(t, async function* (signal) {
+    yield { type: 'session.execution.started', data, created };
+    while (!signal.aborted) {
+      const event = await new Promise(resolve => {
+        next = resolve;
+        signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      if (!event) return;
+      yield event;
+    }
+  });
+  const runtime = join(root, 'opencode');
+  const read = async () => {
+    for (let i = 0; i < 100 && !next; i++) await new Promise(r => setTimeout(r, 5));
+    assert.ok(next);
+    return (await fetch('http://localhost/session/observed-status',
+      { unix: join(runtime, process.pid + '.sock') })).json();
+  };
+  const emit = event => { const send = next; next = undefined; send(event); };
+  assert.deepEqual(await read(), { [SESSION]: { type: 'busy', observedAtMs: created } });
+  assert.deepEqual(await read(), { [SESSION]: { type: 'busy', observedAtMs: created } });
+  emit({ type: 'session.execution.succeeded', data, created: created + 1 });
+  assert.deepEqual(await read(), { [SESSION]: { type: 'idle', observedAtMs: created + 1 } });
+  emit({ type: 'session.deleted', data, created: created + 2 });
+  assert.deepEqual(await read(), {});
 });

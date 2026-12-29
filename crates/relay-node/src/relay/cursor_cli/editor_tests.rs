@@ -1152,3 +1152,35 @@ fn a_window_running_two_conversations_names_neither_for_its_tools() {
         Some(SESSION)
     );
 }
+
+#[test]
+fn cursor_editor_status_follows_only_the_claimed_conversation_without_terminal_focus() {
+    use crate::relay::{
+        local::{LocalConfig, LocalSessions},
+        process::StartClock,
+        session_status::SessionWorkState as State,
+        sessions::SessionDirectory,
+        state::now_ms,
+    };
+    let (temp, config, mut table) = world();
+    table.clock = Some(StartClock::Micros);
+    let now = now_ms();
+    let mut hook = shell(HOST_PID, &[]);
+    hook.start = (now - 1000) as u64 * 1000;
+    table.insert(700, hook);
+    let mut payload = hook_payload("beforeSubmitPrompt", SESSION);
+    payload["generation_id"] = json!("gen-1");
+    run_hook(&config, &table, 700, &payload, None, &mut |_| true);
+    let mut settings = LocalConfig::from_env(&|_| None, temp.path());
+    settings.cursor = config;
+    let table = std::sync::Arc::new(table);
+    let local = LocalSessions::new(settings, table.clone());
+    let t = Target::new(SessionKind::CursorCli, SESSION);
+    let other = Target::new(SessionKind::CursorCli, OTHER);
+    let samples = || local.work_observations(&[t.clone(), other.clone()]);
+    assert_eq!(samples().len(), 1);
+    assert_eq!(samples()[&t].state, State::InProgress);
+    assert!(local.navigation(&t).pid.is_none());
+    table.insert(HOST_PID, host(21));
+    assert!(samples().is_empty());
+}

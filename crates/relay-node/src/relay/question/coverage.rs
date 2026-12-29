@@ -55,6 +55,7 @@ pub fn row(kind: SessionKind) -> Row {
         reason,
     };
     match kind {
+        SessionKind::External => row("External", NotApplicable, "Status reports have no question route."),
         SessionKind::ClaudeTerminal => row(
             "Claude Code",
             Covered,
@@ -229,6 +230,7 @@ mod tests {
     /// placed, and the test below then fails until `KINDS` lists it.
     fn place(kind: SessionKind) -> usize {
         match kind {
+            SessionKind::External => unreachable!("presentation-only rows cannot register"),
             SessionKind::ClaudeTerminal => 0,
             SessionKind::ClaudeCloud => 1,
             SessionKind::Codex => 2,

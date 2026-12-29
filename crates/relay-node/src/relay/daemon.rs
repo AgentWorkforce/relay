@@ -300,7 +300,7 @@ impl Core {
         let relaycast_backoff = Arc::new(RelaycastBackoff::default());
         let (shutdown, _) = watch::channel(false);
         let store = StoreHandle::open_agent_store(
-            config.app_data_dir.join(app_store::STORE_FILE),
+            app_store::store_path(&config.app_data_dir),
             &machine_prefix,
         );
         // Persist the installation-scoped Cloud reconciliation id before

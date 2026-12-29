@@ -158,7 +158,7 @@ pub fn last_turn_mark(tail: &[u8], start: u64) -> Option<u64> {
     mark
 }
 
-fn turn_state(event: &Value) -> Option<WorkState> {
+pub(crate) fn turn_state(event: &Value) -> Option<WorkState> {
     match event["type"].as_str()? {
         "turn_ended" => Some(WorkState::Idle),
         "permission_requested" => Some(WorkState::Waiting),

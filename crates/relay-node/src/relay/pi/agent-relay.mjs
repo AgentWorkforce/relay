@@ -1,4 +1,4 @@
-// AGENT_RELAY_PI_EXTENSION=4
+// AGENT_RELAY_PI_EXTENSION=5
 // No Pi package imports: works with both package names, older extension APIs,
 // and omp (oh-my-pi), which shares this API.
 import * as fs from 'node:fs';
@@ -30,12 +30,13 @@ function read(path) {
   } finally { fs.closeSync(fd); }
 }
 
-function write(path, value) {
+function write(path, value, durable = true) {
   const tmp = `${path}.${randomBytes(8).toString('hex')}.tmp`;
   const fd = fs.openSync(tmp, 'wx', 0o600);
-  try { fs.writeFileSync(fd, JSON.stringify(value)); fs.fsyncSync(fd); }
+  try { fs.writeFileSync(fd, JSON.stringify(value)); if (durable) fs.fsyncSync(fd); }
   finally { fs.closeSync(fd); }
   fs.renameSync(tmp, path);
+  if (!durable) return;
   const dir = fs.openSync(join(path, '..'), 'r');
   try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
 }
@@ -278,6 +279,21 @@ export default function (pi) {
     }
   }
 
+  // A disposable heartbeat. Never rename the registry whose open descriptor
+  // proves ownership, and never let an observation interfere with delivery.
+  function publishWork(state) {
+    try {
+      const now = Date.now();
+      const idle = state.ctx.isIdle();
+      if (typeof idle !== 'boolean') return;
+      if (idle === state.idle && now >= state.at && now - state.at < 5000) return;
+      write(join(state.dir, 'work.json'), { version: 1, harness, sessionId: state.id,
+        instance: state.instance, idle, observedAtMs: now }, false);
+      state.at = now;
+      state.idle = idle;
+    } catch {}
+  }
+
   function pump() {
     const state = active;
     if (!state || state.pumping) return;
@@ -285,6 +301,7 @@ export default function (pi) {
     try {
       const ctx = state.ctx;
       if (ctx.sessionManager.getSessionId() !== state.id) return;
+      publishWork(state);
       titles(state);
       const branch = ctx.sessionManager.getBranch();
       let submitted = false;
@@ -366,7 +383,8 @@ export default function (pi) {
         nativeContinuation: harness === 'omp' ? 0 : 1 });
       const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
       // Relay proves this exact process still holds this file open, on both OSes.
-      active = { id, dir, fd, ctx, finished: new Set(), pumping: false, timer: undefined };
+      active = { id, dir, fd, ctx, instance, finished: new Set(), pumping: false, timer: undefined };
+      publishWork(active);
       active.timer = setInterval(pump, 250);
       active.timer.unref?.();
       ctx.ui?.notify?.(fs.existsSync(join(runtime, '..', 'pi-auto-join'))

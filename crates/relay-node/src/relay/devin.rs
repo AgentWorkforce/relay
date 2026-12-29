@@ -129,6 +129,7 @@ pub(crate) mod hook_command;
 pub mod inbox;
 pub(crate) mod pending;
 pub use pending::PendingMessage;
+pub(crate) mod activity;
 /// A Devin session id as a lock file names it: lowercase letters, digits
 /// and dashes, starting and ending alphanumeric, at most 128 bytes.
 mod session_id;

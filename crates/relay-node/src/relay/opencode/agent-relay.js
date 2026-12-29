@@ -5,6 +5,7 @@
 // Each process listens on a private Unix socket and exposes only the routes
 // Agent Relay needs to deliver a message and read its answer:
 //
+//   GET  /session/observed-status     (explicit work evidence only)
 //   GET  /session/status
 //   GET  /session/<id>
 //   GET  /session/<id>/native-continuation
@@ -493,7 +494,7 @@ async function v2SessionList(directory) {
   }
 }
 
-function v2Adapter(context, statuses, pendingPrompts) {
+function v2Adapter(context, statuses, pendingPrompts, observed) {
   const sessionContext = { directory: context.location.directory, workspaceID: context.location.workspaceID };
   const messages = async (id) => legacyMessages(await context.session.context({ sessionID: id }), id);
   return {
@@ -519,6 +520,7 @@ function v2Adapter(context, statuses, pendingPrompts) {
       }
       return [];
     },
+    getObservedStatus: () => Object.fromEntries(observed),
     getStatus: async () => {
       const result = new Map(statuses);
       for (const [id, pending] of pendingPrompts) if (pending.size > 0) result.set(id, { type: "busy" });
@@ -598,6 +600,18 @@ async function serve({ api, directory, release }) {
     const parts = url.pathname.split("/").filter(Boolean);
     if (url.search) return json(404);
     try {
+      // Presentation never inherits the delivery endpoint's idle default.
+      // V2 status is event-backed. Reading the cache cannot renew its age.
+      if (request.method === "GET" && url.pathname === "/session/observed-status") {
+        const all = api.getObservedStatus ? await api.getObservedStatus() : await api.getStatus();
+        const mine = {};
+        for (const id of sessions.keys()) {
+          const value = all?.[id];
+          if (typeof value?.type === "string") mine[id] = { type: value.type,
+            observedAtMs: api.getObservedStatus ? value.observedAtMs : Date.now() };
+        }
+        return json(200, mine);
+      }
       if (request.method === "GET" && parts.length === 2 && parts[0] === "session" && parts[1] === "status") {
         const all = await api.getStatus();
         const mine = {};
@@ -774,8 +788,13 @@ async function setupV2(context) {
     return async () => { await registration?.dispose(); await shell.dispose(); dispose(); };
   }
   const statuses = new Map();
+  const observed = new Map();
+  function noteStatus(id, status, created) {
+    statuses.set(id, status);
+    observed.set(id, { type: status?.type, observedAtMs: created });
+  }
   const pendingPrompts = new Map();
-  const runtime = await serve({ api: v2Adapter(context, statuses, pendingPrompts), directory: context.location.directory, release });
+  const runtime = await serve({ api: v2Adapter(context, statuses, pendingPrompts, observed), directory: context.location.directory, release });
   if (!runtime.dispose) return async () => { await shell.dispose(); release(); };
 
   // As OpenCode 1's `tool.execute.before`: a question a core took is
@@ -807,14 +826,15 @@ async function setupV2(context) {
         } else if (event?.type === "session.deleted") {
           if (runtime.sessions.delete(data.sessionID)) runtime.save();
           statuses.delete(data.sessionID);
+          observed.delete(data.sessionID);
           pendingPrompts.delete(data.sessionID);
         } else if (event?.type === "session.status") {
           pendingPrompts.delete(data.sessionID);
-          statuses.set(data.sessionID, data.status);
+          noteStatus(data.sessionID, data.status, event.created);
           await runtime.touch(data.sessionID);
         } else if (event?.type === "session.execution.started") {
           pendingPrompts.delete(data.sessionID);
-          statuses.set(data.sessionID, { type: "busy" });
+          noteStatus(data.sessionID, { type: "busy" }, event.created);
           await runtime.touch(data.sessionID);
         } else if (
           event?.type === "session.execution.succeeded" ||
@@ -822,7 +842,7 @@ async function setupV2(context) {
           event?.type === "session.execution.interrupted"
         ) {
           pendingPrompts.delete(data.sessionID);
-          statuses.set(data.sessionID, { type: "idle" });
+          noteStatus(data.sessionID, { type: "idle" }, event.created);
           await runtime.touch(data.sessionID);
         } else if (typeof data.sessionID === "string") {
           await runtime.touch(data.sessionID);

@@ -233,6 +233,30 @@ pub fn has_native_choice(
 }
 
 impl Binding {
+    /// Read only inside this process-proven extension instance.
+    pub(crate) fn idle_sample(&self, kind: SessionKind, uid: u32) -> Option<(i64, bool)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Heartbeat {
+            version: u32,
+            harness: String,
+            session_id: String,
+            instance: String,
+            idle: bool,
+            observed_at_ms: i64,
+        }
+        let value: Heartbeat = read(&self.directory.join("work.json"), uid)?;
+        let now = crate::relay::state::now_ms();
+        (value.version == 1
+            && value.harness == kind.as_str()
+            && value.instance == self.registry.instance
+            && value.session_id == self.registry.session_id
+            && value.observed_at_ms > 0
+            && value.observed_at_ms <= now
+            && self.reference.starts_with(&format!("{}:", kind.as_str())))
+        .then_some((value.observed_at_ms, value.idle))
+    }
+
     pub fn session_id(&self) -> &str {
         &self.registry.session_id
     }

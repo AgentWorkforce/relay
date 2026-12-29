@@ -79,6 +79,39 @@ pub async fn call_from(
             })
             .await,
         ),
+        method::SessionsNavigation::NAME => Some(
+            answer::<method::SessionsNavigation, _>(raw, |params| async move {
+                use crate::relay::contract::agents::SessionNavigation;
+                let target = params.target;
+                let visible = || {
+                    discovered_sessions(core)
+                        .iter()
+                        .filter(|s| s.target == target)
+                        .count()
+                        == 1
+                        && !core.store.read(|store| {
+                            store
+                                .registrations
+                                .iter()
+                                .any(|r| r.target == target && r.archived_at.is_some())
+                        })
+                };
+                if !target.is_valid() || !visible() {
+                    return Ok(SessionNavigation::unavailable());
+                }
+                let directory = core.plugins.sessions.clone();
+                let requested = target.clone();
+                let plan = tokio::task::spawn_blocking(move || directory.navigation(&requested))
+                    .await
+                    .unwrap_or_else(|_| SessionNavigation::unavailable());
+                Ok(if visible() {
+                    plan
+                } else {
+                    SessionNavigation::unavailable()
+                })
+            })
+            .await,
+        ),
         method::SessionsList::NAME => Some(
             answer::<method::SessionsList, _>(raw, |_| async { Ok(sessions_list(core).await) })
                 .await,
@@ -237,13 +270,22 @@ pub fn discovered_sessions(core: &Core) -> Vec<DiscoveredSession> {
 
 /// Present completed discovery and unexpired presence without provider I/O.
 async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
-    let found = core
-        .session_snapshot
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .1
-        .clone();
+    let harness = core.harness_work();
     let store = core.store.snapshot();
+    let questions = crate::relay::question::pending_for_status(&store);
+    let (found, work) = {
+        let snapshot = core
+            .session_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let work = core
+            .session_snapshot
+            .work
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_with_questions(&harness, &questions);
+        (snapshot.1.clone(), work)
+    };
     // Runtime checks belong to background discovery, not an RPC read. If
     // discovery stalls, an expired snapshot must not promise a waiting route.
     let present = core
@@ -265,7 +307,11 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
                 .filter_map(|session| session.directory.as_deref()),
         )
         .await;
-    let row = |session: &DiscoveredSession, running: bool| {
+    let row = |session: &DiscoveredSession, discovered: bool| {
+        // A report supplies a dated claim, never local process evidence.
+        let running = discovered
+            && crate::relay::sessions::SessionPartition::for_target(&session.target)
+                != crate::relay::sessions::SessionPartition::Reports;
         let registration = store
             .registration_for(&session.target)
             .map(|r| SessionRegistration {
@@ -293,6 +339,11 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
                 .then(|| {
                     "Registered; waiting for a verified turn hook or desktop owner.".to_string()
                 }),
+            work_status: if discovered {
+                work.get(&session.target).copied()
+            } else {
+                None
+            },
             running: Some(running),
             holder: session.holder,
             updated_at_ms: session.updated_at_ms,
@@ -312,9 +363,17 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
         .filter(|r| r.archived_at.is_some())
         .map(|r| &r.target)
         .collect();
+    let now = crate::relay::state::now_ms();
     let mut rows: Vec<LocalSession> = found
         .iter()
         .filter(|session| !archived.contains(&&session.target))
+        .filter(|session| {
+            use crate::relay::sessions::SessionPartition;
+            SessionPartition::for_target(&session.target) != SessionPartition::Reports
+                || session
+                    .updated_at_ms
+                    .is_some_and(|at| crate::relay::harness::reports::fresh(at, now))
+        })
         .map(|session| row(session, true))
         .collect();
     // Only Devin sessions are hidden this way (automation sessions), so the
@@ -384,6 +443,9 @@ fn sessions_shape(listing: &Value) -> Value {
     for row in listing["sessions"].as_array_mut().into_iter().flatten() {
         if let Some(row) = row.as_object_mut() {
             row.remove("updated_at_ms");
+        }
+        if let Some(work) = row["work_status"].as_object_mut() {
+            work.remove("observed_at_ms");
         }
         if let Some(registration) = row["registration"].as_object_mut() {
             registration.remove("push");

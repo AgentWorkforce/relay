@@ -15,7 +15,7 @@
 //! never any other. The first answer counts. One not answered within five minutes is denied; when Claude's
 //! input goes, so do its references, and a later reply finds nothing.
 
-use crate::relay::codex::app_server::drive::ReplyResult;
+use crate::relay::harness::runtime::ReplyResult;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -257,6 +257,18 @@ pub fn cancel(session: &str, request_id: &str) {
 /// Drops every reference of `session`: its input is gone.
 pub fn forget(session: &str) {
     pending().retain(|_, entry| entry.notice.session != session);
+}
+
+/// Presentation only. Never expose the request, reference, or a capability to answer.
+pub(crate) fn work_requests(id: &str) -> crate::relay::session_status::Requests {
+    let mut requests = crate::relay::session_status::Requests::default();
+    let now = Instant::now();
+    for p in pending().values() {
+        if p.notice.session == id && p.answer.is_none() && now < p.deadline {
+            requests.add(p.notice.approvable);
+        }
+    }
+    requests
 }
 
 /// Whether `session` has a request no one has answered yet.

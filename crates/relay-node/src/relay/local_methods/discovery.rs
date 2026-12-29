@@ -2,6 +2,8 @@
 //! wait for a provider or start one, and a held provider owns only its own
 //! single task.
 use super::*;
+use crate::relay::harness::reports::{Reports, Samples};
+use crate::relay::harness::sessions::display_order as partition_order;
 use crate::relay::sessions::SessionPartition;
 use std::sync::{LockResult, Mutex, MutexGuard};
 use std::time::Duration;
@@ -12,6 +14,7 @@ use tokio::time::Instant as Deadline;
 /// them; only the watch's own cadence runs discovery.
 #[derive(Default)]
 pub(crate) struct PresentationSnapshot {
+    pub(super) work: Mutex<crate::relay::session_status::WorkBook>,
     rows: Mutex<(u64, Vec<DiscoveredSession>)>,
 }
 impl PresentationSnapshot {
@@ -31,15 +34,19 @@ struct Completed {
     slot: usize,
     generation: u64,
     found: Option<Vec<DiscoveredSession>>,
+    inline: Option<Samples>,
+    owners: crate::relay::sessions::SessionOwners,
 }
 
 pub(super) async fn watch(core: Arc<Core>) {
     let mut stopping = core.shutdown_requested();
+    let reports = Arc::new(Reports::configured(core.config()));
     let mut slots: Vec<_> = core
         .plugins
         .sessions
         .presentation_partitions()
         .into_iter()
+        .chain(reports.enabled().then_some(SessionPartition::Reports))
         .map(|partition| Slot {
             partition: Some(partition),
             due: Deadline::now(),
@@ -54,6 +61,9 @@ pub(super) async fn watch(core: Arc<Core>) {
         busy: false,
     });
     let mut jobs = JoinSet::new();
+    // A slow provider's status reads must not delay discovery or other providers.
+    let mut work_jobs = JoinSet::new();
+    let mut sampling = std::collections::HashSet::new();
     let mut authority_ready = false;
     let mut housekeeping = JoinSet::new();
     housekeeping.spawn(maintain(core.clone()));
@@ -61,7 +71,7 @@ pub(super) async fn watch(core: Arc<Core>) {
         if core.stopping() {
             break;
         }
-        start_due(&core, &mut slots, &mut jobs, authority_ready);
+        start_due(&core, &mut slots, &mut jobs, authority_ready, &reports);
         let next = slots
             .iter()
             .filter(|slot| !slot.busy && (authority_ready || slot.partition.is_none()))
@@ -71,13 +81,31 @@ pub(super) async fn watch(core: Arc<Core>) {
         tokio::select! {
             _ = stopping.wait_for(|stop| *stop) => break,
             _ = tokio::time::sleep_until(next) => {},
+            Some(Ok((partition, batch, observations))) = work_jobs.join_next(), if !work_jobs.is_empty() => {
+                sampling.remove(&partition);
+                core.session_snapshot.work.lock().unwrap_or_else(|e| e.into_inner())
+                    .apply_samples(batch,observations);
+            },
             Some(result) = jobs.join_next(), if !jobs.is_empty() => {
                 if let Ok(done) = result {
                     let slot = &mut slots[done.slot];
                     slot.busy = false;
                     slot.due = Deadline::now() + WATCH_EVERY;
                     if slot.partition.is_none() { authority_ready = true; }
-                    publish(&core, slot.partition, done);
+                    if let Some(batch) = publish(&core, slot.partition, done) {
+                        if sampling.insert(slot.partition) {
+                            let provider = core.plugins.sessions.clone();
+                            let partition = slot.partition;
+                            work_jobs.spawn(async move {
+                                let targets = batch.targets();
+                                let started = batch.started_ms();
+                                let values = tokio::task::spawn_blocking(move || {
+                                    provider.timed_work_observations(&targets, started)
+                                }).await.unwrap_or_default();
+                                (partition, batch, values)
+                            });
+                        }
+                    }
                 }
             },
         }
@@ -92,6 +120,7 @@ fn start_due(
     slots: &mut [Slot],
     jobs: &mut JoinSet<Completed>,
     authority_ready: bool,
+    reports: &Arc<Reports>,
 ) {
     for (index, slot) in slots.iter_mut().enumerate() {
         if slot.busy || slot.due > Deadline::now() || (!authority_ready && slot.partition.is_some())
@@ -106,31 +135,50 @@ fn start_due(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .0;
+        let reports = reports.clone();
         jobs.spawn(async move {
-            let found = tokio::task::spawn_blocking(move || match partition {
-                Some(partition) => directory.discover_partition(partition),
+            let (found, inline, owners) = tokio::task::spawn_blocking(move || match partition {
+                Some(SessionPartition::Reports) => {
+                    let (rows, work) = reports.read();
+                    (Some(rows), Some(work), Default::default())
+                }
+                Some(partition) => {
+                    let mut owners = Default::default();
+                    (
+                        directory.discover_with_owners(partition, &mut owners),
+                        None,
+                        owners,
+                    )
+                }
                 None => {
                     directory.refresh_presentation_authority();
-                    None
+                    (None, None, Default::default())
                 }
             })
             .await
-            .unwrap_or(None);
+            .unwrap_or_default();
             Completed {
                 slot: index,
                 generation,
                 found,
+                inline,
+                owners,
             }
         });
     }
 }
 
-fn publish(core: &Arc<Core>, partition: Option<SessionPartition>, done: Completed) {
+fn publish(
+    core: &Arc<Core>,
+    partition: Option<SessionPartition>,
+    done: Completed,
+) -> Option<crate::relay::session_status::Batch> {
     let mut snapshot = core
         .session_snapshot
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut changed = false;
+    let verified = snapshot.0 == done.generation && done.found.is_some();
     if snapshot.0 == done.generation {
         if let (Some(partition), Some(mut found)) = (partition, done.found) {
             // A partition cannot erase or manufacture another provider's rows.
@@ -174,6 +222,20 @@ fn publish(core: &Arc<Core>, partition: Option<SessionPartition>, done: Complete
             .sort_by_key(|row| partition_order(SessionPartition::for_target(&row.target)));
         core.hub.invalidated(Listing::Sessions);
     }
+    let partition = partition?;
+    let mut work = core
+        .session_snapshot
+        .work
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let batch = work.reconcile_with_owners(&snapshot.1, partition, verified, &done.owners)?;
+    if let Some(samples) = done.inline {
+        // Rows and evidence from one report are committed together.
+        work.apply_timed(batch, |target| samples.get(target).copied());
+        None
+    } else {
+        Some(batch)
+    }
 }
 
 fn same_presentation(left: &DiscoveredSession, right: &DiscoveredSession) -> bool {
@@ -183,25 +245,6 @@ fn same_presentation(left: &DiscoveredSession, right: &DiscoveredSession) -> boo
         && left.host == right.host
         && left.live == right.live
         && left.holder == right.holder
-}
-
-fn partition_order(partition: SessionPartition) -> u8 {
-    match partition {
-        SessionPartition::Droid => 12,
-        SessionPartition::All => 0,
-        SessionPartition::Codex => 1,
-        SessionPartition::Claude => 2,
-        SessionPartition::Grok => 3,
-        SessionPartition::Muse => 4,
-        SessionPartition::Pi => 5,
-        SessionPartition::OpenCode => 6,
-        SessionPartition::Devin => 7,
-        SessionPartition::CursorCli => 8,
-        SessionPartition::OpenClaw => 10,
-        SessionPartition::Hermes => 11,
-        SessionPartition::Copilot => 9,
-        SessionPartition::Antigravity => 13,
-    }
 }
 
 async fn maintain(core: Arc<Core>) {

@@ -1,0 +1,10 @@
+{
+  "number": 2588,
+  "title": "docs(readme): give each harness its own capabilities row",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-28T22:25:43Z",
+  "mergeCommit": "61a7e280e38a577d025688a1e4cfdffe22f0f069",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

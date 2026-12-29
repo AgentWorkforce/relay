@@ -99,6 +99,8 @@ impl Target {
     /// Claude Code, a tagged `session_…`/`cse_…` id for the Claude app.
     pub fn is_valid(&self) -> bool {
         match self.kind {
+            // Only an installed, trusted extension can own a routable external target.
+            SessionKind::External => crate::relay::harness::extension::owner(self).is_some(),
             SessionKind::Pi
             | SessionKind::Omp
             | SessionKind::Codex

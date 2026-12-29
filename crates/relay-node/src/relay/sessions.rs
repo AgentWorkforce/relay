@@ -52,6 +52,10 @@ pub struct DiscoveredSession {
     pub holder: Option<SessionHolder>,
 }
 
+/// Private-to-discovery process identity. Never sent to session clients.
+/// The start token is provider-native and compared only for equality.
+pub type SessionOwners = std::collections::HashMap<Target, (i32, Option<String>)>;
+
 impl DiscoveredSession {
     /// The directory's last component, retained for names and Cloud records
     /// whose meaning predates the desktop's filesystem-aware presentation.
@@ -183,6 +187,8 @@ pub struct Contest {
 /// its own rows; an unavailable domain keeps its previous rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionPartition {
+    Extension(crate::relay::harness::HarnessId),
+    Reports,
     Droid,
     All,
     Codex,
@@ -202,6 +208,9 @@ pub enum SessionPartition {
 impl SessionPartition {
     pub fn for_target(target: &Target) -> Self {
         match target.kind {
+            SessionKind::External => crate::relay::harness::extension::owner(target)
+                .map(Self::Extension)
+                .unwrap_or(Self::Reports),
             SessionKind::Droid => Self::Droid,
             SessionKind::Codex => Self::Codex,
             SessionKind::ClaudeTerminal | SessionKind::ClaudeCloud => Self::Claude,
@@ -219,7 +228,8 @@ impl SessionPartition {
     }
 
     pub fn contains(self, target: &Target) -> bool {
-        self == Self::All || self == Self::for_target(target)
+        let owner = Self::for_target(target);
+        self == owner || (self == Self::All && owner != Self::Reports)
     }
 }
 
@@ -268,6 +278,19 @@ pub trait SessionDirectory: Send + Sync + 'static {
         _still_current: &(dyn Fn() -> bool + Sync),
     ) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Resolve the actual advisory after proof, before committing idle.
+    fn antigravity_hook_with_advisory(
+        &self,
+        pid: i32,
+        payload: &serde_json::Value,
+        still_current: &(dyn Fn() -> bool + Sync),
+        take: &mut dyn FnMut() -> bool,
+    ) -> Option<serde_json::Value> {
+        let answer = self.antigravity_hook(pid, payload, still_current)?;
+        take();
+        Some(answer)
     }
 
     /// An Antigravity-owned sidecar may nudge an idle desktop chat whose
@@ -331,6 +354,11 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// already owns. May block; called on a blocking thread.
     fn sessions(&self) -> Vec<DiscoveredSession>;
 
+    /// Blocking. Re-resolve an exact live owner, never start a process.
+    fn navigation(&self, _target: &Target) -> crate::relay::contract::agents::SessionNavigation {
+        crate::relay::contract::agents::SessionNavigation::unavailable()
+    }
+
     /// Sessions intentionally hidden even when a stored registration exists.
     /// May block; called on a blocking thread.
     fn hidden_sessions(&self) -> std::collections::HashSet<Target> {
@@ -346,6 +374,15 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// `None` means unavailable, never an authoritative empty listing.
     fn discover_partition(&self, _partition: SessionPartition) -> Option<Vec<DiscoveredSession>> {
         Some(self.sessions())
+    }
+
+    /// Capture owner changes in the same pass as the displayed rows.
+    fn discover_with_owners(
+        &self,
+        partition: SessionPartition,
+        _owners: &mut SessionOwners,
+    ) -> Option<Vec<DiscoveredSession>> {
+        self.discover_partition(partition)
     }
 
     /// Shared fleet ownership refresh, once per cadence rather than per domain.
@@ -427,6 +464,27 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// This only schedules global discovery and grants no chat identity.
     fn trusted_codex_discovery_signal(&self, _pid: i32) -> bool {
         false
+    }
+
+    /// Local-only work signals. Runs off the RPC path; do not read task text or
+    /// publish observations. Unknown providers can omit a target.
+    fn work_observations(
+        &self,
+        _targets: &[Target],
+    ) -> std::collections::HashMap<Target, crate::relay::session_status::WorkObservation> {
+        Default::default()
+    }
+    /// Called on a bounded discovery worker, outside presentation locks.
+    fn timed_work_observations(
+        &self,
+        targets: &[Target],
+        started: i64,
+    ) -> std::collections::HashMap<Target, (i64, crate::relay::session_status::WorkObservation)>
+    {
+        self.work_observations(targets)
+            .into_iter()
+            .map(|(t, v)| (t, (started, v)))
+            .collect()
     }
 
     /// What each of `sessions` (with its working directory, when known) is
