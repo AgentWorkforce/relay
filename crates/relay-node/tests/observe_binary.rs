@@ -386,8 +386,9 @@ fn it_stops_when_too_many_requests_wait() {
     );
     let mut stdin = child.0.stdin.take().unwrap();
     let request = json!({ "id": "x".repeat(8 * 1024) }).to_string();
-    // Fails once `observe` has gone.
-    let _ = (0..2000).try_for_each(|_| writeln!(stdin, "{request}"));
+    // On its own thread, as it blocks if `observe` lives on but reads no more.
+    // Fails once `observe` has gone; until then stdin stays open.
+    std::thread::spawn(move || while writeln!(stdin, "{request}").is_ok() {});
     child.ends("it takes requests without end");
 }
 

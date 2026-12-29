@@ -67,5 +67,7 @@ The answer is `{"id":1,"result":{…}}`, the result of `sessions.navigation`, or
 is connected.
 
 `observe` stops when its stdin closes, so it never outlives the tool that
-started it. It also stops when more than 256 requests are waiting, so read the
-answers as you ask.
+started it. It also stops when more than 256 requests are queued that it
+has not taken up yet, as when nobody reads its output. Requests already passed
+to the core do not count; one it does not answer within 20 seconds gets
+`unavailable`.

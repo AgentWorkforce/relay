@@ -14,6 +14,7 @@
 use crate::relay::contract::connection::{HelloResult, Stopping, Subscribed, Unsubscribed};
 use crate::relay::contract::{self, answer, method};
 use crate::relay::daemon::{CallContext, Core};
+use crate::relay::observer::OpenConnection;
 use crate::relay::peer::current_uid;
 use crate::relay::protocol::{
     ErrorKind, Event, Request, Response, RpcError, Topic, BRIDGE_VERSION, MAX_FRAME_BYTES,
@@ -64,6 +65,8 @@ pub async fn accept_loop(
                 next_connection_id = next_connection_id.wrapping_add(1).max(1);
                 connections.spawn(connection(
                     stream,
+                    // Counted from here, not from when the task first runs.
+                    OpenConnection::new(core.clone()),
                     core.clone(),
                     core.shutdown_requested(),
                     context,
@@ -100,11 +103,11 @@ struct Session {
 
 async fn connection(
     stream: CoreStream,
+    _open: OpenConnection,
     core: Arc<Core>,
     mut stop: watch::Receiver<bool>,
     context: CallContext,
 ) {
-    let _open = crate::relay::observer::OpenConnection::new(core.clone());
     let (read, mut write) = stream.into_split();
     let (lines, mut outgoing) = mpsc::channel::<String>(OUTGOING_LINES);
     let writer = tokio::spawn(async move {
