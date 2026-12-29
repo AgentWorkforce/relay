@@ -28,17 +28,21 @@ Relay's Claude Code hook does not run in cloud sessions, so questions there stay
 
 ## Codex
 
-| Capability       | Terminal or desktop                            | Relay-managed                       |
-| ---------------- | ---------------------------------------------- | ----------------------------------- |
-| Messaging        | ✅ Thread router                               | ✅ Managed router                   |
-| Live work status | ✅ Live thread and turn log                    | ✅ Thread or managed process        |
-| Approval waits   | ❌                                             | ✅ Detect and answer                |
-| Questions        | 🟡 Codex 0.135 or later; desktop unverified    | 🟡 Codex 0.135 or later             |
-| Focus session    | ✅ Terminal, or link to the exact Codex thread | 🟡 Only with a verified local owner |
+| Capability       | Terminal                    | Desktop                           | Relay-managed                       |
+| ---------------- | --------------------------- | --------------------------------- | ----------------------------------- |
+| Messaging        | ✅ Thread router            | ✅ Thread router                  | ✅ Managed router                   |
+| Live work status | ✅ Live thread and turn log | ✅ Live thread and turn log       | ✅ Thread or managed process        |
+| Approval waits   | ❌                          | ❌                                | ✅ Detect and answer                |
+| Questions        | 🟡 Codex 0.135 or later     | 🟡 Not yet verified               | 🟡 Codex 0.135 or later             |
+| Focus session    | ✅ Terminal                 | ✅ Link to the exact Codex thread | 🟡 Only with a verified local owner |
 
 Older Codex versions ask in their own dialog. See [Codex questions](harnesses/codex.md).
 
-## Grok
+## Grok Build
+
+Cursor [became the Grok Build desktop app](https://grok.com/news/cursor-is-now-grok-build) on November 30, 2026. The desktop app and the `grok` terminal share a name, but Relay reaches them in different ways. The desktop app still uses Relay's Cursor hooks, and Agent Relay Desktop still labels it Cursor.
+
+### Terminal
 
 | Capability       | Support | Details                                                                                                     |
 | ---------------- | ------- | ----------------------------------------------------------------------------------------------------------- |
@@ -47,6 +51,32 @@ Older Codex versions ask in their own dialog. See [Codex questions](harnesses/co
 | Approval waits   | 🟡      | Detect only                                                                                                 |
 | Questions        | 🟡      | Uses Relay's Claude Code hook. Returning an answer to a live session is [not yet proven](harnesses/grok.md) |
 | Focus session    | 🟡      | Interactive terminal sessions only                                                                          |
+
+Covers the `grok` command, both sessions you open and sessions Relay starts. Sessions you open need [leader mode](https://agentrelay.com/docs/agents#grok-build). Relay does not yet recognize sessions from the unified x.ai installer.
+
+### Desktop (formerly Cursor)
+
+| Capability       | Support | Details                                                                   |
+| ---------------- | ------- | ------------------------------------------------------------------------- |
+| Messaging        | 🟡      | [Hook delivery](#hook-delivery)                                           |
+| Live work status | 🟡      | Turn generation and hooks. Turns without a prompt hook can be missed      |
+| Approval waits   | ❌      |                                                                           |
+| Questions        | ❌      | The app asks through its own servers, where hooks cannot see the question |
+| Focus session    | ❌      | No verified way to find the chat's window                                 |
+
+Covers local chats on macOS and Linux, not cloud agents. Relay recognizes the app by its `Cursor.app` bundle, which version 3.36.4 on macOS still uses. Message delivery has not been retested since the rename.
+
+## Cursor CLI
+
+The `agent` command, formerly `cursor-agent`, from Cursor's own installer, on macOS and Linux. Relay cannot reach it on Windows. Relay does not yet recognize the version from the unified x.ai installer.
+
+| Capability       | Support | Details                                                                    |
+| ---------------- | ------- | -------------------------------------------------------------------------- |
+| Messaging        | 🟡      | [Hook delivery](#hook-delivery)                                            |
+| Live work status | 🟡      | Turn generation and hooks. Turns without a prompt hook can be missed       |
+| Approval waits   | ❌      |                                                                            |
+| Questions        | ❌      | The CLI asks through Cursor's servers, where hooks cannot see the question |
+| Focus session    | 🟡      | Terminal, only when the CLI process holds one conversation                 |
 
 ## OpenCode
 
@@ -59,6 +89,8 @@ Older Codex versions ask in their own dialog. See [Codex questions](harnesses/co
 | Focus session    | ❌      | One process can hold several chats                                                                    |
 
 ## Pi and Oh My Pi
+
+Both use the same Relay extension and have the same ratings.
 
 | Capability       | Support | Details                                                                     |
 | ---------------- | ------- | --------------------------------------------------------------------------- |
@@ -80,18 +112,6 @@ Older Codex versions ask in their own dialog. See [Codex questions](harnesses/co
 
 This covers local Muse sessions. For the hosted assistant, see [muse.ai push via hooks](muse-ai-hooks.md).
 
-## Cursor
-
-Covers the CLI and the editor.
-
-| Capability       | Support | Details                                                                  |
-| ---------------- | ------- | ------------------------------------------------------------------------ |
-| Messaging        | 🟡      | [Hook delivery](#hook-delivery)                                          |
-| Live work status | 🟡      | Turn generation and hooks. Turns without a prompt hook can be missed     |
-| Approval waits   | ❌      |                                                                          |
-| Questions        | ❌      | Cursor asks through its own servers, where hooks cannot see the question |
-| Focus session    | 🟡      | CLI terminal only                                                        |
-
 ## Devin
 
 | Capability       | Support | Details                                                                |
@@ -104,7 +124,7 @@ Covers the CLI and the editor.
 
 ## Copilot
 
-Covers VS Code and the GitHub Copilot app on macOS and Windows. Standalone Copilot CLI sessions are not supported.
+VS Code and the GitHub Copilot app have the same ratings, on macOS and Windows. Standalone Copilot CLI sessions are not supported.
 
 | Capability       | Support | Details                                                             |
 | ---------------- | ------- | ------------------------------------------------------------------- |
@@ -118,17 +138,17 @@ See [Copilot desktop and VS Code](harnesses/copilot-vscode.md) for setup.
 
 ## Antigravity
 
-Covers the CLI and the desktop app.
-
-| Capability       | Support | Details                                                                    |
-| ---------------- | ------- | -------------------------------------------------------------------------- |
-| Messaging        | 🟡      | [Hook delivery](#hook-delivery)                                            |
-| Live work status | ✅      | Invocation and stop hooks                                                  |
-| Approval waits   | ❌      |                                                                            |
-| Questions        | 🟡      | CLI only, and [not yet proven in a live session](harnesses/antigravity.md) |
-| Focus session    | 🟡      | CLI terminal only                                                          |
+| Capability       | CLI                                                             | Desktop                                    |
+| ---------------- | --------------------------------------------------------------- | ------------------------------------------ |
+| Messaging        | 🟡 [Hook delivery](#hook-delivery)                              | 🟡 [Hook delivery](#hook-delivery)         |
+| Live work status | ✅ Invocation and stop hooks                                    | ✅ Invocation and stop hooks               |
+| Approval waits   | ❌                                                              | ❌                                         |
+| Questions        | 🟡 [Not yet proven in a live session](harnesses/antigravity.md) | ❌ The app may not run the hook this needs |
+| Focus session    | 🟡 Terminal, only when the CLI process holds one conversation   | ❌                                         |
 
 ## OpenClaw and Hermes
+
+Both have the same ratings.
 
 | Capability       | Support | Details                                                                                    |
 | ---------------- | ------- | ------------------------------------------------------------------------------------------ |
@@ -144,7 +164,7 @@ Every capability is ❌. Relay-managed Droid is disabled until inherited MCP ser
 
 ## Hook delivery
 
-Cursor, Devin, Copilot and Antigravity receive local messages when one of their hooks runs. A message can arrive in the middle of a turn, and Relay cannot hold it for the next turn. An idle session can be woken only while its stop hook is waiting or another delivery route is available.
+The Grok Build desktop app, Cursor CLI, Devin, Copilot and Antigravity receive local messages when one of their hooks runs. A message can arrive in the middle of a turn, and Relay cannot hold it for the next turn. An idle session can be woken only while its stop hook is waiting or another delivery route is available.
 
 ## Reading status, focusing and answering
 

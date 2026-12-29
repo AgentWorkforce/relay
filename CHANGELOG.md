@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- docs(readme): give each harness its own capabilities row (#2588, willwashburn, 2026-12-28)
+- docs(readme): add harness icons and split Grok Build (#2587, willwashburn, 2026-12-28)
 - docs(readme): make session capabilities scannable (#2586, willwashburn, 2026-12-28)
 - chore(relay-node): reqwest 0.13, tokio-tungstenite 0.30 and the SDK&#39;s aws-lc-rs TLS (#2406, willwashburn, 2026-12-28)
 
