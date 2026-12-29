@@ -21,12 +21,6 @@ Desktop. Tool names are retained up to 256 characters; longer names are
 truncated. Desktop remains the authority for per-call attestation; forwarding
 a name does not make it eligible for signing.
 
-A hook asks the build that installed it: that build's session socket
-pointer, else its own default socket when the pointer is missing. If a
-profile build has neither, the sessionStart hook reports on stderr that the
-profile is not running; start or restart that Agent Relay profile and retry.
-The hook does not contact another build or request a per-call ticket.
-
 The native [sessionStart output](https://docs.github.com/en/copilot/reference/hooks-reference)
 uses top-level `additionalContext`, as does post-tool context; the older Local
 harness wrapper is not used. The SessionStart and post-tool hooks identify the chat by its native

@@ -235,9 +235,15 @@ fn the_released_core_has_relay_cli() {
 /// in a home of its own.
 #[cfg(unix)]
 fn run_copilot_profile_hook(home: &std::path::Path, event: &str) -> std::process::Output {
+    run_copilot_hook(home, "agent-relay-probe-acme", event)
+}
+
+/// One native Copilot hook run as `name`, which names its build.
+#[cfg(unix)]
+fn run_copilot_hook(home: &std::path::Path, name: &str, event: &str) -> std::process::Output {
     use std::io::Write;
 
-    let alias = home.join("agent-relay-probe-acme");
+    let alias = home.join(name);
     if std::fs::symlink_metadata(&alias).is_err() {
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_agent-relay-node"), &alias).unwrap();
     }
@@ -303,6 +309,13 @@ fn copilot_profile_that_is_not_running_reports_recovery_without_contacting_produ
         Some(std::io::ErrorKind::WouldBlock),
         "a profile that is not running must not contact production"
     );
+
+    // Agent Relay's own hook stays silent when Agent Relay is not running.
+    let home = tempfile::tempdir().unwrap();
+    let output = run_copilot_hook(home.path(), "agent-relay-probe", "start");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }
 
 /// A profile build that is running without its pointer: its hook asks the
@@ -342,10 +355,10 @@ fn copilot_profile_hook_without_a_pointer_asks_its_own_default_socket() {
         asked.join().unwrap(),
         "the profile's own socket was not asked"
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !output.stderr.starts_with(COPILOT_PROFILE_NOT_RUNNING),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        !stderr.contains(String::from_utf8_lossy(COPILOT_PROFILE_NOT_RUNNING).trim_end()),
+        "{stderr}"
     );
     assert_eq!(
         production.accept().err().map(|err| err.kind()),
