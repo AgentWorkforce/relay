@@ -675,7 +675,9 @@ message",
                 .unwrap_or_default();
             tokio::time::sleep(read_wait(failing, left)).await;
             let Ok(permit) = self.incumbent_admission(registration) else {
-                if self.stopping() {
+                // Leave unsettled items on disk for the cancellation sweep.
+                // A paused, expired question no longer needs a live watcher.
+                if self.stopping() || state_of(reference) != Some(State::Open) {
                     return items;
                 }
                 continue;
@@ -770,7 +772,10 @@ signed in"
                     return Vec::new();
                 }
                 let answers: Vec<Answer> = answers.iter().flatten().cloned().collect();
-                match self.deliver_inbox_answers(reference, &answers).await {
+                match self
+                    .deliver_inbox_answers(reference, &answers, permit.clone())
+                    .await
+                {
                     Delivered::Done => return Vec::new(),
                     Delivered::Later => continue,
                 }
@@ -793,7 +798,12 @@ signed in"
     }
 
     /// Hands `answers` to the session that asked `reference`, once.
-    async fn deliver_inbox_answers(&self, reference: &str, answers: &[Answer]) -> Delivered {
+    async fn deliver_inbox_answers(
+        &self,
+        reference: &str,
+        answers: &[Answer],
+        permit: crate::relay::incumbent::Permit,
+    ) -> Delivered {
         let Some((target, agent_id, questions, via)) = take(reference) else {
             return Delivered::Done;
         };
@@ -926,6 +936,8 @@ signed in"
                 let held = registration.clone();
                 let epoch = self.claude_delivery.hold_epoch();
                 let replied = tokio::task::spawn_blocking(move || {
+                    // Dropping the watcher does not stop a running native POST.
+                    let _permit = permit;
                     injector.opencode_reply(&held, &request, &values, &|| epoch.unchanged())
                 })
                 .await
@@ -1227,7 +1239,7 @@ mod tests {
         intents::put(&core.config.app_data_dir, &intent).unwrap();
         let waiting = open("question-early-1");
         assert!(matches!(
-            core.deliver_inbox_answers(&waiting, &answer).await,
+            core.deliver_inbox_answers(&waiting, &answer, None).await,
             Delivered::Later
         ));
         assert_eq!(records().get(&waiting).map(|r| r.state), Some(State::Open));
@@ -1237,7 +1249,7 @@ mod tests {
         intents::put(&core.config.app_data_dir, &intent).unwrap();
         let gone = open("question-early-2");
         assert!(matches!(
-            core.deliver_inbox_answers(&gone, &answer).await,
+            core.deliver_inbox_answers(&gone, &answer, None).await,
             Delivered::Done
         ));
         assert_eq!(records().get(&gone).map(|r| r.state), Some(State::Expired));

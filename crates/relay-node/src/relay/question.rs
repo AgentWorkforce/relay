@@ -1424,11 +1424,14 @@ impl Core {
         let registration = registration.clone();
         let (injector, held) = (self.plugins.injector.clone(), registration.clone());
         let read_at = (Instant::now(), crate::relay::state::now_ms());
-        let Some(pending) = tokio::task::spawn_blocking(move || injector.opencode_questions(&held))
-            .await
-            .ok()
-            .flatten()
-        else {
+        let permit = crate::relay::incumbent::retained_permit();
+        let Some(pending) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            injector.opencode_questions(&held)
+        })
+        .await
+        .ok()
+        .flatten() else {
             return;
         };
         let ids: Vec<String> = pending
@@ -1555,6 +1558,9 @@ impl Core {
         if self.store.read(|store| store.was_injected(&delivery.id)) {
             return OwnerReply::Settled(format!("question {reference} reply already handled"));
         }
+        let Ok(permit) = self.incumbent_admission(registration) else {
+            return OwnerReply::Unsaved;
+        };
         let checked = match check(
             &reference,
             registration,
@@ -1666,6 +1672,7 @@ session at its next turn.",
                 use crate::relay::opencode_existing::ReplyOutcome;
                 let epoch = self.claude_delivery.hold_epoch();
                 let replied = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     injector.opencode_reply(&held, &request, &answers, &|| epoch.unchanged())
                 })
                 .await
