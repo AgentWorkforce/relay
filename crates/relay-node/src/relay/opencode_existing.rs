@@ -642,6 +642,18 @@ fn parse_http_response(raw: &[u8]) -> Option<HttpResponse> {
     (body.len() <= MAX_BODY).then_some(HttpResponse { status, body })
 }
 
+#[test]
+fn chunked_response_rejects_overflow_after_a_valid_chunk() {
+    // Adding the two CRLF bytes to MAX - 2 fits. Adding the three decoded bytes overflows.
+    for size in [usize::MAX - 2, usize::MAX] {
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+             3\r\nabc\r\n{size:x};x=y\r\ndef\r\n0\r\n\r\n"
+        );
+        assert_eq!(parse_http_response(raw.as_bytes()), None, "size {size:x}");
+    }
+}
+
 /// A reference to the process-only marker that also authenticates every
 /// caller-independent launch field. Provider project/workspace values are
 /// authenticated separately by exact session readback.
@@ -2488,7 +2500,10 @@ mod tests {
         assert_eq!(at_limit.status, 200);
         assert_eq!(at_limit.body.len(), MAX_BODY);
 
-        assert_eq!(parse_http_response(&make_response(&[first, second + 1])), None);
+        assert_eq!(
+            parse_http_response(&make_response(&[first, second + 1])),
+            None
+        );
     }
 
     #[test]
