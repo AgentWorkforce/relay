@@ -5,11 +5,13 @@
 #![allow(dead_code)]
 
 use agent_relay_node::relay::claude::inbox::Tail;
+use agent_relay_node::relay::cloud_http::Answer;
 use agent_relay_node::relay::cloud_session::{CloudAccess, CloudAccount, CloudError};
 use agent_relay_node::relay::inject::{InjectOutcome, Injector};
 use agent_relay_node::relay::managed_sessions::ManagedAuthority;
+use agent_relay_node::relay::process::ProcessInfo;
 use agent_relay_node::relay::sessions::{
-    CallerMiss, DiscoveredSession, SessionDirectory, UnreadableSessionFile,
+    CallerMiss, Contest, DiscoveredSession, SessionDirectory, UnreadableSessionFile,
 };
 use agent_relay_node::relay::store::{SessionKind, Target};
 use agent_relay_node::relay::transport::{CoreReadHalf, CoreStream, CoreWriteHalf};
@@ -18,7 +20,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -131,7 +133,20 @@ pub struct FakeSessions(
     pub Mutex<HashMap<i32, Vec<DiscoveredSession>>>,
     /// The live route binding a registration of each target is pinned to.
     pub Mutex<HashMap<Target, String>>,
+    /// A specific native caller failure, before any registration lookup.
+    pub Mutex<HashMap<i32, CallerMiss>>,
+    /// The pretend kernel identity of a pid, overridden when it is reused.
+    pub Mutex<HashMap<i32, ProcessInfo>>,
+    /// Stops one caller lookup so a test can replace its process.
+    pub Mutex<HashMap<i32, CallerGate>>,
+    /// Verified predecessor and successor pairs from a Claude `/clear`.
+    pub Mutex<Vec<(Target, Target, i64)>>,
 );
+
+pub struct CallerGate {
+    pub entered: std::sync::mpsc::Sender<()>,
+    pub resume: std::sync::mpsc::Receiver<()>,
+}
 
 pub struct CopilotReceiptGate {
     pub entered: std::sync::mpsc::Sender<()>,
@@ -162,7 +177,47 @@ impl FakeSessions {
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
+            Mutex::default(),
+            Mutex::default(),
+            Mutex::default(),
+            Mutex::default(),
         )
+    }
+
+    fn process_at(&self, pid: i32) -> ProcessInfo {
+        self.16
+            .lock()
+            .unwrap()
+            .get(&pid)
+            .copied()
+            .unwrap_or(ProcessInfo {
+                pid,
+                parent: 1,
+                uid: 501,
+                start: 1,
+            })
+    }
+
+    pub fn replace_process(&self, pid: i32) {
+        let mut process = self.process_at(pid);
+        process.start += 1;
+        self.16.lock().unwrap().insert(pid, process);
+    }
+
+    pub fn hold_caller(
+        &self,
+        pid: i32,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (resume, released) = std::sync::mpsc::channel();
+        self.17.lock().unwrap().insert(
+            pid,
+            CallerGate {
+                entered,
+                resume: released,
+            },
+        );
+        (observed, resume)
     }
 
     /// Makes `reference` the live route binding of `target`, as a Pi
@@ -175,6 +230,20 @@ impl FakeSessions {
     /// unattributed unless a send token names one of them.
     pub fn call_from_host(&self, pid: i32, held: Vec<DiscoveredSession>) {
         self.13.lock().unwrap().insert(pid, held);
+    }
+
+    /// Makes the caller `pid` contested between `sessions` sessions at the
+    /// first look.
+    pub fn contest(&self, pid: i32, sessions: usize) {
+        let caller = self.process_at(pid);
+        let contest = Contest {
+            caller,
+            host: caller,
+            child: caller,
+            sessions: vec!["session".into(); sessions],
+        };
+        let miss = CallerMiss::Contested(Box::new(contest));
+        self.15.lock().unwrap().insert(pid, miss);
     }
 
     /// Makes the provider record `target` as archived.
@@ -263,7 +332,25 @@ impl SessionDirectory for FakeSessions {
             .collect()
     }
 
+    fn cleared(&self, targets: &[Target]) -> Vec<(Target, Target, i64)> {
+        self.18
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(old, _, _)| targets.contains(old))
+            .cloned()
+            .collect()
+    }
+
     fn caller(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+        let gate = self.17.lock().unwrap().remove(&pid);
+        if let Some(gate) = gate {
+            gate.entered.send(()).unwrap();
+            gate.resume.recv().unwrap();
+        }
+        if let Some(miss) = self.15.lock().unwrap().get(&pid) {
+            return Err(miss.clone());
+        }
         if let Some(file) = self.3.lock().unwrap().get(&pid) {
             return Err(CallerMiss::Unreadable(file.clone()));
         }
@@ -278,14 +365,46 @@ impl SessionDirectory for FakeSessions {
             .ok_or(CallerMiss::NotASession)
     }
 
-    fn caller_among_held(&self, pid: i32, claimed: &Target) -> Option<DiscoveredSession> {
-        self.13
+    fn caller_process(&self, pid: i32) -> Option<ProcessInfo> {
+        Some(self.process_at(pid))
+    }
+
+    /// Each look rules out one of the sessions; `call_from` names the last.
+    fn caller_again(&self, contest: &Contest) -> Result<DiscoveredSession, CallerMiss> {
+        if self.process_at(contest.caller.pid) != contest.caller {
+            return Err(CallerMiss::Unattributed);
+        }
+        let mut contest = contest.clone();
+        contest.sessions.pop();
+        if contest.sessions.len() > 1 {
+            return Err(CallerMiss::Contested(Box::new(contest)));
+        }
+        let sessions = self.1.lock().unwrap();
+        sessions
+            .get(&contest.caller.pid)
+            .cloned()
+            .ok_or(CallerMiss::Unattributed)
+    }
+
+    fn caller_among_held(
+        &self,
+        original: ProcessInfo,
+        claimed: &Target,
+    ) -> Option<DiscoveredSession> {
+        if self.process_at(original.pid) != original {
+            return None;
+        }
+        let found = self
+            .13
             .lock()
             .unwrap()
-            .get(&pid)?
+            .get(&original.pid)?
             .iter()
             .find(|session| &session.target == claimed)
-            .cloned()
+            .cloned();
+        (self.process_at(original.pid) == original)
+            .then_some(found)
+            .flatten()
     }
 
     /// Activation admits a session the test names (`.8`) once it is live
@@ -358,6 +477,9 @@ pub struct Injected {
 pub struct FakeInjector {
     pub injected: Mutex<Vec<Injected>>,
     pub outcomes: Mutex<VecDeque<InjectOutcome>>,
+    /// A provider's current result for a particular message, until changed.
+    pub message_outcomes: Mutex<HashMap<String, InjectOutcome>>,
+    pub connect_observed: Mutex<Vec<String>>,
     pub hint: Mutex<Option<String>>,
     pub note: Mutex<Option<String>>,
     pub answers: Mutex<HashMap<String, String>>,
@@ -380,6 +502,13 @@ impl FakeInjector {
 
     pub fn then(&self, outcome: InjectOutcome) {
         self.outcomes.lock().unwrap().push_back(outcome);
+    }
+
+    pub fn set_message_outcome(&self, message: &str, outcome: InjectOutcome) {
+        self.message_outcomes
+            .lock()
+            .unwrap()
+            .insert(message.into(), outcome);
     }
 
     pub fn cancelled(&self) -> Vec<(Target, String)> {
@@ -405,11 +534,22 @@ impl Injector for FakeInjector {
             std::thread::sleep(Duration::from_millis(5));
         }
         self.holding.store(false, Ordering::SeqCst);
+        if let Some(outcome) = self.message_outcomes.lock().unwrap().get(message_id) {
+            return outcome.clone();
+        }
         self.outcomes
             .lock()
             .unwrap()
             .pop_front()
             .unwrap_or(InjectOutcome::Delivered)
+    }
+
+    fn observe_connect(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
+        self.connect_observed
+            .lock()
+            .unwrap()
+            .push(message_id.into());
+        self.inject(target, message_id, text)
     }
 
     fn note_pending(
@@ -469,7 +609,12 @@ impl Injector for FakeInjector {
 /// `METHOD path`, every call recorded.
 pub struct FakeCloud {
     pub account: Mutex<Option<CloudAccount>>,
+    /// Whether the attached install includes a Cloud workspace for its owner.
+    pub owner_has_workspace: AtomicBool,
+    /// What `identity_sync_generation` answers: a new sign-in raises it.
+    pub sync_generation: AtomicU64,
     pub answers: Mutex<HashMap<String, Result<Value, CloudError>>>,
+    pub pinned_answer: Mutex<Option<Answer>>,
     pub calls: Mutex<Vec<(String, String, Option<Value>)>>,
     /// What `device_token` hands out; `None` reads as signed out.
     pub device_token: Mutex<Option<Secret>>,
@@ -487,7 +632,10 @@ impl FakeCloud {
                 workspace_id: "50587328-441d-4acb-b8f3-dbe1b3c5de99".into(),
                 user_id: Some(user_id.into()),
             })),
+            owner_has_workspace: AtomicBool::new(true),
+            sync_generation: AtomicU64::new(0),
             answers: Mutex::new(HashMap::new()),
+            pinned_answer: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             device_token: Mutex::new(None),
             during: Mutex::new(HashMap::new()),
@@ -517,12 +665,19 @@ impl CloudAccess for FakeCloud {
         let account = self.account()?;
         Some(agent_relay_node::relay::cloud_session::AgentOwner {
             user_id: account.user_id?,
-            workspace_id: Some(account.workspace_id),
+            workspace_id: self
+                .owner_has_workspace
+                .load(Ordering::SeqCst)
+                .then_some(account.workspace_id),
         })
     }
 
     fn account(&self) -> Option<CloudAccount> {
         self.account.lock().unwrap().clone()
+    }
+
+    fn identity_sync_generation(&self) -> u64 {
+        self.sync_generation.load(Ordering::SeqCst)
     }
 
     fn request(
@@ -547,8 +702,39 @@ impl CloudAccess for FakeCloud {
             .unwrap_or(Err(CloudError::Status {
                 status: 404,
                 message: None,
+                code: None,
             }));
         Box::pin(async move { answer })
+    }
+
+    fn request_for_account<'a>(
+        &'a self,
+        account: &'a CloudAccount,
+        generation: u64,
+        method: &'static str,
+        path: String,
+        body: Value,
+    ) -> BoxFuture<'a, Result<Answer, CloudError>> {
+        if self.account().as_ref() != Some(account) || self.identity_sync_generation() != generation
+        {
+            return Box::pin(async { Err(CloudError::Rejected) });
+        }
+        if let Some(answer) = self.pinned_answer.lock().unwrap().clone() {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.into(), path, Some(body)));
+            return Box::pin(async move { Ok(answer) });
+        }
+        Box::pin(async move {
+            self.request(method, path, Some(body))
+                .await
+                .map(|body| Answer {
+                    status: 200,
+                    body,
+                    retry_after_secs: None,
+                })
+        })
     }
 
     fn device_token(&self) -> BoxFuture<'_, Option<Secret>> {

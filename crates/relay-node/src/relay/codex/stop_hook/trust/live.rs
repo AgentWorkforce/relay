@@ -4,7 +4,7 @@ use crate::relay::codex::{
     app_server, processes,
     runner::{CodexRunner, SystemRunner},
 };
-use crate::relay::process::{ProcessInfo, ProcessTable, SystemProcesses};
+use crate::relay::process::{ProcessInfo, ProcessTable, StartClock, SystemProcesses};
 use std::path::{Path, PathBuf};
 
 struct Owner {
@@ -79,8 +79,7 @@ impl Owner {
 }
 
 /// Relative or unresolved home values provide no ownership proof.
-fn absolute(value: String) -> Result<PathBuf, String> {
-    let path = PathBuf::from(value);
+fn absolute(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("A running Codex has an unverifiable home".into());
     }
@@ -88,30 +87,79 @@ fn absolute(value: String) -> Result<PathBuf, String> {
         .map_err(|_| "A running Codex home cannot be resolved".into())
 }
 
-/// Use the inspectable kernel environment, retaining Codex's home defaults.
+/// Match a queue-draining terminal's home against its verified writer home.
+pub(crate) fn terminal_home_matches(
+    table: &dyn ProcessTable,
+    pid: i32,
+    writer_home: &Path,
+    system_home: Option<&Path>,
+) -> bool {
+    inspect_home(table, pid, || {
+        let user_home = |key| {
+            table
+                .environment_var(pid, key)
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from)
+        };
+        let shell_home = user_home("HOME");
+        let profile = user_home("USERPROFILE");
+        let profile_home = profile.as_deref().or(system_home);
+        let primary = codex_home_under(shell_home.as_deref().or(profile_home));
+        // Native Windows Codex can keep its state in the profile even
+        // when Git Bash gives it a separate HOME. The writer fixes which
+        // account is eligible, so the profile must also match that home.
+        if table.start_clock() == StartClock::Windows
+            && shell_home.is_some()
+            && primary.as_deref().ok() != Some(writer_home)
+        {
+            return codex_home_under(profile_home);
+        }
+        primary
+    })
+    .is_ok_and(|home| home == writer_home)
+}
+
+/// Match paths::home for a shared daemon. A Git Bash HOME can differ
+/// from the profile where the daemon keeps its default files.
 pub(crate) fn process_home(
     table: &dyn ProcessTable,
     pid: i32,
     default_user_home: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    inspect_home(table, pid, || {
+        let profile = match table.start_clock() {
+            StartClock::Windows => table.environment_var(pid, "USERPROFILE"),
+            _ => None,
+        };
+        let user_home = profile
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| table.environment_var(pid, "HOME"))
+            .map(PathBuf::from);
+        codex_home_under(user_home.as_deref().or(default_user_home))
+    })
+}
+
+/// Resolve a Codex home from the inspectable kernel environment.
+fn inspect_home(
+    table: &dyn ProcessTable,
+    pid: i32,
+    default_home: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
     if !table.environment_readable(pid) {
         return Err("The running Codex's home cannot be inspected".into());
     }
-    let home = match table
+    if let Some(home) = table
         .environment_var(pid, "CODEX_HOME")
-        .filter(|v| !v.trim().is_empty())
+        .filter(|value| !value.trim().is_empty())
     {
-        Some(home) => absolute(home)?,
-        None => {
-            let user_home = table
-                .environment_var(pid, "HOME")
-                .map(PathBuf::from)
-                .or_else(|| default_user_home.map(Path::to_path_buf))
-                .ok_or("The running Codex's default home is unknown")?;
-            absolute(user_home.join(".codex").to_string_lossy().into_owned())?
-        }
-    };
-    Ok(home)
+        return absolute(Path::new(&home));
+    }
+    default_home()
+}
+
+fn codex_home_under(user_home: Option<&Path>) -> Result<PathBuf, String> {
+    let user_home = user_home.ok_or("The running Codex's default home is unknown")?;
+    absolute(&user_home.join(".codex"))
 }
 
 /// Resolve SQLite state only for the matching owner, never an unrelated home.
@@ -124,7 +172,7 @@ pub(crate) fn sqlite_home(
         .environment_var(pid, "CODEX_SQLITE_HOME")
         .filter(|v| !v.trim().is_empty())
     {
-        Some(sqlite) => absolute(sqlite),
+        Some(sqlite) => absolute(Path::new(&sqlite)),
         None => Ok(home.to_path_buf()),
     }
 }

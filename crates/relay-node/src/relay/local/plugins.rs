@@ -62,15 +62,16 @@ pub fn plugins_for(
     plugins_with_options(config, agent_environment, profile, true, Default::default())
 }
 
-/// `plugins_for`; `install_pi_at_start` false (a core `relay init`
-/// manages) leaves Pi's folder alone until `pi_extension` is turned on.
+/// `plugins_for`; `install_unasked` false (a core `relay init`
+/// manages) leaves Pi's folder alone until `pi_extension` is turned on,
+/// and Devin's `config.json` until `devin_direct_delivery` is.
 /// `sources` are what the build knows about sessions beyond this computer's
 /// discovery.
 pub fn plugins_with_options(
     config: &Config,
     agent_environment: Option<claude::AgentEnvironment>,
     profile: Option<ClientProfile>,
-    install_pi_at_start: bool,
+    install_unasked: bool,
     sources: crate::relay::session_sources::SessionSources,
 ) -> Plugins {
     let build = outbound::Build::of(&config.app_data_dir);
@@ -119,7 +120,7 @@ pub fn plugins_with_options(
     }
     // Pi's and OMP's extension is one file every build would share, so a
     // profile build never writes it, not even at start.
-    let install_pi_at_start = install_pi_at_start && !matches!(build, outbound::Build::Profile(_));
+    let install_pi_at_start = install_unasked && !matches!(build, outbound::Build::Profile(_));
     let pi_setup = Arc::new(crate::relay::pi::setup::PiSetup::new(
         &local.pi,
         install_pi_at_start,
@@ -192,15 +193,19 @@ pub fn plugins_with_options(
     }
     // Devin's lifecycle hooks in ~/.config/devin/config.json drain the
     // inbox deliveries stage into the conversation — the managed route in.
-    let devin_settings = Arc::new(devin::DevinSettings::new(
-        &local.devin,
-        devin::DevinSettings::command_for(
-            &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
-        ),
-    ));
+    let devin_settings = Arc::new(
+        devin::DevinSettings::new(
+            &local.devin,
+            devin::DevinSettings::command_for(
+                &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
+            ),
+        )
+        .with_question_hook_unasked(install_unasked),
+    );
     // Agent Relay's Antigravity hooks in ~/.gemini/config/hooks.json hand
     // staged messages to the session at its next tool call or turn end. An
     // installed copy is brought up to date off the start path in production.
+    local.antigravity.set_build(build.clone());
     let antigravity_settings = Arc::new(crate::relay::antigravity::AntigravitySettings::new(
         &local.antigravity,
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
@@ -243,6 +248,11 @@ pub fn plugins_with_options(
     if production {
         let _ = opencode_settings.refresh_plugin();
     }
+    local.spawn_logs = Some(
+        config
+            .app_data_dir
+            .join(crate::relay::spawn::launch::SPAWN_LOGS),
+    );
     local.opencode_open_journal = local.opencode_open.then(|| {
         config
             .app_data_dir
@@ -283,6 +293,13 @@ pub fn plugins_with_options(
     } else {
         crate::relay::hook_program::stable(&probe, &config.app_data_dir)
     };
+    // Each other shared Codex home's own hook inbox, its running-turn claims
+    // kept apart from the default home's (`stop_hook::HomeHooks`).
+    let home_hooks = Arc::new(codex::stop_hook::HomeHooks::new(
+        local.codex.home.clone(),
+        stop_hook_inbox.clone(),
+        Some(config.app_data_dir.clone()),
+    ));
     let stop_hook_settings = Arc::new(
         codex::stop_hook::CodexStopHookSettings::new(
             local.codex.home.clone(),
@@ -294,12 +311,15 @@ pub fn plugins_with_options(
             local.codex.executable.clone(),
             stop_hook_inbox.clone(),
         )
+        .with_mcp_server(crate::relay::hosted_mcp::server_for(config))
         .with_sandbox_rules(codex::stop_hook::SandboxRules {
             probe: probe.clone(),
             socket: relay_send_socket.clone(),
         })
         .with_state_dir(config.app_data_dir.clone())
-        .with_probe_alias(probe_alias.clone()),
+        .with_probe_alias(probe_alias.clone())
+        // And in every other shared Codex home, removed from one unshared.
+        .with_other_homes(local.codex_homes.clone(), home_hooks.clone()),
     );
     if !development {
         let stop_hook_settings = stop_hook_settings.clone();
@@ -345,6 +365,8 @@ pub fn plugins_with_options(
     // Each harness's adapter, on this computer.
     let harnesses = crate::relay::harness::HarnessContext {
         environment: agent_environment.clone(),
+        antigravity: Some(local.antigravity.clone()),
+        opencode_owner_socket: Some(relay_send_socket.clone()),
         ..crate::relay::harness::HarnessContext::system(
             client_env,
             client_home,
@@ -378,6 +400,9 @@ pub fn plugins_with_options(
             client_home,
         ))
     });
+    // Which shared Codex home each thread was last proven in, one record for
+    // delivery and the session directory (`codex_homes`).
+    let codex_home_index = super::CodexHomeIndex::default();
     Plugins {
         injector: Arc::new(
             LocalInjector::new(
@@ -386,28 +411,45 @@ pub fn plugins_with_options(
                 CodexRouter::new(routes).with_stop_hook(stop_hook_inbox.clone()),
                 serving.clone(),
             )
+            .with_codex_home_index(codex_home_index.clone())
+            .with_codex_home_hooks(home_hooks.clone())
             .with_managed(managed.clone())
             .with_agent_environment(agent_environment),
         ),
         sessions: Arc::new(
             LocalSessions::new(local.clone(), table.clone())
+                .with_codex_home_index(codex_home_index)
                 .with_scans(scans.clone())
                 .with_codex_hook(stop_hook_inbox.clone())
                 .with_managed(managed),
         ),
         settings: {
+            // The Codex homes watched (`codex_dirs`), kept in this client's
+            // relay home; delivery reads them through `LocalConfig`.
+            let codex_homes = Arc::new(crate::relay::codex_dirs::CodexHomeSettings::from_env(
+                &env,
+                client_home,
+            ));
             let mut extensions: Vec<Arc<dyn crate::relay::agents::SettingsExtension>> =
                 if development {
                     // Agent Relay Dev leaves shared user-level hook settings
-                    // (Devin, Cursor, Antigravity, etc.) to the production build.
+                    // (Devin, Cursor, Antigravity, etc.) to the production
+                    // build, and the Codex homes, kept in the shared relay
+                    // home, too.
                     vec![settings.clone()]
                 } else if !production {
                     // A profile build's own hooks, marked with its session
                     // socket (`hook_owner`); nothing every build shares.
-                    vec![settings.clone(), stop_hook_settings, session_hook_settings]
+                    vec![
+                        settings.clone(),
+                        codex_homes,
+                        stop_hook_settings,
+                        session_hook_settings,
+                    ]
                 } else {
                     vec![
                         settings.clone(),
+                        codex_homes,
                         pi_setup,
                         omp_setup,
                         grok_settings,
@@ -433,6 +475,7 @@ pub fn plugins_with_options(
         },
         trusted: Some(trusted),
         codex_stop_hook: Some(stop_hook_inbox),
+        codex_home_hooks: Some(home_hooks),
         relay_send: Some(RelaySend {
             socket: relay_send_socket,
             pointer: outbound::pointer_path(&config.home, &config.app_data_dir),
@@ -441,6 +484,44 @@ pub fn plugins_with_options(
             agent_led_defaults_at_start: false,
         }),
         spawner,
+        processes: scans,
+        ..Plugins::default()
+    }
+}
+
+/// Only what finds sessions on this computer, for `serve --observer`: it
+/// reads what the agents keep, and constructs nothing that installs,
+/// refreshes or delivers.
+pub fn discovery_plugins(config: &Config, profile: Option<ClientProfile>) -> Plugins {
+    crate::relay::config_dirs::leave_running_unrecorded();
+    if profile.as_ref().is_some_and(|profile| !profile.safe) {
+        return Plugins::default();
+    }
+    let (home, env) = profile
+        .as_ref()
+        .map_or((&config.home, &config.env), |profile| {
+            (&profile.home, &profile.env)
+        });
+    let lookup = |key: &str| env.get(key).cloned();
+    let mut local = local_config(config, home, &lookup);
+    local.existing_grok = enablement::Paths::from_env(&lookup, &config.app_data_dir);
+    local
+        .antigravity
+        .set_build(outbound::Build::of(&config.app_data_dir));
+    // Whether its API answers, only read. Named by the production core's
+    // directory, where turning Hermes off is kept. OpenClaw's Gateway lists
+    // nothing before it pairs a device that may write, so it is left out.
+    local.hermes = (lookup("AGENT_RELAY_ENABLE_HERMES").as_deref() != Some("0")).then(|| {
+        crate::relay::hermes::HermesConfig::new(
+            env,
+            home,
+            &crate::relay::app_store::default_data_dir(&lookup, home),
+        )
+    });
+    let table: Arc<dyn ProcessTable> = Arc::new(SystemProcesses::default());
+    let scans: Arc<dyn ProcessTable> = Arc::new(ProcessSnapshot::new(table.clone()));
+    Plugins {
+        sessions: Arc::new(LocalSessions::new(local, table).with_scans(scans.clone())),
         processes: scans,
         ..Plugins::default()
     }
@@ -501,7 +582,15 @@ fn merge_inbox_dir(from: &Path, into: &Path, allow_subdirs: bool) {
         }
         let dst = into.join(entry.file_name());
         if meta.file_type().is_file() {
-            if std::fs::symlink_metadata(&dst).is_err() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".oversized-"))
+            {
+                // Retained bytes are not delivery candidates. Move collisions
+                // to another excluded name, never overwrite either original.
+                let _ = move_recovery_marker(&src, into, &dst);
+            } else if std::fs::symlink_metadata(&dst).is_err() {
                 let _ = std::fs::rename(&src, &dst);
             } else {
                 let _ = std::fs::remove_file(&src);
@@ -518,6 +607,58 @@ fn merge_inbox_dir(from: &Path, into: &Path, allow_subdirs: bool) {
         }
     }
     let _ = crate::platform::fs::sync_dir(into);
+}
+
+fn move_recovery_marker(source: &Path, into: &Path, target: &Path) -> std::io::Result<()> {
+    let target = match std::fs::hard_link(source, target) {
+        Ok(()) => target.to_path_buf(),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && same_regular_file_no_follow(source, target) =>
+        {
+            target.to_path_buf()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let collision = into.join(format!(
+                ".oversized-collision-{}.msg",
+                crate::relay::store::random_uuid()
+            ));
+            std::fs::hard_link(source, &collision)?;
+            collision
+        }
+        Err(e) => return Err(e),
+    };
+    crate::platform::fs::sync_dir(into)?;
+    std::fs::remove_file(source)?;
+    if let Some(parent) = source.parent() {
+        crate::platform::fs::sync_dir(parent)?;
+    }
+    crate::relay::diagnostics::write(format_args!(
+        "[devin] retained legacy recovery bytes moved to {}",
+        target.display()
+    ));
+    Ok(())
+}
+
+fn same_regular_file_no_follow(first: &Path, second: &Path) -> bool {
+    let open = |path: &Path| -> std::io::Result<same_file::Handle> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() || !crate::platform::fs::owned_by_current_user(&meta) {
+            return Err(std::io::Error::other("Invalid retained recovery file"));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        let file = crate::platform::fs::no_follow(&mut options).open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || !crate::platform::fs::owned_by_current_user(&meta) {
+            return Err(std::io::Error::other("Invalid retained recovery file"));
+        }
+        same_file::Handle::from_file(file)
+    };
+    match (open(first), open(second)) {
+        (Ok(first), Ok(second)) => first == second,
+        _ => false,
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -586,6 +727,42 @@ mod tests {
         assert!(!keys.iter().any(|k| k == "pi_extension"), "{keys:?}");
     }
 
+    /// The plugins a packaged profile build starts with install its Codex
+    /// join hook for the MCP entry that profile writes, not the stock one.
+    #[test]
+    fn a_profile_build_installs_its_codex_join_hook_for_its_own_mcp_entry() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let mut profile = config(home.path());
+        profile.app_data_dir = home.path().join("com.agentrelay.desktop.alpha");
+        profile.paths =
+            CorePaths::for_socket(home.path().join("core.com.agentrelay.desktop.alpha.sock"))
+                .unwrap();
+        let plugins = plugins_with_options(&profile, None, None, false, Default::default());
+        let codex = plugins
+            .settings
+            .iter()
+            .find(|s| s.get().contains_key(codex::stop_hook::SETTING))
+            .expect("the Codex hook setting");
+        // Trusting the hook needs a real Codex; the entry is written first.
+        let _ = codex.set(codex::stop_hook::SETTING, &serde_json::Value::Bool(true));
+        let hooks: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join(".codex/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let matchers: Vec<&str> = hooks["hooks"][codex::stop_hook::QUESTION_EVENT]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|group| group["matcher"].as_str())
+            .collect();
+        assert_eq!(
+            matchers,
+            ["^(request_user_input(_async)?|mcp__agent[-_]relay[-_]alpha__join_relay)$"],
+            "{hooks}"
+        );
+    }
+
     #[test]
     fn dev_upgrade_migrates_legacy_inbox_dev_preserving_messages_and_tombstones() {
         let home = tempfile::tempdir().unwrap();
@@ -641,5 +818,74 @@ mod tests {
         migrate_legacy_dev_inbox(&shared_legacy, &shared_prod, false);
         assert!(shared_legacy.join("s1.dev.msg").is_file());
         assert!(!shared_prod.join("s1.dev.msg").exists());
+    }
+    #[test]
+    fn isolated_merge_preserves_recovery_markers_without_delivering_or_overwriting() {
+        let home = tempfile::tempdir().unwrap();
+        let legacy = home.path().join("inbox-dev.d");
+        let current = home.path().join("inbox.d");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(legacy.join(".oversized-one.msg"), "legacy bytes").unwrap();
+        std::fs::write(legacy.join(".oversized-collision.msg"), "old bytes").unwrap();
+        std::fs::write(current.join(".oversized-collision.msg"), "current bytes").unwrap();
+        migrate_legacy_dev_inbox(&legacy, &current, true);
+        assert_eq!(
+            std::fs::read_to_string(current.join(".oversized-one.msg")).unwrap(),
+            "legacy bytes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(current.join(".oversized-collision.msg")).unwrap(),
+            "current bytes"
+        );
+        let collisions: Vec<_> = std::fs::read_dir(&current)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".oversized-collision-")
+            })
+            .collect();
+        assert_eq!(collisions.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(collisions[0].path()).unwrap(),
+            "old bytes"
+        );
+        assert!(!legacy.exists());
+        assert!(!current.join("drained").exists());
+        assert!(!current.join("claimed").exists());
+    }
+
+    #[test]
+    fn recovery_destination_symlink_never_masquerades_as_a_completed_move() {
+        let home = tempfile::tempdir().unwrap();
+        let legacy = home.path().join("inbox-dev.d");
+        let current = home.path().join("inbox.d");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        let source = legacy.join(".oversized-collision.msg");
+        let target = current.join(".oversized-collision.msg");
+        std::fs::write(&source, "retained original").unwrap();
+        std::os::unix::fs::symlink(&source, &target).unwrap();
+        assert!(!same_regular_file_no_follow(&source, &target));
+        migrate_legacy_dev_inbox(&legacy, &current, true);
+        assert!(std::fs::symlink_metadata(&target).unwrap().is_symlink());
+        let retained: Vec<_> = std::fs::read_dir(&current)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".oversized-collision-")
+            })
+            .collect();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(retained[0].path()).unwrap(),
+            "retained original"
+        );
+        assert!(!legacy.exists());
     }
 }

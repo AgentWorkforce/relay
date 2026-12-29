@@ -103,11 +103,21 @@ impl Core {
     /// deliveries up to it (see `acks`). Paced like a read: refused while
     /// the workspace's Relaycast pause lasts.
     pub async fn mark_read(self: &Arc<Self>, message_id: &str) -> Result<Done, RpcError> {
+        self.mark_read_for(None, message_id).await
+    }
+
+    /// Marks read as `mark_read` does, and only as `expect` when it is
+    /// given (`MessagingOwner`).
+    pub async fn mark_read_for(
+        self: &Arc<Self>,
+        expect: Option<&MessagingOwner>,
+        message_id: &str,
+    ) -> Result<Done, RpcError> {
         let message_id = message_id.trim();
         if message_id.is_empty() {
             return Err(RpcError::invalid_params("Name the message to mark read."));
         }
-        let identity = self.person_identity(false).await?;
+        let identity = self.person_identity_as(expect, false).await?;
         let scope = self.person_scope(&identity);
         self.person_read_allowed(&scope)?;
         let mark = |identity: PersonIdentity| async move {
@@ -117,7 +127,9 @@ impl Core {
         };
         let marked = match mark(identity.clone()).await {
             Err(error) if error.is_auth_rejection() => {
-                let fresh = self.person_identity_refused(&identity.token).await?;
+                let fresh = self
+                    .person_identity_refused_as(expect, &identity.token)
+                    .await?;
                 mark(fresh).await
             }
             other => other,

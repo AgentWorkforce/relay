@@ -146,7 +146,8 @@ impl Core {
             .filter(|(current, _)| current.agent_id == registration.agent_id)?;
         let attestation = self
             .attest_delegation(registration, delivery, &token)
-            .await?;
+            .await
+            .ok()?;
         let claims = &attestation.claims;
         // The decision is bound in the target: `…:approve` answers only an
         // `approve <ref>` reply, `…:deny` only a `deny <ref>` one.

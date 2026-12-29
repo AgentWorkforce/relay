@@ -1,0 +1,10 @@
+{
+  "number": 1848,
+  "title": "fix(cli): show safe cloud failure details",
+  "author": "OmkarBansod02",
+  "mergedAt": "2026-12-29T17:08:42Z",
+  "mergeCommit": "ca13601beae4fd8a042f835c49c670c26129cd82",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

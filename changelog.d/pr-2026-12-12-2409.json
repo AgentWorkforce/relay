@@ -1,0 +1,10 @@
+{
+  "number": 2409,
+  "title": "Windows T3 Code: installed layout, listener table, receipt escapes, tool-origin notice",
+  "author": "agent-relay-code[bot]",
+  "mergedAt": "2026-12-12T02:20:25Z",
+  "mergeCommit": "3721d089613ace448529a7c00e90569553311de3",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -1,0 +1,89 @@
+{
+  "version": "1.0.0",
+  "id": "ddec1992-28aa-47d8-a3c5-3f774dbde89a",
+  "timestamp": "2026-12-05T09:55:48.023Z",
+  "trajectory": "traj_swx6rzqpt37z",
+  "files": [
+    {
+      "path": ".agentworkforce/trajectories/t386-native-consume-source-20261205/active/traj_swx6rzqpt37z/trajectory.json",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 51,
+              "revision": "b6626798450523f88d16d78fca4947693c2787f8"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/native_consumption.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 234,
+              "end_line": 261,
+              "revision": "b6626798450523f88d16d78fca4947693c2787f8"
+            },
+            {
+              "start_line": 924,
+              "end_line": 941,
+              "revision": "b6626798450523f88d16d78fca4947693c2787f8"
+            },
+            {
+              "start_line": 978,
+              "end_line": 1059,
+              "revision": "b6626798450523f88d16d78fca4947693c2787f8"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/store/merge.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 61,
+              "end_line": 67,
+              "revision": "b6626798450523f88d16d78fca4947693c2787f8"
+            },
+            {
+              "start_line": 74,
+              "end_line": 80,
+              "revision": "b6626798450523f88d16d78fca4947693c2787f8"
+            },
+            {
+              "start_line": 394,
+              "end_line": 400,
+              "revision": "b6626798450523f88d16d78fca4947693c2787f8"
+            },
+            {
+              "start_line": 431,
+              "end_line": 436,
+              "revision": "b6626798450523f88d16d78fca4947693c2787f8"
+            },
+            {
+              "start_line": 581,
+              "end_line": 621,
+              "revision": "b6626798450523f88d16d78fca4947693c2787f8"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

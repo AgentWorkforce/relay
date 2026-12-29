@@ -1,0 +1,10 @@
+{
+  "number": 2481,
+  "title": "fix(cli): start Relay independently of the current project's files",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-17T20:57:47Z",
+  "mergeCommit": "2d3eb53eeb1d43c93011d9828e03b8655d56c87e",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

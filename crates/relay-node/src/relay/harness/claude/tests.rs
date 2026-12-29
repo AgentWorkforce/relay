@@ -116,6 +116,30 @@ fn a_fork_resumes_the_source_transcript_into_its_own_named_session() {
 }
 
 #[test]
+fn spawn_model_options_are_separate_claude_arguments() {
+    let mut args = arguments("s1", None, false);
+    let base = args.clone();
+    let key = "CLAUDE_CODE_EFFORT_LEVEL";
+    let mut environment = BTreeMap::from([(key.to_owned(), "low".to_owned())]);
+    apply_model_options(&mut args, &mut environment, &Default::default());
+    assert_eq!(environment[key], "low");
+    assert_eq!(args, base);
+    apply_model_options(
+        &mut args,
+        &mut environment,
+        &crate::relay::spawn::wire::ModelOptions {
+            model: Some("fable".into()),
+            reasoning_effort: Some("high".into()),
+        },
+    );
+    assert!(!environment.contains_key(key));
+    assert_eq!(
+        &args[base.len()..],
+        ["--model", "fable", "--effort", "high"]
+    );
+}
+
+#[test]
 fn the_first_message_is_one_stream_json_user_line() {
     let line = first_message("fix \"CI\"\nplease");
     assert!(!line.contains('\n'));
@@ -131,6 +155,7 @@ fn it_is_offered_where_claude_code_is_installed_and_owns_its_sessions() {
     assert_eq!(claude.detect(), Installed::No);
     let refused = claude.launch(
         &Launch {
+            model_options: Default::default(),
             harness: ID,
             name: "c1".into(),
             text: "hi".into(),
@@ -139,6 +164,7 @@ fn it_is_offered_where_claude_code_is_installed_and_owns_its_sessions() {
             message_id: "m1".into(),
             session_id: SESSION.into(),
             fork: None,
+            account: None,
         },
         &|_, _| {},
     );
@@ -521,4 +547,77 @@ fn a_claude_that_ended_is_judged_at_once_by_what_it_wrote() {
         claude.wait_taken(SESSION, process, &log, began + READY_TIMEOUT),
         TaskHandoff::Confirmed
     );
+}
+
+#[test]
+fn a_chosen_claude_login_sets_its_config_folder_and_drops_every_login_override() {
+    let home = tempfile::tempdir().unwrap();
+    let default = home.path().join(".claude");
+    let work = home.path().join(".claude-work");
+    for folder in [&default, &work] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let inherited: BTreeMap<String, String> = LOGIN_OVERRIDES
+        .iter()
+        .map(|key| (key.to_string(), "secret".to_string()))
+        .chain([
+            ("CLAUDE_CONFIG_DIR".to_string(), "/elsewhere".to_string()),
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            (
+                "ANTHROPIC_BASE_URL".to_string(),
+                "https://proxy".to_string(),
+            ),
+        ])
+        .collect();
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+    ] {
+        assert!(inherited.contains_key(key), "{key} is an override");
+    }
+
+    let mut environment = inherited.clone();
+    account_environment(&mut environment, &work, Some(&default));
+    assert_eq!(
+        environment.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+        Some(work.to_str().unwrap())
+    );
+    for key in LOGIN_OVERRIDES {
+        assert!(!environment.contains_key(*key), "{key} reached the agent");
+    }
+    // Anything that is not a login stays.
+    assert_eq!(environment["PATH"], "/usr/bin");
+    assert_eq!(environment["ANTHROPIC_BASE_URL"], "https://proxy");
+
+    // Claude Code's own default folder is reached with no variable at all,
+    // which is how it finds that login; any other value is dropped.
+    let mut environment = inherited.clone();
+    account_environment(&mut environment, &default, Some(&default));
+    assert!(!environment.contains_key("CLAUDE_CONFIG_DIR"));
+    assert!(!environment.contains_key("ANTHROPIC_API_KEY"));
+    // Without a home to compare with, the folder is always named.
+    let mut environment = inherited;
+    account_environment(&mut environment, &default, None);
+    assert_eq!(
+        environment.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+        Some(default.to_str().unwrap())
+    );
+}
+
+#[test]
+fn every_watched_claude_folder_is_listed_with_its_sharing() {
+    let home = tempfile::tempdir().unwrap();
+    let adapter = adapter(home.path(), Arc::new(FakeProcesses::default()));
+    let default = home.path().join("claude");
+    std::fs::create_dir_all(&default).unwrap();
+    // A `.claude-<name>` sibling beside the default folder.
+    let work = home.path().join(".claude-work");
+    std::fs::create_dir_all(&work).unwrap();
+    let listed = adapter.accounts().unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_eq!(listed[0], SpawnAccount::new(default, true, true));
+    assert_eq!(listed[1], SpawnAccount::new(work, false, true));
+    assert_eq!(listed[1].label, ".claude-work");
 }

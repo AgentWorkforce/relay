@@ -34,16 +34,19 @@
 //! thread's writer lock, so a process can collect only its own thread's
 //! messages. The setting `codex_stop_hook` adds the hook to
 //! `~/.codex/hooks.json` for each event and trusts it through Codex's own
-//! app-server (`hooks/list`, `config/value/write`).
+//! app-server (`hooks/list`, `config/value/write`), and does the same in
+//! every other shared Codex home, each with its own inbox (`homes`).
 
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod homes;
 mod inbox;
 mod rules;
 pub(crate) mod trust;
 
+pub use homes::HomeHooks;
 pub use inbox::StopHookInbox;
 pub use rules::SandboxRules;
 use rules::{RULES_HEADER, RULES_NAMES};
@@ -59,18 +62,45 @@ pub const HELD: &str = "Waiting — handed over when the Conductor chat's turn e
 
 /// The Codex hook events the hook runs for, as `hooks.json` names them.
 /// At SessionStart it gives the session its Agent Relay preamble
-/// (`hosted_mcp::codex_preamble`). At PreToolUse, for `request_user_input`
-/// alone ([`QUESTION_TOOL`]), it hands the question to question escalation
-/// (`relay::question`).
+/// (`hosted_mcp::codex_preamble`). At PreToolUse, it hands
+/// Codex's question tools (`QUESTION_TOOLS`) to question escalation
+/// (`relay::question`) and gives
+/// Desktop the active chat's first Relay MCP `join_relay` call.
 const EVENTS: [&str; 4] = ["Stop", "PostToolUse", "SessionStart", QUESTION_EVENT];
 
 /// The event the question hook runs at, as `hooks.json` names it.
 pub const QUESTION_EVENT: &str = "PreToolUse";
 
-/// The tool the question hook matches: Codex's ask-the-user tool. Codex
-/// 0.154 runs PreToolUse for every function tool, this one included, and a
-/// deny reaches the model as the tool's result instead of the dialog.
-pub const QUESTION_TOOL: &str = "request_user_input";
+/// Codex's ask-the-user tools, checked as exact names by question escalation.
+/// Codex 0.154 runs PreToolUse for every function tool, these included, and
+/// a deny reaches the model as the tool's result instead of the dialog.
+/// Codex 0.180 gives the model `request_user_input_async` in its place: it
+/// posts the question as an `agentMessage` item, returns `{"accepted":true}`
+/// at once and raises no `item/tool/requestUserInput`, so only this hook can
+/// hand its question to the owner's inbox.
+pub const QUESTION_TOOLS: [&str; 2] = ["request_user_input", "request_user_input_async"];
+/// The PreToolUse matcher's question part, covering both `QUESTION_TOOLS`.
+const QUESTION_MATCHER: &str = "request_user_input(_async)?";
+/// The PreToolUse matcher for the stock `agent-relay` MCP entry; a profile's
+/// entry gets its own (`CodexStopHookSettings::entry`).
+#[cfg(test)]
+const PRETOOL_MATCHER: &str = "^(request_user_input(_async)?|mcp__agent[-_]relay__join_relay)$";
+
+/// Whether this tool is the hosted join for this build's MCP entry. Codex can
+/// spell the hyphens in an MCP entry name as underscores in its tool names.
+pub fn is_join_tool(server: &str, tool: &str) -> bool {
+    let Some(name) = tool
+        .strip_prefix("mcp__")
+        .and_then(|tool| tool.strip_suffix("__join_relay"))
+    else {
+        return false;
+    };
+    name.len() == server.len()
+        && name
+            .bytes()
+            .zip(server.bytes())
+            .all(|(actual, expected)| actual == expected || (expected == b'-' && actual == b'_'))
+}
 
 /// How long Codex waits for the question hook, in seconds: past the hook
 /// client's own wait (`cli::codex_stop_hook`, 25 s), which is past the
@@ -78,6 +108,12 @@ pub const QUESTION_TOOL: &str = "request_user_input";
 /// cuts the hook off while a question is being handed over. A hook Codex
 /// does stop, like one that fails, lets the tool run.
 pub const QUESTION_TIMEOUT_SECS: u64 = 30;
+
+/// How long Codex waits for the hook at every other event, in seconds, as
+/// `hooks.json` names it. The hook client's SessionStart wait
+/// (`cli::SESSION_START_TIMEOUT`) and the core's wait for a registration
+/// there are derived from it, so Codex never stops a SessionStart hook.
+pub const HOOK_TIMEOUT_SECS: u64 = 10;
 
 /// Writes `hooks.json` atomically, keeping its mode; `backup` is the copy
 /// kept beside it the first time.
@@ -118,11 +154,11 @@ fn is_empty_hooks(value: &Value) -> bool {
 }
 
 /// Trusts the hook running a command in a Codex home.
-type Trust = Box<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
+type Trust = std::sync::Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
 
 /// Takes the hook running a command out of a Codex home with the edit it is
 /// given, and the trust recorded for it (`trust::untrust_with_app_server`).
-type Untrust = Box<
+type Untrust = std::sync::Arc<
     dyn Fn(&Path, &str, &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> + Send + Sync,
 >;
 
@@ -140,6 +176,7 @@ pub struct CodexStopHookSettings {
     codex_home: PathBuf,
     /// The shell command the hook runs.
     command: String,
+    mcp_server: String,
     inbox: std::sync::Arc<StopHookInbox>,
     trust: Trust,
     /// Refreshes and verifies an already-running owner after disk approval.
@@ -156,6 +193,13 @@ pub struct CodexStopHookSettings {
     /// Whether the start-up refresh (or a change) has run, so a hook not
     /// yet trusted again is still reported as on until it has.
     checked: AtomicBool,
+    /// Whether taking the hook out lets the probe's link go: only the
+    /// default home's settings do, as another home's rules name the same
+    /// link while the default home's hook is on (`homes`).
+    owns_alias: bool,
+    /// Every other shared Codex home, which gets the hook while it is on
+    /// here (`homes`); `None` for the default home's alone.
+    others: Option<homes::OtherHomes>,
 }
 
 impl CodexStopHookSettings {
@@ -171,19 +215,28 @@ impl CodexStopHookSettings {
         CodexStopHookSettings {
             codex_home,
             command,
+            mcp_server: crate::relay::hosted_mcp::MCP.into(),
             inbox,
-            trust: Box::new(move |home, command| {
+            trust: std::sync::Arc::new(move |home, command| {
                 trust::with_app_server(home, command, codex.as_deref())
             }),
-            live_refresh: Box::new(trust::live::refresh),
-            untrust: Box::new(move |home, command, edit| {
+            live_refresh: std::sync::Arc::new(trust::live::refresh),
+            untrust: std::sync::Arc::new(move |home, command, edit| {
                 trust::untrust_with_app_server(home, command, untrust_codex.as_deref(), edit)
             }),
             sandbox: None,
             state_dir: None,
             alias: None,
             checked: AtomicBool::new(false),
+            owns_alias: true,
+            others: None,
         }
+    }
+
+    /// Restricts hosted joins to the MCP entry written for this build.
+    pub(crate) fn with_mcp_server(mut self, server: String) -> Self {
+        self.mcp_server = server;
+        self
     }
 
     /// Also writes [`SandboxRules`] while the hook is on.
@@ -233,9 +286,9 @@ impl CodexStopHookSettings {
         mut self,
         trust: impl Fn(&Path, &str) -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
-        self.trust = Box::new(trust);
+        self.trust = std::sync::Arc::new(trust);
         // Existing setup tests replace disk approval and never contact a real host.
-        self.live_refresh = Box::new(|_, _| Ok(()));
+        self.live_refresh = std::sync::Arc::new(|_, _| Ok(()));
         self
     }
 
@@ -247,7 +300,7 @@ impl CodexStopHookSettings {
             + Sync
             + 'static,
     ) -> Self {
-        self.untrust = Box::new(untrust);
+        self.untrust = std::sync::Arc::new(untrust);
         self
     }
 
@@ -518,14 +571,16 @@ impl CodexStopHookSettings {
         *groups != before
     }
 
-    /// The group the hook adds for `event`: the question hook matches only
-    /// [`QUESTION_TOOL`], with a longer timeout.
+    /// The group the hook adds for `event`: its PreToolUse matcher covers the
+    /// question tools and the managed Relay MCP join, with a longer timeout.
     fn entry(&self, event: &str) -> Value {
         if event == QUESTION_EVENT {
-            return json!({"matcher": QUESTION_TOOL, "hooks": [{"type": "command",
+            let server = self.mcp_server.replace('-', "[-_]");
+            let matcher = format!("^({QUESTION_MATCHER}|mcp__{server}__join_relay)$");
+            return json!({"matcher": matcher, "hooks": [{"type": "command",
                 "command": self.command, "timeout": QUESTION_TIMEOUT_SECS}]});
         }
-        json!({"hooks": [{"type": "command", "command": self.command, "timeout": 10}]})
+        json!({"hooks": [{"type": "command", "command": self.command, "timeout": HOOK_TIMEOUT_SECS}]})
     }
 
     /// Whether this build's hook is in the file, for either event: an
@@ -683,6 +738,9 @@ impl CodexStopHookSettings {
 
     /// The rules no longer need the probe's link.
     fn release_alias(&self) {
+        if !self.owns_alias {
+            return;
+        }
         if let Some(alias) = &self.alias {
             alias.release(crate::relay::probe_alias::User::Codex);
         }
@@ -704,7 +762,17 @@ impl CodexStopHookSettings {
     /// updated app runs a different executable) and trusted again, and put
     /// back when another process took its entries out. With the hook off, a
     /// link left for its rules goes.
+    ///
+    /// Every other shared Codex home is brought along (`homes`): the hook
+    /// is installed and trusted again in each, and taken out of one it was
+    /// put in that is no longer shared.
     pub fn refresh(&self) {
+        self.refresh_here();
+        self.reconcile_other_homes(true);
+    }
+
+    /// [`Self::refresh`] for this settings' own home alone.
+    fn refresh_here(&self) {
         let enabled = self.applies() && self.wanted();
         if !enabled {
             self.release_alias();
@@ -723,6 +791,11 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
             // runs, so it reads as off and turning it on tries again.
             let working = self.inbox.is_ready() || !self.checked.load(Ordering::SeqCst);
             values.insert(SETTING.into(), Value::Bool(self.hook_enabled() && working));
+        } else if self.other_homes_apply() {
+            // No default home, but another shared one: the choice, while
+            // the hook works in one of them.
+            let working = self.other_homes_ready() || !self.checked.load(Ordering::SeqCst);
+            values.insert(SETTING.into(), Value::Bool(self.wanted() && working));
         }
         values
     }
@@ -734,7 +807,11 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
         let Some(enabled) = value.as_bool() else {
             return Some(Err(format!("{SETTING} must be true or false.")));
         };
-        let outcome = if enabled {
+        // With no default home, only the other shared homes take the hook.
+        let here = self.applies() || !self.other_homes_apply();
+        let outcome = if !here {
+            Ok(())
+        } else if enabled {
             self.install()
         } else {
             self.remove()
@@ -744,8 +821,10 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
         if !enabled || outcome.is_ok() {
             self.desired().save(enabled);
         }
-        self.inbox.set_ready(enabled && outcome.is_ok());
+        self.inbox.set_ready(here && enabled && outcome.is_ok());
         self.checked.store(true, Ordering::SeqCst);
+        // Every other shared home follows the choice now in force.
+        self.reconcile_other_homes(true);
         Some(outcome)
     }
 
@@ -756,13 +835,21 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
     /// enough for every rediscovery tick.
     fn reclaim(&self) {
         if self.applies() && self.wanted() && !self.current() {
-            self.refresh();
+            self.refresh_here();
         }
+        // A home shared since gets the hook; one unshared loses it.
+        self.reconcile_other_homes(false);
     }
 
     fn default_on(&self) -> Vec<&'static str> {
-        // A choice already made is not a default to apply.
-        if self.applies() && self.desired().load().is_none() && !self.hook_enabled() {
+        // A choice already made is not a default to apply. With no default
+        // home, a shared other home is where it would go.
+        let offered = if self.applies() {
+            !self.hook_enabled()
+        } else {
+            self.other_homes_apply()
+        };
+        if offered && self.desired().load().is_none() {
             vec![SETTING]
         } else {
             Vec::new()
@@ -786,6 +873,7 @@ fn quoted_program(executable: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::relay::agents::SettingsExtension;
     use crate::relay::conductor;
     use std::sync::Arc;
@@ -1151,7 +1239,7 @@ mod tests {
         }
         assert_eq!(
             value["hooks"][QUESTION_EVENT],
-            json!([theirs, {"matcher": "request_user_input", "hooks": [{"type": "command",
+            json!([theirs, {"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command",
                 "command": ours(), "timeout": 30}]}])
         );
         assert!(settings.current());
@@ -1168,6 +1256,50 @@ mod tests {
         for event in ["Stop", "PostToolUse", "SessionStart"] {
             assert!(value["hooks"].get(event).is_none(), "{event}");
         }
+    }
+
+    /// Codex 0.180 asks with `request_user_input_async`: an install whose
+    /// PreToolUse matcher names only `request_user_input` (as every build
+    /// before this one wrote it) is not current, and a refresh rewrites the
+    /// group with the matcher covering both and trusts it again, so the new
+    /// hash Codex computes for it is approved.
+    #[test]
+    fn an_install_matching_only_the_sync_question_tool_is_brought_up_to_date() {
+        assert_eq!(
+            PRETOOL_MATCHER,
+            "^(request_user_input(_async)?|mcp__agent[-_]relay__join_relay)$"
+        );
+        assert_eq!(
+            QUESTION_TOOLS,
+            ["request_user_input", "request_user_input_async"]
+        );
+        let home = tempfile::tempdir().unwrap();
+        let codex = home.path().join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        let entry = json!({"hooks": [{"type": "command", "command": ours(), "timeout": 10}]});
+        let old = json!({"matcher": "^(request_user_input|mcp__agent[-_]relay__join_relay)$",
+            "hooks": [{"type": "command", "command": ours(), "timeout": 30}]});
+        let earlier = json!({"hooks": {
+            "Stop": [entry], "PostToolUse": [entry], "SessionStart": [entry],
+            "PreToolUse": [old],
+        }});
+        std::fs::write(
+            codex.join("hooks.json"),
+            serde_json::to_vec_pretty(&earlier).unwrap(),
+        )
+        .unwrap();
+        let (settings, trusted, _inbox) = settings(home.path());
+        assert!(!settings.current(), "the sync-only matcher is not current");
+        settings.refresh();
+        let value: Value =
+            serde_json::from_slice(&std::fs::read(codex.join("hooks.json")).unwrap()).unwrap();
+        assert_eq!(
+            value["hooks"][QUESTION_EVENT],
+            json!([{"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command",
+                "command": ours(), "timeout": 30}]}])
+        );
+        assert_eq!(trusted.lock().unwrap().as_slice(), [ours()]);
+        assert!(settings.current());
     }
 
     /// The question hook waits longer than the hook client, which waits
@@ -1929,13 +2061,90 @@ mod tests {
         let questions: Vec<Value> = commands
             .iter()
             .map(|c| {
-                json!({"matcher": QUESTION_TOOL, "hooks": [{"type": "command", "command": c,
+                json!({"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command", "command": c,
                     "timeout": QUESTION_TIMEOUT_SECS}]})
             })
             .collect();
         let value = json!({"hooks": {"Stop": hooks, "PostToolUse": hooks, "SessionStart": hooks,
             QUESTION_EVENT: questions}});
         std::fs::write(home.join(".codex/hooks.json"), value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn refresh_gives_stock_and_profile_joins_separate_hooks() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let commands = build_commands();
+        let stock = settings_for(home.path(), commands[0].clone());
+        let alpha = settings_for(home.path(), commands[2].clone())
+            .with_mcp_server("agent-relay-alpha".into());
+        write_every_event(home.path(), &[commands[0].clone(), commands[2].clone()]);
+
+        stock.install().unwrap();
+        alpha.install().unwrap();
+        assert!(stock.current());
+        assert!(alpha.current());
+        let value = alpha.read().unwrap();
+        let groups = value["hooks"][QUESTION_EVENT].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["matcher"], PRETOOL_MATCHER);
+        assert_eq!(
+            groups[1]["matcher"],
+            "^(request_user_input(_async)?|mcp__agent[-_]relay[-_]alpha__join_relay)$"
+        );
+        for (tool, stock, alpha) in [
+            ("mcp__agent_relay__join_relay", true, false),
+            ("mcp__agent-relay-alpha__join_relay", false, true),
+            ("mcp__agent_relay_alpha__join_relay", false, true),
+            ("mcp__agent_relay_alpha__send_relay_message", false, false),
+            ("mcp__agent_relay_sessions__join_relay", false, false),
+        ] {
+            assert_eq!(is_join_tool("agent-relay", tool), stock, "{tool}");
+            assert_eq!(is_join_tool("agent-relay-alpha", tool), alpha, "{tool}");
+        }
+    }
+
+    #[test]
+    fn refreshing_a_dotted_profile_replaces_its_old_join_matcher() {
+        use crate::relay::{daemon::Config, hosted_mcp, outbound::Build, paths::CorePaths};
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let config = Config {
+            home: home.into(),
+            app_data_dir: home.join("com.agentrelay.desktop.acme.eu"),
+            paths: CorePaths::for_socket(home.join("core.com.agentrelay.desktop.acme.eu.sock"))
+                .unwrap(),
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "test".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        let commands = build_commands();
+        let command = CodexStopHookSettings::command_for_build(
+            &home.join("probe"),
+            &Build::of(&config.app_data_dir),
+            Path::new("/run/agent-relay-acme/relay.sock"),
+        );
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        write_every_event(home, &[commands[0].clone(), command.clone()]);
+        let settings =
+            settings_for(home, command).with_mcp_server(hosted_mcp::server_for(&config));
+
+        settings.refresh();
+
+        assert!(settings.current());
+        let hooks = settings.read().unwrap();
+        let groups = hooks["hooks"][QUESTION_EVENT].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["matcher"], PRETOOL_MATCHER);
+        // This is the name the Desktop MCP installer writes for acme.eu.
+        assert_eq!(
+            groups[1]["matcher"],
+            "^(request_user_input(_async)?|mcp__agent[-_]relay[-_]6a5e7a0e28ce__join_relay)$"
+        );
     }
 
     // Agent Relay, Agent Relay Dev and two profile builds share

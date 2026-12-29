@@ -32,7 +32,7 @@ impl LocalSessions {
                     return Vec::new();
                 }
                 if crate::relay::antigravity::proof::is_antigravity_process(table, current, uid) {
-                    let held = crate::relay::antigravity::proof::held(
+                    let held = crate::relay::antigravity::proof::attributable(
                         &self.config.antigravity,
                         table,
                         current,

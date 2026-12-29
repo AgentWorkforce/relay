@@ -1,0 +1,10 @@
+{
+  "number": 2544,
+  "title": "chore(deps): drop the retired harness-driver dev dependency",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-24T04:58:42Z",
+  "mergeCommit": "9cbb2eaaee53d53caadfb4b3ca3bc81f2eaa7a29",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": false
+}

@@ -29,12 +29,11 @@ pub mod router;
 pub mod runner;
 pub mod stall;
 pub mod stop_hook;
+mod t3;
 pub mod threads;
 pub mod turn_hook;
-// Exact-binding check for Cloud's post-send voice attestation. The network
-// lookup is intentionally not connected until Cloud publishes its route.
-#[allow(dead_code)]
-mod voice;
+// Exact-binding check for Cloud's post-send voice attestation.
+pub(crate) mod voice;
 
 pub use processes::CodexProcessSession;
 pub use router::{CodexRouter, CodexRoutes, QueueError, SystemCodexRoutes};
@@ -390,9 +389,7 @@ impl CodexConfig {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        let codex_home = set("CODEX_HOME")
-            .map(|value| expand(&value, home))
-            .unwrap_or_else(|| home.join(".codex"));
+        let codex_home = default_home(env, home);
         let sqlite_home = set("CODEX_SQLITE_HOME")
             .map(|value| expand(&value, home))
             .unwrap_or_else(|| codex_home.clone());
@@ -411,6 +408,15 @@ impl CodexConfig {
             executable,
         }
     }
+}
+
+/// The desktop's own Codex home: `CODEX_HOME`, else `~/.codex`.
+pub fn default_home(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> PathBuf {
+    env("CODEX_HOME")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|value| expand(&value, home))
+        .unwrap_or_else(|| home.join(".codex"))
 }
 
 /// How many threads discovery lists.
@@ -634,6 +640,8 @@ fn discover_with_signals(
         app_router: Probe::NotAsked,
         live: 0,
     };
+    let t3_threads = t3::threads(config, table, uid, &ids, &process_sessions);
+    live.extend(t3_threads.into_keys());
     if live.len() < ids.len() {
         let held: Vec<_> = process_sessions
             .iter()
@@ -715,6 +723,33 @@ fn session(thread: CodexThread, live: bool, host: Option<String>) -> DiscoveredS
     }
 }
 
+/// Another shared Codex home's threads as sessions, as [`try_discover`]
+/// lists the desktop's own (`docs/design/codex-multiple-homes.md`,
+/// section 2): the 40 most recently updated, newest first, `None` when the
+/// home's database cannot be read. Its threads are reached only through the
+/// queue, so a thread is live only while a trusted Codex of this user that
+/// runs queued messages holds its writer lock under this home's
+/// `thread-writer-locks/` (`processes::queue_drained_in_home`). The app's
+/// window router, the shared app-server and the command watcher stay the
+/// default home's.
+pub fn try_discover_other_home(
+    config: &CodexConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> Option<Vec<DiscoveredSession>> {
+    let threads = threads::read_recent(config, DISCOVERY_LIMIT)?;
+    let live = processes::queue_drained_in_home(table, uid, &config.home);
+    Some(
+        threads
+            .into_iter()
+            .map(|thread| {
+                let is_live = live.contains(&thread.id.to_lowercase());
+                session(thread, is_live, None)
+            })
+            .collect(),
+    )
+}
+
 /// One thread by id, outside the bounded discovery list, for a session
 /// that identified itself on the relay-send socket: archived, sub-agent and
 /// unknown threads are not found. `live` is true: the caller is running in
@@ -775,15 +810,27 @@ pub fn thread_is_live(
     processes::reply_capable(table, uid, thread)
 }
 
-/// The `threads` (lowercased) for which `thread_is_live` holds, from one
-/// pass over the process table.
+/// The `threads` (lowercased) that can still reply, including an unloaded
+/// Windows T3 chat whose backend can reopen the exact thread.
 pub fn live_threads<'a>(
-    _config: &CodexConfig,
+    config: &CodexConfig,
     table: &dyn ProcessTable,
     uid: u32,
     threads: impl IntoIterator<Item = &'a str>,
 ) -> BTreeSet<String> {
-    processes::reply_capable_threads(table, uid, threads)
+    let threads: Vec<_> = threads.into_iter().collect();
+    let mut live = processes::reply_capable_threads(table, uid, threads.iter().copied());
+    if table.start_clock() == crate::relay::process::StartClock::Windows {
+        let remaining = threads
+            .into_iter()
+            .map(str::to_ascii_lowercase)
+            .filter(|id| !live.contains(id) && crate::relay::store::is_uuid(id))
+            .collect();
+        let held = processes::process_sessions(table, uid, &remaining);
+        let t3 = t3::threads(config, table, uid, &remaining, &held);
+        live.extend(self::threads::catalog_ids(config, t3.into_keys()));
+    }
+    live
 }
 
 /// The person's most recently updated Codex threads, newest first (see

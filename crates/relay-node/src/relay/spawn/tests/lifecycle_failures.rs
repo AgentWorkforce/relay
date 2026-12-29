@@ -57,7 +57,11 @@ async fn a_spawn_whose_receipt_cannot_be_saved_still_reports_the_running_agent()
         first,
         wire::action_output(
             "inv_w1",
-            wire::spawned_unconfirmed("w1", Some(&core.config.home), "transport_closed")
+            by_default(wire::spawned_unconfirmed(
+                "w1",
+                Some(&core.config.home),
+                "transport_closed"
+            ))
         )
     );
     assert_eq!(core.store.read(|store| store.registrations.len()), 1);

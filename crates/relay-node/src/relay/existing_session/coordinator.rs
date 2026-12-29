@@ -33,6 +33,20 @@ impl Coordinator {
     }
 
     pub fn inject(&self, request: &Request<'_>) -> Outcome {
+        self.inject_inner(request, None)
+    }
+    pub(crate) fn inject_checked(
+        &self,
+        request: &Request<'_>,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Outcome {
+        self.inject_inner(request, Some(admit))
+    }
+    fn inject_inner(
+        &self,
+        request: &Request<'_>,
+        admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
+    ) -> Outcome {
         match self.gate.eligibility(request.binding) {
             Eligibility::Eligible => {}
             Eligibility::Disabled => return Outcome::Refused(Failure::Disabled),
@@ -63,7 +77,10 @@ impl Coordinator {
                 Ok(Claim::RequestConflict) => Outcome::Refused(Failure::RequestConflict),
                 Ok(Claim::Unclaimed) => Outcome::Retry(Failure::JournalUnavailable),
                 Ok(Claim::Send(command_id)) => {
-                    let outcome = adapter.inject(request, &command_id);
+                    let outcome = match admit {
+                        Some(admit) => adapter.inject_checked(request, &command_id, admit),
+                        None => adapter.inject(request, &command_id),
+                    };
                     if self
                         .journal
                         .settle(request, &command_id, &outcome, false)

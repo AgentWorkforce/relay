@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 mod codex_hook;
 mod codex_runtime;
@@ -26,12 +27,16 @@ mod macos_args_bench;
 mod macos_signing;
 mod snapshot;
 pub(crate) use codex_hook::{has_unambiguous_codex_hook_writer, with_codex_hook_rollout};
-pub(crate) use codex_runtime::{codex_runtime_proofs, trusted_codex_host, CodexRuntimeProof};
+pub(crate) use codex_runtime::{
+    codex_runtime_proofs, lock_in_home, trusted_codex_host, CodexRuntimeProof,
+};
 pub use command_line::CommandLine;
 pub use fake::{FakeProcess, FakeProcesses};
 pub use snapshot::ProcessSnapshot;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 mod signature_cache;
+#[cfg(windows)]
+mod windows_signing;
 
 /// How far up a process tree a caller is followed.
 pub const MAX_ANCESTRY: usize = 64;
@@ -79,6 +84,38 @@ pub enum StartClock {
     Windows,
 }
 
+/// When `process` started, in milliseconds since the epoch. Linux counts
+/// clock ticks since boot, read against the boot time in `/proc/stat`;
+/// `None` where that cannot be read.
+pub(crate) fn start_epoch_ms(clock: StartClock, process: &ProcessInfo) -> Option<i64> {
+    match clock {
+        StartClock::Micros | StartClock::Windows => i64::try_from(process.start / 1_000).ok(),
+        StartClock::Ticks => linux_boot_ms_and_tick_rate().and_then(|(boot_ms, ticks)| {
+            let since_boot = i64::try_from(process.start.checked_mul(1_000)? / ticks).ok()?;
+            boot_ms.checked_add(since_boot)
+        }),
+    }
+}
+
+/// The boot time in milliseconds since the epoch, on Linux. Its process
+/// start times count `USER_HZ` ticks, which Linux fixes at 100 a second.
+#[cfg(target_os = "linux")]
+fn linux_boot_ms_and_tick_rate() -> Option<(i64, u64)> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let boot: i64 = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some((boot.saturating_mul(1_000), 100))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_boot_ms_and_tick_rate() -> Option<(i64, u64)> {
+    None
+}
+
 pub trait ProcessTable: Send + Sync {
     /// An authoritative view for caller authentication. Discovery snapshots
     /// may retain facts from before a native session opened its descriptor.
@@ -87,6 +124,8 @@ pub trait ProcessTable: Send + Sync {
         None
     }
     fn process(&self, pid: i32) -> Option<ProcessInfo>;
+    #[cfg(test)]
+    fn after_first_caller_read(&self) {}
     /// Whether the kernel positively reports that `pid` no longer exists.
     /// A failed or incomplete process lookup is not evidence of death.
     fn process_gone(&self, _pid: i32) -> bool {
@@ -142,12 +181,34 @@ pub trait ProcessTable: Send + Sync {
     fn is_trusted_copilot_bundle(&self, _bundle: &Path) -> bool {
         false
     }
-    /// Google-signed Antigravity desktop code, checked against its live process.
+    /// Google's installed Antigravity desktop code, checked against its live
+    /// process: on macOS validly signed by Google; on Linux in the folder
+    /// Google's `.deb` installs to (`process::linux::in_antigravity_install`),
+    /// owned by root or this user and writable by no one else; on Windows in
+    /// Antigravity's install folder and Authenticode-signed by Google LLC.
     fn is_trusted_antigravity(&self, _pid: i32, _executable: &Path) -> bool {
         false
     }
+    /// The install folder (`Antigravity.app`, `/opt/Antigravity`,
+    /// `…\Programs\antigravity`) as a whole.
     fn is_trusted_antigravity_bundle(&self, _bundle: &Path) -> bool {
         false
+    }
+    /// Google's `agy` CLI, the running image of `pid`: on macOS validly
+    /// signed by Google (team `EQHXZ8M8AV`, identifier `cli`), on the file
+    /// and on the live process; on Linux where Google's installer puts it
+    /// (`process::linux::in_agy_install`), owned by root or this user and
+    /// writable by no one else; on Windows Authenticode-signed by Google LLC.
+    fn is_trusted_antigravity_cli(&self, _pid: i32, _executable: &Path) -> bool {
+        false
+    }
+    /// The managed Antigravity hook helper, the running image of `pid`.
+    /// macOS proves it with the helper's signature and Windows as this
+    /// program's own file or an identical copy (`is_trusted_relay_helper`);
+    /// Linux compares the running image with this core's. Kept apart from
+    /// `is_trusted_relay_helper` so the Linux proof enables no other hook.
+    fn is_trusted_antigravity_helper(&self, pid: i32, executable: &Path) -> bool {
+        self.is_trusted_relay_helper(pid, executable)
     }
     /// The running host must still name the bundle whose seal was checked.
     fn is_trusted_copilot_host(&self, pid: i32, executable: &Path, bundle: &Path) -> bool {
@@ -157,6 +218,18 @@ pub trait ProcessTable: Send + Sync {
             && self.executable(pid).as_deref() == Some(executable)
     }
     fn is_trusted_relay_helper(&self, _pid: i32, _executable: &Path) -> bool {
+        false
+    }
+    /// The shell a hook runner starts a hook command with, where the runner
+    /// cannot start the command itself: Copilot on Windows runs each hook as
+    /// `powershell.exe -nop -nol -c <command>`. Unix runners `exec` the
+    /// command, so no Unix table trusts a shell in between.
+    fn is_trusted_hook_shell(&self, _pid: i32, _executable: &Path) -> bool {
+        false
+    }
+    /// Trusted built-in explicit-read helper. Kept separate so adding a
+    /// platform proof here cannot enable unrelated native hook authorities.
+    fn is_trusted_native_read_helper(&self, _pid: i32, _executable: &Path) -> bool {
         false
     }
     /// The process's arguments and environment, from one read of it.
@@ -175,6 +248,11 @@ pub trait ProcessTable: Send + Sync {
     }
     /// The paths of the files the process has open.
     fn open_files(&self, pid: i32) -> Vec<PathBuf>;
+    /// Use this when a completed empty scan has a different meaning from an
+    /// incomplete one.
+    fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, OpenFilesError> {
+        Ok(self.open_files(pid))
+    }
     /// Each open file with the birth time of the inode the process holds.
     /// The default stats `open_files` paths. System tables override it so a
     /// path replaced after the descriptor was opened cannot change the age.
@@ -186,6 +264,26 @@ pub trait ProcessTable: Send + Sync {
                 path,
             })
             .collect()
+    }
+    /// The scan outcome together with the held files' inode information.
+    fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        Ok(self.opened_files(pid))
+    }
+    /// Scan within the caller's deadline. Windows can stop waiting for
+    /// the kernel walk when it expires. Synchronous tables check on return.
+    fn scan_opened_files_before(
+        &self,
+        pid: i32,
+        deadline: Instant,
+    ) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        if Instant::now() >= deadline {
+            return Err(OpenFilesError::TimedOut);
+        }
+        let files = self.scan_opened_files(pid)?;
+        if Instant::now() >= deadline {
+            return Err(OpenFilesError::TimedOut);
+        }
+        Ok(files)
     }
     fn cwd(&self, pid: i32) -> Option<PathBuf>;
     /// Whether the kernel reports a listening TCP socket on this exact
@@ -213,6 +311,14 @@ pub trait ProcessTable: Send + Sync {
 pub struct OpenedFile {
     pub path: PathBuf,
     pub birth_ns: Option<i128>,
+}
+
+/// Why the process table could not finish an open-file scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenFilesError {
+    TimedOut,
+    Saturated,
+    Unavailable,
 }
 
 /// Whether Claude Code's recorded `procStart` names this very process, so a
@@ -305,11 +411,19 @@ pub fn codex_locked_threads(
     table: &dyn ProcessTable,
     pid: i32,
 ) -> std::collections::BTreeSet<String> {
-    table
-        .open_files(pid)
+    scan_codex_locked_threads(table, pid).unwrap_or_default()
+}
+
+/// The writer locks from a completed open-file scan.
+pub(crate) fn scan_codex_locked_threads(
+    table: &dyn ProcessTable,
+    pid: i32,
+) -> Result<BTreeSet<String>, OpenFilesError> {
+    let files = table.scan_open_files(pid)?;
+    Ok(files
         .iter()
         .filter_map(|path| codex_thread_of_lock(path))
-        .collect()
+        .collect())
 }
 
 /// The thread after the last `resume` in `arguments`.
@@ -342,7 +456,10 @@ pub fn trusted_grok_executable(executable: &Path) -> bool {
 
 /// The file that makes `pid` Claude Code, from the kernel's executable: the
 /// executable itself when it is named `claude` (`claude.exe` on Windows) or
-/// is a native-installer build `…/claude/versions/<version>`; or, under a
+/// is a native-installer build `…/claude/versions/<version>`; npm's native
+/// binary, once resolved to `…/@anthropic-ai/claude-code/bin/claude.exe`
+/// (the name it has on every platform; a `claude.exe` anywhere else is
+/// not Claude Code outside Windows); or, under a
 /// JavaScript runtime (`node`, `bun`), the script it runs, once resolved to
 /// a file inside Anthropic's `@anthropic-ai/claude-code` package.
 pub fn claude_program_file(
@@ -353,6 +470,11 @@ pub fn claude_program_file(
     let name = executable.file_name()?.to_str()?;
     if crate::relay::claude_dirs::is_claude_name(name) {
         return Some(executable.to_path_buf());
+    }
+    if name == "claude.exe" {
+        return std::fs::canonicalize(executable)
+            .ok()
+            .filter(|program| crate::relay::claude_dirs::is_npm_native_claude(program));
     }
     let parent = executable.parent();
     let versions = parent
@@ -451,7 +573,7 @@ pub fn codex_selection_is_ambiguous(table: &dyn ProcessTable, pid: i32, uid: u32
 enum RolloutProof {
     /// `session_meta` for this thread with no parent and no subagent spawn.
     Root,
-    /// `thread_source: subagent`, and both parent fields name this parent.
+    /// A subagent or guardian review with consistent parent metadata.
     Subagent(String),
 }
 
@@ -474,9 +596,9 @@ pub(crate) fn rollout_thread_of_path(path: &Path) -> Option<String> {
 /// How the first record of an open rollout describes `thread`.
 ///
 /// Anything that is not a small `session_meta` for that exact thread is
-/// `None`. A subagent record whose two parent fields disagree is `None`, so
-/// it cannot explain an extra lock. The conversation after the first record
-/// is never read.
+/// `None`. A child record with inconsistent parent or source metadata is
+/// `None`, so it cannot explain an extra lock. The conversation after the
+/// first record is never read.
 fn rollout_proof(path: &Path, thread: &str) -> Option<RolloutProof> {
     const MAX_HEADER: u64 = 128 * 1024;
     let file = std::fs::File::open(path).ok()?;
@@ -503,13 +625,18 @@ fn rollout_proof(path: &Path, thread: &str) -> Option<RolloutProof> {
         .pointer("/source/subagent/thread_spawn/parent_thread_id")
         .and_then(|value| value.as_str())
         .map(|value| value.to_lowercase());
-    let subagent = payload
+    let thread_source = payload
         .get("thread_source")
-        .and_then(|value| value.as_str())
-        == Some("subagent");
-    if subagent {
+        .and_then(|value| value.as_str());
+    if matches!(thread_source, Some("subagent" | "guardian_review")) {
         let parent = recorded_parent.filter(|parent| crate::relay::store::is_uuid(parent))?;
-        if spawn_parent.as_ref() != Some(&parent) || parent == thread {
+        // Codex records a guardian review's parent only in session_meta.
+        let consistent_source = if thread_source == Some("guardian_review") {
+            payload.get("source") == Some(&serde_json::json!({"subagent": {"other": "guardian"}}))
+        } else {
+            spawn_parent.as_ref() == Some(&parent)
+        };
+        if !consistent_source || parent == thread {
             return None;
         }
         return Some(RolloutProof::Subagent(parent));
@@ -698,23 +825,71 @@ pub(crate) fn codex_process_vouches_for_thread(
     pid: i32,
     thread: &str,
 ) -> bool {
+    codex_writer_scope(table, pid, thread, None).is_some()
+}
+
+/// A pointer needs proof before its command runs. A shared app-server has
+/// to attest the individual tool call, which cannot be checked yet.
+pub(crate) fn codex_process_vouches_for_reader(
+    table: &dyn ProcessTable,
+    pid: i32,
+    thread: &str,
+    deadline: Option<Instant>,
+) -> bool {
+    matches!(
+        codex_writer_scope(table, pid, thread, deadline),
+        Some(CodexWriterScope::Thread)
+    )
+}
+
+enum CodexWriterScope {
+    Thread,
+    SharedAppServer,
+}
+
+fn codex_writer_scope(
+    table: &dyn ProcessTable,
+    pid: i32,
+    thread: &str,
+    deadline: Option<Instant>,
+) -> Option<CodexWriterScope> {
     let thread = thread.to_lowercase();
-    let files = table.opened_files(pid);
+    let files = match deadline {
+        Some(deadline) => table.scan_opened_files_before(pid, deadline),
+        None => table.scan_opened_files(pid),
+    }
+    .ok()?;
+    let locks = codex_writer_locks(&files);
     let app_server = table.arguments(pid).iter().any(|arg| arg == "app-server");
-    vouches_from(&files, app_server, &thread)
+    if !vouches_from(&files, &locks, app_server, &thread) {
+        return None;
+    }
+    Some(if app_server && locks.len() > 1 {
+        CodexWriterScope::SharedAppServer
+    } else {
+        CodexWriterScope::Thread
+    })
+}
+
+fn codex_writer_locks(files: &[OpenedFile]) -> BTreeSet<String> {
+    files
+        .iter()
+        .filter_map(|file| codex_thread_of_lock(&file.path))
+        .collect()
 }
 
 /// [`codex_process_vouches_for_thread`] from one observation of the
 /// process's open files.
-fn vouches_from(files: &[OpenedFile], app_server: bool, thread: &str) -> bool {
-    let locked = files
-        .iter()
-        .filter_map(|file| codex_thread_of_lock(&file.path))
-        .collect::<BTreeSet<_>>();
+fn vouches_from(
+    files: &[OpenedFile],
+    locked: &BTreeSet<String>,
+    app_server: bool,
+    thread: &str,
+) -> bool {
     if app_server || locked.len() == 1 {
         locked.contains(thread)
     } else {
-        cli_multilock_vouches(&locked, thread, files)
+        cli_multilock_vouches(locked, thread, files)
     }
 }
 
@@ -750,62 +925,94 @@ pub enum CodexTag {
 /// so a chat opened between two reads can neither pass the gate nor be
 /// picked.
 pub fn codex_tagged_caller(table: &dyn ProcessTable, pid: i32, uid: u32) -> CodexTag {
-    let Some(caller) = table.process(pid).filter(|p| p.uid == uid) else {
-        return CodexTag::Nobody;
+    let (tag, reason) = codex_tagged_caller_diagnostic(table, pid, uid);
+    if let Some(reason) = reason {
+        crate::relay::diagnostics::attribution_refused(pid, reason);
+    }
+    tag
+}
+
+/// Same decision and process reads as `codex_tagged_caller`, with the exact
+/// refusal check retained for diagnostics. No tag or command text escapes.
+fn codex_tagged_caller_diagnostic(
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+) -> (CodexTag, Option<&'static str>) {
+    let refuse = |tag, reason| (tag, Some(reason));
+    let Some(caller) = table.process(pid) else {
+        return refuse(CodexTag::Nobody, "codex_tag_caller_unreadable");
     };
-    let Some(thread) = table
-        .environment_var(pid, "CODEX_THREAD_ID")
-        .map(|thread| thread.to_lowercase())
-        .filter(|thread| crate::relay::store::is_uuid(thread))
-    else {
-        return CodexTag::Nobody;
+    if caller.uid != uid {
+        return refuse(CodexTag::Nobody, "codex_tag_caller_wrong_user");
+    }
+    let Some(thread) = table.environment_var(pid, "CODEX_THREAD_ID") else {
+        return refuse(CodexTag::Nobody, "codex_tag_thread_id_unreadable");
     };
+    let thread = thread.to_lowercase();
+    if !crate::relay::store::is_uuid(&thread) {
+        return refuse(CodexTag::Nobody, "codex_tag_thread_id_invalid");
+    }
     let mut current = pid;
+    let mut untrusted_codex = false;
     for _ in 0..MAX_ANCESTRY {
         if current <= 1 {
-            return CodexTag::Nobody;
+            return refuse(
+                CodexTag::Nobody,
+                if untrusted_codex {
+                    "codex_tag_executable_untrusted"
+                } else {
+                    "codex_tag_no_trusted_ancestor"
+                },
+            );
         }
-        let Some(process) = table.process(current).filter(|p| p.uid == uid) else {
-            return CodexTag::Nobody;
+        let Some(process) = table.process(current) else {
+            return refuse(CodexTag::Nobody, "codex_tag_ancestor_unreadable");
         };
-        if table
-            .executable(current)
-            .is_some_and(|exe| table.is_trusted_codex(&exe))
-        {
+        if process.uid != uid {
+            return refuse(CodexTag::Nobody, "codex_tag_ancestor_wrong_user");
+        }
+        let executable = table.executable(current);
+        let named_codex = executable
+            .as_ref()
+            .is_some_and(|exe| exe.file_stem().is_some_and(|n| n == "codex"));
+        if executable.is_some_and(|exe| table.is_trusted_codex(&exe)) {
             let files = table.opened_files(current);
             let app_server = table
                 .arguments(current)
                 .iter()
                 .any(|arg| arg == "app-server");
-            let locks = files
-                .iter()
-                .filter_map(|file| codex_thread_of_lock(&file.path))
-                .collect::<BTreeSet<_>>();
+            let locks = codex_writer_locks(&files);
             let same =
                 table.process(current) == Some(process) && table.process(pid) == Some(caller);
             if !same {
-                return CodexTag::Nobody;
+                return refuse(CodexTag::Nobody, "codex_tag_process_changed");
             }
             if app_server && locks.len() > 1 {
                 return match table.executable(current) {
-                    Some(executable) if locks.contains(&thread) => CodexTag::Shared {
-                        thread,
-                        executable,
-                        app_server: process,
-                        caller,
-                    },
-                    _ => CodexTag::Ambiguous,
+                    Some(executable) if locks.contains(&thread) => (
+                        CodexTag::Shared {
+                            thread,
+                            executable,
+                            app_server: process,
+                            caller,
+                        },
+                        None,
+                    ),
+                    Some(_) => refuse(CodexTag::Ambiguous, "codex_tag_thread_lock_missing"),
+                    None => refuse(CodexTag::Ambiguous, "codex_tag_executable_unreadable"),
                 };
             }
-            return if vouches_from(&files, app_server, &thread) {
-                CodexTag::Named(thread)
+            return if vouches_from(&files, &locks, app_server, &thread) {
+                (CodexTag::Named(thread), None)
             } else {
-                CodexTag::Nobody
+                refuse(CodexTag::Nobody, "codex_tag_thread_not_vouched")
             };
         }
+        untrusted_codex |= named_codex;
         current = process.parent;
     }
-    CodexTag::Nobody
+    refuse(CodexTag::Nobody, "codex_tag_ancestry_limit")
 }
 
 fn subagent_chain_reaches(
@@ -957,8 +1164,12 @@ pub struct SystemProcesses {
     copilot_signatures: macos_signing::SignatureCache,
     #[cfg(target_os = "macos")]
     antigravity_signatures: macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    antigravity_cli_signatures: macos_signing::SignatureCache,
     #[cfg(windows)]
     windows: windows::Cache,
+    #[cfg(windows)]
+    windows_signatures: windows_signing::SignatureCache,
 }
 
 #[cfg(target_os = "linux")]
@@ -1064,6 +1275,85 @@ mod macos {
         };
         let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
         (end > 0).then(|| PathBuf::from(String::from_utf8_lossy(&bytes[..end]).into_owned()))
+    }
+
+    fn fd_list_count(read: c_int, errno: c_int, capacity: usize) -> Result<usize, OpenFilesError> {
+        let bytes = usize::try_from(read).map_err(|_| OpenFilesError::Unavailable)?;
+        let size = size_of::<libc::proc_fdinfo>();
+        if (bytes == 0 && errno != 0) || bytes % size != 0 || bytes / size > capacity {
+            return Err(OpenFilesError::Unavailable);
+        }
+        Ok(bytes / size)
+    }
+
+    fn open_vnodes(pid: i32, complete: bool) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        // SAFETY: a size query with a null buffer.
+        let bytes =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if bytes <= 0 {
+            return Err(OpenFilesError::Unavailable);
+        }
+        let count = bytes as usize / size_of::<libc::proc_fdinfo>() + 16;
+        let capacity = c_int::try_from(count * size_of::<libc::proc_fdinfo>())
+            .map_err(|_| OpenFilesError::Unavailable)?;
+        // SAFETY: the descriptor structs are plain data and the buffer
+        // holds capacity bytes. libproc returns zero both for an error
+        // and for no descriptors, so read this thread's errno immediately.
+        let mut descriptors: Vec<libc::proc_fdinfo> =
+            (0..count).map(|_| unsafe { zeroed() }).collect();
+        let (read, errno) = unsafe {
+            let errno = libc::__error();
+            *errno = 0;
+            let read = libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                descriptors.as_mut_ptr().cast(),
+                capacity,
+            );
+            (read, *errno)
+        };
+        let read_count = fd_list_count(read, errno, count)?;
+        // A full buffer may omit descriptors opened since the size query.
+        if complete && read_count == count {
+            return Err(OpenFilesError::Unavailable);
+        }
+        descriptors.truncate(read_count);
+        let mut files = Vec::new();
+        for descriptor in descriptors {
+            if descriptor.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                continue;
+            }
+            match open_vnode(pid, descriptor.proc_fd) {
+                Ok(file) => files.push(file),
+                Err(error) if complete => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(files)
+    }
+
+    fn open_vnode(pid: i32, fd: i32) -> Result<OpenedFile, OpenFilesError> {
+        // SAFETY: the zeroed plain-data struct is sized for the call.
+        let mut info: VnodeFdInfoWithPath = unsafe { zeroed() };
+        let expected = size_of::<VnodeFdInfoWithPath>() as c_int;
+        let read = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd,
+                PROC_PIDFDVNODEPATHINFO,
+                (&mut info as *mut VnodeFdInfoWithPath).cast(),
+                expected,
+            )
+        };
+        if read != expected {
+            return Err(OpenFilesError::Unavailable);
+        }
+        let path = path_of(&info.pvip).ok_or(OpenFilesError::Unavailable)?;
+        let stat = &info.pvip.vip_vi.vi_stat;
+        let birth_ns = (stat.vst_birthtime > 0)
+            .then_some(stat.vst_birthtime as i128 * 1_000_000_000 + stat.vst_birthtimensec as i128);
+        Ok(OpenedFile { path, birth_ns })
     }
 
     /// `KERN_PROCARGS2`: argc, the executable path, argv, then the
@@ -1209,6 +1499,11 @@ mod macos {
         fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
             macos_signing::trusted_antigravity_bundle(bundle)
         }
+        fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
+            self.antigravity_cli_signatures
+                .trusted_antigravity_cli(executable)
+                && macos_signing::trusted_antigravity_cli_process(pid)
+        }
         fn is_trusted_copilot_bundle(&self, bundle: &Path) -> bool {
             macos_signing::trusted_copilot_bundle(bundle)
         }
@@ -1221,6 +1516,11 @@ mod macos {
             })
         }
         fn is_trusted_relay_helper(&self, pid: i32, _executable: &Path) -> bool {
+            macos_signing::trusted_relay_helper(pid)
+        }
+        fn is_trusted_native_read_helper(&self, pid: i32, _executable: &Path) -> bool {
+            // Explicit read proof uses this build's signed Relay helper;
+            // unknown process tables do not inherit this platform proof.
             macos_signing::trusted_relay_helper(pid)
         }
 
@@ -1260,57 +1560,7 @@ mod macos {
         }
 
         fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
-            // SAFETY: a size query with a null buffer.
-            let bytes = unsafe {
-                libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
-            };
-            if bytes <= 0 {
-                return Vec::new();
-            }
-            let count = bytes as usize / size_of::<libc::proc_fdinfo>() + 16;
-            // SAFETY: plain-data structs.
-            let mut descriptors: Vec<libc::proc_fdinfo> =
-                (0..count).map(|_| unsafe { zeroed() }).collect();
-            let read = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    descriptors.as_mut_ptr().cast(),
-                    (count * size_of::<libc::proc_fdinfo>()) as c_int,
-                )
-            };
-            if read <= 0 {
-                return Vec::new();
-            }
-            descriptors.truncate(read as usize / size_of::<libc::proc_fdinfo>());
-            descriptors
-                .iter()
-                .filter(|d| d.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
-                .filter_map(|d| {
-                    // SAFETY: a zeroed plain-data struct, sized for the call.
-                    let mut info: VnodeFdInfoWithPath = unsafe { zeroed() };
-                    let expected = size_of::<VnodeFdInfoWithPath>() as c_int;
-                    let read = unsafe {
-                        libc::proc_pidfdinfo(
-                            pid,
-                            d.proc_fd,
-                            PROC_PIDFDVNODEPATHINFO,
-                            (&mut info as *mut VnodeFdInfoWithPath).cast(),
-                            expected,
-                        )
-                    };
-                    (read == expected).then(|| {
-                        let path = path_of(&info.pvip)?;
-                        let stat = &info.pvip.vip_vi.vi_stat;
-                        let birth_ns = (stat.vst_birthtime > 0).then_some(
-                            stat.vst_birthtime as i128 * 1_000_000_000
-                                + stat.vst_birthtimensec as i128,
-                        );
-                        Some(OpenedFile { path, birth_ns })
-                    })?
-                })
-                .collect()
+            open_vnodes(pid, false).unwrap_or_default()
         }
 
         fn open_files(&self, pid: i32) -> Vec<PathBuf> {
@@ -1318,6 +1568,18 @@ mod macos {
                 .into_iter()
                 .map(|file| file.path)
                 .collect()
+        }
+
+        fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, OpenFilesError> {
+            Ok(self
+                .scan_opened_files(pid)?
+                .into_iter()
+                .map(|file| file.path)
+                .collect())
+        }
+
+        fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
+            open_vnodes(pid, true)
         }
 
         fn cwd(&self, pid: i32) -> Option<PathBuf> {
@@ -1390,6 +1652,30 @@ mod macos {
 
         fn start_clock(&self) -> StartClock {
             StartClock::Micros
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn an_empty_descriptor_list_distinguishes_success_from_error() {
+            assert_eq!(fd_list_count(0, 0, 16), Ok(0));
+            assert_eq!(
+                fd_list_count(0, libc::EPERM, 16),
+                Err(OpenFilesError::Unavailable)
+            );
+            assert_eq!(fd_list_count(1, 0, 16), Err(OpenFilesError::Unavailable));
+        }
+
+        #[test]
+        fn an_unreadable_descriptor_is_unavailable() {
+            let pid = std::process::id() as i32;
+            assert!(matches!(
+                open_vnode(pid, -1),
+                Err(OpenFilesError::Unavailable)
+            ));
         }
     }
 }
@@ -1493,6 +1779,70 @@ mod tests {
         table
     }
 
+    #[test]
+    fn codex_tag_refusals_identify_checks_before_the_transcript_witness() {
+        let table = table();
+        assert_eq!(codex_tagged_caller_diagnostic(&table, 200, UID).1, None);
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 999, UID).1,
+            Some("codex_tag_caller_unreadable")
+        );
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 200, UID + 1).1,
+            Some("codex_tag_caller_wrong_user")
+        );
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&200)
+            .unwrap()
+            .environment
+            .clear();
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 200, UID).1,
+            Some("codex_tag_thread_id_unreadable")
+        );
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&200)
+            .unwrap()
+            .environment
+            .insert("CODEX_THREAD_ID".into(), "invalid".into());
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 200, UID).1,
+            Some("codex_tag_thread_id_invalid")
+        );
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&200)
+            .unwrap()
+            .environment
+            .insert("CODEX_THREAD_ID".into(), OTHER.into());
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 200, UID).1,
+            Some("codex_tag_thread_not_vouched")
+        );
+        {
+            let mut all = table.processes.lock().unwrap();
+            let host = all.get_mut(&100).unwrap();
+            host.arguments = vec!["codex".into(), "app-server".into()];
+            host.open_files = vec![lock(THREAD), lock("019a0000-0000-7000-8000-000000000003")];
+        }
+        let (tag, reason) = codex_tagged_caller_diagnostic(&table, 200, UID);
+        assert_eq!(tag, CodexTag::Ambiguous);
+        assert_eq!(reason, Some("codex_tag_thread_lock_missing"));
+        table.trusted_codex.lock().unwrap().clear();
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 200, UID).1,
+            Some("codex_tag_executable_untrusted")
+        );
+    }
+
     // OutboundTests.testDirectCodexResolutionUsesThePeerThreadEnvironment,
     // testCodexDiscoveryRefusesUnknownOrMismatchedThreadEnvironment and
     // test_codex_environment_requires_a_trusted_ancestor.
@@ -1530,6 +1880,45 @@ mod tests {
             .unwrap()
             .open_files = vec![lock(THREAD), lock(OTHER)];
         assert_eq!(codex_caller_thread(&table, 200, UID), None);
+    }
+
+    #[test]
+    fn a_separate_codex_host_cannot_borrow_a_running_threads_writer_lock() {
+        let table = table();
+        assert_eq!(
+            codex_tagged_caller(&table, 200, UID),
+            CodexTag::Named(THREAD.into())
+        );
+
+        // An independent host can use its own writer lock. It does not
+        // inherit the other live host's proof even with the same binary.
+        table.insert(
+            300,
+            FakeProcess {
+                parent: 1,
+                uid: UID,
+                start: 30,
+                executable: Some(codex()),
+                arguments: vec!["codex".into(), "app-server".into()],
+                open_files: vec![lock(OTHER)],
+                ..FakeProcess::default()
+            },
+        );
+        let tool = |thread: &str| FakeProcess {
+            parent: 300,
+            uid: UID,
+            start: 40,
+            executable: Some("/bin/zsh".into()),
+            environment: [("CODEX_THREAD_ID".to_string(), thread.to_string())].into(),
+            ..FakeProcess::default()
+        };
+        table.insert(400, tool(THREAD));
+        assert_eq!(codex_tagged_caller(&table, 400, UID), CodexTag::Nobody);
+        table.insert(400, tool(OTHER));
+        assert_eq!(
+            codex_tagged_caller(&table, 400, UID),
+            CodexTag::Named(OTHER.into())
+        );
     }
 
     #[test]
@@ -1728,6 +2117,8 @@ mod tests {
             "/usr/bin/python3",
             "/home/me/versions/2.1.319",
             "/home/me/claude/other/2.1.319",
+            "/usr/bin/claude.exe",
+            "/nonexistent/@anthropic-ai/claude-code/bin/claude.exe",
         ] {
             assert_eq!(
                 claude_program_file(Path::new(executable), &args(&["claude"]), None),
@@ -1828,6 +2219,84 @@ mod tests {
             },
         );
         assert!(!trusted_claude_process(&table, 300));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_native_claude_is_trusted_only_inside_anthropics_package() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let executable = |path: &Path, mode: u32| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            std::fs::canonicalize(path).unwrap()
+        };
+        // `npm i -g @anthropic-ai/claude-code` links its platform binary to
+        // `bin/claude.exe`, which the kernel reports as the executable.
+        let native = executable(
+            &root
+                .path()
+                .join("lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
+            0o755,
+        );
+        assert_eq!(
+            claude_program_file(&native, &[], None),
+            Some(native.clone())
+        );
+        // A path that reaches it through a link resolves to the package.
+        let link = root.path().join("claude.exe");
+        std::os::unix::fs::symlink(&native, &link).unwrap();
+        assert_eq!(claude_program_file(&link, &[], None), Some(native.clone()));
+        let table = FakeProcesses::default();
+        let at = |executable: &Path| FakeProcess {
+            parent: 1,
+            uid: UID,
+            start: 1,
+            executable: Some(executable.to_path_buf()),
+            ..FakeProcess::default()
+        };
+        table.insert(300, at(&native));
+        assert!(trusted_claude_process(&table, 300));
+        // Writable by its group or others: not trusted.
+        for mode in [0o775, 0o757] {
+            std::fs::set_permissions(&native, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!trusted_claude_process(&table, 300), "{mode:o}");
+        }
+        // A `claude.exe` anywhere but the package's `bin` is not Claude
+        // Code, however safe its permissions.
+        for elsewhere in [
+            "bin/claude.exe",
+            "lib/node_modules/@anthropic-ai/claude-code/claude.exe",
+            "lib/node_modules/@anthropic-ai/other/bin/claude.exe",
+            "lib/node_modules/claude-code/bin/claude.exe",
+            "lib/node_modules/@anthropic-ai/claude-code/bin/x/claude.exe",
+        ] {
+            let path = executable(&root.path().join(elsewhere), 0o755);
+            assert_eq!(claude_program_file(&path, &[], None), None, "{elsewhere}");
+            table.insert(300, at(&path));
+            assert!(!trusted_claude_process(&table, 300), "{elsewhere}");
+        }
+        // A link named for the package that leads elsewhere is judged by
+        // its target.
+        let decoy = root
+            .path()
+            .join("decoy/@anthropic-ai/claude-code/bin/claude.exe");
+        std::fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+        let outside = executable(&root.path().join("outside/claude.exe"), 0o755);
+        std::os::unix::fs::symlink(&outside, &decoy).unwrap();
+        assert_eq!(claude_program_file(&decoy, &[], None), None);
+        // Missing: nothing to resolve.
+        assert_eq!(
+            claude_program_file(
+                &root
+                    .path()
+                    .join("gone/@anthropic-ai/claude-code/bin/claude.exe"),
+                &[],
+                None
+            ),
+            None
+        );
     }
 
     const CHILD: &str = "019a0000-0000-7000-8000-000000000003";
@@ -1975,6 +2444,102 @@ mod tests {
             codex_caller_thread(&table, 200, UID).as_deref(),
             Some(OTHER)
         );
+    }
+
+    #[test]
+    fn a_root_tool_child_keeps_its_thread_with_guardian_review_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_rollout = write_rollout(dir.path(), THREAD, &root_header(THREAD));
+        born_after(&root_rollout);
+        let child_rollout = write_rollout(dir.path(), OTHER, &subagent_header(OTHER, THREAD));
+        let guardian_rollout = rollout_path(dir.path(), CHILD);
+        let table = table();
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&100)
+            .unwrap()
+            .open_files = vec![
+            lock(THREAD),
+            lock(OTHER),
+            lock(CHILD),
+            root_rollout,
+            child_rollout,
+            guardian_rollout.clone(),
+        ];
+        let guardian_source = serde_json::json!({"subagent": {"other": "guardian"}});
+        for (thread_source, parent, source, expected) in [
+            (
+                "guardian_review",
+                Some(THREAD),
+                guardian_source.clone(),
+                CodexTag::Named(THREAD.into()),
+            ),
+            (
+                "guardian_review",
+                Some(OTHER),
+                guardian_source.clone(),
+                CodexTag::Named(THREAD.into()),
+            ),
+            (
+                "guardian_review",
+                None,
+                guardian_source.clone(),
+                CodexTag::Nobody,
+            ),
+            (
+                "guardian_review",
+                Some(CHILD),
+                guardian_source.clone(),
+                CodexTag::Nobody,
+            ),
+            (
+                "subagent",
+                Some(THREAD),
+                guardian_source.clone(),
+                CodexTag::Nobody,
+            ),
+            (
+                "user",
+                Some(THREAD),
+                guardian_source.clone(),
+                CodexTag::Nobody,
+            ),
+            (
+                "guardian_review",
+                Some(THREAD),
+                serde_json::json!({"subagent": {"other": "unrelated"}}),
+                CodexTag::Nobody,
+            ),
+            (
+                "guardian_review",
+                Some(THREAD),
+                serde_json::json!({"subagent": {"other": "guardian", "thread_spawn": {"parent_thread_id": THREAD}}}),
+                CodexTag::Nobody,
+            ),
+        ] {
+            let header = serde_json::json!({
+                "type": "session_meta",
+                "payload": {
+                    "id": CHILD,
+                    "parent_thread_id": parent,
+                    "thread_source": thread_source,
+                    "source": source,
+                }
+            });
+            std::fs::write(&guardian_rollout, format!("{header}\n")).unwrap();
+            set_env(&table, 200, THREAD);
+            assert_eq!(codex_tagged_caller(&table, 200, UID), expected, "{header}");
+            for claimed in [OTHER, CHILD] {
+                set_env(&table, 200, claimed);
+                assert_eq!(
+                    codex_tagged_caller(&table, 200, UID),
+                    CodexTag::Nobody,
+                    "{header}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2407,5 +2972,17 @@ mod tests {
                 .any(|p| p.canonicalize().ok().as_ref() == Some(&canonical)),
             "{open:?}"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn absent_process_is_unavailable_to_both_open_file_scan_methods() {
+        let table = SystemProcesses::default();
+        assert_eq!(table.scan_open_files(-1), Err(OpenFilesError::Unavailable));
+        assert!(matches!(
+            table.scan_opened_files(-1),
+            Err(OpenFilesError::Unavailable)
+        ));
+        assert!(table.open_files(-1).is_empty());
     }
 }

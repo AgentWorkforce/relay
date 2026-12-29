@@ -46,6 +46,7 @@
       "files": [
         "plugins/gemini-relay-extension/gemini-extension.json",
         "plugins/gemini-relay-extension/relay-server.js",
+        "plugins/gemini-relay-extension/relay-launch.js",
         "plugins/gemini-relay-extension/hooks/hooks.json",
         "plugins/gemini-relay-extension/hooks/after-tool-inbox.sh",
         "plugins/gemini-relay-extension/hooks/after-agent-inbox.sh",

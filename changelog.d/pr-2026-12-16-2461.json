@@ -1,0 +1,10 @@
+{
+  "number": 2461,
+  "title": "Spawner authority: spawned sessions follow their verified spawner (non-irreversible actions) + fix reply_target_unverified",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-16T15:59:58Z",
+  "mergeCommit": "2c41bf45b0a8319d679ce2ee6c0c63b670a9cd90",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

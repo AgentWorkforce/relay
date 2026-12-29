@@ -1,0 +1,61 @@
+{
+  "_source": "GitHub Copilot CLI 1.0.112 on Linux x64 (2026-12-21), the four-field form (multi-select with items.anyOf, boolean with a default, free text, enum with enumNames and a default). Captured live: the preToolUse hook's stdin, read by a command hook in a repository's .github/hooks while the interactive CLI called ask_user, whose deny answer {permissionDecision: deny, permissionDecisionReason} Copilot honoured (the model was told 'Denied by preToolUse hook: <reason>' and carried on). This is the runtime's 'elicitation' ask_user variant ({message, requestedSchema}, its schema read from the runtime's runtime.node); the 'legacy' variant is copilot-1.0.94-pre-tool-use-ask-user.json. Only cwd is replaced.",
+  "input": {
+    "sessionId": "025aa769-2b84-459b-9132-3f0de684f5b9",
+    "timestamp": 1797880810876,
+    "cwd": "/work/project",
+    "toolCallId": "call_4328f1d243b8474984128457d93f36d1",
+    "toolName": "ask_user",
+    "toolArgs": {
+      "message": "Please provide these project settings.",
+      "requestedSchema": {
+        "properties": {
+          "platforms": {
+            "type": "array",
+            "title": "Platforms",
+            "items": {
+              "anyOf": [
+                {
+                  "const": "macos",
+                  "title": "macOS"
+                },
+                {
+                  "const": "linux",
+                  "title": "Linux"
+                },
+                {
+                  "const": "windows",
+                  "title": "Windows"
+                }
+              ]
+            }
+          },
+          "cache": {
+            "type": "boolean",
+            "title": "Enable caching",
+            "default": true
+          },
+          "name": {
+            "type": "string",
+            "title": "Project name"
+          },
+          "env": {
+            "type": "string",
+            "title": "Environment",
+            "enum": [
+              "development",
+              "staging",
+              "production"
+            ],
+            "enumNames": [
+              "Development",
+              "Staging",
+              "Production"
+            ],
+            "default": "staging"
+          }
+        }
+      }
+    }
+  }
+}

@@ -86,6 +86,20 @@ pub struct ConversationPeer {
     pub agent_id: Option<String>,
 }
 
+/// The signed-in account a call to read or send as yourself is meant for.
+/// Given, the core refuses the call with `conflict` before it reaches
+/// Relaycast unless this account is signed in and the identity it would use
+/// was issued for it, so a call made just before an account switch never
+/// reads or sends as the next account.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
+pub struct MessagingOwner {
+    /// The Agent Relay site, as the state snapshot's account reports it.
+    pub site_url: String,
+    pub workspace_id: String,
+    /// The signed-in person's Cloud user id.
+    pub user_id: String,
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct HistoryParams {
     /// A name (`alice` or `@alice`) or an `agent@machine` address: the 1:1
@@ -93,12 +107,20 @@ pub struct HistoryParams {
     pub endpoint: String,
     /// Pages back from this message id.
     pub before: Option<String>,
+    /// Read only as this account; see `MessagingOwner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<MessagingOwner>,
 }
 
 /// One uploaded session whose Cloud summary is read or requested.
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct SessionOverviewParams {
     pub session_id: String,
+    /// The session's stored source (the harness: `claude`, `codex`, …).
+    /// With it, a session's events are read from its stored transcript
+    /// rather than waiting for the search index. Absent from older callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// `messages.history`'s result, in reading order (replies beneath their
@@ -157,6 +179,9 @@ pub struct MarkReadParams {
     /// A message in one of your conversations: it and everything before it
     /// there are read.
     pub message_id: String,
+    /// Mark read only as this account; see `MessagingOwner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<MessagingOwner>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -168,6 +193,9 @@ pub struct SendParams {
     pub text: String,
     /// Answers beneath this message instead.
     pub reply_to: Option<String>,
+    /// Send only as this account; see `MessagingOwner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<MessagingOwner>,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema, Deserialize)]
@@ -194,4 +222,28 @@ pub struct People {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct LinkParams {
     pub url: String,
+}
+
+#[cfg(test)]
+mod session_overview_params_tests {
+    use super::SessionOverviewParams;
+    use serde_json::json;
+
+    #[test]
+    fn source_is_optional_and_round_trips() {
+        let old: SessionOverviewParams =
+            serde_json::from_value(json!({"session_id": "s"})).unwrap();
+        assert_eq!(old.source, None);
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            json!({"session_id": "s"})
+        );
+        let named: SessionOverviewParams =
+            serde_json::from_value(json!({"session_id": "s", "source": "claude"})).unwrap();
+        assert_eq!(named.source.as_deref(), Some("claude"));
+        assert_eq!(
+            serde_json::to_value(&named).unwrap(),
+            json!({"session_id": "s", "source": "claude"})
+        );
+    }
 }

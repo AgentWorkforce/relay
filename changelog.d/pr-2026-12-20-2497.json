@@ -1,0 +1,10 @@
+{
+  "number": 2497,
+  "title": "fix(relay-node): stop store writes racing the compact flag in router tests",
+  "author": "replicas-connector[bot]",
+  "mergedAt": "2026-12-20T10:34:40Z",
+  "mergeCommit": "3de49deab4c2792224e2fb72f84da782f6d9db6d",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

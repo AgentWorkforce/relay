@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub struct TestAccount {
+    /// Optional stand-in for a private build's session route.
+    pub session_route: Option<fn(i32, u32, &Request) -> Option<Result<Value, OutboundError>>>,
     /// Every usage report, in order.
     pub usage: Arc<std::sync::Mutex<Vec<UsageEvent>>>,
     /// The account's automatic-activation default
@@ -22,15 +24,24 @@ pub struct TestAccount {
     /// The hosted MCP link time reported for every agent
     /// ([`AccountPlugin::mcp_linked_at`]).
     pub mcp_linked_at: Option<String>,
+    /// The shared folder builds claim sessions in
+    /// ([`AccountPlugin::auto_activation_claims_dir`]).
+    pub auto_activation_claims_dir: Option<std::path::PathBuf>,
+    /// How often the core reported changed agents
+    /// ([`AccountPlugin::agents_changed`]).
+    pub agents_changed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl TestAccount {
     pub fn new() -> TestAccount {
         TestAccount {
+            session_route: None,
             usage: Default::default(),
             auto_activate_by_default: false,
             cursor_calls_attested: false,
             mcp_linked_at: None,
+            auto_activation_claims_dir: None,
+            agents_changed: Default::default(),
         }
     }
 
@@ -66,7 +77,10 @@ impl AccountPlugin for TestAccount {
         Box::pin(async { None })
     }
 
-    fn agents_changed(&self, _core: &Arc<Core>) {}
+    fn agents_changed(&self, _core: &Arc<Core>) {
+        self.agents_changed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 
     fn mcp_linked_at(&self, _agent_id: &str) -> Option<String> {
         self.mcp_linked_at.clone()
@@ -87,11 +101,12 @@ impl AccountPlugin for TestAccount {
     fn session_route<'a>(
         &'a self,
         _outbound: &'a Outbound,
-        _pid: i32,
-        _uid: u32,
-        _request: &'a Request,
+        pid: i32,
+        uid: u32,
+        request: &'a Request,
     ) -> Option<BoxFuture<'a, Result<Value, OutboundError>>> {
-        None
+        let answer = (self.session_route?)(pid, uid, request)?;
+        Some(Box::pin(async move { answer }))
     }
 
     fn site_url(&self) -> String {
@@ -106,6 +121,10 @@ impl AccountPlugin for TestAccount {
 
     fn auto_activate_by_default(&self) -> bool {
         self.auto_activate_by_default
+    }
+
+    fn auto_activation_claims_dir(&self, _home: &std::path::Path) -> Option<std::path::PathBuf> {
+        self.auto_activation_claims_dir.clone()
     }
 
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {

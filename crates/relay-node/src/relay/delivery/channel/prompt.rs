@@ -67,6 +67,17 @@ impl Core {
         saved
     }
 
+    /// The hosted MCP entry a session of `kind` has its tools from: a
+    /// Desktop profile names its own for Codex chats ([`hosted_mcp::server_for`]),
+    /// the one it installs; every other session has the stock entry.
+    pub(crate) fn hosted_mcp_server(&self, kind: SessionKind) -> String {
+        if kind == SessionKind::Codex {
+            hosted_mcp::server_for(&self.config)
+        } else {
+            hosted_mcp::MCP.into()
+        }
+    }
+
     /// The lines after a channel injection's attribution: how to reply in
     /// the latest post's thread, then the host's note when the app the
     /// session runs in does not show relayed messages (as for a DM).
@@ -108,8 +119,11 @@ impl Core {
             self.store
                 .read(|store| store.link_address_for(registration, &self.machine_prefix))
         });
+        let access = self.relay_mcp_access(&registration.target);
+        let server = self.hosted_mcp_server(kind);
         let lines = ChannelReply {
-            access: self.relay_mcp_access(&registration.target),
+            server: &server,
+            access,
             channel,
             thread_id: thread,
             socket_reply: reply.as_deref(),
@@ -117,6 +131,11 @@ impl Core {
             web_address: web_address.as_deref(),
         }
         .lines();
+        let lines = if reply.is_some() && access != hosted_mcp::McpAccess::Declared {
+            hosted_mcp::with_socket_shell_guidance(lines, kind)
+        } else {
+            lines
+        };
         match note {
             Some(note) => format!("{lines}\n{note}"),
             None => lines,
@@ -132,7 +151,12 @@ impl Core {
     ) -> Option<String> {
         let injector = self.plugins.injector.clone();
         let target = registration.target.clone();
-        let address = delivery.sender_address.clone();
+        // An exact address in a thread others read is refused
+        // (`ReplyBinding::SharedThread`): answered there by name.
+        let address = delivery
+            .sender_address
+            .clone()
+            .filter(|_| !delivery.in_shared_thread());
         let to = address.is_none().then(|| delivery.sender.clone()).flatten();
         let parent = delivery.message_id.clone();
         let recipient = address.clone().or_else(|| to.clone())?;
@@ -167,11 +191,16 @@ impl Core {
         let link_address = self
             .store
             .read(|store| store.link_address_for(registration, &self.machine_prefix));
-        if matches!(
-            registration.target.kind,
-            SessionKind::ClaudeCloud | SessionKind::Copilot
-        ) && socket.is_none()
-        {
+        if registration.target.kind == SessionKind::Copilot {
+            return hosted_mcp::copilot_reply_hint(
+                access,
+                &recipient,
+                &delivery.message_id,
+                socket.as_deref(),
+                &link_address,
+            );
+        }
+        if registration.target.kind == SessionKind::ClaudeCloud && socket.is_none() {
             return hosted_mcp::web_reply_hint(
                 access,
                 &recipient,
@@ -179,12 +208,21 @@ impl Core {
                 &link_address,
             );
         }
-        hosted_mcp::dm_reply_hint(
+        let server = self.hosted_mcp_server(registration.target.kind);
+        hosted_mcp::dm_reply_hint_for(
+            &server,
             access,
             &recipient,
             &delivery.message_id,
             socket.as_deref(),
             &link_address,
         )
+        .map(|hint| {
+            if socket.is_some() && access != hosted_mcp::McpAccess::Declared {
+                hosted_mcp::with_socket_shell_guidance(hint, registration.target.kind)
+            } else {
+                hint
+            }
+        })
     }
 }

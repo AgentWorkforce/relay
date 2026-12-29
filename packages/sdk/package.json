@@ -1,6 +1,6 @@
 {
   "name": "@agent-relay/sdk",
-  "version": "18.17.0",
+  "version": "18.26.1",
   "engines": {
     "node": ">=22.0.0"
   },
@@ -59,7 +59,7 @@
     "prepack": "npm run build"
   },
   "devDependencies": {
-    "@types/node": "^22.13.10"
+    "@types/node": "^22.19.3"
   },
   "dependencies": {
     "@relaycast/sdk": "^8.0.7",

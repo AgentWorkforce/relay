@@ -94,6 +94,89 @@ fn target_projection_drops_delivery_credentials_and_fails_closed_on_bad_counts()
 }
 
 #[test]
+fn a_target_lists_the_logins_each_spawn_capability_advertises_by_name() {
+    let data = json!({"id":"node_1","name":"test-desktop","live":true,"handlers_live":true,
+    "active_agents":0,"reserved_agents":0,"max_agents":4,
+    "capabilities":[
+        {"name":"spawn:claude","metadata":{"configured":{"accounts":[
+            {"path":".claude","label":".claude","default":true},
+            {"path":".claude-work","label":".claude-work","default":false},
+            {"path":"relative/.claude-x","label":"relative"},
+            {"path":"/Users/me/.claude-abs","label":".claude-abs"},
+            {"path":"..","label":"up"},
+            {"path":".claude-nolabel"},
+            "not-an-object"
+        ]}}},
+        {"name":"spawn:codex","metadata":{"configured":{"accounts":[
+            {"path":".codex-2","label":".codex-2"}
+        ]}}},
+        {"name":"relay:spawn-account:v1","kind":"capacity"},
+        {"name":"release","metadata":{"configured":{"accounts":[
+            {"path":".never","label":"never"}
+        ]}}},
+        "spawn:grok"
+    ]});
+    let listed = target(&data).unwrap();
+    let account = |harness: &str, path: &str, default: bool| SpawnControlAccount {
+        harness: harness.into(),
+        path: path.into(),
+        label: path.into(),
+        default,
+    };
+    // The account marker is kept, so a caller can check for it.
+    assert_eq!(
+        listed.capabilities,
+        [
+            "spawn:claude",
+            "spawn:codex",
+            "relay:spawn-account:v1",
+            "spawn:grok"
+        ]
+    );
+    // Only bare names: a path, which would carry a home folder, is not read.
+    assert_eq!(
+        listed.accounts,
+        [
+            account("claude", ".claude", true),
+            account("claude", ".claude-work", false),
+            account("codex", ".codex-2", false),
+        ]
+    );
+    // An older node lists none, and its target still reads.
+    let older = json!({"id":"node_2","name":"older","live":true,"handlers_live":true,
+        "active_agents":0,"max_agents":4,"capabilities":["spawn:claude"]});
+    assert!(target(&older).unwrap().accounts.is_empty());
+}
+
+#[test]
+fn an_account_refusal_crosses_the_bridge_as_its_code() {
+    let data = json!({"id":"i1","status":"failed",
+        "error":"spawn_account_refused: .claude-x is not a Claude login folder Agent Relay watches on this computer"});
+    assert_eq!(
+        receipt(&data).unwrap().error_code.as_deref(),
+        Some("spawn_account_refused")
+    );
+}
+
+#[test]
+fn spawn_invoke_params_take_an_optional_account() {
+    let base = json!({"node_id":"n","node_name":"desk","name":"w1","harness":"claude",
+        "task":"go","directory":"/tmp","idempotency_key":"spawn-test-20261015-0001"});
+    let plain: SpawnInvokeParams = serde_json::from_value(base.clone()).unwrap();
+    assert_eq!(plain.account, None);
+    assert!(serde_json::to_value(&plain)
+        .unwrap()
+        .get("account")
+        .is_none());
+    for name in [".claude-work", "/Users/me/.claude-work"] {
+        let mut chosen = base.clone();
+        chosen["account"] = json!(name);
+        let chosen: SpawnInvokeParams = serde_json::from_value(chosen).unwrap();
+        assert_eq!(chosen.account.as_deref(), Some(name));
+    }
+}
+
+#[test]
 fn release_replay_keeps_immutable_identity_after_the_local_agent_is_removed() {
     let folder = tempfile::tempdir().unwrap();
     let workspace = selected_workspace();
@@ -446,3 +529,58 @@ fn release_receipts_match_the_shared_vectors() {
 }
 
 mod callers;
+
+#[test]
+fn a_session_caller_sends_its_own_identity_as_owner_with_an_optional_task() {
+    // A Claude or Codex session spawning through native spawn controls is
+    // named by the registration this core authenticated, never by params.
+    let caller_registration = registered();
+    let orchestrator =
+        crate::relay::spawn::orchestrator::of_session(&caller_registration, "test-desk");
+    let caller = Caller::Session {
+        agent_id: caller_registration.agent_id.clone(),
+        token: Secret::new("test-agent-secret"),
+        recheck: None,
+        orchestrator,
+    };
+    let mut params: SpawnInvokeParams = serde_json::from_value(json!({"node_id":"n",
+        "node_name":"desk","name":"w1","harness":"claude","task":"go","directory":"/tmp",
+        "idempotency_key":"spawn-test-20261015-0001"}))
+    .unwrap();
+    let input = session_provenance(&caller, &params).unwrap();
+    assert_eq!(
+        Value::Object(input.clone()),
+        json!({"owner": {"name": "test-caller", "agent_id": "agent_caller", "agent_ref": {
+            "session": {"source": "codex", "sessionId": "thread-test"},
+            "registrationRef": "agent_caller",
+            "relayAddress": "test-caller@test-desk-agent_caller"}}})
+    );
+    // What the receiving node reads back is the same agent, still a claim.
+    let claimed = crate::relay::spawn::orchestrator::claimed_owner(&Value::Object(input)).unwrap();
+    assert_eq!(claimed.agent_id.as_deref(), Some("agent_caller"));
+    assert!(!claimed.verified);
+
+    params.task_id = Some("task-1".into());
+    let input = session_provenance(&caller, &params).unwrap();
+    assert_eq!(input["task_id"], "task-1");
+}
+
+#[test]
+fn spawn_invoke_params_take_an_optional_task_id_and_never_an_owner() {
+    let base = json!({"node_id":"n","node_name":"desk","name":"w1","harness":"claude",
+        "task":"go","directory":"/tmp","idempotency_key":"spawn-test-20261015-0001"});
+    let plain: SpawnInvokeParams = serde_json::from_value(base.clone()).unwrap();
+    assert_eq!(plain.task_id, None);
+    assert!(serde_json::to_value(&plain)
+        .unwrap()
+        .get("task_id")
+        .is_none());
+    let mut with_task = base.clone();
+    with_task["task_id"] = json!("task-1");
+    let with_task: SpawnInvokeParams = serde_json::from_value(with_task).unwrap();
+    assert_eq!(with_task.task_id.as_deref(), Some("task-1"));
+    // The owner is the authenticated caller; a caller cannot claim another.
+    let mut claimed = base;
+    claimed["owner"] = json!({"name": "someone-else"});
+    assert!(serde_json::from_value::<SpawnInvokeParams>(claimed).is_err());
+}

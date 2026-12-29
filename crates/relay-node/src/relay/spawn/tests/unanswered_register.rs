@@ -260,7 +260,7 @@ async fn a_register_answered_past_its_timeout_still_spawns_the_agent() {
     let kept = named(&core, "w1");
     assert_eq!(
         saved,
-        wire::action_output("inv_w1", completions::spawned_output(&kept))
+        wire::action_output("inv_w1", completions::spawned_output(&kept, core.spawner_answers()))
     );
     assert_eq!(kept.agent_id, "agent_w1");
     assert_eq!(spawner.launched.lock().unwrap().len(), 1);
@@ -298,7 +298,7 @@ async fn a_pressure_refusal_past_the_register_timeout_is_retried_and_spawns() {
     let kept = named(&core, "w1");
     assert_eq!(
         saved,
-        wire::action_output("inv_w1", completions::spawned_output(&kept))
+        wire::action_output("inv_w1", completions::spawned_output(&kept, core.spawner_answers()))
     );
     assert_eq!(spawner.launched.lock().unwrap().len(), 1);
 }
@@ -325,7 +325,7 @@ async fn a_retry_meeting_its_own_lost_agent_takes_it_over() {
     let kept = named(&core, "w1");
     assert_eq!(
         saved,
-        wire::action_output("inv_w1", completions::spawned_output(&kept))
+        wire::action_output("inv_w1", completions::spawned_output(&kept, core.spawner_answers()))
     );
     assert_eq!(kept.agent_id, "agent_lost");
     assert_eq!(spawner.launched.lock().unwrap().len(), 1);

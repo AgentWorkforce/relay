@@ -1,0 +1,10 @@
+{
+  "number": 2476,
+  "title": "ci(relay-node): upload the Windows x64 release binary from PR CI",
+  "author": "agent-relay-code[bot]",
+  "mergedAt": "2026-12-17T09:26:51Z",
+  "mergeCommit": "d33b11efa6bd858dd34a61a8798612bc18fe1c7b",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

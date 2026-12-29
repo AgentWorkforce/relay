@@ -15,10 +15,13 @@ pub use settings::CopilotSettings;
 mod sessions;
 pub use sessions::{discover, hook_answer, session};
 mod receipts;
+pub(crate) use receipts::final_message;
+pub(crate) use sessions::recorded_owner;
 pub(crate) mod stop_wait;
 pub use receipts::{context_accepted, final_answer};
 mod delivery;
 pub use delivery::send;
+mod held;
 
 #[derive(Clone)]
 pub struct CopilotConfig {
@@ -26,6 +29,7 @@ pub struct CopilotConfig {
     pub data_dir: PathBuf,
     inbox: Arc<TurnInbox>,
     helper: Arc<RwLock<PathBuf>>,
+    held: Arc<held::Held>,
 }
 impl std::fmt::Debug for CopilotConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -50,6 +54,7 @@ impl CopilotConfig {
             helper: Arc::new(RwLock::new(
                 std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
             )),
+            held: Arc::default(),
         }
     }
     pub fn sessions(&self) -> PathBuf {

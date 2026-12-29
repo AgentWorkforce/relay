@@ -296,6 +296,17 @@ fn a_recycled_pid_is_not_alive() {
     assert!(own[0].can_reply());
 }
 
+#[test]
+fn an_exited_claude_still_held_is_not_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    record(&config, 42, json!({}));
+    let table = table(&[(42, ticks())]);
+    assert_eq!(terminal_sessions(&config, &table).len(), 1);
+    table.processes.lock().unwrap().get_mut(&42).unwrap().zombie = true;
+    assert!(terminal_sessions(&config, &table).is_empty());
+}
+
 // OutboundProcessDiscoveryTests.testClaudeDiscoveryRequiresRegistryAndKernelStartTimesToMatch,
 // as far as discovery goes: macOS records whole seconds of a microsecond
 // kernel clock; a session without a recorded start is found but can never
