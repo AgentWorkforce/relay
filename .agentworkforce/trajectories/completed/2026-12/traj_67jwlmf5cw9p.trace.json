@@ -1,0 +1,754 @@
+{
+  "version": "1.0.0",
+  "id": "17552f81-d3c8-46be-8e85-88d41493f694",
+  "timestamp": "2026-12-07T07:56:10.739Z",
+  "trajectory": "traj_67jwlmf5cw9p",
+  "files": [
+    {
+      "path": ".agentworkforce/trajectories/completed/2026-12/traj_67jwlmf5cw9p/summary.md",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 36,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": ".agentworkforce/trajectories/completed/2026-12/traj_67jwlmf5cw9p/trajectory.json",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 61,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "CHANGELOG.md",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 9,
+              "end_line": 17,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/codex/app_server.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 48,
+              "end_line": 54,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 441,
+              "end_line": 449,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 501,
+              "end_line": 523,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 553,
+              "end_line": 621,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 1353,
+              "end_line": 1369,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 1435,
+              "end_line": 1496,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 2244,
+              "end_line": 2250,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/codex/app_server/delivery.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 2,
+              "end_line": 14,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 25,
+              "end_line": 31,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 49,
+              "end_line": 55,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 73,
+              "end_line": 79,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 97,
+              "end_line": 103,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 121,
+              "end_line": 127,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 131,
+              "end_line": 147,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 158,
+              "end_line": 164,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 174,
+              "end_line": 180,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 197,
+              "end_line": 203,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 215,
+              "end_line": 234,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 266,
+              "end_line": 283,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/codex/app_server/tests/spawned.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 33,
+              "end_line": 88,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/delivery/session_text/source_tests.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1106,
+              "end_line": 1113,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/harness.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 504,
+              "end_line": 510,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/harness/claude/channel/tests.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 121,
+              "end_line": 127,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 334,
+              "end_line": 340,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/harness/codex.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 43,
+              "end_line": 49,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 541,
+              "end_line": 547,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/harness/codex/tests.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 280,
+              "end_line": 286,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 390,
+              "end_line": 396,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 548,
+              "end_line": 554,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 618,
+              "end_line": 624,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/harness/devin/tests.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 18,
+              "end_line": 24,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 146,
+              "end_line": 152,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 509,
+              "end_line": 515,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 589,
+              "end_line": 595,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/harness/droid/tests.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 148,
+              "end_line": 154,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/harness/grok/tests.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 678,
+              "end_line": 684,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 956,
+              "end_line": 962,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 1033,
+              "end_line": 1039,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 1083,
+              "end_line": 1089,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/harness/muse/tests.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 55,
+              "end_line": 61,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/harness/opencode/tests.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 693,
+              "end_line": 699,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/spawn.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1269,
+              "end_line": 1300,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 1886,
+              "end_line": 1892,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/spawn/drive.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 12,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 18,
+              "end_line": 24,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 39,
+              "end_line": 57,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 278,
+              "end_line": 287,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 402,
+              "end_line": 410,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 416,
+              "end_line": 425,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 497,
+              "end_line": 506,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 510,
+              "end_line": 538,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 874,
+              "end_line": 880,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 951,
+              "end_line": 957,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 977,
+              "end_line": 983,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 1328,
+              "end_line": 1335,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/spawn/drive/claude.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 7,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 55,
+              "end_line": 64,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 205,
+              "end_line": 223,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/spawn/drive/claude/tests.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 23,
+              "end_line": 28,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/spawn/handover/tests.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 167,
+              "end_line": 173,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/spawn/intents.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 38,
+              "end_line": 51,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 185,
+              "end_line": 191,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 510,
+              "end_line": 516,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/spawn/invoke.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 371,
+              "end_line": 378,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/spawn/launch.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 214,
+              "end_line": 224,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 237,
+              "end_line": 247,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 276,
+              "end_line": 283,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/spawn/restore_origin.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 89,
+              "end_line": 95,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/spawn/tests/leader_approvals.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 514,
+              "end_line": 523,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 997,
+              "end_line": 1004,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 1039,
+              "end_line": 1048,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 1213,
+              "end_line": 1220,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 1239,
+              "end_line": 1246,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 2085,
+              "end_line": 2131,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 2133,
+              "end_line": 2193,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/spawn/tests/requester_approvals.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 135,
+              "end_line": 148,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 197,
+              "end_line": 208,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            },
+            {
+              "start_line": 324,
+              "end_line": 329,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/store/spawn.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 35,
+              "end_line": 48,
+              "revision": "b9b64020e6544e1708dd570b4746aa57e0066869"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

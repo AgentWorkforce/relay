@@ -363,7 +363,7 @@ export function createObserverEventSource(options: ObserverEventSourceOptions): 
   /** Raw live frames received while the backfill is still running, in arrival order. */
   let pending: unknown[] = [];
   let backfillDone = false;
-  /** Invalidates in-flight backfills when the source is disconnected. */
+  /** Only the latest backfill may advance the cursor or flush buffered frames. */
   let epoch = 0;
 
   const report = (error: unknown): void => {
@@ -455,26 +455,28 @@ export function createObserverEventSource(options: ObserverEventSourceOptions): 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), backfillTimeoutMs);
     (timeout as { unref?: () => void }).unref?.();
-    let response: Response;
     try {
-      response = await fetchImpl(url, {
+      const response = await fetchImpl(url, {
         headers: { Authorization: `Bearer ${options.observerToken}` },
         signal: controller.signal,
       });
+      if (!response.ok) {
+        // Release the connection without waiting for a possibly stalled error body.
+        void response.body?.cancel().catch(() => undefined);
+        // Older engines have no durable event log and run live-only.
+        if (response.status === 404) return undefined;
+        throw new Error(`observer backfill failed: HTTP ${response.status} for GET /v1/workspace/events`);
+      }
+      // Keep the deadline active until the page body arrives, not just its headers.
+      return parseBackfillEvents(await response.json());
     } finally {
       clearTimeout(timeout);
     }
-    // Older engines have no durable event log; observer mode then works
-    // live-only and the cursor advances from seq-stamped live frames.
-    if (response.status === 404) return undefined;
-    if (!response.ok) {
-      throw new Error(`observer backfill failed: HTTP ${response.status} for GET /v1/workspace/events`);
-    }
-    return parseBackfillEvents(await response.json());
   };
 
   const runBackfill = async (): Promise<void> => {
-    const startedEpoch = epoch;
+    // A timed-out older page must not flush past a gap being filled after a reconnect.
+    const startedEpoch = ++epoch;
     try {
       for (;;) {
         const before = cursor;

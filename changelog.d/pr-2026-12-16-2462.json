@@ -1,0 +1,10 @@
+{
+  "number": 2462,
+  "title": "feat(delegation): accept the push action class",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-16T15:19:08Z",
+  "mergeCommit": "0165dc28e88e5cd4e7e9ebbc33fc4eb627a21671",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

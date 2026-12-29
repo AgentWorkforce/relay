@@ -12,18 +12,18 @@ import path from 'node:path';
 // When you add a new workspace package, add it here too.
 const workspacePackages = [
   'agent',
+  'chief-execution-bridge',
   'cloud',
   'config',
+  'core-bridge',
   'events',
-  'fleet',
+  'events-shim',
+  'spawn-placement',
   'gateway',
   'github-primitive',
-  'harness-driver',
-  'harnesses',
   'hooks',
   'integration-prompts',
   'memory',
-  'policy',
   'runtime',
   'sdk',
   'session',
@@ -48,25 +48,20 @@ const workspaceAliases = workspacePackages.flatMap((packageName) => {
   ];
 });
 
+const [nodeMajor = 0, nodeMinor = 0] = process.versions.node.split('.').map(Number);
+// The root engines range starts below the version that ships node:sqlite without a flag.
+const hasNodeSqlite = nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 13);
+
 export default defineConfig({
   resolve: {
-    alias: [
-      ...workspaceAliases,
-      {
-        find: '@agent-relay/brand/brand.css',
-        replacement: path.resolve(__dirname, './packages/brand/brand.css'),
-      },
-    ],
+    alias: workspaceAliases,
   },
   test: {
     globals: true,
     environment: 'node',
     setupFiles: [path.resolve(__dirname, './vitest.setup.ts')],
     include: [
-      '.agentworkforce/agents/**/*.test.ts',
       'tests/fixtures/**/*.test.ts',
-      'tests/integration/ai-sdk-harnesses/**/*.test.ts',
-      'tests/integration/broker/evals/**/*.unit.test.ts',
       'packages/**/src/**/*.test.ts',
       'packages/**/src/**/*.test.tsx',
       'packages/**/tests/**/*.test.ts',
@@ -76,6 +71,7 @@ export default defineConfig({
       '**/dist/**',
       'packages/sdk-swift/.build/**',
       'packages/sdk/**', // Uses Node.js test runner, not vitest
+      ...(hasNodeSqlite ? [] : ['packages/chief-execution-bridge/**']),
     ],
     coverage: {
       provider: 'v8',
@@ -86,7 +82,7 @@ export default defineConfig({
         '**/*.test.tsx',
         '**/dist/**',
         'packages/sdk-swift/.build/**',
-        'packages/sdk/**', // SDK uses Node.js test runner in tests/integration/broker
+        'packages/sdk/**', // SDK uses the Node.js test runner
         // Transitively loaded via barrel re-exports but not exercised by the
         // root test suite. Previously these resolved to dist/*.js and were
         // excluded via **/dist/**; the src alias migration started reporting

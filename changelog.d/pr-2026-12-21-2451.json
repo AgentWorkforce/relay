@@ -1,0 +1,10 @@
+{
+  "number": 2451,
+  "title": "fix(relay-node): prevent panic on missing fields in POST /claude/question",
+  "author": "crubn",
+  "mergedAt": "2026-12-21T21:38:59Z",
+  "mergeCommit": "c0288598f1afa6932b476a1bfc1a66d00b94a2c8",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

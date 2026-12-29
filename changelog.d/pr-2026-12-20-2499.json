@@ -1,0 +1,10 @@
+{
+  "number": 2499,
+  "title": "feat(relay-node): stamp spawn owner and task_id on spawns for the task tree",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-20T12:34:20Z",
+  "mergeCommit": "7ec66a38c359eabeb7d4c272f4103b408126fb7b",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

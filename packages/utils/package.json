@@ -1,6 +1,6 @@
 {
   "name": "@agent-relay/utils",
-  "version": "14.0.0",
+  "version": "18.26.0",
   "engines": {
     "node": ">=22.0.0"
   },
@@ -97,19 +97,18 @@
     "build": "npm run clean && npm run build:esm && npm run build:cjs",
     "build:esm": "tsc",
     "build:cjs": "node ./scripts/build-cjs.mjs",
-    "postbuild": "npm run build:cjs",
     "prepack": "if [ -d node_modules ]; then npm run build; else true; fi",
     "clean": "rm -rf dist",
     "test": "vitest run",
     "test:watch": "vitest"
   },
   "devDependencies": {
-    "esbuild": "^0.27.2",
+    "esbuild": "^0.28.1",
     "@types/node": "^22.19.3",
     "vitest": "^4.1.0"
   },
   "dependencies": {
-    "@agent-relay/config": "14.0.0",
+    "@agent-relay/config": "18.26.0",
     "compare-versions": "^6.1.1"
   },
   "publishConfig": {

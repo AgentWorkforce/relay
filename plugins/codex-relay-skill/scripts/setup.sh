@@ -16,6 +16,91 @@ command_exists() {
   command -v "$1" >/dev/null 2>&1
 }
 
+# A saved MCP command starts when the project opens. Use only a lasting
+# executable outside this project, never npm's temporary or project bin copy.
+stable_relay_cli() {
+  command_exists realpath || return 1
+  local project skill dir file resolved
+  project=$(realpath "$TARGET_ROOT" 2>/dev/null) || return 1
+  local scan="$project" package_root="" parent
+  while :; do
+    if [ -e "$scan/.git" ]; then project="$scan"; break; fi
+    if [ -f "$scan/package.json" ]; then package_root="$scan"; fi
+    parent=$(dirname "$scan")
+    if [ "$parent" = "$scan" ]; then
+      if [ -n "$package_root" ]; then project="$package_root"; fi
+      break
+    fi
+    scan="$parent"
+  done
+  skill=$(realpath "$SKILL_DIR" 2>/dev/null) || return 1
+  local -a dirs
+  IFS=: read -r -a dirs <<< "$PATH"
+  for dir in "${dirs[@]}"; do
+    [ -n "$dir" ] || continue
+    case "$dir" in /*) ;; *) continue ;; esac
+    resolved=$(realpath "$dir" 2>/dev/null) || continue
+    case "$resolved" in
+      */node_modules/.bin|*/.npm/_npx/*|*/bunx-*) continue ;;
+    esac
+    file="$dir/agent-relay"
+    [ -f "$file" ] && [ -x "$file" ] || continue
+    resolved=$(realpath "$file" 2>/dev/null) || continue
+    case "$resolved" in
+      "$project"/*|"$skill"/*|*/.npm/_npx/*|*/bunx-*) continue ;;
+    esac
+    case "$resolved" in
+      *'"'*|*'\'*|*$'\n'*|*$'\r'*) continue ;;
+    esac
+    printf '%s' "$resolved"
+    return 0
+  done
+  return 1
+}
+
+# Only the complete block written by earlier versions of this setup is ours
+# to migrate. A changed block may be intentional, so leave it untouched.
+legacy_npx_mcp_state() {
+  awk '
+    $0 == "[mcp_servers.agent-relay]" { in_relay = 1; blocks++; next }
+    in_relay && /^\[/ { in_relay = 0 }
+    in_relay && /^[[:space:]]*$/ { next }
+    in_relay {
+      lines++
+      if ($0 == "command = \"npx\"") command = "npx"
+      else if ($0 == "command = \"/usr/bin/false\"") command = "inert"
+      else if ($0 == "args = [\"-y\", \"agent-relay\", \"mcp\"]") args = "npx"
+      else if ($0 == "args = []") args = "inert"
+      else if ($0 == "env = { RELAY_API_KEY = \"\", RELAY_BASE_URL = \"https://cast.agentrelay.com\", RELAY_AGENT_TYPE = \"agent\" }") env = "ours"
+      else changed = 1
+    }
+    /^[[:space:]]*mcp_servers[.]agent-relay[.]command[[:space:]]*=[[:space:]]*"npx"/ { dotted_npx = 1 }
+    END {
+      if (blocks == 1 && lines == 3 && !changed && env == "ours" && command == args && command == "npx") print "exact_npx"
+      else if (blocks == 1 && lines == 3 && !changed && env == "ours" && command == args && command == "inert") print "exact_inert"
+      else if (command == "npx" || dotted_npx) print "edited_npx"
+      else print "other"
+    }
+  ' "$1"
+}
+
+replace_exact_mcp_launcher() {
+  local file="$1" command="$2" args="$3" tmp
+  tmp=$(mktemp)
+  awk -v command="$command" -v args="$args" '
+    $0 == "[mcp_servers.agent-relay]" { in_relay = 1; print; next }
+    in_relay && /^\[/ { in_relay = 0 }
+    in_relay && ($0 == "command = \"npx\"" || $0 == "command = \"/usr/bin/false\"") {
+      print "command = \"" command "\""; next
+    }
+    in_relay && ($0 == "args = [\"-y\", \"agent-relay\", \"mcp\"]" || $0 == "args = []") {
+      print "args = " args; next
+    }
+    { print }
+  ' "$file" > "$tmp"
+  write_if_changed "$file" "$tmp"
+}
+
 shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
@@ -142,10 +227,11 @@ ensure_top_level_approval_policy() {
 
 ensure_agent_relay_mcp_block() {
   local file="$1"
+  local cli="$2"
   local tmp
   tmp=$(mktemp)
 
-  awk '
+  awk -v cli="$cli" '
     BEGIN {
       in_block = 0
       block_seen = 0
@@ -153,8 +239,8 @@ ensure_agent_relay_mcp_block() {
       command_seen = 0
       args_seen = 0
       env_seen = 0
-      command_line = "command = \"npx\""
-      args_line = "args = [\"-y\", \"agent-relay\", \"mcp\"]"
+      command_line = "command = \"" cli "\""
+      args_line = "args = [\"mcp\"]"
       env_line = "env = { RELAY_API_KEY = \"\", RELAY_BASE_URL = \"https://cast.agentrelay.com\", RELAY_AGENT_TYPE = \"agent\" }"
     }
     function write_missing_keys() {
@@ -176,8 +262,6 @@ ensure_agent_relay_mcp_block() {
         block_seen = 1
         dotted_seen = 1
         command_seen = 1
-        command_line = $0
-        sub(/^[[:space:]]*mcp_servers[.]agent-relay[.]command[[:space:]]*=/, "command =", command_line)
         print
         next
       }
@@ -185,8 +269,6 @@ ensure_agent_relay_mcp_block() {
         block_seen = 1
         dotted_seen = 1
         args_seen = 1
-        args_line = $0
-        sub(/^[[:space:]]*mcp_servers[.]agent-relay[.]args[[:space:]]*=/, "args =", args_line)
         print
         next
       }
@@ -368,7 +450,34 @@ main() {
 
   ensure_features_codex_hooks "$CONFIG_FILE"
   ensure_top_level_approval_policy "$CONFIG_FILE"
-  ensure_agent_relay_mcp_block "$CONFIG_FILE"
+  local relay_cli legacy_state
+  relay_cli=$(stable_relay_cli || true)
+  legacy_state=$(legacy_npx_mcp_state "$CONFIG_FILE")
+  case "$legacy_state" in
+    exact_npx)
+      if [ -n "$relay_cli" ]; then
+        replace_exact_mcp_launcher "$CONFIG_FILE" "$relay_cli" '["mcp"]'
+        printf 'Replaced the old Relay MCP start with %s.\n' "$relay_cli" >&2
+      else
+        replace_exact_mcp_launcher "$CONFIG_FILE" /usr/bin/false '[]'
+        printf 'Switched off the old Relay MCP start because no installed agent-relay was found. Run npm install -g agent-relay, then rerun this setup.\n' >&2
+      fi
+      ;;
+    exact_inert)
+      if [ -n "$relay_cli" ]; then
+        replace_exact_mcp_launcher "$CONFIG_FILE" "$relay_cli" '["mcp"]'
+        printf 'Replaced the old Relay MCP start with %s.\n' "$relay_cli" >&2
+      fi
+      ;;
+    edited_npx)
+      printf 'An edited Relay MCP npx entry was left unchanged. Install agent-relay and update that entry yourself.\n' >&2
+      ;;
+  esac
+  if [ -n "$relay_cli" ]; then
+    if [ "$legacy_state" != edited_npx ]; then
+      ensure_agent_relay_mcp_block "$CONFIG_FILE" "$relay_cli"
+    fi
+  fi
   merge_hooks_file "$(desired_hooks_json)"
   install_worker_agent
 }
