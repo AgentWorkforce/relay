@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 use std::io::{BufReader, Read, Write};
 use std::time::Duration;
 
+const NOT_RUNNING: &str = "[copilot-hook] The selected Agent Relay profile is not running: it has no session socket. Start or restart that profile, then retry.";
+
 /// A native Copilot hook talks only to this user's session socket. A stop
 /// waits without model calls, and returns when the person cancels the hook,
 /// setup is removed, the runtime exits, or the configured timeout approaches.
@@ -22,11 +24,10 @@ pub fn copilot_hook(development: bool, event: &str) -> Result<()> {
         return Ok(());
     };
     let Some(socket) = target.socket.as_deref() else {
-        if matches!(target.build, Build::Profile(_)) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "[copilot-hook] The selected profile's session socket pointer is unavailable. Start or restart that Agent Relay profile, then retry."
-            );
+        // Neither the build's pointer nor its default socket: it is not
+        // running. Say so once a chat, not on every tool call.
+        if event == "start" && matches!(target.build, Build::Profile(_)) {
+            let _ = writeln!(std::io::stderr(), "{NOT_RUNNING}");
         }
         return Ok(());
     };

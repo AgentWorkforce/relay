@@ -231,55 +231,126 @@ fn the_released_core_has_relay_cli() {
     ));
 }
 
+/// One native Copilot hook run through the `acme` profile build's alias,
+/// in a home of its own.
 #[cfg(unix)]
-#[test]
-fn copilot_missing_profile_pointer_reports_recovery_without_contacting_production() {
+fn run_copilot_profile_hook(home: &std::path::Path, event: &str) -> std::process::Output {
     use std::io::Write;
-    use std::os::unix::{fs::symlink, net::UnixListener};
 
-    let home = tempfile::tempdir().unwrap();
-    let alias = home.path().join("agent-relay-probe-acme");
-    symlink(env!("CARGO_BIN_EXE_agent-relay-node"), &alias).unwrap();
-    let socket = home.path().join("stock.sock");
-    let production = UnixListener::bind(&socket).unwrap();
+    let alias = home.join("agent-relay-probe-acme");
+    if std::fs::symlink_metadata(&alias).is_err() {
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_agent-relay-node"), &alias).unwrap();
+    }
+    let input: &[u8] = if event == "before" {
+        br#"{"sessionId":"fixture-chat","toolName":"agentrelay-list_relay_agents","toolArgs":{}}"#
+    } else {
+        br#"{"sessionId":"fixture-chat"}"#
+    };
+    let mut child = Command::new(alias)
+        .args(["copilot-hook", "--event", event])
+        .env_clear()
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Agent Relay's own socket and pointer in `home`, to show a profile
+/// build's hook never asks it.
+#[cfg(unix)]
+fn stock_listener(home: &std::path::Path) -> std::os::unix::net::UnixListener {
+    let socket = home.join("stock.sock");
+    let production = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     production.set_nonblocking(true).unwrap();
-    let pointers = home.path().join(".agentworkforce/desktop");
+    let pointers = home.join(".agentworkforce/desktop");
     std::fs::create_dir_all(&pointers).unwrap();
     std::fs::write(
         pointers.join("relay-socket"),
         format!("{}\n", socket.display()),
     )
     .unwrap();
+    production
+}
 
-    let mut child = Command::new(alias)
-        .args(["copilot-hook", "--event", "before"])
-        .env_clear()
-        .env("HOME", home.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
+const COPILOT_PROFILE_NOT_RUNNING: &[u8] = b"[copilot-hook] The selected Agent Relay profile is not running: it has no session socket. Start or restart that profile, then retry.\n";
+
+/// A profile build that is not running (no pointer and no socket of its
+/// own): its hooks stay quiet and successful, never ask Agent Relay, and
+/// say how to recover once, when the chat starts.
+#[cfg(unix)]
+#[test]
+fn copilot_profile_that_is_not_running_reports_recovery_without_contacting_production() {
+    let home = tempfile::tempdir().unwrap();
+    let production = stock_listener(home.path());
+
+    for (event, stderr) in [("start", COPILOT_PROFILE_NOT_RUNNING), ("before", b"")] {
+        let output = run_copilot_profile_hook(home.path(), event);
+        assert_eq!(output.status.code(), Some(0), "{event}");
+        assert_eq!(output.stdout, b"", "{event}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(stderr),
+            "{event}"
+        );
+    }
+    assert_eq!(
+        production.accept().err().map(|err| err.kind()),
+        Some(std::io::ErrorKind::WouldBlock),
+        "a profile that is not running must not contact production"
+    );
+}
+
+/// A profile build that is running without its pointer: its hook asks the
+/// build's own default socket, and still never Agent Relay's.
+#[cfg(unix)]
+#[test]
+fn copilot_profile_hook_without_a_pointer_asks_its_own_default_socket() {
+    use agent_relay_node::relay::{app_store, outbound, peer};
+
+    let home = tempfile::tempdir().unwrap();
+    let production = stock_listener(home.path());
+    let env = |key: &str| (key == "TMPDIR").then(|| home.path().display().to_string());
+    let data = app_store::default_data_dir(&env, home.path())
+        .parent()
         .unwrap()
-        .write_all(
-            br#"{"sessionId":"fixture-chat","toolName":"agentrelay-list_relay_agents","toolArgs":{}}"#,
-        )
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+        .join("com.agentrelay.desktop.acme");
+    let socket = outbound::default_socket(&env, &data, peer::current_uid());
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let profile = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    profile.set_nonblocking(true).unwrap();
+    // Hang up on the first caller, so the hook is released at once.
+    let asked = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + WAIT;
+        while std::time::Instant::now() < until {
+            if profile.accept().is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+
+    let output = run_copilot_profile_hook(home.path(), "start");
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(output.stdout, b"");
+    assert!(
+        asked.join().unwrap(),
+        "the profile's own socket was not asked"
+    );
+    assert!(
+        !output.stderr.starts_with(COPILOT_PROFILE_NOT_RUNNING),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         production.accept().err().map(|err| err.kind()),
         Some(std::io::ErrorKind::WouldBlock),
         "a missing profile pointer must not contact production"
-    );
-    assert_eq!(
-        output.stderr,
-        b"[copilot-hook] The selected profile's session socket pointer is unavailable. Start or restart that Agent Relay profile, then retry.\n"
     );
 }
 

@@ -21,8 +21,10 @@ Desktop. Tool names are retained up to 256 characters; longer names are
 truncated. Desktop remains the authority for per-call attestation; forwarding
 a name does not make it eligible for signing.
 
-If the hook reports on stderr that the selected profile's session socket
-pointer is unavailable, start or restart that Agent Relay profile and retry.
+A hook asks the build that installed it: that build's session socket
+pointer, else its own default socket when the pointer is missing. If a
+profile build has neither, the sessionStart hook reports on stderr that the
+profile is not running; start or restart that Agent Relay profile and retry.
 The hook does not contact another build or request a per-call ticket.
 
 The native [sessionStart output](https://docs.github.com/en/copilot/reference/hooks-reference)
