@@ -65,6 +65,17 @@ pub enum Miss {
     Unproven,
 }
 
+impl std::fmt::Display for Miss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Miss::Contested(_) => "several Antigravity chats may have started this process",
+            Miss::Unproven => "no Antigravity chat is proven to have started this process",
+        })
+    }
+}
+
+impl std::error::Error for Miss {}
+
 /// Identify which held Antigravity conversation started the tool process `pid`
 /// under the trusted `language_server` `host` (with `direct_child` being the
 /// process directly spawned by `host`, e.g. `zsh -c <command>`). `contested`

@@ -40,6 +40,26 @@ pub enum CheckedWriteError<E> {
     Admission(E),
 }
 
+/// Says only that admission was refused, not why: `E` need not be an error,
+/// or fit to show.
+impl<E> std::fmt::Display for CheckedWriteError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CheckedWriteError::Write(shortfall) => write!(f, "write failed: {}", shortfall.error),
+            CheckedWriteError::Admission(_) => f.write_str("write not admitted"),
+        }
+    }
+}
+
+impl<E: std::fmt::Debug> std::error::Error for CheckedWriteError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CheckedWriteError::Write(shortfall) => Some(&shortfall.error),
+            CheckedWriteError::Admission(_) => None,
+        }
+    }
+}
+
 impl DeadlineWriter {
     pub fn new(mut target: impl Write + Send + 'static) -> DeadlineWriter {
         let (requests, work) = mpsc::channel::<Vec<u8>>();

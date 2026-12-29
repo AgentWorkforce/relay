@@ -67,9 +67,10 @@ fn claim_epoch(root: &Path) -> std::io::Result<()> {
 fn marker(root: &Path, name: &str, run: &str, challenge: &str) {
     crate::platform::fs::write_atomic(
         &root.join(name),
-        &serde_json::to_vec(&json!({"run_id":run,"challenge":challenge})).unwrap(),
+        &serde_json::to_vec(&json!({"run_id":run,"challenge":challenge}))
+            .expect("a JSON object of strings always serializes"),
     )
-    .unwrap();
+    .expect("the owned QA folder is writable");
 }
 fn acceptance_checkpoint(handled: bool, reservation: Option<&PendingNativeSettlement>) -> bool {
     assert!(!handled || reservation.is_some(),

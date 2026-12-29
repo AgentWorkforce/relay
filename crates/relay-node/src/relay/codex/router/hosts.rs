@@ -213,11 +213,13 @@ impl SystemCodexRoutes {
         };
         app_server::recovery::recover_checked(
             stream.as_mut(),
-            thread,
-            turn,
-            steer,
-            message_id,
-            interrupt,
+            app_server::recovery::SilentTurn {
+                thread,
+                turn,
+                steer,
+                message_id,
+                interrupt,
+            },
             app_server::SEND_TIMEOUT,
             admit,
         )

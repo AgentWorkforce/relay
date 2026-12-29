@@ -15,7 +15,7 @@
 //! The transport is a trait so isolated tests use a fake Engine. Nothing
 //! here is configured or called by the running core yet.
 
-use super::{bounded, local_id, sync_dir, KeyStore, ProofError, SyncDir};
+use super::{bounded, local_id, sync_dir, EnrollmentProof, KeyStore, ProofError, SyncDir};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -122,6 +122,18 @@ pub enum TransportError {
     Refused(Refusal),
 }
 
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TransportError::Unavailable => f.write_str("no answer from the Engine"),
+            TransportError::ChallengeExpired => f.write_str("the enrollment challenge expired"),
+            TransportError::Refused(refusal) => write!(f, "the Engine refused: {refusal}"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
 /// The documented refusals, mapped from the Engine's error codes. Anything
 /// unknown or malformed is `Other`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +148,23 @@ pub enum Refusal {
     RateLimited,
     Other,
 }
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Refusal::Stale => "stale",
+            Refusal::Invalid => "invalid",
+            Refusal::EnrollmentConflict => "enrollment conflict",
+            Refusal::IdempotencyReused => "idempotency key reused",
+            Refusal::OriginalUnavailable => "original unavailable",
+            Refusal::Unauthorized => "unauthorized",
+            Refusal::RateLimited => "rate limited",
+            Refusal::Other => "unrecognized reason",
+        })
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 /// `POST /v1/agent/sender-incarnation/challenge` and `/enroll`, through
 /// whichever authenticated path (direct or Gate) the actor uses.
@@ -162,6 +191,29 @@ pub enum EnrollError {
     /// Nothing was read, minted or sent; try again later.
     Busy,
 }
+
+impl std::fmt::Display for EnrollError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EnrollError::Unconfigured => f.write_str("no approved OP sender enrollment"),
+            EnrollError::NotApplicable => {
+                f.write_str("operation does not apply to the current OP sender enrollment")
+            }
+            EnrollError::OtherOperationPending(operation) => {
+                write!(f, "OP sender {} is already pending", operation.as_str())
+            }
+            EnrollError::Transport(error) => error.fmt(f),
+            EnrollError::Mismatch(what) => {
+                write!(f, "the Engine's answer did not match the request: {what}")
+            }
+            EnrollError::Proof(error) => error.fmt(f),
+            EnrollError::State(what) => f.write_str(what),
+            EnrollError::Busy => f.write_str("another call is working on this OP sender"),
+        }
+    }
+}
+
+impl std::error::Error for EnrollError {}
 
 impl From<ProofError> for EnrollError {
     fn from(error: ProofError) -> EnrollError {
@@ -460,16 +512,16 @@ fn run_steps(
                 "runtime key changed under a pending operation",
             ));
         }
-        let signature = key.sign_enrollment(
-            operation.as_str(),
-            &challenge.workspace_id,
-            &challenge.agent_id,
-            &pending.enrollment_request_id,
-            &pending.approved_enrollment_ref,
-            pending.expected_current_id.as_deref(),
-            &challenge.challenge_id,
-            &challenge.challenge,
-        )?;
+        let signature = key.sign_enrollment(&EnrollmentProof {
+            operation: operation.as_str(),
+            workspace_id: &challenge.workspace_id,
+            agent_id: &challenge.agent_id,
+            enrollment_request_id: &pending.enrollment_request_id,
+            approved_enrollment_ref: &pending.approved_enrollment_ref,
+            expected_current_id: pending.expected_current_id.as_deref(),
+            challenge_id: &challenge.challenge_id,
+            challenge: &challenge.challenge,
+        })?;
         pending.signature = Some(signature);
         state.pending = Some(pending.clone());
         states.save(agent, &state, owner)?;
@@ -643,16 +695,16 @@ mod tests {
         assert_eq!(sent.request.expected_current_id, None);
         // The signature is over the challenge's Engine workspace and actor.
         let expected = key
-            .sign_enrollment(
-                "enroll",
-                "rw_test",
-                "300000000000000001",
-                &sent.request.enrollment_request_id,
-                "enrollment-test",
-                None,
-                "ch-1",
-                "nonce1",
-            )
+            .sign_enrollment(&EnrollmentProof {
+                operation: "enroll",
+                workspace_id: "rw_test",
+                agent_id: "300000000000000001",
+                enrollment_request_id: &sent.request.enrollment_request_id,
+                approved_enrollment_ref: "enrollment-test",
+                expected_current_id: None,
+                challenge_id: "ch-1",
+                challenge: "nonce1",
+            })
             .unwrap();
         assert_eq!(sent.signature, expected);
         let state = states.load(AGENT).unwrap();

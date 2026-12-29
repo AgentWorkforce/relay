@@ -638,9 +638,9 @@ fn offer_route(
     if private(&held.receipts, true).is_err() {
         return Offer::Outcome(refused());
     }
-    if admit.is_none() {
+    let Some(admit) = admit else {
         return Offer::Ready;
-    }
+    };
     let Some(d) = current else {
         return Offer::Outcome(waiting());
     };
@@ -669,7 +669,6 @@ fn offer_route(
     if input.text.trim().is_empty() || frame.len() + 1 > FRAME_LIMIT {
         return Offer::Outcome(refused());
     }
-    let admit = admit.unwrap();
     let guard = CheckedAdmission(|| {
         if descriptor(paths, &d.session_id).ok().flatten().as_ref() != Some(&d)
             || live(&d, table) != Some(processes)

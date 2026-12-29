@@ -216,7 +216,11 @@ pub(super) fn complete_create(
     let joined = match services.adopt(
         &id,
         state.name.as_deref(),
-        state.room_token.as_ref().unwrap().expose(),
+        state
+            .room_token
+            .as_ref()
+            .expect("create_room above fills a missing room token")
+            .expose(),
     ) {
         // The saved bearer was rotated, by a create retry from another
         // attempt: the same key rotates it again and returns the new one.
@@ -225,7 +229,11 @@ pub(super) fn complete_create(
             services.adopt(
                 &id,
                 state.name.as_deref(),
-                state.room_token.as_ref().unwrap().expose(),
+                state
+                    .room_token
+                    .as_ref()
+                    .expect("create_room sets the room token when it succeeds")
+                    .expose(),
             )?
         }
         result => result?,

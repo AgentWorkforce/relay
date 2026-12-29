@@ -448,6 +448,27 @@ pub enum AtomicWriteError {
     ReplacedUnsynced(std::io::Error),
 }
 
+impl std::fmt::Display for AtomicWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AtomicWriteError::NotReplaced(error) => write!(f, "file not replaced: {error}"),
+            AtomicWriteError::ReplacedUnsynced(error) => {
+                write!(f, "file replaced, but its directory not synced: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AtomicWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            AtomicWriteError::NotReplaced(error) | AtomicWriteError::ReplacedUnsynced(error) => {
+                Some(error)
+            }
+        }
+    }
+}
+
 impl From<AtomicWriteError> for std::io::Error {
     fn from(error: AtomicWriteError) -> std::io::Error {
         match error {

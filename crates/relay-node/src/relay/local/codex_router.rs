@@ -17,18 +17,18 @@ impl LocalInjector {
         if self
             .input_stores
             .lock()
-            .unwrap()
+            .expect("input store lock holder panicked")
             .iter()
             .any(|(key, _)| *key == (target.key(), message.into()))
         {
             self.input_route_pins
                 .lock()
-                .unwrap()
+                .expect("route pin lock holder panicked")
                 .insert((target.key(), message.into()));
         }
         self.input_stores
             .lock()
-            .unwrap()
+            .expect("input store lock holder panicked")
             .iter()
             .find(|(key, _)| *key == (target.key(), message.into()))
             .map(|(_, store)| store.clone())
@@ -44,7 +44,7 @@ impl LocalInjector {
         if !self
             .input_route_pins
             .lock()
-            .unwrap()
+            .expect("route pin lock holder panicked")
             .contains(&(target.key(), message.into()))
         {
             return true;
@@ -53,7 +53,7 @@ impl LocalInjector {
         let original = self
             .input_stores
             .lock()
-            .unwrap()
+            .expect("input store lock holder panicked")
             .iter()
             .find(|(key, _)| *key == (target.key(), message.into()))
             .map(|(_, store)| store.clone());
@@ -85,7 +85,7 @@ impl LocalInjector {
         if let Some(router) = self
             .fleet_codex
             .lock()
-            .unwrap()
+            .expect("fleet router lock holder panicked")
             .values()
             .map(|cached| cached.router.clone())
             .find(|r| r.input_store().as_ref() == store)

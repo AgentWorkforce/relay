@@ -116,7 +116,7 @@ impl Outbound {
                 self.core
                     .connect
                     .lock()
-                    .unwrap()
+                    .expect("connect lock holder panicked")
                     .sessions
                     .contains_key(&Target::new(SessionKind::Antigravity, sid).key())
             });
