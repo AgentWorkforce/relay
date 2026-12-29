@@ -23,8 +23,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc};
@@ -261,59 +259,9 @@ fn socket_peer_matches(binding: &Binding) -> bool {
     let Ok(peer) = UnixStream::connect(&binding.socket_path) else {
         return false;
     };
-    let fd = peer.as_raw_fd();
-    #[cfg(target_os = "linux")]
-    {
-        let mut credentials = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        let status = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                &mut credentials as *mut _ as *mut libc::c_void,
-                &mut length,
-            )
-        };
-        status == 0
-            && length as usize == std::mem::size_of::<libc::ucred>()
-            && credentials.uid == binding.owner_uid
-            && credentials.pid == binding.leader_pid
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut uid = 0;
-        let mut gid = 0;
-        let status = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
-        // The pid that holds the listening end. Several leaders of one Grok
-        // home can share a socket path, as an old leader keeps running after
-        // a new one replaced its socket file; only this pid answers on it.
-        let mut pid: libc::pid_t = 0;
-        let mut length = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-        let pid_status = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_LOCAL,
-                libc::LOCAL_PEERPID,
-                &mut pid as *mut _ as *mut libc::c_void,
-                &mut length,
-            )
-        };
-        status == 0
-            && uid == binding.owner_uid
-            && pid_status == 0
-            && length as usize == std::mem::size_of::<libc::pid_t>()
-            && pid == binding.leader_pid
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (fd, binding);
-        false
-    }
+    crate::relay::peer::peer_credentials(&peer).is_ok_and(|credentials| {
+        credentials.uid == binding.owner_uid && credentials.pid == Some(binding.leader_pid)
+    })
 }
 
 /// Grok's leader listens on a Unix socket, which Windows has none of: no

@@ -548,16 +548,9 @@ impl RegistrySpawner {
 /// `mkfifo(3)` is called: std's `unix::fs::mkfifo` is not yet stable.
 #[cfg(unix)]
 fn make_fifo(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
     let _ = std::fs::remove_file(path);
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::other("a path with a NUL"))?;
-    // SAFETY: `path` is a valid NUL-terminated string for the call.
-    if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits_truncate(0o600))
+        .map_err(std::io::Error::from)
 }
 
 /// Starts an agent in a new process session through a short-lived shell,

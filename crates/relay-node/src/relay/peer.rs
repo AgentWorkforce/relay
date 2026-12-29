@@ -31,8 +31,7 @@ pub fn peer_credentials(socket: &impl AsRawFd) -> io::Result<PeerCredentials> {
 /// This process's effective uid, the only uid the bridge admits.
 #[cfg(unix)]
 pub fn current_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    unsafe { libc::geteuid() }
+    nix::unistd::geteuid().as_raw()
 }
 
 /// This user's uid: the value [`uid_for_sid`] gives this process's user

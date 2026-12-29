@@ -793,21 +793,25 @@ impl CourierProc {
         // No courier is ever launched on Windows (`launch`), so there is no
         // process group to end there.
         #[cfg(unix)]
-        unsafe {
-            libc::killpg(self.pid, libc::SIGTERM);
-            let mut status = 0;
+        {
+            use nix::sys::signal::{killpg, Signal};
+            use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+            use nix::unistd::Pid;
+            let pid = Pid::from_raw(self.pid);
+            let _ = killpg(pid, Signal::SIGTERM);
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                let done = libc::waitpid(self.pid, &mut status, libc::WNOHANG);
-                if done == self.pid || done == -1 {
-                    break;
+                match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+                    Ok(WaitStatus::StillAlive) if Instant::now() >= deadline => {
+                        let _ = killpg(pid, Signal::SIGKILL);
+                        let _ = waitpid(pid, None);
+                        break;
+                    }
+                    Ok(WaitStatus::StillAlive) => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Ok(_) | Err(_) => break,
                 }
-                if Instant::now() >= deadline {
-                    libc::killpg(self.pid, libc::SIGKILL);
-                    libc::waitpid(self.pid, &mut status, 0);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
             }
         }
         if let Some(handle) = self._drain.take() {
@@ -1130,17 +1134,18 @@ impl SystemCourier {
     /// Reap any couriers whose process has exited.
     #[cfg(unix)]
     fn reap_exited(in_flight: &mut Vec<CourierProc>) {
+        use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+        use nix::unistd::Pid;
         in_flight.retain_mut(|courier| {
-            let mut status = 0;
             // WNOHANG: non-blocking reap; keep the courier if still running.
-            let done = unsafe { libc::waitpid(courier.pid, &mut status, libc::WNOHANG) };
-            if done == courier.pid {
-                if let Some(handle) = courier._drain.take() {
-                    let _ = handle.join();
+            match waitpid(Pid::from_raw(courier.pid), Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) | Err(_) => true,
+                Ok(_) => {
+                    if let Some(handle) = courier._drain.take() {
+                        let _ = handle.join();
+                    }
+                    false
                 }
-                false
-            } else {
-                true
             }
         });
     }

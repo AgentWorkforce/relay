@@ -67,9 +67,8 @@ fn unix_socket_path_fits(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     // Unix-domain socket paths must leave room for their terminating NUL.
     // Darwin's sun_path is 104 bytes; Linux's is 108.
-    let capacity = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }
-        .sun_path
-        .len();
+    let capacity = std::mem::size_of::<libc::sockaddr_un>()
+        - std::mem::offset_of!(libc::sockaddr_un, sun_path);
     path.as_os_str().as_bytes().len() < capacity
 }
 
@@ -99,10 +98,8 @@ fn managed_label(kind: SessionKind) -> &'static str {
 /// Signals `pid` to end.
 #[cfg(unix)]
 fn terminate_pid(pid: i32) {
-    // SAFETY: callers read the process's kernel identity, including uid and
-    // start time, immediately before signalling.
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
+    if pid > 0 {
+        crate::platform::process::terminate(pid as u32);
     }
 }
 

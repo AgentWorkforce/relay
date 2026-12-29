@@ -711,8 +711,10 @@ impl Drop for ChildGuard {
         // process group so host teardown cannot strand descendants that retain
         // stdio or continue using the managed session.
         #[cfg(unix)]
-        // SAFETY: kill has no memory preconditions; a gone group is ignored.
-        let _ = unsafe { libc::kill(-self.process_group, libc::SIGKILL) };
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(-self.process_group),
+            nix::sys::signal::Signal::SIGKILL,
+        );
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

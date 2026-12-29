@@ -47,8 +47,7 @@ mod unix {
 
     /// This process's real uid.
     pub fn getuid() -> u32 {
-        // SAFETY: getuid has no preconditions and cannot fail.
-        unsafe { libc::getuid() }
+        nix::unistd::getuid().as_raw()
     }
 
     /// Sets `path`'s permission bits to `mode`.
