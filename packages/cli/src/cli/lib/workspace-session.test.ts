@@ -20,6 +20,7 @@ import {
   readWorkspaceStore,
   setWorkspaceKey,
   switchWorkspace,
+  workspaceStorePath,
   writeWorkspaceStore,
 } from './workspace-store.js';
 
@@ -285,6 +286,34 @@ describe('workspace session persistence', () => {
         throwaway: { key: 'rk_live_throwaway' },
       },
     });
+  });
+
+  it('rechecks a no-switch alias after a concurrent join releases the store lock', () => {
+    const env = isolatedEnv(tempRoot());
+    setWorkspaceKey('original', 'rk_live_original', env);
+    const file = workspaceStorePath(env);
+    const lock = `${file}.lock`;
+    fs.mkdirSync(lock, { mode: 0o700 });
+    // Finish the other writer precisely when the save contends, without
+    // relying on child-process timing or sleeping in the test.
+    const joined = {
+      active: 'team',
+      previous: 'original',
+      workspaces: { original: { key: 'rk_live_original' }, team: { key: 'rk_live_joined' } },
+    };
+    const wait = vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+      fs.writeFileSync(file, JSON.stringify(joined));
+      fs.rmdirSync(lock);
+      return 'ok';
+    });
+    try {
+      expect(() => saveWorkspaceKey('team', 'rk_live_new', { env })).toThrow(/already exists/);
+      expect(wait).toHaveBeenCalledOnce();
+      expect(readWorkspaceStore(env)).toEqual(joined);
+      expect(fs.existsSync(lock)).toBe(false);
+    } finally {
+      wait.mockRestore();
+    }
   });
 
   it('saveWorkspaceKey refuses to overwrite an existing active or previous workspace entry', () => {

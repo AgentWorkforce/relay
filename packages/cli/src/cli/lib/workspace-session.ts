@@ -13,7 +13,6 @@ import {
   setWorkspaceKey,
   switchWorkspace,
   validateWorkspaceName,
-  writeWorkspaceStore,
 } from './workspace-store.js';
 
 export interface WorkspaceSessionOptions {
@@ -212,28 +211,11 @@ export function saveWorkspaceKey(
   if (!trimmedKey) {
     throw new Error('Workspace key is required.');
   }
-  const workspaceName = validateWorkspaceSessionName(name);
-  const store = readWorkspaceStore(options.env);
-  if (Object.hasOwn(store.workspaces, workspaceName)) {
-    throw new Error(
-      `Workspace "${workspaceName}" already exists in the local store. Choose a new name or omit --no-switch to update it.`
-    );
-  }
-  saveNamedWorkspace(workspaceName, trimmedKey, {
-    ...options,
-    workspaceKey: trimmedKey,
-    activate: 'never',
-  });
+  setWorkspaceKey(name, trimmedKey, options.env, { activate: 'never', overwrite: false });
 }
 
-/** Save a named workspace; `setWorkspaceKey` also activates the first one, which `never` rules out. */
 function saveNamedWorkspace(name: string, key: string, options: PersistWorkspaceSessionOptions): void {
-  if (options.activate !== 'never') {
-    setWorkspaceKey(name, key, options.env);
-    return;
-  }
-  const store = readWorkspaceStore(options.env);
-  writeWorkspaceStore({ ...store, workspaces: { ...store.workspaces, [name]: { key } } }, options.env);
+  setWorkspaceKey(name, key, options.env, { activate: options.activate === 'never' ? 'never' : 'if-none' });
 }
 
 /** Whether another active workspace outranks this selection. */

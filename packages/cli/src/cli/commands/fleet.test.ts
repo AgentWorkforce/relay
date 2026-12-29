@@ -5,11 +5,12 @@ import path from 'node:path';
 import { Command } from 'commander';
 import { CloudFleetSandboxProvisionError } from '@agent-relay/cloud';
 import { RelayPlacementError } from '@agent-relay/sdk';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 afterEach(() => vi.unstubAllEnvs());
 
-import { registerFleetCommands } from './fleet.js';
+import { registerFleetCommands, type FleetCommandDependencies } from './fleet.js';
+import { resolveWorkspaceTransport, type SdkClientOptions } from '../lib/sdk-client.js';
 import { writeProjectWorkspaceKey } from '../lib/project-workspace-key.js';
 import { spawnPlacementReceipt } from '../lib/spawn-lifecycle.js';
 import { MAX_TASK_BYTES } from '../lib/task-input.js';
@@ -744,9 +745,11 @@ describe('fleet command support', () => {
       delete process.env.RELAY_WORKSPACE_KEY;
       delete process.env.AGENT_RELAY_WORKSPACE_KEY;
       delete process.env.RELAY_API_KEY;
-      const { setWorkspaceKey } = await import('@agent-relay/cloud');
+      const { setWorkspaceKey, switchWorkspace } = await import('@agent-relay/cloud');
       setWorkspaceKey('default', 'rk_stale_global', { AGENT_RELAY_HOME: home });
 
+      setWorkspaceKey('other', 'rk_live_other');
+      let usedKey: string | undefined;
       const nodes = {
         list: vi.fn(async () => {
           throw Object.assign(new Error('Invalid API key'), { status: 401 });
@@ -758,7 +761,10 @@ describe('fleet command support', () => {
         resolveSandboxRepository: () => undefined,
         sdk: {
           createAgentRelay: vi.fn() as never,
-          createWorkspaceRelay: vi.fn(() => ({ nodes })) as never,
+          createWorkspaceRelay: vi.fn((options: SdkClientOptions) => {
+            usedKey = resolveWorkspaceTransport(options).workspaceKey;
+            return { nodes };
+          }) as never,
           createWorkspace: vi.fn() as never,
           log: vi.fn() as never,
           error: (...args: unknown[]) => errors.push(args.join(' ')),
@@ -767,11 +773,16 @@ describe('fleet command support', () => {
           }) as never,
         },
         log: () => undefined,
-        warn: (...args: unknown[]) => warnings.push(args.join(' ')),
+        warn: (...args: unknown[]) => {
+          warnings.push(args.join(' '));
+          // Simulate a different session switching after the advisory.
+          switchWorkspace('other');
+        },
         error: () => undefined,
       });
 
       await expect(program.parseAsync(['fleet', 'nodes'], { from: 'user' })).rejects.toThrow('exit:1');
+      expect(usedKey).toBe('rk_stale_global');
     } finally {
       if (saved.home === undefined) delete process.env.AGENT_RELAY_HOME;
       else process.env.AGENT_RELAY_HOME = saved.home;
@@ -983,89 +994,161 @@ describe('fleet command support', () => {
     }
   });
 
-  it('fleet spawn preserves RelayPlacementError for node "build-401" and does not blame global workspace for --token 401s', async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-fleet-home-'));
-    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-fleet-empty-'));
-    const saved = {
-      home: process.env.AGENT_RELAY_HOME,
-      project: process.env.AGENT_RELAY_PROJECT,
-      ws: process.env.RELAY_WORKSPACE_KEY,
-      agentWs: process.env.AGENT_RELAY_WORKSPACE_KEY,
-      api: process.env.RELAY_API_KEY,
-    };
-    process.env.AGENT_RELAY_HOME = home;
-    process.env.AGENT_RELAY_PROJECT = projectRoot;
-    delete process.env.RELAY_WORKSPACE_KEY;
-    delete process.env.AGENT_RELAY_WORKSPACE_KEY;
-    delete process.env.RELAY_API_KEY;
-    const { setWorkspaceKey } = await import('@agent-relay/cloud');
-    const { RelayPlacementError } = await import('@agent-relay/sdk');
-    setWorkspaceKey('ops', 'rk_valid_global', { AGENT_RELAY_HOME: home });
+  describe('fleet spawn credential diagnostics', () => {
+    class ExitSignal extends Error {
+      constructor(readonly code: number) {
+        super(`exit:${code}`);
+      }
+    }
 
-    const runSpawn = async (extraArgs: string[], spawnImpl: () => Promise<never>) => {
+    async function createHarness(overrides: Partial<FleetCommandDependencies> = {}) {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-fleet-home-'));
+      onTestFinished(() => fs.rmSync(home, { recursive: true, force: true }));
+      vi.stubEnv('AGENT_RELAY_HOME', home);
+      vi.stubEnv('AGENT_RELAY_PROJECT', undefined);
+      for (const name of [
+        'RELAY_WORKSPACE_KEY',
+        'AGENT_RELAY_WORKSPACE_KEY',
+        'RELAY_API_KEY',
+        'RELAY_AGENT_TOKEN',
+      ]) {
+        vi.stubEnv(name, undefined);
+      }
+      const { setWorkspaceKey } = await import('@agent-relay/cloud');
+      setWorkspaceKey('ops', 'rk_live_global');
       const errors: string[] = [];
+      const warnings: string[] = [];
+      const spawn = vi
+        .fn()
+        .mockRejectedValue(Object.assign(new Error('Invalid agent token'), { status: 401 }));
+      const register = vi.fn().mockResolvedValue({ token: 'at_temp_launcher' });
+      const info = vi.fn().mockRejectedValue(Object.assign(new Error('Invalid API key'), { status: 401 }));
+      const createWorkspaceRelay = vi.fn((_options?: SdkClientOptions) => ({
+        workspace: { register, info, release: vi.fn().mockResolvedValue({}) },
+      }));
       const program = new Command();
-      program.exitOverride();
       registerFleetCommands(program, {
         resolveSandboxRepository: () => undefined,
         sdk: {
-          createAgentRelay: vi.fn(() => ({
-            messaging: { placement: { spawn: spawnImpl } },
-          })) as never,
-          createWorkspaceRelay: vi.fn(() => ({
-            workspace: {
-              register: vi.fn(async () => ({ token: 'at_temp_launcher' })),
-              release: vi.fn(async () => ({})),
-            },
-          })) as never,
-          createWorkspace: vi.fn() as never,
-          log: vi.fn() as never,
-          error: (...args: unknown[]) => errors.push(args.join(' ')),
-          exit: vi.fn((code) => {
-            throw new Error(`exit:${code}`);
-          }) as never,
+          createAgentRelay: vi.fn(() => ({ messaging: { placement: { spawn } } })) as never,
+          createWorkspaceRelay: createWorkspaceRelay as never,
+          createWorkspace: vi.fn(),
+          log: vi.fn(),
+          error: (...args) => errors.push(args.join(' ')),
+          exit: (code) => {
+            throw new ExitSignal(code);
+          },
         },
-        log: () => undefined,
-        warn: () => undefined,
-        error: () => undefined,
+        warn: (...args) => warnings.push(args.join(' ')),
+        ...overrides,
       });
+      const run = async (...args: string[]) => {
+        await expect(
+          program.parseAsync(['fleet', 'spawn', 'claude', '--name', 'w1', '--task', 'hi', ...args], {
+            from: 'user',
+          })
+        ).rejects.toMatchObject({ code: 1 });
+        return { errors: errors.join('\n'), warnings: warnings.join('\n') };
+      };
+      return { run, spawn, register, createWorkspaceRelay, home };
+    }
 
-      await expect(
-        program.parseAsync(
-          ['fleet', 'spawn', 'claude', '--node', 'build-401', '--name', 'w1', '--task', 'hi', ...extraArgs],
-          { from: 'user' }
-        )
-      ).rejects.toThrow('exit:1');
-      return errors.join('\n');
-    };
-
-    try {
-      const placementErr = await runSpawn([], async () => {
-        throw new RelayPlacementError('node_unavailable', 'Target node "build-401" is offline', {
+    it('preserves placement errors for a node named build-401', async () => {
+      const { run, spawn } = await createHarness();
+      spawn.mockRejectedValueOnce(
+        new RelayPlacementError('node_unavailable', 'Target node "build-401" is offline', {
           node: 'build-401',
           dispatchState: 'not_dispatched',
-        });
-      });
-      expect(placementErr).toContain('"code":"node_unavailable"');
-      expect(placementErr).not.toContain('Key for active workspace');
+        })
+      );
+      const { errors } = await run('--node', 'build-401');
+      expect(errors).toContain('"code":"node_unavailable"');
+      expect(errors).not.toContain('Key for active workspace');
+    });
 
-      const tokenErr = await runSpawn(['--token', 'at_expired'], async () => {
-        throw Object.assign(new Error('Invalid agent token'), { status: 401 });
+    it('does not warn about a global workspace for explicit agent-token dispatch', async () => {
+      const { run, createWorkspaceRelay } = await createHarness();
+      const { errors, warnings } = await run('--node', 'build', '--token', 'at_expired');
+      expect(createWorkspaceRelay).not.toHaveBeenCalled();
+      expect(warnings).toBe('');
+      expect(errors).toBe('Invalid agent token');
+    });
+
+    it('does not blame the workspace key when a minted launcher token is rejected', async () => {
+      const { run, register } = await createHarness();
+      const { errors, warnings } = await run('--node', 'build');
+      expect(register).toHaveBeenCalledOnce();
+      expect(warnings).toContain('machine-global active workspace "ops"');
+      expect(errors).toBe('Invalid agent token');
+    });
+
+    it('names the active workspace when the launcher registration itself fails', async () => {
+      const { run, register, createWorkspaceRelay } = await createHarness();
+      register.mockRejectedValueOnce(Object.assign(new Error('Invalid API key'), { status: 401 }));
+      const { errors } = await run('--node', 'build');
+      expect(createWorkspaceRelay).toHaveBeenCalledWith(
+        expect.objectContaining({ workspaceKey: 'rk_live_global' })
+      );
+      expect(errors).toContain('Key for active workspace "ops" was rejected');
+    });
+
+    it('names the workspace for automatic placement even with an ambient agent token', async () => {
+      let usedKey: string | undefined;
+      const { run } = await createHarness({
+        createFleetWorkspaceClient: (options) => {
+          usedKey = resolveWorkspaceTransport(options).workspaceKey;
+          return { agents: { spawn: vi.fn().mockRejectedValue(new Error('Invalid API key')) } } as never;
+        },
       });
-      expect(tokenErr).toBe('Invalid agent token');
-      expect(tokenErr).not.toContain('Key for active workspace "ops"');
-    } finally {
-      if (saved.home === undefined) delete process.env.AGENT_RELAY_HOME;
-      else process.env.AGENT_RELAY_HOME = saved.home;
-      if (saved.project === undefined) delete process.env.AGENT_RELAY_PROJECT;
-      else process.env.AGENT_RELAY_PROJECT = saved.project;
-      if (saved.ws !== undefined) process.env.RELAY_WORKSPACE_KEY = saved.ws;
-      if (saved.agentWs === undefined) delete process.env.AGENT_RELAY_WORKSPACE_KEY;
-      else process.env.AGENT_RELAY_WORKSPACE_KEY = saved.agentWs;
-      if (saved.api !== undefined) process.env.RELAY_API_KEY = saved.api;
-      fs.rmSync(home, { recursive: true, force: true });
-      fs.rmSync(projectRoot, { recursive: true, force: true });
-    }
+      vi.stubEnv('RELAY_AGENT_TOKEN', 'at_ambient');
+      const { errors } = await run('--auto-place');
+      expect(usedKey).toBe('rk_live_global');
+      expect(errors).toContain('Key for active workspace "ops" was rejected');
+    });
+
+    it('uses the sandbox checkout pin for diagnostics and preserves Cloud session errors', async () => {
+      const resolveWorkspaceByKey = vi.fn().mockRejectedValue(new Error('Cloud HTTP 401 Unauthorized'));
+      const { run, home } = await createHarness({
+        resolveWorkspaceByKey,
+        resolveSandboxRepository: (root) => ({
+          repository: 'owner/team',
+          repositoryName: 'team',
+          revision: 'a'.repeat(40),
+          projectRoot: root,
+          repositoryRelativeCwd: '',
+          workerCwd: '/workspace',
+        }),
+        findProjectRoot: (cwd = process.cwd()) => cwd,
+      });
+      const project = path.join(home, 'team');
+      writeProjectWorkspaceKey(path.join(project, '.agentworkforce/relay'), 'rk_live_team');
+      const { errors, warnings } = await run('--sandbox', '--checkout', '--cwd', project);
+      expect(resolveWorkspaceByKey).toHaveBeenCalledWith('rk_live_team');
+      expect(warnings).toContain('pinned to this project');
+      expect(warnings).not.toContain('machine-global');
+      expect(errors).toBe('Cloud HTTP 401 Unauthorized');
+    });
+
+    it('does not blame a local key when verifying a Cloud-issued target fails', async () => {
+      const { run, createWorkspaceRelay } = await createHarness({
+        ensureCloudFleetSandbox: vi.fn().mockResolvedValue({
+          outcome: 'reused',
+          relayWorkspaceId: 'rw_abc',
+          relaycastTarget: AGENT37_RELAYCAST_TARGET,
+        }),
+      });
+      const { warnings, errors } = await run(
+        '--sandbox',
+        '--no-sandbox-relayfile',
+        '--workspace-id',
+        'rw_abc'
+      );
+      expect(createWorkspaceRelay).toHaveBeenCalledWith(
+        expect.objectContaining({ workspaceKey: AGENT37_RELAYCAST_TARGET.relaycastApiKey })
+      );
+      expect(warnings).not.toContain('machine-global');
+      expect(errors).toBe('Invalid API key');
+    });
   });
 
   it('fleet spawn targets an exact node through the agent-scoped placement action', async () => {

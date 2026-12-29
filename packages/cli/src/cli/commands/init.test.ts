@@ -202,10 +202,10 @@ describe('relay init', () => {
 
   it('keeps a created local key in a private recovery file if a later store write fails', async () => {
     vi.stubEnv('AGENT_RELAY_HOME', path.join(home, 'recovery folder'));
-    const write = fs.writeFileSync.bind(fs);
-    const failStore = vi.spyOn(fs, 'writeFileSync').mockImplementation((file, contents, options) => {
+    const rename = fs.renameSync.bind(fs);
+    const failStore = vi.spyOn(fs, 'renameSync').mockImplementation((temporary, file) => {
       if (String(file).endsWith('workspaces.json')) throw new Error('store is unavailable');
-      return write(file, contents, options);
+      return rename(temporary, file);
     });
     try {
       const { run, errors, createWorkspace } = setup();
