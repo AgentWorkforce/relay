@@ -5,10 +5,14 @@ use super::*;
 use crate::relay::harness::reports::{Reports, Samples};
 use crate::relay::harness::sessions::display_order as partition_order;
 use crate::relay::sessions::SessionPartition;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{LockResult, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio::time::Instant as Deadline;
+
+/// How long `discovering` may wait for the slowest provider.
+const FIRST_PASS_LIMIT: Duration = Duration::from_secs(15);
 
 /// Completed provider rows, for the core's lifetime. Reads are answered from
 /// them; only the watch's own cadence runs discovery.
@@ -16,6 +20,8 @@ use tokio::time::Instant as Deadline;
 pub(crate) struct PresentationSnapshot {
     pub(super) work: Mutex<crate::relay::session_status::WorkBook>,
     rows: Mutex<(u64, Vec<DiscoveredSession>)>,
+    /// The first pass over every provider is still running.
+    pub(super) discovering: std::sync::atomic::AtomicBool,
 }
 impl PresentationSnapshot {
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, (u64, Vec<DiscoveredSession>)>> {
@@ -65,6 +71,10 @@ pub(super) async fn watch(core: Arc<Core>) {
     let mut work_jobs = JoinSet::new();
     let mut sampling = std::collections::HashSet::new();
     let mut authority_ready = false;
+    let snapshot = &core.session_snapshot;
+    let mut unseen: std::collections::HashSet<usize> = (0..slots.len()).collect();
+    // One held provider must not keep every client waiting for the rest.
+    let first_pass_ends = Deadline::now() + FIRST_PASS_LIMIT;
     let mut housekeeping = JoinSet::new();
     housekeeping.spawn(maintain(core.clone()));
     loop {
@@ -81,6 +91,11 @@ pub(super) async fn watch(core: Arc<Core>) {
         tokio::select! {
             _ = stopping.wait_for(|stop| *stop) => break,
             _ = tokio::time::sleep_until(next) => {},
+            _ = tokio::time::sleep_until(first_pass_ends), if !unseen.is_empty() => {
+                unseen.clear();
+                snapshot.discovering.store(false, SeqCst);
+                core.hub.invalidated(Listing::Sessions);
+            },
             Some(Ok((partition, batch, observations))) = work_jobs.join_next(), if !work_jobs.is_empty() => {
                 sampling.remove(&partition);
                 core.session_snapshot.work.lock().unwrap_or_else(|e| e.into_inner())
@@ -88,7 +103,8 @@ pub(super) async fn watch(core: Arc<Core>) {
             },
             Some(result) = jobs.join_next(), if !jobs.is_empty() => {
                 if let Ok(done) = result {
-                    let slot = &mut slots[done.slot];
+                    let index = done.slot;
+                    let slot = &mut slots[index];
                     slot.busy = false;
                     slot.due = Deadline::now() + WATCH_EVERY;
                     if slot.partition.is_none() { authority_ready = true; }
@@ -105,6 +121,10 @@ pub(super) async fn watch(core: Arc<Core>) {
                                 (partition, batch, values)
                             });
                         }
+                    }
+                    if unseen.remove(&index) && unseen.is_empty() {
+                        snapshot.discovering.store(false, SeqCst);
+                        core.hub.invalidated(Listing::Sessions);
                     }
                 }
             },
@@ -254,6 +274,11 @@ async fn maintain(core: Arc<Core>) {
         // Keep the old registration/project/fleet shape comparison cadence;
         // it reads the snapshot and never starts a provider pass.
         compare(&core, &mut sessions, &mut fleet).await;
+        // Codex's queue belongs to the core that delivers into it.
+        if core.observer.load(SeqCst) {
+            tokio::time::sleep(WATCH_EVERY).await;
+            continue;
+        }
         let config = core.config();
         let env = |key: &str| config.env.get(key).cloned();
         let codex = crate::relay::codex::CodexConfig::from_env(&env, &config.home);
