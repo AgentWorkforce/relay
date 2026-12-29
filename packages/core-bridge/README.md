@@ -51,6 +51,8 @@ done; until then the watcher keeps the process running.
   SHA-256 and keeps it in `observe/` under the install root
   (`~/.agentworkforce/relay`, or `AGENT_RELAY_INSTALL_DIR` or `AGENT_RELAY_HOME`
   when set), apart from the binary that delivers messages. `install: false` turns the download off.
+  A file that fails the check or does not run is not downloaded again until your
+  program restarts; one that could not be saved is, after 10 minutes.
 
 Other languages can run `agent-relay-node observe` directly: it prints JSON lines.
 See `crates/relay-node/docs/observe.md` in the repository.
