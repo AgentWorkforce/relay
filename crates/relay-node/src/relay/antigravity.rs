@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+pub mod call;
 pub mod caller;
 mod delivery;
 #[cfg(all(test, target_os = "macos"))]
@@ -54,6 +55,8 @@ pub struct AntigravityConfig {
     input_releases: Arc<Mutex<HashMap<String, ProbeClaim>>>,
     /// Recent sidecar nudges by claim ID. The hook still owns each message.
     wake_attempts: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Which chat each `run_command` that calls Agent Relay is (`call`).
+    calls: Arc<Mutex<call::Calls>>,
     helper: Arc<RwLock<PathBuf>>,
     build: Arc<RwLock<crate::relay::outbound::Build>>,
 }
@@ -90,6 +93,7 @@ impl AntigravityConfig {
             inbox: Arc::new(TurnInbox::open(state.join("claims.json")).retain_claims()),
             input_releases: Arc::default(),
             wake_attempts: Arc::default(),
+            calls: Arc::default(),
             helper: Arc::new(RwLock::new(
                 std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
             )),
@@ -200,6 +204,10 @@ impl AntigravityConfig {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn calls(&self) -> std::sync::MutexGuard<'_, call::Calls> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn enabled(&self) -> bool {

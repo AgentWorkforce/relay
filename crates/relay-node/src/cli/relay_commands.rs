@@ -413,8 +413,18 @@ pub enum RelayCommands {
         dev: bool,
         #[arg(long, conflicts_with = "dev")]
         profile: Option<String>,
-        #[arg(long, value_parser = ["start", "pre", "post", "stop", "question"])]
+        #[arg(long, value_parser = ["start", "pre", "post", "stop", "question", "call"])]
         event: String,
+    },
+    /// Presents the ticket Agent Relay put before an Antigravity command.
+    #[command(hide = true)]
+    AntigravityCall {
+        #[arg(long)]
+        dev: bool,
+        #[arg(long, conflicts_with = "dev")]
+        profile: Option<String>,
+        #[arg(long)]
+        ticket: String,
     },
     /// Antigravity App's managed idle-wake sidecar.
     #[command(hide = true)]
@@ -951,6 +961,15 @@ pub fn run(command: RelayCommands) -> Result<()> {
             profile,
             event,
         } => relay::cli::antigravity_hook(dev, profile.as_deref(), &event),
+        // The core reads the ticket from this process's arguments.
+        RelayCommands::AntigravityCall {
+            dev,
+            profile,
+            ticket: _,
+        } => {
+            relay::cli::antigravity_call(dev, profile.as_deref());
+            Ok(())
+        }
         RelayCommands::AntigravitySidecar { dev, profile } => {
             relay::cli::antigravity_sidecar(dev, profile.as_deref())
         }
@@ -1188,6 +1207,15 @@ mod tests {
             conflicting.push("--dev");
             assert!(parse(&conflicting).is_err());
         }
+    }
+
+    #[test]
+    fn an_antigravity_ticket_is_presented_with_its_build() {
+        let ticket = "--ticket=0123456789abcdef0123456789abcdef";
+        assert!(parse(&["antigravity-call", ticket]).is_ok());
+        assert!(parse(&["antigravity-call", ticket, "--profile=-acme"]).is_ok());
+        assert!(parse(&["antigravity-call", ticket, "--dev", "--profile=a"]).is_err());
+        assert!(parse(&["antigravity-call"]).is_err());
     }
 
     /// cs#30: a Codex hook command with an invalid build says that the

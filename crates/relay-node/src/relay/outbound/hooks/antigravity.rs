@@ -65,6 +65,22 @@ impl Outbound {
         uid: u32,
         fields: &Map<String, Value>,
     ) -> Result<Value, OutboundError> {
+        if fields.get("relayEvent").and_then(Value::as_str)
+            == Some(crate::relay::antigravity::call::PRESENT)
+        {
+            if uid != self.uid {
+                return Err(OutboundError::not_this_user());
+            }
+            let directory = self.core.plugins.sessions.clone();
+            let bound = tokio::task::spawn_blocking(move || directory.antigravity_present(pid))
+                .await
+                .unwrap_or(false);
+            if !bound {
+                crate::relay::diagnostics::attribution_refused(pid, "antigravity_ticket_refused");
+            }
+            // The command runs either way, and learns nothing here.
+            return Ok(json!({}));
+        }
         let answer = self.antigravity_hook_answer(pid, uid, fields).await;
         if let Some(line) = stop_decision_line(fields, answer.as_ref().ok()) {
             crate::relay::diagnostics::write(format_args!("{line}"));

@@ -75,6 +75,15 @@ impl SessionDirectory for LocalSessions {
         )
     }
 
+    fn antigravity_present(&self, pid: i32) -> bool {
+        crate::relay::antigravity::call::present(
+            &self.config.antigravity,
+            &*self.table,
+            self.config.uid,
+            pid,
+        )
+    }
+
     fn antigravity_wake_candidate(
         &self,
         pid: i32,

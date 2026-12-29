@@ -702,7 +702,11 @@ pub(crate) fn hook_with_advisory(
     let table = table.uncached().unwrap_or(table);
     let sid = payload["conversationId"].as_str().filter(|s| is_uuid(s))?;
     let event = payload["relayEvent"].as_str()?;
-    if !matches!(event, "start" | "pre" | "post" | "stop" | "question") || !config.enabled() {
+    if !matches!(
+        event,
+        "start" | "pre" | "post" | "stop" | "question" | "call"
+    ) || !config.enabled()
+    {
         return None;
     }
     let hook = table.process(pid).filter(|p| p.uid == uid)?;
@@ -734,6 +738,11 @@ pub(crate) fn hook_with_advisory(
     }
     if table.process(pid) != Some(hook) || table.process(runtime.pid) != Some(runtime) {
         return None;
+    }
+    if event == super::call::CALL_FLAG {
+        return still_current().then(|| {
+            super::call::issue(proof::PLATFORM, config, table, runtime, host, sid, payload)
+        });
     }
     let phase = match event {
         "pre" | "post" => Phase::InProgress,

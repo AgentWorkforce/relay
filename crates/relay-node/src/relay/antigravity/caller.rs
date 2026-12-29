@@ -28,7 +28,10 @@
 //! `cmd` shell, whose command is in a variable, names no chat. The shell must
 //! be Windows' own PowerShell, so that a hook, MCP server or sidecar cannot be
 //! any program that is given another chat's command as its arguments.
-use super::{proof, AntigravityConfig, Host};
+//!
+//! None of this tells apart chats that start the same command at the same
+//! moment. A command that presented a ticket (`call`) is named by it instead.
+use super::{call, proof, AntigravityConfig, Host};
 use crate::relay::claude::clear::start_epoch_ms;
 use crate::relay::process::{ProcessInfo, ProcessTable, StartClock};
 use crate::relay::store::is_uuid;
@@ -145,6 +148,20 @@ pub(super) fn name_on(
     if held.is_empty() {
         return Err(Miss::Unproven);
     }
+    // A ticket this shell presented decides alone: every rule below infers
+    // from times and recorded text what the ticket was issued for.
+    if let Some((child, bound)) =
+        direct_child.and_then(|child| Some((child, call::bound(config, child)?)))
+    {
+        let call::Bound::Chat(sid, runtime) = bound else {
+            return Err(Miss::Unproven);
+        };
+        let proven = runtime == host
+            && held.contains(&sid)
+            && table.process(host.pid) == Some(host)
+            && table.process(child.pid) == Some(child);
+        return proven.then_some(sid).ok_or(Miss::Unproven);
+    }
     // A desktop runtime can briefly close one chat's database while that
     // chat's shell still runs. The remaining open database alone must not
     // identify the other chat's command. Unix shells have a transcript
@@ -193,7 +210,9 @@ pub(super) fn name_on(
             return Err(Miss::Unproven);
         }
         let arguments = table.arguments(child.pid);
-        let script = powershell_command(&arguments).ok_or(Miss::Unproven)?;
+        let script = powershell_command(&arguments)
+            .and_then(|script| call::without_ticket(platform, config, script))
+            .ok_or(Miss::Unproven)?;
         only_chat(&|command| command.recorded == script)?
     } else if let Some(script) = shell_command(table, child.pid) {
         // A contested look found no shell here, so the process has become one
@@ -201,7 +220,8 @@ pub(super) fn name_on(
         if !contested.is_empty() {
             return Err(Miss::Unproven);
         }
-        chat_of_shell(config, kind, &held, &script, started).ok_or(Miss::Unproven)?
+        let script = call::without_ticket(platform, config, &script).ok_or(Miss::Unproven)?;
+        chat_of_shell(config, kind, &held, script, started).ok_or(Miss::Unproven)?
     } else {
         // `run_command` gives its shell a terminal. Hooks and MCP servers,
         // which the runtime also starts itself and no transcript records,
@@ -255,6 +275,20 @@ fn chat_of_shell(
         return None;
     }
     matches.pop()
+}
+
+/// Whether `sid` recorded exactly `command` as one it could have started at
+/// `started`. A transcript that cannot be read records nothing.
+pub(super) fn records(
+    config: &AntigravityConfig,
+    host: Host,
+    sid: &str,
+    started: i64,
+    command: &str,
+) -> bool {
+    let mut scan_budget = MAX_CALLER_SCAN_BYTES;
+    launches(config, host, sid, Some(started), false, &mut scan_budget)
+        .is_some_and(|found| found.commands.iter().any(|c| c.recorded == command))
 }
 
 /// The one chat that can have started a process at `started`, if `is_its`
@@ -338,7 +372,7 @@ fn chats_since(
 
 /// The command in the arguments of a PowerShell that the desktop app's
 /// `run_command` started.
-fn powershell_command(arguments: &[String]) -> Option<&str> {
+pub(super) fn powershell_command(arguments: &[String]) -> Option<&str> {
     const SETUP: &str = "try { $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
         [Console]::OutputEncoding = $OutputEncoding } catch {}; ";
     match arguments {
@@ -347,7 +381,7 @@ fn powershell_command(arguments: &[String]) -> Option<&str> {
     }
 }
 
-fn shell_command(table: &dyn ProcessTable, pid: i32) -> Option<String> {
+pub(super) fn shell_command(table: &dyn ProcessTable, pid: i32) -> Option<String> {
     let args = table.arguments(pid);
     if args.is_empty() {
         return None;
