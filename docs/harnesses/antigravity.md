@@ -75,7 +75,9 @@ run the same command at the same moment (`relay::antigravity::call`):
 A shell that shows its ticket is bound the same way when it first asks for
 something, if the helper did not reach the core or the transcript was late.
 Two shells that show one ticket are both refused from then on. A shell whose
-ticket this core issued, but which fails a check, is refused. A command without
+ticket this core issued, but which fails a check, is refused, unless the
+runtime holds only the chat the ticket was issued to: that chat is named by
+the rules below. A command without
 a ticket (the setting is off, the hook failed, or a script calls Agent Relay
 without the command saying so) is named by the rules below. So is one with a
 ticket this core does not know, from another build, from before a restart or
@@ -112,6 +114,8 @@ command, Antigravity may ask again. Rules that deny still apply.
   chat's on macOS and Linux. That takes another chat that is running the same
   command while the first has not recorded its own yet, or has its database
   closed for a moment. Tickets prevent it only for the commands that get one.
+  `agy` 1.6.5 on macOS had recorded each of six commands before its hook ran.
+  The desktop app was not measured.
 - That also lets one chat have another's command refused, by copying its
   ticket.
 - Antigravity's record of a sibling's running command that starts with `exec`

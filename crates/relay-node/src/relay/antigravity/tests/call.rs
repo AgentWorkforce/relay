@@ -302,6 +302,20 @@ fn a_copied_ticket_is_nobodys_while_the_real_shell_shows_it() {
     }
 }
 
+/// A chat that asks for another's whole script, and gets no ticket of its own
+/// because there is no room, is not taken for that chat.
+#[cfg(unix)]
+#[test]
+fn a_copied_ticket_is_nobodys_when_the_copy_gets_none() {
+    let chats = chats(&[SID_A, SID_B]);
+    let script = chats.issue(SID_A);
+    chats.config.calls().fill();
+    assert_eq!(chats.hook(SID_B, &script), Some(json!({})));
+    chats.shell(301, &script);
+    assert_eq!(chats.present(301, &script), Some(false));
+    assert_eq!(chats.name(301), Err(caller::Miss::Unproven));
+}
+
 /// A shell bound to its own chat does not become another's by showing that
 /// chat's ticket.
 #[cfg(unix)]

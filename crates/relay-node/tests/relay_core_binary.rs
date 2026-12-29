@@ -274,3 +274,27 @@ fn a_bare_session_command_run_through_a_profile_alias_asks_that_build() {
         assert!(!stderr.contains("/stock/relay.sock"), "{stderr}");
     }
 }
+
+/// Antigravity's shell runs it before a person's own command (#2557). It adds
+/// nothing to what that prints, also where settings stop other commands.
+#[test]
+fn presenting_an_antigravity_ticket_is_silent() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-relay-node"));
+        command
+            .env_clear()
+            .env("HOME", home.path())
+            .env("AGENT_RELAY_CF_ACCESS_CLIENT_ID", "only-half-a-token")
+            .args(args);
+        keep_system_environment(&mut command);
+        command.output().unwrap()
+    };
+    let ticket = "--ticket=0123456789abcdef0123456789abcdef";
+    let presented = run(&["antigravity-call", ticket]);
+    assert!(presented.status.success());
+    assert_eq!((presented.stdout, presented.stderr), (vec![], vec![]));
+    assert!(!run(&["antigravity-hook", "--event", "call"])
+        .status
+        .success());
+}

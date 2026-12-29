@@ -213,7 +213,10 @@ fn profile_sidecar_targets_its_own_core_and_refresh_respects_off() {
     let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
     settings.set_enabled(true).unwrap();
     assert!(settings.enabled());
-    for event in ["start", "pre", "post", "stop", "question", "call"] {
+    // Windows has no call hook.
+    let call = (proof::PLATFORM != proof::Platform::Windows).then_some("call");
+    let events = ["start", "pre", "post", "stop", "question"];
+    for event in events.into_iter().chain(call) {
         let command = super::settings::installed_command(&config, event).unwrap();
         assert!(command.ends_with(&format!(
             "antigravity-hook --event {event} --profile=-wakeqa"

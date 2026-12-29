@@ -47,7 +47,7 @@ pub const PRESENT: &str = "present";
 pub const SUBCOMMAND: &str = "antigravity-call";
 
 const TICKET_HEX: usize = 32;
-/// The longest command a ticket is put before.
+/// The longest command, with its ticket, that is looked at.
 const MAX_COMMAND: usize = 64 * 1024;
 /// How long a ticket waits for its shell. A person may have to allow the
 /// command first.
@@ -75,6 +75,9 @@ struct Ticket {
     shell: Option<ProcessInfo>,
     /// Other shells that showed it. Any makes it nobody's.
     others: Vec<ProcessInfo>,
+    /// A chat asked for the ticket's own script and got no ticket for it, so
+    /// two shells may show it.
+    copied: bool,
     /// The chat's transcript was seen to hold the command.
     witnessed: bool,
 }
@@ -82,6 +85,10 @@ struct Ticket {
 impl Ticket {
     fn is_of(&self, shell: ProcessInfo) -> bool {
         self.shell == Some(shell) || self.others.contains(&shell)
+    }
+
+    fn is_disputed(&self) -> bool {
+        self.copied || !self.others.is_empty()
     }
 
     /// Binds the ticket to `shell`, or makes it nobody's when another has it.
@@ -103,6 +110,25 @@ impl Calls {
     #[cfg(all(test, unix))]
     pub(super) fn forget(&mut self) {
         self.0.clear();
+    }
+
+    /// Leaves no room, with tickets of chats that are not used here.
+    #[cfg(all(test, unix))]
+    pub(super) fn fill(&mut self) {
+        let Some(first) = self.0.first() else { return };
+        let (runtime, issued_ms) = (first.runtime, first.issued_ms);
+        self.0.extend((self.0.len()..MAX_TICKETS).map(|n| Ticket {
+            id: format!("{n:032x}"),
+            sid: String::new(),
+            runtime,
+            recorded: String::new(),
+            script: String::new(),
+            issued_ms,
+            shell: None,
+            others: Vec::new(),
+            copied: false,
+            witnessed: false,
+        }));
     }
 
     fn of(&self, shell: ProcessInfo) -> Option<&Ticket> {
@@ -219,29 +245,49 @@ pub(super) fn issue(
     if platform == Platform::Windows || call["name"] != "run_command" || !may_call_relay(command) {
         return json!({});
     }
-    let mut bytes = [0u8; TICKET_HEX / 2];
-    if getrandom::getrandom(&mut bytes).is_err() {
-        return json!({});
+    let mut calls = config.calls();
+    match ticket(config, &mut calls, table, runtime, sid, command) {
+        Some(ticket) => {
+            let answer = json!({"overwrite": {"CommandLine": ticket.script}});
+            calls.0.push(ticket);
+            answer
+        }
+        None => {
+            let shown = calls.0.iter_mut().filter(|t| t.script == command);
+            shown.for_each(|ticket| ticket.copied = true);
+            json!({})
+        }
     }
+}
+
+/// A new ticket. None when there is no room for it, or when its script would
+/// be too long for the hook to ask about if a chat copied it.
+fn ticket(
+    config: &AntigravityConfig,
+    calls: &mut Calls,
+    table: &dyn ProcessTable,
+    runtime: ProcessInfo,
+    sid: &str,
+    command: &str,
+) -> Option<Ticket> {
+    let mut bytes = [0u8; TICKET_HEX / 2];
+    getrandom::getrandom(&mut bytes).ok()?;
     let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     let script = format!("{}{command}", presenting(config, &id, command));
     let issued_ms = chrono::Utc::now().timestamp_millis();
-    let mut calls = config.calls();
-    if !calls.prune(table, sid, issued_ms) {
-        return json!({});
-    }
-    calls.0.push(Ticket {
+    let fits = script.len() <= MAX_COMMAND && calls.prune(table, sid, issued_ms);
+    fits.then(|| Ticket {
         id,
         sid: sid.to_owned(),
         runtime,
         recorded: command.to_owned(),
-        script: script.clone(),
+        script,
         issued_ms,
         shell: None,
         others: Vec::new(),
+        copied: false,
         witnessed: false,
-    });
-    json!({"overwrite": {"CommandLine": script}})
+    })
 }
 
 /// Binds the ticket that the helper process `pid` presents to the shell it
@@ -288,7 +334,7 @@ pub(super) fn present_on(
     }
     let calls = config.calls();
     let ticket = calls.of(shell)?;
-    Some(ticket.witnessed && ticket.others.is_empty())
+    Some(ticket.witnessed && !ticket.is_disputed())
 }
 
 /// Binds the ticket `id` to `shell` when the kernel shows it to be the one
@@ -390,10 +436,10 @@ pub(super) fn chat_of(
     let ticket = calls.of(child)?;
     let proven = recorded
         && same
-        && ticket.others.is_empty()
+        && !ticket.is_disputed()
         && ticket.runtime == runtime
         && held.contains(&ticket.sid);
-    if !proven && ticket.others.is_empty() && held == [ticket.sid.as_str()] {
+    if !proven && !ticket.is_disputed() && held == [ticket.sid.as_str()] {
         return None;
     }
     Some(proven.then(|| ticket.sid.clone()))

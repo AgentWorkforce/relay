@@ -610,7 +610,8 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof path, "%s/%s-%d", DIR, kind, getpid());
     FILE *f = fopen(tmp, "w"); fwrite(input, 1, n, f); fclose(f); rename(tmp, path);
     snprintf(path, sizeof path, "%s/answer-%d", DIR, getpid());
-    for (int i = 0; i < 2400; i++) {
+    /* Past the 180 s to collect the callers and both looks at them. */
+    for (int i = 0; i < 6000; i++) {
         FILE *a = fopen(path, "r");
         if (a) {
             static char out[1 << 17];

@@ -49,6 +49,14 @@ enum Commands {
     #[command(flatten)]
     Node(RelayCommands),
 }
+impl Commands {
+    /// The command that runs before a person's own. It only asks the local
+    /// core, and must print nothing.
+    fn is_antigravity_call(&self) -> bool {
+        use antigravity_commands::AntigravityCommands::Call;
+        matches!(self, Self::Node(RelayCommands::Antigravity(Call { .. })))
+    }
+}
 #[derive(Debug)]
 struct UserError(&'static str);
 impl std::fmt::Display for UserError {
@@ -67,7 +75,11 @@ pub fn main() {
     output::set_json(cli.json);
     // A half-set Cloudflare Access service token fails before anything
     // connects, naming the variable (never a value).
-    if let Err(error) = relay::cf_access::check() {
+    let checked = match cli.command.is_antigravity_call() {
+        true => Ok(()),
+        false => relay::cf_access::check(),
+    };
+    if let Err(error) = checked {
         eprintln!("{}", cf_access_failure(&error));
         // Not 2: hook commands share this entry, and Claude Code reads a
         // hook's exit status 2 as a blocking error.
