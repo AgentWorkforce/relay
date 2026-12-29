@@ -36,8 +36,11 @@ fn git_path(name: &str) -> Option<PathBuf> {
     Some(base.join(path))
 }
 
-/// Windows gives a program's main thread 1 MB of stack, and reading the command
-/// line overflows that in an unoptimized build. 8 MB, as on macOS and Linux.
+/// 8 MB of stack for a Windows program's main thread, as on macOS and Linux;
+/// the default there is 1 MB. Without optimization the function clap derives to
+/// list every `RelayCommands` subcommand keeps each one on its stack: a frame of
+/// over 1 MB in one generated function, so there is no value here to box. Only
+/// the main thread reads the command line.
 fn main_stack() {
     const BYTES: usize = 8 * 1024 * 1024;
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
