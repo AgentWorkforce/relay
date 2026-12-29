@@ -1,0 +1,10 @@
+{
+  "number": 2466,
+  "title": "fix(relay-node): route verified Windows Codex app chats through queue",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-16T16:51:59Z",
+  "mergeCommit": "7986ff870d1b08f18754dd56bc12d7d90e27b8c4",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

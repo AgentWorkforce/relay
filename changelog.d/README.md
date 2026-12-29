@@ -18,15 +18,15 @@ bookkeeping, PRs labeled `changelog:skip`, and PRs whose changed files are all
 under `web/` or `.agentworkforce/agents/relay-feature-guardian/`. CI saves a
 record for every merged PR.
 
-The original frozen snapshot is in `legacy.md`. The pending notes and
-18.22.0 section at cutover are frozen in `legacy-cutover.md`, taken from
-the last commit before PR #2403 merged. The companion `legacy-cutover`
-file lists the last legacy release commit on its first line and the PR
-numbers covered by the frozen notes on its second line. Their merge
-records remain in the archive, and the notes appear once in the rendered
-changelog. The recovered pending text goes into the first stable CLI release
-after the recovery. Releases tagged with the original snapshot keep their
-original numbered notes. A new stable `all` or `main` publish requires a source commit
+Released history predating this workflow is frozen in `legacy.md`. That
+snapshot was taken before 18.22.0 shipped, so `legacy-cutover.md` holds the
+notes as they stood when the workflow landed: the 18.22.0 section, and the
+pending notes that shipped in 18.23.0. `legacy-cutover` lists the PRs those
+notes already describe, so their titles are not repeated. The 18.23.0 section
+on `main` therefore differs from its tag, which lists the 18.22.0 notes by
+mistake.
+
+A new stable `all` or `main` publish requires a source commit
 already on `main` with the latest finalized release records. It adds a
 `release-VERSION.json` record with the PR metadata used to render that
 release. The workflow can recover a PR whose changelog job is pending. The

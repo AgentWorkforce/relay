@@ -704,7 +704,7 @@ fn output(event: HookEvent, text: &str) -> Value {
 /// `text` with the peer authority note after its header lines: PostToolUse
 /// context reaches the model as a developer message, which must not lend a
 /// peer's request more weight than the person's own.
-fn framed_with_note(text: &str, note: &str) -> String {
+pub(crate) fn framed_with_note(text: &str, note: &str) -> String {
     let mut lines: Vec<&str> = text.lines().collect();
     let header = lines
         .iter()

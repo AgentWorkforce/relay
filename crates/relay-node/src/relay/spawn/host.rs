@@ -111,7 +111,7 @@ impl Core {
                 node_name(&self.machine_prefix),
             )
         };
-        let harnesses = self.plugins.spawner.available();
+        let harnesses = self.plugins.spawner.offered();
         if harnesses.is_empty() {
             return Err(Some(
                 "No agent command line Agent Relay can spawn is installed on this computer.".into(),
@@ -289,6 +289,39 @@ impl Core {
         }
     }
 
+    /// Keep version probes off the node connection. Initially advertise
+    /// model-only support and publish another heartbeat when that changes.
+    fn advertised_effort(&self, harness: HarnessId) -> bool {
+        if harness != crate::relay::harness::devin::ID {
+            return true;
+        }
+        let ledger = self.ledger();
+        let mut state = ledger.lock();
+        let cached = state.devin_effort;
+        if state.probing_devin {
+            return cached;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return cached;
+        };
+        state.probing_devin = true;
+        drop(state);
+        let spawner = self.plugins.spawner.clone();
+        runtime.spawn(async move {
+            let supported = tokio::task::spawn_blocking(move || spawner.supports_effort(harness))
+                .await
+                .unwrap_or(false);
+            let mut state = ledger.lock();
+            state.probing_devin = false;
+            if state.devin_effort != supported {
+                state.devin_effort = supported;
+                drop(state);
+                ledger.changed.notify_one();
+            }
+        });
+        cached
+    }
+
     /// What the node says about itself now: the configured facts, and the
     /// live ones measured for this frame.
     pub(super) fn spawn_advertisement(
@@ -349,9 +382,16 @@ impl Core {
                 harnesses: harnesses
                     .iter()
                     .map(|harness| HarnessConfigured {
+                        supports_effort: self.advertised_effort(*harness),
                         harness: *harness,
                         billing: settings.billing(*harness),
                         full_access: settings.full_access(*harness),
+                        accounts: super::account::offered(
+                            self.plugins.spawner.as_ref(),
+                            *harness,
+                            crate::relay::paths::home().ok().as_deref(),
+                        ),
+                        default_login: self.plugins.spawner.is_available(*harness),
                     })
                     .collect(),
             },

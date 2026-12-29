@@ -1,0 +1,10 @@
+{
+  "number": 2459,
+  "title": "fix(relay-node): recognize Windows T3 chats through npm wrappers",
+  "author": "kjgbot",
+  "mergedAt": "2026-12-16T13:27:18Z",
+  "mergeCommit": "2c48fc015bf35bcf9a55a7eae89fa3edabb154d2",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

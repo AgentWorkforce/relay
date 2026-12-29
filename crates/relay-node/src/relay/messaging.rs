@@ -903,7 +903,7 @@ impl Core {
         if let Some((wait, why)) = self.person_renewal_wait(&channel) {
             return usable.ok_or_else(|| person_gate_waiting(wait, why));
         }
-        let enrolled = self.enrol_at_gate(gate_url, &name).await;
+        let enrolled = self.enrol_at_gate(gate_url, &name, None).await;
         // Signed out, or another account signed in, while it enrolled:
         // neither the new token nor the one held before is this person's
         // to keep or hand out.

@@ -12,7 +12,7 @@ afterEach(() => vi.unstubAllEnvs());
 import { registerFleetCommands } from './fleet.js';
 import { writeProjectWorkspaceKey } from '../lib/project-workspace-key.js';
 import { spawnPlacementReceipt } from '../lib/spawn-lifecycle.js';
-import { MAX_TASK_BODY_BYTES } from '../lib/task-input.js';
+import { MAX_TASK_BYTES } from '../lib/task-input.js';
 
 const REPLAY_SANDBOX_ID = 'sbx_123e4567-e89b-42d3-a456-426614174000';
 const REPLAY_SANDBOX_NAME = 'fleet-sandbox-123e4567-e89b-42d3-a456-426614174000';
@@ -1206,6 +1206,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_launcher',
       baseUrl: 'https://agent37-cast.agentrelay.com',
+      baseUrlSource: 'minted',
     });
     expect(placement.spawn).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1342,7 +1343,7 @@ describe('fleet command support', () => {
         '--name',
         'cloud-live',
         '--task',
-        'x'.repeat(MAX_TASK_BODY_BYTES),
+        'x'.repeat(MAX_TASK_BYTES),
         '--workspace-key',
         'rk_live_test',
       ],
@@ -2559,6 +2560,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_pinned',
       baseUrl: target.baseUrl,
+      baseUrlSource: 'minted',
     });
   });
 
@@ -3151,6 +3153,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_launcher',
       baseUrl: CANONICAL_RELAYCAST_TARGET.baseUrl,
+      baseUrlSource: 'minted',
     });
     expect(persistWorkspaceRelaycastTarget).toHaveBeenCalledWith(
       expect.objectContaining({ key: 'rk_live_test' }),
@@ -3246,6 +3249,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_legacy_launcher',
       baseUrl: undefined,
+      baseUrlSource: 'minted',
     });
   });
 
@@ -5003,7 +5007,9 @@ describe('fleet command support', () => {
 
   it('fleet spawn mints and removes a temporary launcher for tokenless targeted placement', async () => {
     const previousToken = process.env.RELAY_AGENT_TOKEN;
+    const previousBaseUrl = process.env.RELAY_BASE_URL;
     delete process.env.RELAY_AGENT_TOKEN;
+    process.env.RELAY_BASE_URL = 'https://selected.example';
     const placement = {
       spawn: vi.fn(async () => ({
         invocationId: 'inv_targeted_tokenless',
@@ -5012,7 +5018,10 @@ describe('fleet command support', () => {
       })),
     };
     const createAgentRelay = vi.fn(() => ({ messaging: { placement } }));
-    const register = vi.fn(async () => ({ token: 'at_live_temporary_launcher' }));
+    const register = vi.fn(async () => {
+      process.env.RELAY_BASE_URL = 'https://other.example';
+      return { token: 'at_live_temporary_launcher' };
+    });
     const release = vi.fn(async () => ({ released: true, deleted: true }));
     const createWorkspaceRelay = vi.fn(() => ({
       workspace: { register, release },
@@ -5056,6 +5065,8 @@ describe('fleet command support', () => {
     } finally {
       if (previousToken === undefined) delete process.env.RELAY_AGENT_TOKEN;
       else process.env.RELAY_AGENT_TOKEN = previousToken;
+      if (previousBaseUrl === undefined) delete process.env.RELAY_BASE_URL;
+      else process.env.RELAY_BASE_URL = previousBaseUrl;
     }
 
     expect(createWorkspaceRelay).toHaveBeenCalledWith({
@@ -5070,11 +5081,13 @@ describe('fleet command support', () => {
       },
       { strict: true }
     );
-    expect(createAgentRelay).toHaveBeenCalledWith({
-      workspaceKey: 'rk_live_test',
-      token: 'at_live_temporary_launcher',
-      baseUrl: undefined,
-    });
+    expect(createAgentRelay).toHaveBeenCalledWith(
+      expect.objectContaining({
+        token: 'at_live_temporary_launcher',
+        baseUrl: 'https://selected.example',
+        baseUrlSource: 'minted',
+      })
+    );
     expect(placement.spawn).toHaveBeenCalledWith(
       expect.objectContaining({
         capability: 'spawn:codex',
@@ -5720,6 +5733,7 @@ describe('fleet spawn-status', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_reader',
       baseUrl: 'https://relay.isolated.test',
+      baseUrlSource: 'minted',
     });
     expect(release).toHaveBeenCalledWith(
       expect.objectContaining({ name: register.mock.calls[0]![0].name, deleteAgent: true })

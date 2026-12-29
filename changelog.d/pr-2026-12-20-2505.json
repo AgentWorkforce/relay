@@ -1,0 +1,10 @@
+{
+  "number": 2505,
+  "title": "feat(relay-node): discover and wake native Orca Codex chats on Windows",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-20T21:37:30Z",
+  "mergeCommit": "09bcc6ad26c21fb9edd6661ce1dd93dcb74c56de",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

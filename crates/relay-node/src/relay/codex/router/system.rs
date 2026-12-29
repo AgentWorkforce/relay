@@ -2,6 +2,12 @@
 use super::*;
 
 impl CodexRoutes for SystemCodexRoutes {
+    fn input_store(&self) -> Option<crate::relay::inject::InputStore> {
+        Some(crate::relay::inject::InputStore::Codex {
+            home: self.config.home.clone(),
+            sqlite_home: self.config.sqlite_home.clone(),
+        })
+    }
     fn progress(&self, thread: &str) -> Option<super::super::stall::Progress> {
         self.turn_progress(thread)
     }
@@ -238,6 +244,17 @@ impl CodexRoutes for SystemCodexRoutes {
         self.table.start_clock() == crate::relay::process::StartClock::Windows
     }
 
+    fn t3_owns(&self, thread: &str) -> bool {
+        self.t3_supported()
+            && super::super::t3::verified_thread(
+                &self.config,
+                self.table.as_ref(),
+                self.uid,
+                thread,
+            )
+            .is_some()
+    }
+
     fn t3_turn(
         &self,
         thread: &str,
@@ -326,7 +343,7 @@ impl SystemCodexRoutes {
             .into_iter()
             .find(|proof| proof.thread().eq_ignore_ascii_case(thread))?;
         let pid = proof.process_id();
-        if live::process_home(table, pid, None).ok()? != home
+        if !live::terminal_home_matches(table, pid, &home, std::env::home_dir().as_deref())
             || live::sqlite_home(table, pid, &home).ok()?
                 != self.config.sqlite_home.canonicalize().ok()?
         {

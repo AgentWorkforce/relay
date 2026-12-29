@@ -29,6 +29,7 @@ pub use leader::{
 };
 pub(crate) use record::private_folder as grok_record_folder;
 pub(crate) use record::read as read_spawned_record;
+pub(crate) use record::turn_state;
 pub(crate) use record::write as write_spawned_record;
 pub use record::SpawnedGrok;
 
@@ -461,6 +462,7 @@ impl SpawnFacet for GrokAdapter {
         let environment = self.leader_environment(launch.full_access, &marker);
         let log = self.folder.join(format!("{}.log", launch.session_id));
         let request = LeaderStart {
+            options: &launch.model_options,
             executable: &executable,
             socket: &socket,
             directory: &directory,
@@ -476,7 +478,7 @@ impl SpawnFacet for GrokAdapter {
             None => start(None),
         }
         .map_err(|error| {
-            let args = leader::leader_arguments(&socket)
+            let args = leader::leader_arguments(&socket, request.options)
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>();
@@ -495,7 +497,7 @@ impl SpawnFacet for GrokAdapter {
         let reason = |fallback: String| {
             let reason =
                 diagnostics::startup_error(&diagnostic_home, pid, launch_ms).unwrap_or(fallback);
-            let args = leader::leader_arguments(&socket)
+            let args = leader::leader_arguments(&socket, request.options)
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>();
@@ -568,6 +570,7 @@ impl SpawnFacet for GrokAdapter {
             accepted
         };
         let open = SessionOpen {
+            options: &launch.model_options,
             executable: &executable,
             socket: &socket,
             directory: &directory,

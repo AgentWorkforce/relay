@@ -180,7 +180,7 @@ fn settings(f: &Fixture) -> anyhow::Result<CodexStopHookSettings> {
     // BEGIN_LIVE_RUNTIME_CONTEXT: the old setup had no live reconciliation stage.
     let table = f.table.clone();
     let runner = f.runner.clone();
-    settings.live_refresh = Box::new(move |home, command| {
+    settings.live_refresh = std::sync::Arc::new(move |home, command| {
         super::trust::live::refresh_with(home, command, table.as_ref(), runner.as_ref(), UID, None)
     });
     // END_LIVE_RUNTIME_CONTEXT

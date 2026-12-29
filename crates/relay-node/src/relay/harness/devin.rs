@@ -12,6 +12,7 @@ pub mod host {
     use std::path::Path;
 
     pub fn run(
+        _options: &crate::relay::spawn::wire::ModelOptions,
         _executable: &Path,
         _directory: &Path,
         _runtime: &Path,
@@ -322,6 +323,7 @@ fn deliver_guarded(
 type Terminate = Arc<dyn Fn(&dyn ProcessTable, SpawnedProcess) + Send + Sync>;
 
 pub struct DevinAdapter {
+    version: super::opencode::VersionCache,
     terminate: Terminate,
     executable: Option<PathBuf>,
     config: DevinConfig,
@@ -374,6 +376,7 @@ impl DevinAdapter {
         let executable = executable(cx);
         let build = Build::of(&cx.app_data_dir);
         Self {
+            version: Default::default(),
             terminate: Arc::new(|table, process| {
                 stop_process(table, process.pid, Some(process.start))
             }),
@@ -403,6 +406,7 @@ impl DevinAdapter {
             "--launch-id".into(),
             launch.session_id.clone(),
         ];
+        arguments.extend(launch.model_options.flags("--reasoning-effort"));
         if launch.full_access {
             arguments.push("--full-access".into());
         }
@@ -486,7 +490,33 @@ impl HarnessAdapter for DevinAdapter {
     }
 }
 
+// ACP session configuration controls first shipped in Devin 3000.11.1.
+// Cache the normalized version by executable stamp, including a bounded
+// backoff for failed probes. Unknown versions retain model-only support.
+fn supports_acp_effort(version: &str) -> bool {
+    super::opencode::parse_version(version).is_some_and(|value| value >= (3000, 11, 1))
+}
+
 impl SpawnFacet for DevinAdapter {
+    fn supports_effort(&self) -> bool {
+        self.executable
+            .as_deref()
+            .filter(|path| path.is_absolute())
+            .and_then(|path| {
+                self.version.get(path, &|path| {
+                    let output = super::opencode::system_version(path)?;
+                    output
+                        .trim()
+                        .strip_prefix("devin ")
+                        .unwrap_or(output.trim())
+                        .split_whitespace()
+                        .next()
+                        .map(str::to_owned)
+                })
+            })
+            .is_some_and(|v| supports_acp_effort(&v))
+    }
+
     fn owns(&self, target: &Target) -> bool {
         target.kind == SessionKind::Devin && is_session_id(&target.id)
     }
@@ -564,6 +594,11 @@ impl SpawnFacet for DevinAdapter {
             let helper = self.helper.as_ref().ok_or_else(|| {
                 LaunchError::Unavailable("Agent Relay helper is unavailable".into())
             })?;
+            if launch.model_options.reasoning_effort.is_some() && !self.supports_effort() {
+                return Err(LaunchError::Unavailable(
+                    "Devin reasoning effort requires Devin CLI 3000.11.1 or newer.".into(),
+                ));
+            }
             let dir = runtime(&self.config);
             crate::relay::paths::socket_directory(&dir)
                 .map_err(|_| LaunchError::Failed("Devin spawn folder is not private".into()))?;
@@ -629,6 +664,13 @@ impl SpawnFacet for DevinAdapter {
                 if self.table.process_gone(pid) || Instant::now() >= deadline {
                     if let Some(process) = process {
                         self.stop_pending(process, &launch.session_id);
+                    }
+                    if launch.model_options.reasoning_effort.is_some()
+                        && dir
+                            .join(format!("{}.effort-refused", launch.session_id))
+                            .is_file()
+                    {
+                        return Err(LaunchError::Failed("Devin did not confirm the requested reasoning effort. Choose a level offered by this model or omit reasoning_effort.".into()));
                     }
                     return Err(LaunchError::Failed("Devin ACP session did not start; check `devin auth status` and sign in with `devin auth login`".into()));
                 }

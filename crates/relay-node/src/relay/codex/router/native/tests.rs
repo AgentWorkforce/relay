@@ -237,6 +237,9 @@ impl CodexRoutes for Fake {
     fn t3_supported(&self) -> bool {
         self.t3.lock().unwrap().is_some()
     }
+    fn t3_owns(&self, _: &str) -> bool {
+        self.t3_supported()
+    }
     fn t3_turn(
         &self,
         _: &str,
@@ -1352,4 +1355,22 @@ fn initial_submit_admission_wait_observes_a_concurrent_terminal_receipt() {
         );
         assert!(fake.native.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn inject_queued_refuses_t3_without_invoking_thread_send() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(temp.path());
+    *fake.t3.lock().unwrap() = Some(Ok(Some(T3Handoff {
+        thread: "t3-thread".into(),
+        message: "t3-msg".into(),
+        run: "t3-run".into(),
+    })));
+    let router = CodexRouter::new(fake.clone());
+    assert!(router.is_t3_thread(THREAD));
+    assert_eq!(
+        router.inject_queued(THREAD, "m-t3-queued", "for next turn", &|| None, false),
+        InjectOutcome::Refused(T3_QUEUE_UNSUPPORTED.into())
+    );
+    assert_eq!(fake.t3_sends.load(Ordering::SeqCst), 0);
 }

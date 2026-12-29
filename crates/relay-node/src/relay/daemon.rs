@@ -43,8 +43,9 @@ use tokio::sync::{mpsc, watch};
 pub mod key_rotation;
 mod plugins;
 pub use plugins::{
-    AccountPlugin, CallContext, ConnectionCaller, ExternalCaller, MethodExtension, Permit, Plugins,
-    SessionPolicy, SpawnCall, SpawnCallers, SpawnRequest, TurnEndAdvisories, TurnEndAdvisory,
+    AccountPlugin, CallContext, ConnectSeats, ConnectionCaller, ExternalCaller, MethodExtension,
+    NoConnectSeats, Permit, Plugins, SessionPolicy, SpawnCall, SpawnCallers, SpawnRequest,
+    TurnEndAdvisories, TurnEndAdvisory,
 };
 mod relaycast_writes;
 mod workspace_verification;
@@ -156,6 +157,14 @@ pub struct Core {
     pub store: StoreHandle,
     #[doc(hidden)]
     pub plugins: Plugins,
+    pub(crate) native_input_cursor: std::sync::atomic::AtomicUsize,
+    pub(crate) native_recovery_cursor: std::sync::atomic::AtomicUsize,
+    pub(crate) native_unsaved_inputs: Mutex<
+        std::collections::BTreeMap<
+            std::path::PathBuf,
+            crate::relay::native_consumption::RecoveredInput,
+        >,
+    >,
     /// Retry fences for native selections whose durable save failed.
     /// Separate from the store so a failed pin cannot poison later writes.
     pub(crate) owner_input_unsaved: Mutex<std::collections::BTreeSet<(String, String, String)>>,
@@ -207,6 +216,10 @@ pub struct Core {
     /// `idle` or `active`. Retried every lifecycle pass until the update
     /// succeeds, so an outage never leaves an ended agent shown active.
     pub(crate) presence_pending: std::sync::Mutex<std::collections::BTreeMap<String, &'static str>>,
+    /// Desktop agents whose owner recovery could not be settled yet, by id.
+    /// Tried again every discovery pass until Relaycast answers.
+    pub(crate) desktop_recovery_pending: std::sync::Mutex<BTreeMap<String, u64>>,
+    pub(crate) desktop_recovery_sequence: std::sync::atomic::AtomicU64,
     /// Agents being renamed away from: what is already addressed to them
     /// is still delivered, to the same session, until they are removed.
     pub(crate) retiring: Mutex<BTreeMap<String, (Registration, Secret)>>,
@@ -245,6 +258,9 @@ pub struct Core {
     pub(crate) delegation_keys: crate::relay::delegation::Keys,
     /// Which of a session's identities received each verified approval.
     pub(crate) delegation_recipients: crate::relay::delegation::Recipients,
+    /// Provider credentials leased to this computer's sessions, in memory
+    /// only (`relay::credential_lease`).
+    pub(crate) credential_leases: crate::relay::credential_lease::Leases,
     /// Leaders' and delegates' approval DM copies whose tries are over.
     #[cfg(test)]
     pub(crate) notice_copies_settled: std::sync::atomic::AtomicUsize,
@@ -284,7 +300,7 @@ impl Core {
         let relaycast_backoff = Arc::new(RelaycastBackoff::default());
         let (shutdown, _) = watch::channel(false);
         let store = StoreHandle::open_agent_store(
-            config.app_data_dir.join(app_store::STORE_FILE),
+            app_store::store_path(&config.app_data_dir),
             &machine_prefix,
         );
         // Persist the installation-scoped Cloud reconciliation id before
@@ -337,6 +353,9 @@ impl Core {
             session_snapshot: Default::default(),
             runtime_presence: Default::default(),
             roster_revision: std::sync::atomic::AtomicU64::new(0),
+            native_input_cursor: Default::default(),
+            native_recovery_cursor: Default::default(),
+            native_unsaved_inputs: Default::default(),
             owner_input_unsaved: Mutex::default(),
             #[cfg(test)]
             owner_input_clock: std::sync::atomic::AtomicI64::new(0),
@@ -353,6 +372,8 @@ impl Core {
             presence_announced: std::sync::atomic::AtomicBool::new(false),
             integration_settings: std::sync::Mutex::new(()),
             presence_pending: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            desktop_recovery_pending: std::sync::Mutex::default(),
+            desktop_recovery_sequence: std::sync::atomic::AtomicU64::new(0),
             retiring: Mutex::default(),
             gate_locks: KeyedLocks::default(),
             gate_renewals: Mutex::default(),
@@ -371,6 +392,7 @@ impl Core {
             leaders: Default::default(),
             delegation_keys: Default::default(),
             delegation_recipients: Default::default(),
+            credential_leases: Default::default(),
             #[cfg(test)]
             notice_copies_settled: Default::default(),
             me: me.clone(),
@@ -571,7 +593,7 @@ impl Core {
 
     /// Reconciles the spawn node in the background, when there is a
     /// runtime to do it on.
-    fn sync_spawn_node_soon(&self) {
+    pub(crate) fn sync_spawn_node_soon(&self) {
         if let (Some(core), Ok(runtime)) = (self.arc(), tokio::runtime::Handle::try_current()) {
             runtime.spawn(async move { core.sync_spawn_node().await });
         }
@@ -628,6 +650,8 @@ impl Core {
 
     /// Stops every push channel and tells clients the daemon is going.
     pub async fn stop(&self) {
+        // Leased provider credentials never outlive the core.
+        self.credential_leases.close();
         self.hub.shutting_down();
         self.push.lock().await.stop().await;
         self.stop_spawn_node().await;
@@ -938,6 +962,10 @@ async fn run_with(
     let watchers = watchers::start(&core);
 
     tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
+    // Questions a managed OpenCode session's question tool asks.
+    tokio::spawn(core.clone().opencode_question_loop());
+    // Owner-inbox items an earlier run left open, with nothing to read them.
+    tokio::spawn(core.clone().cancel_left_inbox_items_loop());
     let _ = stopping.wait_for(|stop| *stop).await;
 
     if let Some(relay_send) = relay_send {
@@ -1243,6 +1271,7 @@ mod key_migration_tests {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            registered_target: None,
             gate: None,
             control_url: None,
         }

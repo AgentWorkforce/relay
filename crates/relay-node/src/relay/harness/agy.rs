@@ -371,7 +371,8 @@ impl SpawnFacet for AgyAdapter {
         }
         let mut environment = crate::relay::workspace::without_workspace_key_env(environment);
         environment.insert("AGENT_RELAY_SPAWN_INPUT".into(), user_turn(&launch.text));
-        let arguments = arguments(launch.full_access);
+        let mut arguments = launch.model_options.flags("--effort");
+        arguments.extend(self::arguments(launch.full_access));
         let unit = crate::relay::spawn::launch::scope_unit(&launch.session_id);
         let start = |scope: Option<(&Path, &str)>| {
             start_with_input(

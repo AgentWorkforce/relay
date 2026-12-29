@@ -284,7 +284,9 @@ impl Core {
     ) -> Result<AgentAlias, RpcError> {
         let base = &registration.base_url;
         let workspace = self.relaycast_scope(base, key);
-        let owner = self.agent_owner();
+        // An alias sends for this registration. A later sign-in does not
+        // establish ownership of the session or any new name it uses.
+        let owner = self.registered_owner(registration);
         let mut metadata = self.metadata(
             &registration.target,
             &registration.title,
@@ -577,6 +579,7 @@ impl Core {
             s.retire_owner_input_recipient(&current.base_url, &expired.alias.agent_id);
             if let Some(key) = key.clone() {
                 s.add_pending_cleanup(PendingCleanup {
+                    agent_id: None,
                     kind: CleanupKind::Agent,
                     name: alias.to_owned(),
                     base_url: current.base_url.clone(),

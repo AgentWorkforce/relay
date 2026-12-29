@@ -42,6 +42,39 @@ Define multi-step workflows in TypeScript with deterministic checks, required st
 
 [Learn how write a flow](https://github.com/agentworkforce/flows) (or lets be honest, show your agent how)
 
+## Supported session capabilities
+
+What Relay can do with a session depends on the harness and where it runs.
+
+✅ Full · 🟡 Partial · ❌ None
+
+| Harness                                                                                                                   | Messaging | Live work status | Approval waits | Questions | Focus session |
+| ------------------------------------------------------------------------------------------------------------------------- | :-------: | :--------------: | :------------: | :-------: | :-----------: |
+| <img src="docs/assets/harness-icons/claude.svg" width="20" align="absmiddle" alt=""> Claude Code · terminal               |    ✅     |        ✅        |       🟡       |    ✅     |      ✅       |
+| <img src="docs/assets/harness-icons/claude.svg" width="20" align="absmiddle" alt=""> Claude Code · local desktop          |    ✅     |        ✅        |       🟡       |    🟡     |      ✅       |
+| <img src="docs/assets/harness-icons/claude.svg" width="20" align="absmiddle" alt=""> Claude Code · Relay-managed          |    ✅     |        ✅        |       ✅       |    ✅     |      🟡       |
+| <img src="docs/assets/harness-icons/claude.svg" width="20" align="absmiddle" alt=""> Claude Code · cloud                  |    ✅     |        ❌        |       ❌       |    ❌     |      ❌       |
+| <img src="docs/assets/harness-icons/codex.svg" width="20" align="absmiddle" alt=""> Codex · terminal                      |    ✅     |        ✅        |       ❌       |    🟡     |      ✅       |
+| <img src="docs/assets/harness-icons/codex.svg" width="20" align="absmiddle" alt=""> Codex · desktop                       |    ✅     |        ✅        |       ❌       |    🟡     |      ✅       |
+| <img src="docs/assets/harness-icons/codex.svg" width="20" align="absmiddle" alt=""> Codex · Relay-managed                 |    ✅     |        ✅        |       ✅       |    🟡     |      🟡       |
+| <img src="docs/assets/harness-icons/grok.svg" width="20" align="absmiddle" alt=""> Grok Build · terminal                  |    ✅     |        ✅        |       🟡       |    🟡     |      🟡       |
+| <img src="docs/assets/harness-icons/grok.svg" width="20" align="absmiddle" alt=""> Grok Build · desktop (formerly Cursor) |    🟡     |        🟡        |       ❌       |    ❌     |      ❌       |
+| <img src="docs/assets/harness-icons/cursor.svg" width="20" align="absmiddle" alt=""> Cursor CLI                           |    🟡     |        🟡        |       ❌       |    ❌     |      🟡       |
+| <img src="docs/assets/harness-icons/opencode.svg" width="20" align="absmiddle" alt=""> OpenCode                           |    ✅     |        ✅        |       ❌       |    ✅     |      ❌       |
+| <img src="docs/assets/harness-icons/pi.svg" width="20" align="absmiddle" alt=""> Pi                                       |    ✅     |        ✅        |       ❌       |    ✅     |      ✅       |
+| Oh My Pi                                                                                                                  |    ✅     |        ✅        |       ❌       |    ✅     |      ✅       |
+| <img src="docs/assets/harness-icons/muse.svg" width="20" align="absmiddle" alt=""> Muse                                   |    ✅     |        ✅        |       ❌       |    ❌     |      🟡       |
+| <img src="docs/assets/harness-icons/devin.svg" width="20" align="absmiddle" alt=""> Devin                                 |    🟡     |        🟡        |       ❌       |    🟡     |      🟡       |
+| <img src="docs/assets/harness-icons/vscode.svg" width="20" align="absmiddle" alt=""> Copilot · VS Code                    |    🟡     |        ✅        |       ❌       |    🟡     |      ❌       |
+| <img src="docs/assets/harness-icons/copilot.svg" width="20" align="absmiddle" alt=""> Copilot · app                       |    🟡     |        ✅        |       ❌       |    🟡     |      ❌       |
+| <img src="docs/assets/harness-icons/antigravity.svg" width="20" align="absmiddle" alt=""> Antigravity · CLI               |    🟡     |        ✅        |       ❌       |    🟡     |      🟡       |
+| <img src="docs/assets/harness-icons/antigravity.svg" width="20" align="absmiddle" alt=""> Antigravity · desktop           |    🟡     |        ✅        |       ❌       |    ❌     |      ❌       |
+| <img src="docs/assets/harness-icons/openclaw.svg" width="20" align="absmiddle" alt=""> OpenClaw                           |    🟡     |        ❌        |       ❌       |    ❌     |      ❌       |
+| <img src="docs/assets/harness-icons/hermes.svg" width="20" align="absmiddle" alt=""> Hermes                               |    🟡     |        ❌        |       ❌       |    ❌     |      ❌       |
+| Factory Droid                                                                                                             |    ❌     |        ❌        |       ❌       |    ❌     |      ❌       |
+
+See [supported harness capabilities](docs/supported-harness-capabilities.md) for what each rating means and the limits behind every 🟡. Some routes do not work on Windows.
+
 ## Getting Started
 
 In a project folder, with Node.js 22 or newer:

@@ -1,0 +1,10 @@
+{
+  "number": 2514,
+  "title": "fix(relay-node): keep a self-hosted Connect seat whose bearer was rotated",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-21T21:17:17Z",
+  "mergeCommit": "713179509ffe52c425af7e9558ef1583497e1ea7",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

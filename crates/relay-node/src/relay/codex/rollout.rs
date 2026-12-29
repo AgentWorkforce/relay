@@ -6,6 +6,9 @@
 //! reads it to stay out of a busy thread, to settle a handoff (a message is
 //! delivered once its turn is recorded) and to find the final answer.
 
+mod input_receipt;
+pub(crate) use input_receipt::consumed_input;
+
 use super::threads;
 use super::CodexConfig;
 use crate::relay::delivery::policy::MessageRef;
@@ -23,6 +26,8 @@ pub enum TurnOutcome {
 pub struct RolloutSummary {
     /// The turn that has started and not yet completed or aborted.
     pub active_turn: Option<String>,
+    /// Last observed episode. A late finish for another turn must not change the presentation.
+    latest_turn: Option<String>,
     /// How each finished turn ended.
     pub outcomes: HashMap<String, TurnOutcome>,
     /// The turn each recorded user message belongs to, by the client id it
@@ -190,6 +195,12 @@ impl RolloutSummary {
             .map(String::as_str)
     }
 
+    pub(crate) fn latest_outcome(&self) -> Option<&TurnOutcome> {
+        self.latest_turn
+            .as_ref()
+            .and_then(|turn| self.outcomes.get(turn))
+    }
+
     pub fn is_idle(&self) -> bool {
         self.active_turn.is_none()
     }
@@ -233,6 +244,7 @@ impl RolloutSummary {
         };
         match payload["type"].as_str() {
             Some("task_started") => {
+                self.latest_turn = Some(turn.clone());
                 self.active_turn = Some(turn.clone());
                 self.active_shows_message = false;
                 self.active_under_way = false;

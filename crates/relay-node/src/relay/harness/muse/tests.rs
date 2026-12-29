@@ -50,11 +50,15 @@ fn registry(adapter: &MuseAdapter, capable: bool) {
 
 fn intent() -> Intent {
     Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: "inv_muse".into(),
         gate_launch: false,
         name: "muse-test".into(),
         harness: ID,
         approval_profile: None,
+        approval_profile_defaulted: false,
         codex_full_access: false,
         node_id: "node-test".into(),
         node_name: "test-desktop".into(),

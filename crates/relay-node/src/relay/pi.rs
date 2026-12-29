@@ -97,6 +97,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     atomic_write_guarded(path, bytes, &|| true).map(|_| ())
 }
 
+impl Binding {
+    /// The Pi or omp process that holds the session open.
+    pub fn pid(&self) -> i32 {
+        self.registry.pid
+    }
+}
+
 pub fn bindings(config: &PiConfig, table: &dyn ProcessTable, uid: u32) -> Vec<Binding> {
     if !config.enabled || config.turned_off() || !private(&config.runtime, uid, true) {
         return vec![];
@@ -162,10 +169,41 @@ pub fn bindings(config: &PiConfig, table: &dyn ProcessTable, uid: u32) -> Vec<Bi
     bindings
 }
 
+/// The live binding `pid` holds itself: the extension speaks to the core
+/// from inside the Pi or omp process, so the caller is that exact process
+/// (pid and kernel start time) holding its instance's session file open.
+/// Another process, or a pid reused since, holds none.
+pub fn caller(config: &PiConfig, table: &dyn ProcessTable, uid: u32, pid: i32) -> Option<Binding> {
+    let process = table.process(pid)?;
+    let prefix = format!(
+        "{}:{}:{}:",
+        config.flavor.kind().as_str(),
+        pid,
+        process.start
+    );
+    let found = bindings(config, table, uid)
+        .into_iter()
+        .find(|binding| binding.pid() == pid && binding.reference.starts_with(&prefix))?;
+    (table.process(pid) == Some(process)).then_some(found)
+}
+
 pub fn binding(config: &PiConfig, table: &dyn ProcessTable, uid: u32, id: &str) -> Option<Binding> {
     bindings(config, table, uid)
         .into_iter()
         .find(|b| b.registry.session_id == id)
+}
+
+/// Whether `registration` may speak for its session's live binding: the
+/// pinned binding, or a successor it is proven to have been handed to
+/// (`rebind::accepts`), as delivery follows a `/reload` or resume.
+pub fn accepts_live(
+    config: &PiConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    registration: &crate::relay::store::Registration,
+) -> bool {
+    binding(config, table, uid, &registration.target.id)
+        .is_some_and(|binding| rebind::accepts(config, table, uid, registration, &binding))
 }
 
 /// Transport capability only; the core must separately authorize the owner's
@@ -195,6 +233,30 @@ pub fn has_native_choice(
 }
 
 impl Binding {
+    /// Read only inside this process-proven extension instance.
+    pub(crate) fn idle_sample(&self, kind: SessionKind, uid: u32) -> Option<(i64, bool)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Heartbeat {
+            version: u32,
+            harness: String,
+            session_id: String,
+            instance: String,
+            idle: bool,
+            observed_at_ms: i64,
+        }
+        let value: Heartbeat = read(&self.directory.join("work.json"), uid)?;
+        let now = crate::relay::state::now_ms();
+        (value.version == 1
+            && value.harness == kind.as_str()
+            && value.instance == self.registry.instance
+            && value.session_id == self.registry.session_id
+            && value.observed_at_ms > 0
+            && value.observed_at_ms <= now
+            && self.reference.starts_with(&format!("{}:", kind.as_str())))
+        .then_some((value.observed_at_ms, value.idle))
+    }
+
     pub fn session_id(&self) -> &str {
         &self.registry.session_id
     }
@@ -800,6 +862,75 @@ mod tests {
         assert_eq!(files(), before);
     }
 
+    /// Only the process holding the session's file open is its caller: not
+    /// another process, and not a pid whose holder let go (as a reused pid
+    /// never holds it).
+    #[test]
+    fn the_caller_is_the_exact_process_holding_the_binding() {
+        let (_temp, config, held, registration) = fixture();
+        let table = SystemProcesses::default();
+        let me = std::process::id() as i32;
+        let found = caller(&config, &table, current_uid(), me).unwrap();
+        assert_eq!(found.session_id(), ID);
+        assert_eq!(
+            registration.route_binding.as_deref(),
+            Some(found.reference.as_str())
+        );
+        let parent = table.process(me).unwrap().parent;
+        assert!(caller(&config, &table, current_uid(), parent).is_none());
+        assert!(caller(&config, &table, current_uid().wrapping_add(1), me).is_none());
+        drop(held);
+        assert!(caller(&config, &table, current_uid(), me).is_none());
+    }
+
+    /// The extension names no build: every build writes the same bytes (it
+    /// finds the cores through the build pointers beside its runtime), so
+    /// Agent Relay and Agent Relay Dev never rewrite each other's copy.
+    #[test]
+    fn the_extension_is_the_same_file_for_every_build() {
+        let home = tempfile::tempdir().unwrap();
+        let config = PiConfig::from_env(&|_| None, home.path());
+        let source = config.extension_source();
+        for build_specific in ["--dev", "--profile", ".sock", "agent-relay-probe", "__"] {
+            assert!(!source.contains(build_specific), "{build_specific}");
+        }
+        // Agent Relay, then Agent Relay Dev, then any profile build.
+        assert!(
+            source.contains("name === 'relay-socket' ? 0 : name === 'relay-socket.dev' ? 1 : 2")
+        );
+        // Each build's own configuration, as its core makes it: Agent Relay
+        // and Agent Relay Dev (an app data folder ending `.dev`).
+        let build = |data: &str| {
+            let daemon = crate::relay::daemon::Config {
+                paths: crate::relay::paths::CorePaths::for_socket(
+                    home.path().join(format!("{data}.sock")),
+                )
+                .unwrap(),
+                home: home.path().into(),
+                app_data_dir: home.path().join(data),
+                env: std::collections::BTreeMap::new(),
+                version: "test".into(),
+                host_name: "Test Desk".into(),
+                rediscover_every: std::time::Duration::from_secs(3600),
+                push_timing: Default::default(),
+                delivery_timing: Default::default(),
+            };
+            crate::relay::local::local_config(&daemon, home.path(), &|_| None).pi
+        };
+        let production = build("agent-relay");
+        let development = build("agent-relay.dev");
+        std::fs::create_dir_all(&production.agent_dir).unwrap();
+        production.install().unwrap();
+        let installed = std::fs::read(production.extension_file()).unwrap();
+        development.install().unwrap();
+        assert_eq!(development.extension_file(), production.extension_file());
+        assert_eq!(
+            std::fs::read(development.extension_file()).unwrap(),
+            installed
+        );
+        assert_eq!(installed, source.as_bytes());
+    }
+
     #[test]
     fn discovery_requires_the_live_holder_and_private_registry() {
         let (_temp, config, held, _) = fixture();
@@ -814,6 +945,51 @@ mod tests {
         fs::set_permissions(&config.runtime, fs::Permissions::from_mode(0o700)).unwrap();
         drop(held);
         assert!(discover(&config, &table, current_uid()).is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pi_and_omp_discovery_keep_a_readable_registry_after_an_incomplete_scan() {
+        use crate::relay::process::{FakeProcess, FakeProcesses, OpenFilesError, ProcessSnapshot};
+        use std::sync::Arc;
+
+        let (_temp, mut config, _held, _) = fixture();
+        let registry = config
+            .runtime
+            .join("123456789012345678901234567890ab/session.json");
+        let pid = std::process::id() as i32;
+        let uid = current_uid();
+        let raw = Arc::new(FakeProcesses::default());
+        raw.insert(
+            pid,
+            FakeProcess {
+                uid,
+                open_files: vec![registry],
+                ..FakeProcess::default()
+            },
+        );
+        raw.open_files_errors
+            .lock()
+            .unwrap()
+            .insert(pid, OpenFilesError::Unavailable);
+
+        for flavor in [Flavor::Pi, Flavor::Omp] {
+            config.flavor = flavor;
+            let snapshot = ProcessSnapshot::new(raw.clone());
+            // Discovery can arrive after another consumer cached the
+            // failure of the stricter descriptor lookup.
+            assert!(matches!(
+                snapshot.scan_opened_files(pid),
+                Err(OpenFilesError::Unavailable)
+            ));
+            let rows = discover(&config, &snapshot, uid);
+            assert_eq!(rows.len(), 1, "{flavor:?}");
+            assert_eq!(rows[0].target, Target::new(flavor.kind(), ID));
+            assert_eq!(
+                snapshot.scan_open_files(pid),
+                Err(OpenFilesError::Unavailable)
+            );
+        }
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub(crate) struct World {
     pub(crate) root: PathBuf,
     paths: Paths,
     descriptor: Descriptor,
+    receipt_wait: Duration,
     pub(crate) frames: Arc<Mutex<Vec<Value>>>,
     invalid: Arc<AtomicUsize>,
     table: Arc<FakeProcesses>,
@@ -171,6 +172,12 @@ impl World {
             root,
             paths,
             descriptor,
+            // Acknowledging fixtures make two durable writes; keep intentional timeouts short.
+            receipt_wait: if ack {
+                RECEIPT_WAIT
+            } else {
+                Duration::from_millis(100)
+            },
             frames,
             invalid,
             table,
@@ -246,13 +253,18 @@ impl World {
         Input::new(&r, &d, text)
     }
     fn outcome(&self, input: &Input, admit: Option<&(dyn NativeAdmission + Send + Sync)>) -> Offer {
-        offer(
-            &self.paths,
-            input,
-            &*self.table,
-            admit,
-            Duration::from_millis(100),
-        )
+        offer(&self.paths, input, &*self.table, admit, self.receipt_wait)
+    }
+    fn wait_for_frame(&self) {
+        // An intentional timeout can fire before the fixture records the frame and its receipt.
+        let deadline = Instant::now() + RECEIPT_WAIT;
+        while self.frames.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "fixture did not record the frame"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 impl Drop for World {
@@ -337,6 +349,7 @@ fn timeout_is_nonreplayable_across_journal_reload_and_runtime_rotation() {
         outcome(w.outcome(&input, None)),
         InjectOutcome::InDoubt(_)
     ));
+    w.wait_for_frame();
     assert_eq!(w.frames.lock().unwrap().len(), 1);
 }
 
@@ -546,6 +559,7 @@ fn dead_receiver_waits_before_write_and_malformed_postwrite_receipt_is_in_doubt(
         outcome(w.outcome(&input, Some(&|| true))),
         InjectOutcome::InDoubt(_)
     ));
+    w.wait_for_frame();
     fs::write_atomic(
         &w.descriptor.receipts.join(format!("{}.json", input.uuid)),
         b"{bad",
@@ -667,6 +681,7 @@ fn uncertain_send_is_fenced_across_independent_core_app_journals() {
         outcome(w.outcome(&input, Some(&|| true))),
         InjectOutcome::InDoubt(_)
     ));
+    w.wait_for_frame();
     // Even when no provider receipt can be observed, another app must see
     // the shared attempted marker instead of sending the same frame again.
     std::fs::remove_file(w.descriptor.receipts.join(format!("{}.json", input.uuid))).unwrap();

@@ -1,0 +1,10 @@
+{
+  "number": 2443,
+  "title": "fix(relay-node): keep older Orca Codex chats visible and restore Windows queue delivery",
+  "author": "AgentRelayBot",
+  "mergedAt": "2026-12-19T01:36:05Z",
+  "mergeCommit": "b98f7a15fac51e86e3eb173dcd87d2d5c7f48531",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

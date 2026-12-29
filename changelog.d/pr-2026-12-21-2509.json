@@ -1,0 +1,10 @@
+{
+  "number": 2509,
+  "title": "test(relay-node): pin multi-hop alias guarantees",
+  "author": "replicas-connector[bot]",
+  "mergedAt": "2026-12-21T06:03:07Z",
+  "mergeCommit": "06f9f7ba01b774de83ad2e2eca7d255aa2569b32",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": false
+}

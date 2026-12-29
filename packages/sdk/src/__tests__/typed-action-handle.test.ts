@@ -109,6 +109,125 @@ describe('TypedActionHandle', () => {
     });
   });
 
+  describe('schema validation failures', () => {
+    /** Zod-style validator that rejects anything without a string `lead`. */
+    function strictLeadSchema(): ZodLikeSchema<ScoreInput> {
+      return {
+        safeParse: (input: unknown) =>
+          typeof (input as { lead?: unknown })?.lead === 'string'
+            ? { success: true, data: input as ScoreInput }
+            : { success: false, error: { issues: [{ path: ['lead'], message: 'expected string' }] } },
+      };
+    }
+
+    /** Zod-style validator that rejects anything without a numeric `score`. */
+    function strictScoreSchema(): ZodLikeSchema<ScoreOutput> {
+      return {
+        safeParse: (input: unknown) =>
+          typeof (input as { score?: unknown })?.score === 'number'
+            ? { success: true, data: input as ScoreOutput }
+            : { success: false, error: { issues: [{ path: ['score'], message: 'expected number' }] } },
+      };
+    }
+
+    const jsonLeadSchema = {
+      type: 'object',
+      properties: { lead: { type: 'string' } },
+      required: ['lead'],
+    } as const;
+    const jsonScoreSchema = {
+      type: 'object',
+      properties: { saved: { type: 'boolean' }, score: { type: 'number' } },
+      required: ['saved', 'score'],
+    } as const;
+
+    const flavours = [
+      { label: 'JSON schema', input: () => jsonLeadSchema, output: () => jsonScoreSchema },
+      { label: 'zod-style schema', input: strictLeadSchema, output: strictScoreSchema },
+    ];
+
+    function listen(relay: AgentRelay, handle: ReturnType<AgentRelay['registerAction']>) {
+      const viaHandle: ActionFailedEvent[] = [];
+      const viaName: ActionFailedEvent[] = [];
+      const completed = vi.fn();
+      relay.addListener(handle.failed(), (event) => viaHandle.push(event));
+      relay.addListener('action.failed', (event) => viaName.push(event));
+      relay.addListener(handle.completed(), completed);
+      relay.addListener('action.completed', completed);
+      return { viaHandle, viaName, completed };
+    }
+
+    for (const flavour of flavours) {
+      it(`fires action.failed once for invalid input (${flavour.label}) without running the handler`, async () => {
+        const { relay, actions } = createRelay();
+        const handler = vi.fn(async () => ({ saved: true, score: 1 }));
+        const handle = relay.registerAction({
+          name: 'score.submit',
+          input: flavour.input(),
+          handler,
+        });
+        const { viaHandle, viaName, completed } = listen(relay, handle);
+        const sent = { lead: 42 };
+
+        const result = await actions.invoke({
+          name: 'score.submit',
+          input: sent,
+          caller: { name: 'scorer', type: 'agent' },
+        });
+
+        expect(result.ok).toBe(false);
+        expect(result.error?.code).toBe('invalid_input');
+        expect(handler).not.toHaveBeenCalled();
+        expect(completed).not.toHaveBeenCalled();
+        expect(viaHandle).toHaveLength(1);
+        expect(viaName).toHaveLength(1);
+        for (const event of [viaHandle[0], viaName[0]]) {
+          expect(event).toMatchObject({
+            type: 'action.failed',
+            action: 'score.submit',
+            agent: { name: 'scorer', type: 'agent' },
+            error: result.error?.message,
+          });
+          expect(event.input).toBeUndefined();
+          expect(typeof event.at).toBe('string');
+        }
+      });
+
+      it(`fires action.failed once for invalid output (${flavour.label}) and not action.completed`, async () => {
+        const { relay, actions } = createRelay();
+        const handle = relay.registerAction({
+          name: 'score.submit',
+          output: flavour.output(),
+          handler: async () => ({ saved: true, score: 'high' }),
+        });
+        const { viaHandle, viaName, completed } = listen(relay, handle);
+        const sent = { lead: 'acme' };
+
+        const result = await actions.invoke({
+          name: 'score.submit',
+          input: sent,
+          caller: { name: 'scorer', type: 'agent' },
+        });
+
+        expect(result.ok).toBe(false);
+        expect(result.error?.code).toBe('invalid_output');
+        expect(completed).not.toHaveBeenCalled();
+        expect(viaHandle).toHaveLength(1);
+        expect(viaName).toHaveLength(1);
+        for (const event of [viaHandle[0], viaName[0]]) {
+          expect(event).toMatchObject({
+            type: 'action.failed',
+            action: 'score.submit',
+            agent: { name: 'scorer', type: 'agent' },
+            error: result.error?.message,
+          });
+          expect(event.input).toEqual(sent);
+          expect(typeof event.at).toBe('string');
+        }
+      });
+    }
+  });
+
   it('handle predicates only match their own action', async () => {
     const { relay, actions } = createRelay();
     const handle = registerScore(relay);
