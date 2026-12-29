@@ -242,6 +242,26 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
       expect(fs.existsSync(path.join(dir, 'observe'))).toBe(false);
     });
 
+    it.each([
+      ['whose checksum differs', '0'.repeat(64), 'SHA-256 mismatch'],
+      ['that does not run', undefined, 'does not run on this machine'],
+    ])('does not download a binary %s again', async (_, sum, reason) => {
+      const { createHash } = await import('node:crypto');
+      const body = Buffer.from(`#!${process.execPath}\nprocess.exit(1)`);
+      const digest = sum ?? createHash('sha256').update(body).digest('hex');
+      const download = vi.fn(async (url: string) => (url.endsWith('.sha256') ? Buffer.from(digest) : body));
+      const failed = { reason: expect.stringContaining(reason) };
+      await expect(find({ download })).resolves.toEqual(failed);
+      await expect(find({ download })).resolves.toEqual(failed);
+      expect(download).toHaveBeenCalledTimes(2);
+      // Neither the binary nor a partial download is left behind.
+      const left = fs.readdirSync(dir, { recursive: true }).map(String);
+      expect(left.filter((name) => name.includes('agent-relay-node'))).toEqual([]);
+      // One that is installed meanwhile is still found.
+      const binary = node(path.join(dir, 'bin', 'agent-relay-node'), '2.0.0');
+      await expect(find({ download })).resolves.toEqual({ binary });
+    });
+
     it('says why it has none, and downloads nothing with install: false', async () => {
       await expect(find()).resolves.toEqual({
         reason: 'no release asset agent-relay-node-2.0.0-linux-x64.sha256',

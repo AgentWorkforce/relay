@@ -301,6 +301,13 @@ export interface ObserveBinaryInput {
 }
 
 /**
+ * Why a binary that did download could not be used, by where it came from and
+ * goes. It would be the same next time, and it is large: not fetched again
+ * while this process runs.
+ */
+const rejected = new Map<string, string>();
+
+/**
  * An `agent-relay-node` at least as new as this package: `AGENT_RELAY_NODE_PATH`,
  * else the one `relay init` installed, else this package's own copy, downloaded
  * and checksum-verified when missing or older. The copy has its own folder
@@ -331,19 +338,31 @@ export async function ensureObserveBinary(
   }
   if (input.install === false) return { reason: `agent-relay-node ${version} or newer is not installed` };
   const asset = relayNodeAssetName(version, platform);
+  const url = asset ? relayNodeAssetUrl(version, asset) : undefined;
+  const attempt = `${url} ${own}`;
+  const before = rejected.get(attempt);
+  if (before) return { reason: before };
+  const download = input.download ?? fetchDownload;
+  let fetched = false;
   const result = await ensureReleaseBinary({
     version,
     target: own,
     asset,
-    url: asset ? relayNodeAssetUrl(version, asset) : undefined,
+    url,
     unsupported: `no agent-relay-node is published for ${platform.platform}-${platform.arch}${
       platform.musl ? ' (musl)' : ''
     }`,
     description: `agent-relay-node v${version}`,
-    download: input.download ?? fetchDownload,
+    download: async (from, options) => {
+      const body = await download(from, options);
+      fetched ||= from === url;
+      return body;
+    },
     readVersion,
     progress: () => input.onDownload?.(),
     signal,
   });
-  return result.status === 'failed' ? { reason: result.reason } : { binary: own };
+  if (result.status !== 'failed') return { binary: own };
+  if (fetched && !signal?.aborted) rejected.set(attempt, result.reason);
+  return { reason: result.reason };
 }

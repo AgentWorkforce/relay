@@ -46,7 +46,8 @@ done; until then the watcher keeps the process running.
   rather than as sessions that ended.
 - It runs `agent-relay-node observe`, from `binary`, `AGENT_RELAY_NODE_PATH`, or
   the one `agent-relay init` installed if it is at least as new as this package.
-  Otherwise it downloads this package's release from GitHub, checks its
+  Otherwise it **downloads and runs** a program: this package's release of
+  `agent-relay-node`, tens of megabytes, from GitHub. It checks its
   SHA-256 and keeps it in `observe/` under the install root
   (`~/.agentworkforce/relay`, or `AGENT_RELAY_INSTALL_DIR` or `AGENT_RELAY_HOME`
   when set), apart from the binary that delivers messages. `install: false` turns the download off.

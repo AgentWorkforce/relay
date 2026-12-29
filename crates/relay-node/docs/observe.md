@@ -69,5 +69,5 @@ is connected.
 `observe` stops when its stdin closes, so it never outlives the tool that
 started it. It also stops when more than 256 requests are queued that it
 has not taken up yet, as when nobody reads its output. Requests already passed
-to the core do not count; one it does not answer within 20 seconds gets
-`unavailable`.
+to the core do not count. Every 30 seconds, `observe` drops a core that has
+left one unanswered for over 20 seconds, and the request gets `unavailable`.

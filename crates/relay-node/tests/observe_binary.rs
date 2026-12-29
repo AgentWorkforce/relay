@@ -301,6 +301,18 @@ fn a_core_too_old_to_report_states_is_left_alone() {
     assert!(methods.try_iter().all(|method| method == "hello"));
 }
 
+/// Tools started together, as at login, end up on one observer.
+#[test]
+fn tools_that_start_at_once_share_one_observer() {
+    let home = Home::new();
+    let tools: Vec<_> = (0..4).map(|_| Observe::start(&home, "auto")).collect();
+    let pids: std::collections::HashSet<_> = tools
+        .iter()
+        .map(|tool| tool.connected("observer")["pid"].as_i64().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 1, "{pids:?}");
+}
+
 /// Whatever it is told, an observer never opens another core's data.
 #[test]
 fn an_observer_refuses_another_cores_data_directory() {

@@ -51,6 +51,8 @@ const START_WITHIN: Duration = Duration::from_secs(20);
 const RESTART_GRACE: Duration = Duration::from_secs(5);
 /// How often `auto` looks for a core to move to, from an observer.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// And at most how rarely, when the core there is one it cannot use.
+const LOOK_RARELY: Duration = Duration::from_secs(60);
 /// The list is re-read on change; this notices a core that stopped answering.
 const REREAD_EVERY: Duration = Duration::from_secs(30);
 const ANSWER_WITHIN: Duration = Duration::from_secs(20);
@@ -599,10 +601,15 @@ impl Observe {
             .then(|| {
                 let shared = self.finder.shared.clone();
                 AbortOnDrop(tokio::spawn(async move {
+                    let mut pause = LOOK_EVERY;
                     loop {
-                        tokio::time::sleep(LOOK_EVERY).await;
-                        let Ok(found) = Link::connect(&shared, Source::Shared).await else {
-                            continue;
+                        tokio::time::sleep(pause).await;
+                        let found = match Link::connect(&shared, Source::Shared).await {
+                            Ok(found) => found,
+                            Err(missing) => {
+                                pause = look_again(pause, missing);
+                                continue;
+                            }
                         };
                         // Its first list is complete before anything moves,
                         // so sessions do not blink out in between.
@@ -711,6 +718,15 @@ impl Observe {
     }
 }
 
+/// An older app's core stays unusable until it is replaced, so it is asked
+/// less and less; anything else may change at any moment.
+fn look_again(pause: Duration, missing: Missing) -> Duration {
+    match missing {
+        Missing::Unsupported => (pause * 2).min(LOOK_RARELY),
+        _ => LOOK_EVERY,
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -755,6 +771,16 @@ fn failure(id: Value, kind: &str, message: &str) -> Value {
 mod tests {
     use super::*;
     use crate::relay::transport::CoreListener;
+
+    #[test]
+    fn a_core_that_cannot_be_used_is_asked_less_and_less() {
+        let mut pause = LOOK_EVERY;
+        for _ in 0..10 {
+            pause = look_again(pause, Missing::Unsupported);
+        }
+        assert_eq!(pause, LOOK_RARELY);
+        assert_eq!(look_again(pause, Missing::NotRunning), LOOK_EVERY);
+    }
 
     /// A core that is refused is asked again and again, so each refusal must
     /// close its connection, both halves, though the core stays silent.
