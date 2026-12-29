@@ -1,0 +1,10 @@
+{
+  "number": 2508,
+  "title": "ci: record changelog on push to main and run Node tests on every main push",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-20T23:47:06Z",
+  "mergeCommit": "f4e151972a6f249b3a1230f4d3d351866b49026c",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

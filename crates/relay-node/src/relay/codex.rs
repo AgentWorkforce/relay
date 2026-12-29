@@ -389,9 +389,7 @@ impl CodexConfig {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        let codex_home = set("CODEX_HOME")
-            .map(|value| expand(&value, home))
-            .unwrap_or_else(|| home.join(".codex"));
+        let codex_home = default_home(env, home);
         let sqlite_home = set("CODEX_SQLITE_HOME")
             .map(|value| expand(&value, home))
             .unwrap_or_else(|| codex_home.clone());
@@ -410,6 +408,15 @@ impl CodexConfig {
             executable,
         }
     }
+}
+
+/// The desktop's own Codex home: `CODEX_HOME`, else `~/.codex`.
+pub fn default_home(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> PathBuf {
+    env("CODEX_HOME")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|value| expand(&value, home))
+        .unwrap_or_else(|| home.join(".codex"))
 }
 
 /// How many threads discovery lists.
@@ -714,6 +721,33 @@ fn session(thread: CodexThread, live: bool, host: Option<String>) -> DiscoveredS
         live,
         holder: None,
     }
+}
+
+/// Another shared Codex home's threads as sessions, as [`try_discover`]
+/// lists the desktop's own (`docs/design/codex-multiple-homes.md`,
+/// section 2): the 40 most recently updated, newest first, `None` when the
+/// home's database cannot be read. Its threads are reached only through the
+/// queue, so a thread is live only while a trusted Codex of this user that
+/// runs queued messages holds its writer lock under this home's
+/// `thread-writer-locks/` (`processes::queue_drained_in_home`). The app's
+/// window router, the shared app-server and the command watcher stay the
+/// default home's.
+pub fn try_discover_other_home(
+    config: &CodexConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> Option<Vec<DiscoveredSession>> {
+    let threads = threads::read_recent(config, DISCOVERY_LIMIT)?;
+    let live = processes::queue_drained_in_home(table, uid, &config.home);
+    Some(
+        threads
+            .into_iter()
+            .map(|thread| {
+                let is_live = live.contains(&thread.id.to_lowercase());
+                session(thread, is_live, None)
+            })
+            .collect(),
+    )
 }
 
 /// One thread by id, outside the bounded discovery list, for a session

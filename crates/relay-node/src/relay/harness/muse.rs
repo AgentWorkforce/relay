@@ -243,6 +243,7 @@ impl MuseAdapter {
             "--".into(),
         ];
         args.extend(mcp::arguments(
+            &launch.model_options,
             &launch.text,
             launch.full_access,
             &helper,
@@ -330,6 +331,7 @@ impl SpawnFacet for MuseAdapter {
             let executable = self.executable.as_deref().unwrap_or(Path::new("muse"));
             let helper = std::env::current_exe().unwrap_or_default();
             let args = mcp::arguments(
+                &launch.model_options,
                 "[task omitted]",
                 launch.full_access,
                 &helper,
@@ -493,26 +495,30 @@ pub fn log_state(tail: &[u8]) -> Option<WorkState> {
         let Ok(record) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        let event = &record["payload"]["event"];
-        match event["kind"].as_str() {
-            Some("terminal") => {
-                return Some(if event["terminal"] == "completed" {
-                    WorkState::Idle
-                } else {
-                    WorkState::Unknown
-                })
-            }
-            Some(
-                "turn_queue_submit"
-                | "user_message_committed"
-                | "assistant_message_committed"
-                | "assistant_tool_calls_committed"
-                | "inbox_item_drained",
-            ) => return Some(WorkState::Working),
-            _ => {}
+        if let Some(state) = run_state(&record) {
+            return Some(state);
         }
     }
     None
+}
+
+pub(crate) fn run_state(record: &Value) -> Option<WorkState> {
+    let event = &record["payload"]["event"];
+    match event["kind"].as_str() {
+        Some("terminal") => Some(if event["terminal"] == "completed" {
+            WorkState::Idle
+        } else {
+            WorkState::Unknown
+        }),
+        Some(
+            "turn_queue_submit"
+            | "user_message_committed"
+            | "assistant_message_committed"
+            | "assistant_tool_calls_committed"
+            | "inbox_item_drained",
+        ) => Some(WorkState::Working),
+        _ => None,
+    }
 }
 
 // The tests run Muse's host over a real PTY, process groups and signals.

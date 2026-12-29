@@ -89,7 +89,17 @@ fn provider_hook_target_at(
     let build = if private || legacy_dev {
         Build::Development
     } else {
-        Build::Production
+        // Managed hooks do not carry a socket argument. Bind the hook to the
+        // build that installed its helper, just as session commands do.
+        Lookup {
+            home,
+            env: &|_| None,
+            executable: probe.map(Path::to_path_buf),
+            uid: crate::relay::peer::current_uid(),
+        }
+        .installed()
+        .map(|installed| installed.build)
+        .unwrap_or(Build::Production)
     };
     Some(ProviderHookTarget {
         home: client_home,
@@ -526,6 +536,28 @@ mod tests {
         let legacy = provider_hook_target_at(&home, None, true).unwrap();
         assert_eq!(legacy.home, home);
         assert_eq!(legacy.socket.as_deref(), Some(dev.as_path()));
+    }
+
+    #[test]
+    fn a_bundled_profile_hook_uses_only_its_profile_pointer() {
+        let fixture = Fixture::new();
+        let home = fixture.home();
+        let stock = fixture.root.path().join("stock.sock");
+        let profile = fixture.root.path().join("aae2e.sock");
+        fixture.pointer("relay-socket", &stock);
+        let probe = fixture.bundled_probe("com.agentrelay.desktop.aae2e");
+
+        let missing = provider_hook_target_at(&home, Some(&probe), false).unwrap();
+        assert!(missing.socket.is_none(), "profile must not use production");
+
+        fixture.pointer("relay-socket.aae2e", &profile);
+        let target = provider_hook_target_at(&home, Some(&probe), false).unwrap();
+        assert_eq!(target.home, home);
+        assert_eq!(target.socket.as_deref(), Some(profile.as_path()));
+
+        let production = fixture.bundled_probe("com.agentrelay.desktop");
+        let target = provider_hook_target_at(&home, Some(&production), false).unwrap();
+        assert_eq!(target.socket.as_deref(), Some(stock.as_path()));
     }
 
     #[test]

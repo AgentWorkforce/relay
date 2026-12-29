@@ -58,9 +58,9 @@ impl FakeCloud {
                 requests.lock().unwrap().push((method, path, body, bearer));
                 let (status, body) = match reply {
                     Ok(body) => (200, body),
-                    Err(CloudError::Status { status, message }) => {
-                        (status, json!({"error": message}))
-                    }
+                    Err(CloudError::Status {
+                        status, message, ..
+                    }) => (status, json!({"error": message})),
                     Err(CloudError::Rejected | CloudError::SignedOut) => {
                         (401, json!({"error": "Unauthorized"}))
                     }
@@ -196,6 +196,7 @@ pub(crate) fn owned_elsewhere() -> CloudError {
             "Another person owns this node. They, or a workspace owner, must release it first."
                 .into(),
         ),
+        code: None,
     }
 }
 
@@ -454,6 +455,7 @@ fn other_answers_neither_claim_nor_block() {
     let refused = answered(Err(CloudError::Status {
         status: 403,
         message: Some("You are not an active member of this workspace.".into()),
+        code: None,
     }));
     assert_eq!(refused.claim.state, SpawnClaimState::Failed);
     assert_eq!(
@@ -468,6 +470,7 @@ fn other_answers_neither_claim_nor_block() {
         message: Some(
             "This node is being claimed or released right now. Try again shortly.".into(),
         ),
+        code: None,
     }));
     assert_eq!(busy.claim.state, SpawnClaimState::Failed);
     assert_eq!(busy.owner, None);
@@ -481,6 +484,7 @@ fn other_answers_neither_claim_nor_block() {
     let limited = answered(Err(CloudError::Status {
         status: 429,
         message: Some("Rate limit exceeded".into()),
+        code: None,
     }));
     assert!(limited.limited);
 }
@@ -656,6 +660,7 @@ async fn failures_back_off_and_the_rate_limit_waits_an_hour() {
     *cloud.answer.lock().unwrap() = Err(CloudError::Status {
         status: 429,
         message: Some("Rate limit exceeded".into()),
+        code: None,
     });
     check(&cloud, dir, &mut memory, &one, at).await.unwrap();
     let asked = cloud.asked();

@@ -109,7 +109,18 @@ impl Authority for ExistingLeaderAuthority {
 
 /// Whether argv is a `grok agent leader` process's.
 pub(crate) fn is_leader(arguments: &[String]) -> bool {
-    arguments.windows(2).any(|pair| pair == ["agent", "leader"])
+    arguments.iter().enumerate().any(|(index, arg)| {
+        if arg != "agent" {
+            return false;
+        }
+        let mut rest = &arguments[index + 1..];
+        for flag in ["--model", "--reasoning-effort"] {
+            if rest.len() >= 2 && rest[0] == flag && !rest[1].starts_with('-') {
+                rest = &rest[2..];
+            }
+        }
+        rest.first().is_some_and(|word| word == "leader")
+    })
 }
 
 /// The socket of a `grok agent leader` process: the one its argv names, or

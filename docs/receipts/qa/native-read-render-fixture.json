@@ -1,0 +1,44 @@
+{
+  "description": "Redacted actual canonical receipt after genuine native intake. Identifiers are synthetic substitutes for rendering only; never submit this evidence to an API.",
+  "source_commit": "5e1a675190359efe2f7580e0044b36f755e5d3e1",
+  "observed_at": "2026-12-16T10:07:38.046Z",
+  "delivered_field": "accepted_at",
+  "read_field": "explicit_consume.recorded_at",
+  "delivery": {
+    "id": "qa-delivery",
+    "message_id": "qa-message",
+    "recipient_agent_id": "qa-recipient",
+    "status": "delivered",
+    "accepted_at": "2026-12-16T10:07:37.000Z",
+    "read_at": "2026-12-16T10:07:37.927Z",
+    "settlement": {
+      "message_id": "qa-message",
+      "evidence_id": "qa-accepted-evidence",
+      "adapter": "codex",
+      "session_id": "qa-session",
+      "turn_id": null,
+      "source_at": null,
+      "source_authority": null,
+      "observed_at": "2026-12-16T10:07:36.934Z",
+      "kind": "native_accepted",
+      "delivery_id": "qa-delivery",
+      "recipient_agent_id": "qa-recipient",
+      "recorded_at": "2026-12-16T10:07:37.128Z"
+    },
+    "explicit_consume": {
+      "message_id": "qa-message",
+      "evidence_id": "qa-consumed-evidence",
+      "adapter": "codex",
+      "session_id": "qa-session",
+      "turn_id": null,
+      "source_at": null,
+      "source_authority": null,
+      "observed_at": "2026-12-16T10:07:37.319Z",
+      "kind": "explicit_consume",
+      "consume_turn_id": "qa-consuming-turn",
+      "delivery_id": "qa-delivery",
+      "recipient_agent_id": "qa-recipient",
+      "recorded_at": "2026-12-16T10:07:37.927Z"
+    }
+  }
+}

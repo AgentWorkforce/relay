@@ -1,0 +1,10 @@
+{
+  "number": 2573,
+  "title": "fix(relay-node): recover historical owners across Desktop harnesses",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-27T11:05:21Z",
+  "mergeCommit": "55fcc41ce1730777faaec930dd3d55d5efa8a472",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

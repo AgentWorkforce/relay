@@ -99,6 +99,8 @@ impl Target {
     /// Claude Code, a tagged `session_…`/`cse_…` id for the Claude app.
     pub fn is_valid(&self) -> bool {
         match self.kind {
+            // Only an installed, trusted extension can own a routable external target.
+            SessionKind::External => crate::relay::harness::extension::owner(self).is_some(),
             SessionKind::Pi
             | SessionKind::Omp
             | SessionKind::Codex
@@ -305,6 +307,15 @@ pub struct Registration {
     /// and is not delivered into this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleared: Option<i64>,
+    /// The original Relaycast session binding retained when Claude Code's
+    /// `/clear` moves this registration to a successor conversation. Older
+    /// moved rows lack this proof and cannot use owner recovery.
+    #[serde(
+        rename = "registeredTarget",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub registered_target: Option<Target>,
     /// For an agent enrolled through relaygate (a gate-only install): what
     /// it re-registers with. Absent for every agent registered with a
     /// workspace key, so their records are unchanged.
@@ -389,6 +400,19 @@ impl GateEnrolment {
 }
 
 impl Registration {
+    /// Follow a verified Claude `/clear` without losing the session binding
+    /// Relaycast stored when this agent was registered. The first transition
+    /// is the only one that can establish that original binding; older rows
+    /// already moved without one remain unproven.
+    pub(crate) fn follow_clear(&mut self, old: &Target, new: &Target, at_ms: i64) {
+        if self.cleared.is_none() {
+            self.registered_target = Some(old.clone());
+        }
+        self.target = new.clone();
+        self.cleared = Some(at_ms);
+        self.missing_since = None;
+    }
+
     /// The machine half of this agent's address: `<prefix>-<agent id>` for
     /// a session on its own direct node (the agent id keeps it unique beside
     /// another session on the same computer), the node name for an agent on
@@ -517,6 +541,10 @@ pub struct ArchivedSession {
 /// A Relaycast leftover whose removal failed, retried until it is gone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PendingCleanup {
+    /// A rollback may remove only this exact remote agent, never a later
+    /// registration that reuses its name. Absent on legacy name cleanups.
+    #[serde(rename = "agentID", default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub kind: CleanupKind,
     pub name: String,
     #[serde(rename = "baseURL")]
@@ -803,6 +831,10 @@ pub enum ReplyBinding {
     /// (mention, thread reply). The reply goes to that thread, which others
     /// read: allowed as a thread reply, never reported as direct.
     Thread,
+    /// The parent came from the requested exact address, in a channel thread
+    /// that others read: refused, however the address was learned. An exact
+    /// address asks for one agent, and the reply would reach them all.
+    SharedThread,
     /// No sender was recorded (a parent saved before destinations were
     /// kept, or a delivery that named none): refused, fail closed.
     Unrecorded,
@@ -845,7 +877,7 @@ impl ReplyRoute {
     }
 
     /// The DM conversation channel, when the parent is in one.
-    fn dm_channel(&self) -> Option<&str> {
+    pub(crate) fn dm_channel(&self) -> Option<&str> {
         self.channel_id
             .as_deref()
             .filter(|c| c.starts_with(crate::relay::spawn::drive::ONE_TO_ONE_DM_CHANNEL))
@@ -897,7 +929,10 @@ impl ReplyRoute {
             || (self.kind.as_deref() == Some("thread-reply") && self.dm_channel().is_some());
         if !in_dm {
             return match self.kind.as_deref() {
-                Some("mention") | Some("thread-reply") => ReplyBinding::Thread,
+                Some("mention") | Some("thread-reply") => match endpoint {
+                    Endpoint::Name(_) => ReplyBinding::Thread,
+                    Endpoint::Address(_) => ReplyBinding::SharedThread,
+                },
                 _ => ReplyBinding::Unverifiable,
             };
         }
@@ -920,8 +955,9 @@ pub struct Store {
     /// Forward-only, local binding of an immutable Relaycast agent id to the
     /// signed-in person present when this desktop registered it, or, for a
     /// spawned agent, the person its spawn node was claimed for once the
-    /// agent's record names them (`spawn::credit`). Older agents have no
-    /// entry and remain unknown.
+    /// agent's record names them (`spawn::credit`). A person without a
+    /// Cloud workspace can still be the registration's owner for aliases.
+    /// Registrations created without known ownership have no entry.
     #[serde(
         rename = "agentOwners",
         default,
@@ -1213,6 +1249,15 @@ pub struct Store {
     /// so stale writers cannot resurrect retired outbox rows or consume cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_native_reads: Option<BTreeSet<String>>,
+    /// Codex threads explicitly taken off the relay (lowercase thread id to
+    /// retirement time in ms): automatic activation leaves them off until
+    /// they show new activity (`store::retired_threads`).
+    #[serde(
+        rename = "retiredCodexThreads",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub retired_codex_threads: BTreeMap<String, i64>,
     /// Append-only host observations. Merge preserves history present in any snapshot.
     /// An offline rewrite that removes this field can erase history; an absent
     /// journal cannot authorize acceptance.
@@ -1288,6 +1333,8 @@ mod activation_failures;
 mod archives;
 pub mod ingress_records;
 mod merge_helpers;
+mod retired_threads;
+pub use retired_threads::{RETIRED_KEEP_MS, RETIRED_SETTLE_MS};
 
 /// A workspace-key rotation whose saved-copy rewrite has not landed: the
 /// superseded key, the origin it was found at, and the workspace id the
@@ -1382,13 +1429,30 @@ impl Store {
 
     /// Adds `registration`, replacing only the same session's earlier one.
     /// Refused (false) when another session holds the name.
-    pub fn add(&mut self, mut registration: Registration, token: Secret) -> bool {
+    pub fn add(&mut self, registration: Registration, token: Secret) -> bool {
+        self.add_registration(registration, token, true)
+    }
+
+    /// The old aliases belong to a displaced relay. Let their presence expire
+    /// without sending any cleanup to that relay.
+    pub(super) fn add_relinked(&mut self, registration: Registration, token: Secret) -> bool {
+        self.add_registration(registration, token, false)
+    }
+
+    fn add_registration(
+        &mut self,
+        mut registration: Registration,
+        token: Secret,
+        clean_aliases: bool,
+    ) -> bool {
         if self
             .name_holder(&registration.name, &registration.target)
             .is_some()
         {
             return false;
         }
+        // Registered again: the thread is no longer retired.
+        self.clear_retired_thread(&registration.target);
         registration.reconcile_owner_input_generations(
             self.registrations.iter().find(|r| {
                 r.agent_id == registration.agent_id && r.base_url == registration.base_url
@@ -1424,7 +1488,9 @@ impl Store {
         for name in &replaced {
             self.tokens.remove(name);
         }
-        self.queue_replaced_aliases(&registration);
+        if clean_aliases {
+            self.queue_replaced_aliases(&registration);
+        }
         self.registrations
             .retain(|r| r.target != registration.target);
         self.forget_activation_blocker(&registration.target.key());
@@ -2467,7 +2533,7 @@ mod merge;
 mod settings_extras;
 pub use settings_extras::SettingsExtras;
 pub mod spawn;
-pub use spawn::{SpawnOrigin, SpawnOwner, SpawnRequester};
+pub use spawn::{AgentRef, SessionRef, SpawnOrchestrator, SpawnOrigin, SpawnOwner, SpawnRequester};
 
 // MARK: The file
 
@@ -2773,7 +2839,7 @@ impl HandleState {
 
     fn saved(&mut self, saved: Store) {
         // A save adopts what other processes wrote, this setting included.
-        crate::relay::codex::compact::set_enabled(saved.hides_relay_messages());
+        crate::relay::codex::compact::adopt(saved.hides_relay_messages());
         crate::relay::session_tokens::set_enabled(saved.session_send_tokens_on());
         // The launch registrations are never saved: they stay as they are.
         let launch_gates = std::mem::take(&mut self.store.launch_gates);

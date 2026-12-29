@@ -107,6 +107,126 @@ pub fn load_plugin(
     Ok(())
 }
 
+/// OpenCode 2's name for the plugin list in its configuration (OpenCode 1's
+/// is `plugin`).
+const V2_KEY: &str = "plugins";
+
+/// The private package OpenCode 2 loads: a directory with this
+/// `package.json`, as OpenCode 2 loads an inline `plugins` entry only as a
+/// package (a bare `.js` file there is never loaded).
+const V2_PACKAGE: &str = "agent-relay-spawn";
+const V2_MANIFEST: &str = r#"{"name":"agent-relay-spawn","version":"0.0.0","private":true,"type":"module","main":"index.js","exports":{".":"./index.js"}}"#;
+
+/// [`load_plugin`] for the server `api`: OpenCode 1 exactly as before;
+/// OpenCode 2 gets the private copy as a package under `plugins`, its key.
+pub fn load_plugin_for(
+    config: &OpenCodeConfig,
+    uid: u32,
+    environment: &mut BTreeMap<String, String>,
+    api: crate::relay::opencode_existing::Api,
+) -> Result<(), String> {
+    if api.is_v1() {
+        return load_plugin(config, uid, environment);
+    }
+    let source = config.plugin_source();
+    let global = environment
+        .get("XDG_CONFIG_HOME")
+        .map(|value| value.trim())
+        .filter(|value| value.starts_with('/'))
+        .map(|value| Path::new(value).join("opencode"))
+        .unwrap_or_else(|| config.config_dir.clone());
+    let global = OpenCodeConfig {
+        config_dir: global,
+        ..config.clone()
+    };
+    // OpenCode 2 also loads a loose file from the global `plugins/`.
+    if std::fs::read(global.plugin_file()).is_ok_and(|contents| contents == source.as_bytes()) {
+        return Ok(());
+    }
+    let mut inline = match environment.get(CONFIG_CONTENT) {
+        Some(content) if !content.trim().is_empty() => {
+            match serde_json::from_str::<Value>(content) {
+                Ok(Value::Object(inline)) => inline,
+                _ => return Err(format!("{CONFIG_CONTENT} is not a JSON object")),
+            }
+        }
+        _ => Map::new(),
+    };
+    // OpenCode 2 requires the default export to be an object, which the
+    // callable OpenCode 1 copy is not (`Expected object at ["default"]`).
+    let package = write_private_package(config, uid, &source)?;
+    let entry = package
+        .to_str()
+        .ok_or_else(|| format!("{} is not UTF-8", package.display()))?
+        .to_string();
+    let plugins = inline
+        .entry(V2_KEY)
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Value::Array(plugins) = plugins else {
+        return Err(format!(
+            "{CONFIG_CONTENT} has a plugins entry that is not a list"
+        ));
+    };
+    if !plugins.iter().any(|plugin| plugin.as_str() == Some(&entry)) {
+        plugins.push(Value::String(entry));
+    }
+    environment.insert(CONFIG_CONTENT.into(), Value::Object(inline).to_string());
+    Ok(())
+}
+
+/// Writes OpenCode 2's private package (`<runtime>/plugin/agent-relay-spawn/`
+/// with `index.js` and `package.json`) unless it is already current.
+fn write_private_package(
+    config: &OpenCodeConfig,
+    uid: u32,
+    source: &str,
+) -> Result<PathBuf, String> {
+    let parent = config.runtime.join("plugin");
+    let package = parent.join(V2_PACKAGE);
+    for folder in [&config.runtime, &parent, &package] {
+        match std::fs::DirBuilder::new().mode(0o700).create(folder) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("could not make {}: {error}", folder.display()))
+            }
+            _ => {}
+        }
+        if !private_dir(folder, uid) {
+            return Err(format!("{} is not private to this user", folder.display()));
+        }
+    }
+    for (name, contents) in [("package.json", V2_MANIFEST), ("index.js", source)] {
+        write_private_file(&package, name, contents)?;
+    }
+    Ok(package)
+}
+
+/// Writes `contents` to `directory/name` (mode 0600, through a temporary
+/// file) unless it is already there.
+fn write_private_file(directory: &Path, name: &str, contents: &str) -> Result<(), String> {
+    let file = directory.join(name);
+    let current = std::fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.is_file())
+        && std::fs::read(&file).is_ok_and(|bytes| bytes == contents.as_bytes());
+    if current {
+        return Ok(());
+    }
+    let temporary = directory.join(format!(
+        ".{name}.{}.tmp",
+        crate::relay::store::random_hex(12)
+    ));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .and_then(|mut handle| handle.write_all(contents.as_bytes()))
+        .and_then(|()| std::fs::rename(&temporary, &file));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("could not write {}: {error}", file.display()));
+    }
+    Ok(())
+}
+
 /// Writes the plugin to its private file unless it is already there.
 fn write_private_copy(config: &OpenCodeConfig, uid: u32, source: &str) -> Result<PathBuf, String> {
     let directory = config.runtime.join("plugin");
@@ -151,6 +271,7 @@ fn write_private_copy(config: &OpenCodeConfig, uid: u32, source: &str) -> Result
 #[cfg(unix)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn config(root: &Path) -> OpenCodeConfig {
@@ -289,6 +410,71 @@ mod tests {
         )]);
         load_plugin(&config, uid(), &mut environment).unwrap();
         assert_eq!(plugins(&environment).len(), 1);
+    }
+
+    #[test]
+    fn an_opencode_2_server_loads_a_private_package_under_plugins() {
+        use crate::relay::opencode_existing::Api;
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path());
+        let theirs = r#"{"model":"x/y","plugins":["their-plugin"]}"#;
+        let mut environment = BTreeMap::from([(CONFIG_CONTENT.to_string(), theirs.to_string())]);
+        load_plugin_for(&config, uid(), &mut environment, Api::V2).unwrap();
+
+        let package = root.path().join("rt/plugin/agent-relay-spawn");
+        let index = std::fs::read_to_string(package.join("index.js")).unwrap();
+        assert_eq!(index, config.plugin_source());
+        assert!(index.contains(EXPORT) && !index.contains(CALLABLE_EXPORT));
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(package.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["main"], "index.js");
+        assert_eq!(manifest["type"], "module");
+        for file in ["index.js", "package.json"] {
+            assert_eq!(
+                std::fs::metadata(package.join(file)).unwrap().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(std::fs::metadata(&package).unwrap().mode() & 0o777, 0o700);
+        let inline: Value = serde_json::from_str(&environment[CONFIG_CONTENT]).unwrap();
+        assert_eq!(inline["model"], "x/y");
+        assert_eq!(
+            inline["plugins"],
+            json!(["their-plugin", package.to_str().unwrap()])
+        );
+        assert!(
+            inline.get("plugin").is_none(),
+            "OpenCode 1's key is not used"
+        );
+        assert!(!root.path().join("config").exists());
+
+        // Started again, nothing is added twice.
+        load_plugin_for(&config, uid(), &mut environment, Api::V2).unwrap();
+        let inline: Value = serde_json::from_str(&environment[CONFIG_CONTENT]).unwrap();
+        assert_eq!(inline["plugins"].as_array().unwrap().len(), 2);
+
+        // A current global copy loads in OpenCode 2 as well.
+        let root = tempfile::tempdir().unwrap();
+        let config = self::config(root.path());
+        std::fs::create_dir_all(config.config_dir.join("plugins")).unwrap();
+        std::fs::write(config.plugin_file(), config.plugin_source()).unwrap();
+        let mut environment = BTreeMap::new();
+        load_plugin_for(&config, uid(), &mut environment, Api::V2).unwrap();
+        assert!(!environment.contains_key(CONFIG_CONTENT));
+    }
+
+    #[test]
+    fn opencode_1_is_loaded_exactly_as_before() {
+        use crate::relay::opencode_existing::Api;
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path());
+        let mut before = BTreeMap::from([("PATH".to_string(), "/bin".to_string())]);
+        let mut after = before.clone();
+        load_plugin(&config, uid(), &mut before).unwrap();
+        load_plugin_for(&config, uid(), &mut after, Api::V1).unwrap();
+        assert_eq!(before, after);
+        assert!(!root.path().join("rt/plugin/agent-relay-spawn").exists());
     }
 
     #[test]

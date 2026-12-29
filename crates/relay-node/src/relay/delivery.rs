@@ -431,6 +431,9 @@ pub struct DeliveryState {
     integration_retries: HashMap<String, String>,
     /// Deliveries waiting to go into their session (`stuck`).
     waiting: HashMap<String, stuck::Waited>,
+    /// When the platform verdict behind a delivery's owner delegate line
+    /// expires, by delivery id (`Core::owner_delegate_current`).
+    pub(crate) owner_delegate_expiry: HashMap<String, i64>,
     /// The last queue read's problem, per agent.
     pub(crate) queue_errors: BTreeMap<String, String>,
     activity: VecDeque<DeliveryActivity>,
@@ -1531,6 +1534,9 @@ impl Core {
             return;
         }
         let (registration, token) = (&registration, &token);
+        if self.recover_input_handoff(registration, delivery).await {
+            return;
+        }
         let waiting = {
             let mut state = self.delivery.lock().unwrap();
             match state.retries.get_mut(&delivery.id) {
@@ -1616,80 +1622,40 @@ impl Core {
         {
             return;
         }
-        match self.claude_delivery.decide(registration, delivery) {
-            ClaudeConsent::Deliver => {}
-            ClaudeConsent::Hold => {
-                self.hold_claude_delivery(registration, delivery);
-                return;
-            }
-            ClaudeConsent::Dismiss => {
-                if self
-                    .relaycast_ack(&workspace, base, token, &delivery.id)
-                    .await
-                {
-                    self.claude_delivery.finish(&delivery.id);
-                }
-                self.record(
+        let decision = self.claude_delivery.decide(registration, delivery);
+        if !self
+            .apply_consent(
+                registration,
+                delivery,
+                decision,
+                from_push,
+                (&workspace, base, token),
+            )
+            .await
+        {
+            return;
+        }
+        // A Relay Connect notice for a room this chat holds through the MCP
+        // tools: its seat is adopted, and the room's messages follow. Only a
+        // notice the chat's delivery consent lets through (above) can adopt
+        // or wake a room; a held or dismissed one never does.
+        match self
+            .took_connect_notice(registration, delivery, (&workspace, base, token))
+            .await
+        {
+            session_text::NoticeTaken::Not => {}
+            session_text::NoticeTaken::Taken => return,
+            // Consent changed while the notice's seat was claimed: the
+            // notice takes the new decision's path, and nothing was adopted.
+            session_text::NoticeTaken::Reconsent(decision) => {
+                self.apply_consent(
                     registration,
                     delivery,
-                    DeliveryOutcome::Skipped,
-                    Some("Dismissed by the local user.".into()),
-                );
-                return;
-            }
-            ClaudeConsent::ReadQueue => {
-                if from_push {
-                    self.request_drain(&registration.name);
-                } else {
-                    // The full queue record is also missing an authenticated
-                    // address. Keep it visible for a one-time choice, but do
-                    // not offer a persistent sender exception.
-                    self.hold_claude_delivery(registration, delivery);
-                }
-                return;
-            }
-            ClaudeConsent::Handled(outcome) => {
-                let recorded = match &outcome {
-                    PriorOutcome::Delivered => self.store.remember(|store| {
-                        store.record_injected(&delivery.id);
-                    }),
-                    PriorOutcome::InDoubt => self.store.remember(|store| {
-                        store.record_in_doubt(&delivery.id);
-                    }),
-                    PriorOutcome::Refused(reason) => self.store.remember(|store| {
-                        store.queue_refusal_with_reason(
-                            &delivery.id,
-                            &registration.agent_id,
-                            Some(reason),
-                        );
-                    }),
-                };
-                if recorded.is_ok() {
-                    match outcome {
-                        PriorOutcome::Delivered => {
-                            let _ = self
-                                .relaycast_ack(&workspace, base, token, &delivery.id)
-                                .await;
-                        }
-                        PriorOutcome::InDoubt => {
-                            let _ = self
-                                .relaycast_fail(
-                                    &workspace,
-                                    base,
-                                    token,
-                                    &delivery.id,
-                                    "in doubt, not resent",
-                                    false,
-                                )
-                                .await;
-                        }
-                        PriorOutcome::Refused(_) => {
-                            self.settle_refused_delivery(registration, token, &delivery.id)
-                                .await;
-                        }
-                    }
-                    self.claude_delivery.finish(&delivery.id);
-                }
+                    decision,
+                    from_push,
+                    (&workspace, base, token),
+                )
+                .await;
                 return;
             }
         }
@@ -1728,7 +1694,7 @@ impl Core {
         // (`relay::delegation`), before the hand-over and so before the
         // acknowledgement. In public staging an unverified approval gets a notice.
         let text = match source {
-            // Every relayed source but the verified owner's own message: the
+            // Every relayed source, including an owner carrying an approval: the
             // spawning agent's or a leader's frame keeps its line, and the
             // delegate line goes under it.
             session_text::InputSource::Peer
@@ -1736,6 +1702,12 @@ impl Core {
             | session_text::InputSource::Requester
             | session_text::InputSource::Leader
                 if !via_webhook && !via_integration =>
+            {
+                self.with_delegation(registration, delivery, token, text)
+                    .await
+            }
+            session_text::InputSource::Owner
+                if delivery.has_owner_approval && !via_webhook && !via_integration =>
             {
                 self.with_delegation(registration, delivery, token, text)
                     .await
@@ -1757,11 +1729,12 @@ impl Core {
                 })
             })
             .flatten();
-        // The command is already in `text`. Record the parent before the
-        // session can run it. A Muse courier can sit inside this call for
-        // the whole receipt window after the prompt is visible.
+        // Record the reply parent before the session can answer. Native
+        // owner DMs may have no command hint, but can still use reply_to.
+        // The command, when present, is already in `text`. A Muse courier
+        // can sit inside this call for the whole receipt window after the prompt is visible.
         let manual = hint.is_some();
-        if manual {
+        if manual || source == session_text::InputSource::Owner {
             self.authorize_dm_reply(registration, delivery);
         }
         // Whether this injection's outcome is journalled is decided before it
@@ -1770,12 +1743,86 @@ impl Core {
         let journal = self
             .claude_delivery
             .records_outcome(registration, &delivery.id);
+        // All confirmed routes converge below, including routes observed before
+        // deliver_session_text reaches its ordinary injection continuation.
+        let mut input_text = self
+            .input_observation_account(registration)
+            .await
+            .map(|account| (account, text.clone()));
+        if !self.has_pending_native_settlement(registration, &delivery.id) {
+            if let Some((account, text)) = &input_text {
+                match self
+                    .prepare_input_observation(registration, delivery, text, account)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => input_text = None,
+                    Err(_) => {
+                        self.keep_waiting(
+                            registration,
+                            delivery,
+                            &InjectOutcome::Waiting(
+                                "Waiting to save delivery confirmation.".into(),
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        if std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes") {
+            eprintln!(
+                "native QA: receipt capability selected={}",
+                input_text.is_some()
+            );
+        }
         let outcome = self
             .deliver_session_text(registration, delivery, text, source)
             .await;
+        if input_text.is_some() {
+            self.finish_input_attempt(registration, delivery, &outcome);
+            if matches!(outcome, InjectOutcome::InDoubt(_)) {
+                // A terminal legacy failure would prevent native settlement
+                // if the provider later confirms this uncertain handover.
+                self.record(
+                    registration,
+                    delivery,
+                    DeliveryOutcome::InDoubt,
+                    Some("Waiting for the session to confirm delivery.".into()),
+                );
+                self.drain_later(registration, 5.2);
+                return;
+            }
+        }
         let prefix = self.machine_prefix.clone();
         match outcome {
             InjectOutcome::Delivered => {
+                if !self.has_pending_native_settlement(registration, &delivery.id) {
+                    if let Some((account, text)) = &input_text {
+                        let admitted =
+                            self.record_input_observation(registration, delivery, text, account);
+                        #[cfg(test)]
+                        if std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes") {
+                            eprintln!(
+                                "native QA: receipt observation admitted={}",
+                                matches!(admitted, Ok(true))
+                            );
+                        }
+                        if admitted.is_err()
+                            || !self.has_pending_native_settlement(registration, &delivery.id)
+                        {
+                            self.keep_waiting(
+                                registration,
+                                delivery,
+                                &InjectOutcome::Accepted(
+                                    "Waiting to save delivery confirmation.".into(),
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                }
                 self.settled(&delivery.id);
                 if journal {
                     let _ = self.claude_delivery.consume(
@@ -2034,6 +2081,96 @@ impl Core {
                 core.request_drain(&registration.name);
             }
         });
+    }
+
+    /// Applies the chat's delivery consent `decision` to `delivery`: `true`
+    /// when it delivers; otherwise holds, dismisses, re-reads or settles
+    /// the delivery as the decision says and answers `false`.
+    async fn apply_consent(
+        self: &Arc<Core>,
+        registration: &Registration,
+        delivery: &Delivery,
+        decision: ClaudeConsent,
+        from_push: bool,
+        (workspace, base, token): (&WorkspaceScope, &str, &Secret),
+    ) -> bool {
+        match decision {
+            ClaudeConsent::Deliver => true,
+            ClaudeConsent::Hold => {
+                self.hold_claude_delivery(registration, delivery);
+                false
+            }
+            ClaudeConsent::Dismiss => {
+                if self
+                    .relaycast_ack(workspace, base, token, &delivery.id)
+                    .await
+                {
+                    self.claude_delivery.finish(&delivery.id);
+                }
+                self.record(
+                    registration,
+                    delivery,
+                    DeliveryOutcome::Skipped,
+                    Some("Dismissed by the local user.".into()),
+                );
+                false
+            }
+            ClaudeConsent::ReadQueue => {
+                if from_push {
+                    self.request_drain(&registration.name);
+                } else {
+                    // The full queue record is also missing an authenticated
+                    // address. Keep it visible for a one-time choice, but do
+                    // not offer a persistent sender exception.
+                    self.hold_claude_delivery(registration, delivery);
+                }
+                false
+            }
+            ClaudeConsent::Handled(outcome) => {
+                let recorded = match &outcome {
+                    PriorOutcome::Delivered => self.store.remember(|store| {
+                        store.record_injected(&delivery.id);
+                    }),
+                    PriorOutcome::InDoubt => self.store.remember(|store| {
+                        store.record_in_doubt(&delivery.id);
+                    }),
+                    PriorOutcome::Refused(reason) => self.store.remember(|store| {
+                        store.queue_refusal_with_reason(
+                            &delivery.id,
+                            &registration.agent_id,
+                            Some(reason),
+                        );
+                    }),
+                };
+                if recorded.is_ok() {
+                    match outcome {
+                        PriorOutcome::Delivered => {
+                            let _ = self
+                                .relaycast_ack(workspace, base, token, &delivery.id)
+                                .await;
+                        }
+                        PriorOutcome::InDoubt => {
+                            let _ = self
+                                .relaycast_fail(
+                                    workspace,
+                                    base,
+                                    token,
+                                    &delivery.id,
+                                    "in doubt, not resent",
+                                    false,
+                                )
+                                .await;
+                        }
+                        PriorOutcome::Refused(_) => {
+                            self.settle_refused_delivery(registration, token, &delivery.id)
+                                .await;
+                        }
+                    }
+                    self.claude_delivery.finish(&delivery.id);
+                }
+                false
+            }
+        }
     }
 
     fn record(

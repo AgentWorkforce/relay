@@ -1,0 +1,10 @@
+{
+  "number": 2591,
+  "title": "fix(sdk): tell action.failed listeners when input or output is invalid",
+  "author": "Shubham0523",
+  "mergedAt": "2026-12-29T15:03:38Z",
+  "mergeCommit": "9f6e197e4058cde9b6feaef304d99daa8ec43856",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

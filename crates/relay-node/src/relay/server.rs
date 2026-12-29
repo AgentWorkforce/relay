@@ -14,6 +14,7 @@
 use crate::relay::contract::connection::{HelloResult, Stopping, Subscribed, Unsubscribed};
 use crate::relay::contract::{self, answer, method};
 use crate::relay::daemon::{CallContext, Core};
+use crate::relay::observer::OpenConnection;
 use crate::relay::peer::current_uid;
 use crate::relay::protocol::{
     ErrorKind, Event, Request, Response, RpcError, Topic, BRIDGE_VERSION, MAX_FRAME_BYTES,
@@ -64,6 +65,8 @@ pub async fn accept_loop(
                 next_connection_id = next_connection_id.wrapping_add(1).max(1);
                 connections.spawn(connection(
                     stream,
+                    // Counted from here, not from when the task first runs.
+                    OpenConnection::new(core.clone()),
                     core.clone(),
                     core.shutdown_requested(),
                     context,
@@ -100,6 +103,7 @@ struct Session {
 
 async fn connection(
     stream: CoreStream,
+    _open: OpenConnection,
     core: Arc<Core>,
     mut stop: watch::Receiver<bool>,
     context: CallContext,
@@ -431,6 +435,9 @@ async fn dispatch(
             "Agent Relay core is stopping.",
         ));
     }
+    if !crate::relay::observer::admits(core, name) {
+        return Err(no_such_method());
+    }
     if session.closed && is_extension_method(core, name) {
         return Err(RpcError::new(
             ErrorKind::InvalidRequest,
@@ -492,9 +499,14 @@ pub async fn call_from(
             "Agent Relay core is stopping.",
         ));
     }
-    if crate::relay::person_guard::PERSON_CONTROL_METHODS.contains(&name) {
+    let approved_end_id = if name == method::AgentsEnd::NAME {
+        crate::relay::person_guard::admit_agent_end(core, context, &raw).await?
+    } else if crate::relay::person_guard::PERSON_CONTROL_METHODS.contains(&name) {
         crate::relay::person_guard::admit_person_control(core, context).await?;
-    }
+        None
+    } else {
+        None
+    };
     if core.plugins.account.is_none() && needs_account(core, name) {
         return Err(no_such_method());
     }
@@ -522,13 +534,18 @@ pub async fn call_from(
             answer::<method::WorkspaceVerify, _>(raw, |_| core.verify_workspace()).await
         }
         _ => {
-            let answer = match methods::call(core, context, name, raw.clone()).await {
-                Some(answer) => Some(answer),
-                None => match local_methods::call_from(core, context, name, raw.clone()).await {
+            let answer =
+                match methods::call(core, context, name, raw.clone(), approved_end_id.as_deref())
+                    .await
+                {
                     Some(answer) => Some(answer),
-                    None => extension_call(core, context, name, raw).await,
-                },
-            };
+                    None => {
+                        match local_methods::call_from(core, context, name, raw.clone()).await {
+                            Some(answer) => Some(answer),
+                            None => extension_call(core, context, name, raw).await,
+                        }
+                    }
+                };
             answer.unwrap_or_else(|| Err(no_such_method()))
         }
     }
@@ -539,6 +556,7 @@ pub(crate) fn all_method_names(core: &Core) -> Vec<&'static str> {
     let with_account = core.plugins.account.is_some();
     let mut names = contract::method_names(with_account);
     names.extend(core.plugins.extension_method_names(with_account));
+    names.retain(|name| crate::relay::observer::admits(core, name));
     names
 }
 

@@ -126,6 +126,8 @@ pub struct Observation {
 /// Everything known of one spawned agent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentRecord {
+    /// Target, agent id and registration time sampled by the observer.
+    pub(crate) observed_for: Option<(crate::relay::store::Target, String, String)>,
     pub process: Option<Seen<ProcessLiveness>>,
     pub work: Option<Seen<WorkState>>,
     pub unfinished: Option<UnfinishedWork>,

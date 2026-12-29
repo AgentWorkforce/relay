@@ -1,0 +1,10 @@
+{
+  "number": 2471,
+  "title": "fix(relay-node): launch Windows Copilot hooks directly",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-16T20:11:53Z",
+  "mergeCommit": "861fae2fe93eb1b90a040eafb42a250cea0f7e39",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
