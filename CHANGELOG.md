@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - docs(readme): make session capabilities scannable (#2586, willwashburn, 2026-12-28)
 - chore(relay-node): reqwest 0.13, tokio-tungstenite 0.30 and the SDK&#39;s aws-lc-rs TLS (#2406, willwashburn, 2026-12-28)
 
+### Fixed
+
+- fix(relay-node): preserve approval state across partial queue reads (#2263, ayush585, 2026-12-29)
+
 ## [18.26.0] - 2026-12-28
 
 ### Added
