@@ -856,9 +856,24 @@ impl Core {
         asked: Asked<'_>,
         limit: Duration,
     ) -> Escalation {
-        match tokio::time::timeout(limit, self.escalate_question_as(registration, held, asked))
-            .await
-        {
+        let Ok(permit) = self.incumbent_admission(registration) else {
+            return Escalation::Failed("This registration is held for handoff.".into());
+        };
+        crate::relay::incumbent::with_permit(
+            permit,
+            self.escalate_admitted_within(registration, held, asked, limit),
+        )
+        .await
+    }
+
+    async fn escalate_admitted_within(
+        &self,
+        registration: &Registration,
+        held: Option<Secret>,
+        asked: Asked<'_>,
+        limit: Duration,
+    ) -> Escalation {
+        match tokio::time::timeout(limit, self.escalate_admitted(registration, held, asked)).await {
             Ok(escalation) => escalation,
             Err(_) => {
                 crate::relay::diagnostics::write(format_args!(
@@ -880,10 +895,17 @@ impl Core {
         registration: &Registration,
         asked: Asked<'_>,
     ) -> Escalation {
-        self.escalate_question_as(registration, None, asked).await
+        let Ok(permit) = self.incumbent_admission(registration) else {
+            return Escalation::Failed("This registration is held for handoff.".into());
+        };
+        crate::relay::incumbent::with_permit(
+            permit,
+            self.escalate_admitted(registration, None, asked),
+        )
+        .await
     }
 
-    async fn escalate_question_as(
+    async fn escalate_admitted(
         &self,
         registration: &Registration,
         held: Option<Secret>,
@@ -892,9 +914,6 @@ impl Core {
         if !self.store.read(settings::on) || asked.questions.is_empty() {
             return Escalation::Off;
         }
-        let Ok(_permit) = self.incumbent_admission(registration) else {
-            return Escalation::Failed("This registration is held for handoff.".into());
-        };
         // An answer the session could never take strands the question: it
         // is asked in the session instead.
         if asked.via == Via::Session && !self.answer_reaches(registration).await {
@@ -1373,7 +1392,9 @@ impl Core {
             registration.clone(),
             id.clone(),
         );
+        let permit = crate::relay::incumbent::retained_permit();
         let outcome = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             injector.opencode_reply(&held, &request_id, &answers, &|| true)
         })
         .await
@@ -1389,6 +1410,16 @@ impl Core {
     /// `on` is false, it cannot be read or sent, or it expired or was
     /// answered and is still pending) is answered with no answer.
     async fn poll_opencode_session(&self, registration: &Registration, on: bool) {
+        // One permit spans the tried marker, filing and any fallback answer.
+        // A paused request remains pending for the next poll after resume.
+        let Ok(permit) = self.incumbent_admission(registration) else {
+            return;
+        };
+        crate::relay::incumbent::with_permit(permit, self.poll_opencode_admitted(registration, on))
+            .await
+    }
+
+    async fn poll_opencode_admitted(&self, registration: &Registration, on: bool) {
         let spawned = registration.spawn.is_some();
         let registration = registration.clone();
         let (injector, held) = (self.plugins.injector.clone(), registration.clone());
@@ -1464,7 +1495,7 @@ impl Core {
                 },
             };
             match self
-                .escalate_question_within(&registration, asked, ROUTE_LIMIT)
+                .escalate_admitted_within(&registration, None, asked, ROUTE_LIMIT)
                 .await
             {
                 Escalation::Failed(error) | Escalation::TimedOut(error) => {

@@ -289,15 +289,17 @@ impl Core {
                         if send > 0 {
                             tokio::time::sleep(LEADER_RESEND_AFTER).await;
                         }
+                        let Some(_permit) =
+                            core.approval_copy_permit(registration, reference).await
+                        else {
+                            return;
+                        };
                         let name =
                             match core.delegate_try(registration, token, reference, &id).await {
                                 DelegateTry::Send(name) => name,
                                 DelegateTry::Skip => continue,
                                 DelegateTry::Stop => return,
                             };
-                        let Ok(_permit) = core.incumbent_admission(registration) else {
-                            return;
-                        };
                         let base_url = &registration.base_url;
                         if send_approval_dm_keyed(
                             base_url,

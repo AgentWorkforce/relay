@@ -657,13 +657,15 @@ impl Core {
                         if send > 0 {
                             tokio::time::sleep(LEADER_RESEND_AFTER).await;
                         }
+                        let Some(_permit) =
+                            core.approval_copy_permit(registration, reference).await
+                        else {
+                            return;
+                        };
                         let name = match core.leader_try(registration, token, reference, id).await {
                             LeaderTry::Send(name) => name,
                             LeaderTry::Skip => continue,
                             LeaderTry::Stop => return,
-                        };
-                        let Ok(_permit) = core.incumbent_admission(registration) else {
-                            return;
                         };
                         let base_url = &registration.base_url;
                         if send_approval_dm(base_url, token, reference, text, &name, id)
@@ -681,6 +683,28 @@ impl Core {
             }))
             .await;
         });
+    }
+
+    /// A hold is not a delivery attempt. Wait outside the retry budget
+    /// while the prompt remains open. Each caller rechecks the recipient
+    /// and current approval policy under the resulting permit.
+    async fn approval_copy_permit(
+        &self,
+        registration: &Registration,
+        reference: &str,
+    ) -> Option<crate::relay::incumbent::Permit> {
+        loop {
+            if self.stopping() {
+                return None;
+            }
+            if let Ok(permit) = self.incumbent_admission(registration) {
+                return Some(permit);
+            }
+            if self.open_request(registration, reference).await != Some(true) {
+                return None;
+            }
+            tokio::time::sleep(LEADER_RESEND_AFTER).await;
+        }
     }
 
     /// Counts a leader's or delegate's copy of an approval DM whose tries

@@ -351,12 +351,12 @@ async fn file_items(
                 agent_id.clone(),
                 token.clone(),
             );
-            tokio::spawn(async move {
+            crate::relay::incumbent::spawn_admitted(async move {
                 cancel(cloud.as_ref(), &bound, (&agent_id, &token), &ids).await;
             });
         }
         for index in refile {
-            tokio::spawn(recover(
+            crate::relay::incumbent::spawn_admitted(recover(
                 cloud.clone(),
                 bound.clone(),
                 (agent_id.clone(), token.clone()),
@@ -539,7 +539,7 @@ impl Core {
         {
             let cloud = self.plugins.cloud.clone();
             let (agent_id, token) = (registration.agent_id.clone(), token.clone());
-            tokio::spawn(file_items(
+            crate::relay::incumbent::spawn_admitted(file_items(
                 cloud,
                 bound.clone(),
                 (agent_id, token),
@@ -674,6 +674,12 @@ message",
                 .map(|record| record.expires.saturating_duration_since(Instant::now()))
                 .unwrap_or_default();
             tokio::time::sleep(read_wait(failing, left)).await;
+            let Ok(permit) = self.incumbent_admission(registration) else {
+                if self.stopping() {
+                    return items;
+                }
+                continue;
+            };
             // The agent's current token: a relaygate token is renewed while
             // the question is open, and the old one may be refused.
             if let Some((current, renewed)) = self.agent_credential(&registration.name) {
@@ -698,7 +704,11 @@ signed in"
                 // Closed here (expired, or answered in the session's own
                 // dialog): the owner no longer needs to answer.
                 Some(State::Expired | State::Answered) => {
-                    return self.cancel_items(registration, token, bound, &items).await;
+                    return crate::relay::incumbent::with_permit(
+                        permit.clone(),
+                        self.cancel_items(registration, token, bound, &items),
+                    )
+                    .await;
                 }
                 _ => return Vec::new(),
             }
@@ -709,7 +719,12 @@ signed in"
                 }
                 let mut body = owner_inbox::read_body(item);
                 prove(&mut body, registration, token);
-                let Ok(view) = post(self.plugins.cloud.as_ref(), bound, body).await else {
+                let Ok(view) = crate::relay::incumbent::with_permit(
+                    permit.clone(),
+                    post(self.plugins.cloud.as_ref(), bound, body),
+                )
+                .await
+                else {
                     // Unreachable or refused for now: looked at again later.
                     failing = failing.saturating_add(1);
                     continue;
@@ -737,7 +752,11 @@ signed in"
                     .filter(|(_, answer)| answer.is_none())
                     .map(|(item, _)| item.clone())
                     .collect();
-                return self.cancel_items(registration, token, bound, &open).await;
+                return crate::relay::incumbent::with_permit(
+                    permit.clone(),
+                    self.cancel_items(registration, token, bound, &open),
+                )
+                .await;
             }
             if answers.iter().all(Option::is_some) {
                 // The account may have changed while the last read was in
@@ -1103,11 +1122,18 @@ impl Core {
             };
             match self.agent_credential(&entry.agent) {
                 Some((registration, token)) if registration.agent_id == entry.agent_id => {
-                    let open = cancel(
-                        self.plugins.cloud.as_ref(),
-                        bound,
-                        (&entry.agent_id, &token),
-                        &entry.items,
+                    let Ok(permit) = self.incumbent_admission(&registration) else {
+                        kept += 1;
+                        continue;
+                    };
+                    let open = crate::relay::incumbent::with_permit(
+                        permit,
+                        cancel(
+                            self.plugins.cloud.as_ref(),
+                            bound,
+                            (&entry.agent_id, &token),
+                            &entry.items,
+                        ),
                     )
                     .await;
                     if !open.is_empty() {

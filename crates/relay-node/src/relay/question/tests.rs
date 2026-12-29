@@ -3343,12 +3343,23 @@ fn core_in(
     on: bool,
     plugins: crate::relay::daemon::Plugins,
 ) -> Arc<Core> {
+    core_in_with_env(dir, base, asker, on, plugins, Default::default())
+}
+
+fn core_in_with_env(
+    dir: &std::path::Path,
+    base: &str,
+    asker: &Registration,
+    on: bool,
+    plugins: crate::relay::daemon::Plugins,
+    env: std::collections::BTreeMap<String, String>,
+) -> Arc<Core> {
     let temp = dir;
     let config = crate::relay::daemon::Config {
         paths: crate::relay::paths::CorePaths::for_socket(temp.join("core.sock")).unwrap(),
         home: temp.into(),
         app_data_dir: temp.join("app-data"),
-        env: std::collections::BTreeMap::new(),
+        env,
         version: "0.0.0-test".into(),
         host_name: "Test Desk.local".into(),
         rediscover_every: Duration::from_secs(3600),
@@ -5039,4 +5050,61 @@ fn status_only_exposes_open_unexpired_questions_for_the_exact_registration() {
     }
     assert!(pending_for_status(&store).is_empty());
     records().remove(&reference);
+}
+
+#[tokio::test]
+async fn incumbent_opencode_resume_keeps_untried_spawn_question() {
+    use sha2::{Digest, Sha256};
+    let (base, hits) = relaycast(false);
+    let session = "ses_heldopen";
+    let asker = spawned(registration(
+        "held-open",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    ));
+    let server = OpenCodeServer::new();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("binding.json");
+    let bytes=serde_json::to_vec(&json!({
+        "name":asker.name,"target":asker.target,
+        "routes":[
+          {"agent_id":asker.agent_id,"base_url":base,"registered_at":asker.registered_at},
+          {"agent_id":"other","base_url":"https://second.invalid","registered_at":"2026-10-26T00:00:00Z"}
+        ]
+    })).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    std::fs::write(&path, bytes).unwrap();
+    let gate = |paused: bool, generation: u64| {
+        std::fs::write(
+            temp.path().join("gate.json"),
+            json!({"paused":paused,"generation":generation,"binding_sha256":digest}).to_string(),
+        )
+        .unwrap()
+    };
+    gate(true, 1);
+    let core = core_in_with_env(
+        temp.path(),
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            injector: server.clone(),
+            ..Default::default()
+        },
+        [(
+            "AGENT_RELAY_INCUMBENT_FENCE".to_owned(),
+            format!("{}:{}", digest, path.display()),
+        )]
+        .into(),
+    );
+    server.ask(Some(vec![opencode_request(session, "que_held")]));
+    core.poll_opencode_questions().await;
+    assert!(!core.config.app_data_dir.join(OPENCODE_TRIED_FILE).exists());
+    assert!(no_answers(&server).is_empty());
+    assert_eq!(dm_count(&hits), 0);
+    gate(false, 2);
+    core.poll_opencode_questions().await;
+    core.poll_opencode_questions().await;
+    assert!(no_answers(&server).is_empty());
+    assert_eq!(dm_count(&hits), 1);
 }

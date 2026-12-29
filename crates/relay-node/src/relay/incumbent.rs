@@ -20,7 +20,23 @@ tokio::task_local! {
 }
 
 pub(crate) async fn socket_request<T>(operation: impl std::future::Future<Output = T>) -> T {
-    REQUEST.scope(std::cell::OnceCell::new(), operation).await
+    with_permit(None, operation).await
+}
+
+pub(crate) async fn with_permit<T>(
+    permit: Permit,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    let slot = std::cell::OnceCell::new();
+    if let Some(file) = permit {
+        let _ = slot.set(file);
+    }
+    REQUEST.scope(slot, operation).await
+}
+
+/// Tokio tasks do not inherit task-local permits. Clone before spawning.
+pub(crate) fn spawn_admitted(operation: impl std::future::Future<Output = ()> + Send + 'static) {
+    tokio::spawn(with_permit(retained_permit(), operation));
 }
 
 pub(crate) fn retained_permit() -> Permit {
@@ -161,4 +177,31 @@ fn admit(
         slot.get_or_init(|| file.clone());
     });
     Ok(Some(file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn detached_filing_and_cleanup_keep_the_admission_alive() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = File::open(temp.path()).unwrap();
+        fs2::FileExt::try_lock_shared(&file).unwrap();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        with_permit(Some(Arc::new(file)), async move {
+            spawn_admitted(async move {
+                spawn_admitted(async move {
+                    let _ = resume.await;
+                    done.send(retained_permit().is_some()).unwrap();
+                });
+            });
+        })
+        .await;
+        assert!(fs2::FileExt::try_lock_exclusive(temp.as_file()).is_err());
+        release.send(()).unwrap();
+        assert!(finished.await.unwrap());
+        fs2::FileExt::try_lock_exclusive(temp.as_file()).unwrap();
+    }
 }
