@@ -51,6 +51,28 @@ pub enum RelayCommands {
         /// or integration defaults). The CLI turns on only what it was asked.
         #[arg(long, requires = "headless", conflicts_with = "connect_ephemeral")]
         cli_managed: bool,
+        /// Only list sessions and their states, beside whichever core owns
+        /// messaging: no hooks, workspace, delivery or session socket. Its
+        /// default socket is its own, and it stops 30 seconds after its last
+        /// client leaves. `observe` starts it when needed.
+        #[arg(long, conflicts_with = "headless")]
+        observer: bool,
+    },
+    /// Stream this computer's sessions and what each is doing, as JSON lines.
+    ///
+    /// Reads from the core already running here when it reports session
+    /// states, else from a shared read-only observer, and moves to such a
+    /// core once one starts. Requests are read from stdin; it stops when
+    /// stdin closes. See
+    /// <https://github.com/AgentWorkforce/relay/blob/53e9e38122da6e99bdbd7f8c9147a7d806079581/crates/relay-node/docs/observe.md>.
+    Observe {
+        /// `auto`; `existing` never starts anything; `private` starts an
+        /// observer only this command uses.
+        #[arg(long, value_enum, default_value_t)]
+        core: relay::observe::CoreChoice,
+        /// The core's bridge socket, as for `serve`.
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
     /// Send one bridge request to the running core and print its result.
     Call {
@@ -817,14 +839,17 @@ pub fn run(command: RelayCommands) -> Result<()> {
             headless,
             connect_ephemeral,
             cli_managed,
+            observer,
         } => relay::daemon::serve(relay::daemon::ServeOptions {
-            socket,
+            socket: socket.or_else(|| observer.then(relay::observer::socket_name)),
             app_data_dir,
             exit_on_stdin_eof,
             headless,
             connect_ephemeral,
             cli_managed,
+            observer,
         }),
+        RelayCommands::Observe { core, socket } => relay::observe::run(core, socket.as_deref()),
         RelayCommands::Call {
             method,
             params,

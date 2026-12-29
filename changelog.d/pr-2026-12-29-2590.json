@@ -1,0 +1,10 @@
+{
+  "number": 2590,
+  "title": "feat(relay-node): stream local session states to any tool with `observe`",
+  "author": "barryollama",
+  "mergedAt": "2026-12-29T16:25:19Z",
+  "mergeCommit": "53e9e38122da6e99bdbd7f8c9147a7d806079581",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

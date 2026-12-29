@@ -1,0 +1,87 @@
+{
+  "version": "18.26.1",
+  "startedAt": "2026-12-29T15:12:36Z",
+  "source": "81c891b1f7f192814b8508340d72319adf2aea70",
+  "pullRequests": [
+    {
+      "number": 2002,
+      "title": "fix(broker): validate delivery sizes against recipient wire limits",
+      "author": "Akarshkushwaha",
+      "mergedAt": "2026-12-29T14:58:39Z",
+      "mergeCommit": "d3e3b41ece64b5cc4dbff46d9e4bce8c10ec4630",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2263,
+      "title": "fix(relay-node): preserve approval state across partial queue reads",
+      "author": "ayush585",
+      "mergedAt": "2026-12-29T01:26:28Z",
+      "mergeCommit": "72f9cd7f538d42ca64f37511bab9daacdbb99bc4",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2406,
+      "title": "chore(relay-node): reqwest 0.13, tokio-tungstenite 0.30 and the SDK's aws-lc-rs TLS",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-28T20:18:50Z",
+      "mergeCommit": "759b16dceb207463be5ad677f5cb04e20fc1229d",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2586,
+      "title": "docs(readme): make session capabilities scannable",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-28T20:39:48Z",
+      "mergeCommit": "1bbc03b1f8399a8bd346bfe95d2351ab5f508958",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2587,
+      "title": "docs(readme): add harness icons and split Grok Build",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-28T21:00:37Z",
+      "mergeCommit": "aa478956ddc2deb3754b8b87981a5e420f4cf0f7",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2588,
+      "title": "docs(readme): give each harness its own capabilities row",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-28T22:25:43Z",
+      "mergeCommit": "61a7e280e38a577d025688a1e4cfdffe22f0f069",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2591,
+      "title": "fix(sdk): tell action.failed listeners when input or output is invalid",
+      "author": "Shubham0523",
+      "mergedAt": "2026-12-29T15:03:38Z",
+      "mergeCommit": "9f6e197e4058cde9b6feaef304d99daa8ec43856",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2593,
+      "title": "fix(relay-node): close a harness question when its owner-inbox item is cancelled",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-29T10:42:00Z",
+      "mergeCommit": "1ef42ae168894cfb7aff7e2a3439a9906b905a12",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    }
+  ]
+}

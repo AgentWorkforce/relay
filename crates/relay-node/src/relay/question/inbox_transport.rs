@@ -180,6 +180,21 @@ fn settled(answer: &Result<Value, CloudError>) -> bool {
     )
 }
 
+/// Why a failed read means the item is gone for good: the control plane
+/// refuses a cancelled item's read with 410 `question_cancelled`, so the
+/// question closes now rather than at its expiry. Any other failure, a 410
+/// without that code (a proxy's, say) or a 404 included, is read again later.
+fn gone(error: &CloudError) -> Option<String> {
+    match error {
+        CloudError::Status {
+            status: 410,
+            code: Some(code),
+            ..
+        } if code == "question_cancelled" => Some("it is cancelled".into()),
+        _ => None,
+    }
+}
+
 /// How often the items left open on disk are looked at again.
 #[cfg(not(test))]
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
@@ -709,10 +724,17 @@ signed in"
                 }
                 let mut body = owner_inbox::read_body(item);
                 prove(&mut body, registration, token);
-                let Ok(view) = post(self.plugins.cloud.as_ref(), bound, body).await else {
-                    // Unreachable or refused for now: looked at again later.
-                    failing = failing.saturating_add(1);
-                    continue;
+                let view = match post(self.plugins.cloud.as_ref(), bound, body).await {
+                    Ok(view) => view,
+                    Err(error) => {
+                        if let Some(why) = gone(&error) {
+                            closed = Some(why);
+                            break;
+                        }
+                        // Unreachable or refused for now: looked at again later.
+                        failing = failing.saturating_add(1);
+                        continue;
+                    }
                 };
                 failing = 0;
                 match owner_inbox::status(&questions[index], &view) {
@@ -1215,6 +1237,26 @@ mod tests {
             Delivered::Done
         ));
         assert_eq!(records().get(&gone).map(|r| r.state), Some(State::Expired));
+    }
+
+    #[test]
+    fn only_a_cancelled_item_closes_the_question_on_a_failed_read() {
+        let status = |status, code: Option<&str>| CloudError::Status {
+            status,
+            message: None,
+            code: code.map(Into::into),
+        };
+        assert!(gone(&status(410, Some("question_cancelled"))).is_some());
+        assert!(gone(&status(410, None)).is_none(), "a 410 without the code");
+        assert!(gone(&status(410, Some("binding_gone"))).is_none());
+        for transient in [404, 409, 429, 500, 503] {
+            assert!(
+                gone(&status(transient, Some("question_cancelled"))).is_none(),
+                "{transient}"
+            );
+        }
+        assert!(gone(&CloudError::SignedOut).is_none());
+        assert!(gone(&CloudError::Rejected).is_none());
     }
 
     #[test]

@@ -14,7 +14,7 @@
  * that path), see crates/relay-node/docs/relay-core.md.
  */
 
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -22,44 +22,10 @@ import { tryConnectCore, type CoreClient } from '@agent-relay/core-bridge';
 
 import type { ToolId } from './agent-tools-mcp.js';
 import type { ClaudeFileState, OpenCodeState, PiState } from './init-leftovers.js';
-import type { EnginePlatform } from './relaycast-engine-install.js';
 import { relaySkillRecordOf, type RelaySkillRecord } from './relay-skill.js';
 
-const RELEASE_BASE = 'https://github.com/AgentWorkforce/relay/releases/download';
 /** How long a started core gets to answer on its socket. */
 export const CORE_START_TIMEOUT_MS = 30_000;
-
-/**
- * The release asset of the core for a platform, or undefined when none is published.
- * @param version - Core version, e.g. `15.0.0`
- * @param target - Platform, architecture and libc
- * @returns e.g. `agent-relay-node-15.0.0-linux-x64`
- */
-export function relayNodeAssetName(version: string, target: EnginePlatform): string | undefined {
-  const arch = target.arch === 'x64' || target.arch === 'arm64' ? target.arch : undefined;
-  if (!arch) return undefined;
-  switch (target.platform) {
-    case 'darwin':
-      return `agent-relay-node-${version}-darwin-${arch}`;
-    case 'linux':
-      // Built against glibc; there is no musl build.
-      return target.musl ? undefined : `agent-relay-node-${version}-linux-${arch}`;
-    case 'win32':
-      return arch === 'x64' ? `agent-relay-node-${version}-windows-x64.exe` : undefined;
-    default:
-      return undefined;
-  }
-}
-
-/**
- * Where a release asset of the core downloads from.
- * @param version - Core version
- * @param asset - Asset name from {@link relayNodeAssetName}
- * @returns The GitHub release download URL; the checksum is at `<url>.sha256`
- */
-export function relayNodeAssetUrl(version: string, asset: string): string {
-  return `${RELEASE_BASE}/v${version}/${asset}`;
-}
 
 /**
  * Connect to the core at `socket` and greet it (`@agent-relay/core-bridge`).
@@ -72,29 +38,11 @@ export function relayNodeAssetUrl(version: string, asset: string): string {
 export const connectCore = (socket: string, timeoutMs?: number): Promise<CoreClient | undefined> =>
   tryConnectCore({ socket, connectTimeoutMs: timeoutMs, callTimeoutMs: timeoutMs });
 export { coreSocketPath, type CoreClient } from '@agent-relay/core-bridge';
-
-/** `agent-relay-node --version` prints exactly this: clap's `<name> <version>`. */
-const RELAY_NODE_VERSION_LINE = /^agent-relay-node (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
-
-/**
- * The version an `agent-relay-node` binary reports for `--version`. Only
- * the core's own one-line answer counts, so another program that happens to
- * print a version is not taken for the core.
- * @param binary - Path to the binary
- * @returns e.g. `15.0.0`, or undefined when it is not the core or does not run
- */
-export function readRelayNodeVersion(binary: string): string | undefined {
-  try {
-    const out = execFileSync(binary, ['--version'], {
-      encoding: 'utf8',
-      timeout: 10_000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return RELAY_NODE_VERSION_LINE.exec(out.trim())?.[1];
-  } catch {
-    return undefined;
-  }
-}
+export {
+  readRelayNodeVersion,
+  relayNodeAssetName,
+  relayNodeAssetUrl,
+} from '@agent-relay/core-bridge/install';
 
 /** The part of the core's `status.get` that init reads. */
 export interface CoreStatus {

@@ -12,6 +12,7 @@ npm run build
 - Work on a feature branch. Never push directly to `main`. Merge routine PRs cleanly after independent review and green required CI on the exact final head. Keep owner approval for gated actions (see Agency and guidance).
 - Keep `.agentworkforce/trajectories/` tracked. Use the existing Trail workflow without copying its CLI manual here.
 - Start user-visible PR titles with a conventional type such as `feat(cli):` or `fix(cli):` and describe the impact. Use `!:` or `changelog:major` for breaking changes, `changelog:minor` to raise the pending level to Minor, and `changelog:skip` to omit an entry from the generated `CHANGELOG.md`. [Changelog records](changelog.d/README.md) explains how CI uses these titles and labels.
+- For an open PR targeting `main` with a pre-cutover changelog edit, remove that edit and keep the user-facing summary in the PR title. Keep existing notes on PRs targeting `trunk` until they are retargeted to `main`.
 - Respect the resident’s writer, coordination and publishing authority. Keep dated task-board entries in their issue tracker, not in ambient instructions.
 - For CLI or SDK work, read the matching `.claude/rules/{cli-modules,sdk,testing,typescript}.md`; discover skill instructions on demand.
 

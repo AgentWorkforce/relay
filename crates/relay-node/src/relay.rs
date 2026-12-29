@@ -129,6 +129,8 @@ pub mod muse;
 pub(crate) mod native_consumption;
 pub(crate) mod native_continuation;
 pub mod node_credential;
+pub mod observe;
+pub mod observer;
 pub mod op_sender;
 pub mod openclaw;
 pub mod opencode;

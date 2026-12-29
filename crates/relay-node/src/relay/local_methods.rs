@@ -273,6 +273,12 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
     let harness = core.harness_work();
     let store = core.store.snapshot();
     let questions = crate::relay::question::pending_for_status(&store);
+    // Read before the rows: once it is false, they hold the whole first pass,
+    // but for a provider still not done at its time limit.
+    let discovering = core
+        .session_snapshot
+        .discovering
+        .load(std::sync::atomic::Ordering::SeqCst);
     let (found, work) = {
         let snapshot = core
             .session_snapshot
@@ -426,13 +432,20 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
             false,
         ));
     }
-    LocalSessions { sessions: rows }
+    LocalSessions {
+        sessions: rows,
+        discovering,
+    }
 }
 
 /// Tells clients when the sessions on this computer (with their
 /// registrations) or the fleet's workers change, for the daemon's life.
-pub async fn watch(core: Arc<Core>) {
-    discovery::watch(core).await;
+pub fn watch(core: Arc<Core>) -> impl std::future::Future<Output = ()> {
+    // Set here, not when the task first runs: a client may ask before it does.
+    core.session_snapshot
+        .discovering
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    discovery::watch(core)
 }
 
 /// What of `sessions.list` a client shows changing: everything but when a

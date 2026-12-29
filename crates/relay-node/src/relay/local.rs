@@ -2657,7 +2657,7 @@ mod opencode_reply;
 mod pi_caller;
 mod plugins;
 pub use plugins::{
-    is_development, local_config, plugins, plugins_for, plugins_with, plugins_with_options,
+    discovery_plugins, is_development, local_config, plugins, plugins_for, plugins_with, plugins_with_options,
     ClientProfile,
 };
 

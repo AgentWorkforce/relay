@@ -12,7 +12,7 @@ afterEach(() => vi.unstubAllEnvs());
 import { registerFleetCommands } from './fleet.js';
 import { writeProjectWorkspaceKey } from '../lib/project-workspace-key.js';
 import { spawnPlacementReceipt } from '../lib/spawn-lifecycle.js';
-import { MAX_TASK_BODY_BYTES } from '../lib/task-input.js';
+import { MAX_TASK_BYTES } from '../lib/task-input.js';
 
 const REPLAY_SANDBOX_ID = 'sbx_123e4567-e89b-42d3-a456-426614174000';
 const REPLAY_SANDBOX_NAME = 'fleet-sandbox-123e4567-e89b-42d3-a456-426614174000';
@@ -1343,7 +1343,7 @@ describe('fleet command support', () => {
         '--name',
         'cloud-live',
         '--task',
-        'x'.repeat(MAX_TASK_BODY_BYTES),
+        'x'.repeat(MAX_TASK_BYTES),
         '--workspace-key',
         'rk_live_test',
       ],
