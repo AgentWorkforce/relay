@@ -921,6 +921,54 @@ describe('fleet command support', () => {
       const releaseResult = await runWithFailure(['fleet', 'release', 'worker-1']);
       expect(releaseResult.warnings).toContain('machine-global active workspace "ops-global"');
       expect(releaseResult.errors).toContain('Key for active workspace "ops-global" was rejected');
+
+      // Deletion-only 401 after a successful stop (deleteAgent: false) must also explain store auth.
+      const deleteWarnings: string[] = [];
+      const deleteErrors: string[] = [];
+      const retireOwnedBindings = vi.fn(async () => undefined);
+      const releaseSpy = vi.fn(async (input: { deleteAgent?: boolean }) => {
+        if (input.deleteAgent) {
+          throw { statusCode: 401 };
+        }
+        return { name: 'worker-1', released: true };
+      });
+      const deleteProgram = new Command();
+      deleteProgram.exitOverride();
+      registerFleetCommands(deleteProgram, {
+        resolveSandboxRepository: () => undefined,
+        retireOwnedBindings,
+        createFleetWorkspaceClient: () =>
+          ({
+            agents: {
+              release: releaseSpy,
+            },
+          }) as never,
+        sdk: {
+          createAgentRelay: vi.fn() as never,
+          createWorkspaceRelay: vi.fn() as never,
+          createWorkspace: vi.fn() as never,
+          log: vi.fn() as never,
+          error: (...args: unknown[]) => deleteErrors.push(args.join(' ')),
+          exit: vi.fn((code) => {
+            throw new Error(`exit:${code}`);
+          }) as never,
+        },
+        log: () => undefined,
+        warn: (...args: unknown[]) => deleteWarnings.push(args.join(' ')),
+        error: () => undefined,
+      });
+
+      await expect(
+        deleteProgram.parseAsync(['fleet', 'release', 'worker-1', '--delete-agent'], {
+          from: 'user',
+        })
+      ).rejects.toThrow('exit:1');
+      expect(retireOwnedBindings).toHaveBeenCalledTimes(1);
+      expect(releaseSpy).toHaveBeenCalledTimes(2);
+      expect(releaseSpy).toHaveBeenNthCalledWith(1, expect.objectContaining({ deleteAgent: false }));
+      expect(releaseSpy).toHaveBeenNthCalledWith(2, expect.objectContaining({ deleteAgent: true }));
+      expect(deleteWarnings.join('\n')).toContain('machine-global active workspace "ops-global"');
+      expect(deleteErrors.join('\n')).toContain('Key for active workspace "ops-global" was rejected');
     } finally {
       if (saved.home === undefined) delete process.env.AGENT_RELAY_HOME;
       else process.env.AGENT_RELAY_HOME = saved.home;
