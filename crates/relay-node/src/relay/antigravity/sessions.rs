@@ -683,9 +683,8 @@ pub(crate) fn hook_with_advisory(
         host,
     } = hook_proof::prove(config, table, uid, pid, payload)?;
     if event == super::call::CALL_FLAG {
-        return still_current().then(|| {
-            super::call::issue(proof::PLATFORM, config, table, runtime, host, sid, payload)
-        });
+        return still_current()
+            .then(|| super::call::issue(proof::PLATFORM, config, table, runtime, sid, payload));
     }
     let phase = match event {
         "pre" | "post" => Phase::InProgress,

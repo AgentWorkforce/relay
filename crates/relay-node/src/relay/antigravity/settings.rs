@@ -34,18 +34,19 @@ const CALL_MATCHER: &str = "^run_command$";
 const CALL_TIMEOUT_SECS: u64 = 10;
 
 /// `entry` with the `PreToolUse` groups of the question hook, its command
-/// `question`, and the call hook, its command `call`.
+/// `question`, and the call hook, its command `call`. Windows gets no tickets,
+/// so no call hook either.
 fn with_tool_hooks(mut entry: Value, question: String, call: String) -> Value {
+    let group = |matcher: &str, command: String, timeout: u64| {
+        json!({"matcher": matcher, "hooks": [{"type": "command",
+            "command": command, "timeout": timeout}]})
+    };
+    let mut groups = vec![group(QUESTION_MATCHER, question, QUESTION_TIMEOUT_SECS)];
+    if PLATFORM != Platform::Windows {
+        groups.push(group(CALL_MATCHER, call, CALL_TIMEOUT_SECS));
+    }
     if let Some(map) = entry.as_object_mut() {
-        map.insert(
-            QUESTION_EVENT.into(),
-            json!([
-                {"matcher": QUESTION_MATCHER, "hooks": [{"type": "command",
-                    "command": question, "timeout": QUESTION_TIMEOUT_SECS}]},
-                {"matcher": CALL_MATCHER, "hooks": [{"type": "command",
-                    "command": call, "timeout": CALL_TIMEOUT_SECS}]},
-            ]),
-        );
+        map.insert(QUESTION_EVENT.into(), json!(groups));
     }
     entry
 }

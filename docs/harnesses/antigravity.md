@@ -53,11 +53,11 @@ otherwise.
 
 ## Tickets
 
-The same setting adds a second `PreToolUse` group, `^run_command$`, whose
+On macOS and Linux the same setting adds a second `PreToolUse` group, `^run_command$`, whose
 command is `antigravity-hook --event call`. It is what tells apart chats that
 run the same command at the same moment (`relay::antigravity::call`):
 
-1. Before a `run_command` that names an Agent Relay program or its socket,
+1. Before a `run_command` that runs an Agent Relay program or names its socket,
    Antigravity runs the hook and gives it the conversation's ID. The core
    proves the hook as it proves the others and answers with
    `overwrite.CommandLine`: the same command after
@@ -97,9 +97,10 @@ command, Antigravity may ask again. Rules that deny still apply.
   seconds. Every one was named as its own chat. Without tickets the overlapping
   ones were all refused
   (`chats_of_one_agy_running_one_command_together_are_told_apart_by_tickets`).
-- The desktop app, Linux and Windows have not had that run. The rules for the
-  desktop app's PowerShell are covered by unit tests only, and the CLI on
-  Windows gets no tickets.
+- The desktop app and Linux have not had that run.
+- Windows gets no tickets. Antigravity runs a command there in `cmd` or in
+  PowerShell and does not tell the hook which, and a line for one breaks the
+  person's command in the other. Chats that overlap there stay refused.
 - Any process of the same user can read a ticket. Another chat that learns one
   and replaces its own shell with one that shows the same command is taken for
   the first chat while the real shell does not show it: before that starts, for

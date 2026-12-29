@@ -20,6 +20,7 @@ mod delivery;
 mod hook_proof;
 #[cfg(all(test, target_os = "macos"))]
 mod live_tests;
+mod programs;
 pub mod proof;
 mod receipts;
 mod sessions;

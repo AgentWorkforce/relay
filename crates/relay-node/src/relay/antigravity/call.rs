@@ -28,11 +28,13 @@
 //! the command, or when it was replaced before the core saw it, because its
 //! helper was stopped or the core was too slow.
 //!
+//! Windows gets no tickets (`issue`).
+//!
 //! A command without a ticket is named by the rules in `caller`, as before,
 //! and so is one whose ticket this core does not know.
 use super::caller::records;
 use super::proof::{self, Platform};
-use super::{settings, shell, AntigravityConfig, Host};
+use super::{programs, settings, shell, AntigravityConfig, Host};
 use crate::relay::claude::clear::start_epoch_ms;
 use crate::relay::process::{ProcessInfo, ProcessTable};
 use serde_json::{json, Value};
@@ -45,9 +47,8 @@ pub const PRESENT: &str = "present";
 pub const SUBCOMMAND: &str = "antigravity-call";
 
 const TICKET_HEX: usize = 32;
-/// The longest command a ticket is put before. Windows starts no process with
-/// more than 32,767 characters of arguments.
-const MAX_COMMAND: usize = if cfg!(windows) { 30_000 } else { 64 * 1024 };
+/// The longest command a ticket is put before.
+const MAX_COMMAND: usize = 64 * 1024;
 /// How long a ticket waits for its shell. A person may have to allow the
 /// command first.
 const UNUSED_MS: i64 = 30 * 60 * 1000;
@@ -131,21 +132,10 @@ impl Calls {
     }
 }
 
-/// Whether a command may call Agent Relay itself, so that it needs a ticket:
-/// it names one of its programs or its socket. Any other keeps the exact
-/// command its chat asked for.
+/// Whether a command may call Agent Relay itself, so that it needs a ticket.
+/// Any other keeps the exact command its chat asked for.
 pub fn may_call_relay(command: &str) -> bool {
-    if command.len() > MAX_COMMAND {
-        return false;
-    }
-    let command = command.to_ascii_lowercase();
-    let ends_word = |c: char| c.is_whitespace() || "'\"`;|&()<>=$".contains(c);
-    command.contains("relay.sock")
-        || command.contains("agent relay helper")
-        || command.split(ends_word).any(|word| {
-            let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-            name.trim_end_matches(".exe") == "agent-relay" || name.starts_with("agent-relay-")
-        })
+    command.len() <= MAX_COMMAND && programs::calls_relay(command)
 }
 
 /// How `command` itself names the managed helper, if it does, as it can be
@@ -181,31 +171,13 @@ fn helper_in(config: &AntigravityConfig, command: &str) -> Option<String> {
 }
 
 /// What goes before `command` to present the ticket `id`.
-fn presenting(platform: Platform, config: &AntigravityConfig, id: &str, command: &str) -> String {
-    let helper = config.helper();
-    let helper = helper.to_string_lossy();
-    let program = match platform {
-        Platform::Windows => format!("& '{}'", powershell_quoted(&helper)),
-        _ => helper_in(config, command)
-            .unwrap_or_else(|| crate::relay::outbound::shell_quote(&helper)),
-    };
+fn presenting(config: &AntigravityConfig, id: &str, command: &str) -> String {
+    let program = helper_in(config, command)
+        .unwrap_or_else(|| crate::relay::outbound::shell_quote(&config.helper().to_string_lossy()));
     let build = settings::build_argument(config)
         .map(|argument| format!(" {argument}"))
         .unwrap_or_default();
     format!("{program} {SUBCOMMAND} --ticket={id}{build}; ")
-}
-
-/// `text` inside PowerShell's single quotes, which its typographic ones end
-/// too.
-fn powershell_quoted(text: &str) -> String {
-    let mut quoted = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
-            quoted.push(c);
-        }
-        quoted.push(c);
-    }
-    quoted
 }
 
 /// The ticket that `script` presents first and the command after it, whichever
@@ -214,10 +186,7 @@ fn powershell_quoted(text: &str) -> String {
 fn presented(script: &str) -> Option<(&str, &str)> {
     let marker = format!(" {SUBCOMMAND} --ticket=");
     let (program, rest) = script.split_once(&marker)?;
-    let one_program = match program.strip_prefix("& '") {
-        Some(quoted) => quoted.ends_with('\''),
-        None => shell_words::split(program).is_ok_and(|words| words.len() == 1),
-    };
+    let one_program = shell_words::split(program).is_ok_and(|words| words.len() == 1);
     let id = rest.get(..TICKET_HEX).filter(|id| is_ticket(id))?;
     let (build, command) = rest[TICKET_HEX..].split_once("; ")?;
     let known_build = match build.strip_prefix(" --profile=") {
@@ -240,18 +209,14 @@ pub(super) fn issue(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
     runtime: ProcessInfo,
-    host: Host,
     sid: &str,
     payload: &Value,
 ) -> Value {
     let call = &payload["toolCall"];
     let command = call["args"]["CommandLine"].as_str().unwrap_or_default();
-    // How the CLI starts its shells on Windows has not been measured. A ticket
-    // the command already names is the chat's own text, and is left in it.
-    if call["name"] != "run_command"
-        || !may_call_relay(command)
-        || (platform == Platform::Windows && host == Host::Cli)
-    {
+    // On Windows Antigravity runs a command in `cmd` or in PowerShell, and the
+    // hook is not told which. No line presents a ticket in both.
+    if platform == Platform::Windows || call["name"] != "run_command" || !may_call_relay(command) {
         return json!({});
     }
     let mut bytes = [0u8; TICKET_HEX / 2];
@@ -259,7 +224,7 @@ pub(super) fn issue(
         return json!({});
     }
     let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let script = format!("{}{command}", presenting(platform, config, &id, command));
+    let script = format!("{}{command}", presenting(config, &id, command));
     let issued_ms = chrono::Utc::now().timestamp_millis();
     let mut calls = config.calls();
     if !calls.prune(table, sid, issued_ms) {
@@ -312,7 +277,7 @@ pub(super) fn present_on(
     if table.process(pid) != Some(helper) {
         return None;
     }
-    claim(platform, config, table, runtime, shell, &id)?;
+    claim(config, table, runtime, shell, &id)?;
     for attempt in 0..tries {
         if attempt > 0 {
             std::thread::sleep(RECORD_RETRY);
@@ -330,7 +295,6 @@ pub(super) fn present_on(
 /// `runtime` started with the command this core wrote for that ticket. Any
 /// other child of the runtime that shows it too makes the ticket nobody's.
 fn claim(
-    platform: Platform,
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
     runtime: ProcessInfo,
@@ -345,7 +309,7 @@ fn claim(
     let shows = |process: ProcessInfo| {
         process.parent == runtime.pid
             && process.uid == runtime.uid
-            && shell::run_command_script(platform, table, process.pid).as_ref() == Some(&script)
+            && shell::run_command_script(table, process.pid).as_ref() == Some(&script)
             && table.process(process.pid) == Some(process)
     };
     let started = start_epoch_ms(table.start_clock(), &shell)?;
@@ -402,7 +366,6 @@ fn witnessed(
 /// fails to prove the only chat `held`, without a second shell showing it,
 /// leaves that chat to the rules in `caller`.
 pub(super) fn chat_of(
-    platform: Platform,
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
     (runtime, host): (ProcessInfo, Host),
@@ -412,10 +375,10 @@ pub(super) fn chat_of(
     let child = child?;
     if config.calls().of(child).is_none() {
         // Its helper may not have reached the core, or not in time.
-        let script = shell::run_command_script(platform, table, child.pid)?;
+        let script = shell::run_command_script(table, child.pid)?;
         let (id, _) = presented(&script)?;
         let sid = config.calls().known(id)?.sid.clone();
-        if claim(platform, config, table, runtime, child, id).is_none() {
+        if claim(config, table, runtime, child, id).is_none() {
             return (held != [sid]).then_some(None);
         }
     }

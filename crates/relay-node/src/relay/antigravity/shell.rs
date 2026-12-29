@@ -2,16 +2,8 @@
 use super::proof::{self, Platform};
 use crate::relay::process::ProcessTable;
 
-/// The command `run_command` gave the shell `pid`, as `platform` starts one:
-/// a Unix shell with a terminal, or on Windows the system's own PowerShell.
-pub(super) fn run_command_script(
-    platform: Platform,
-    table: &dyn ProcessTable,
-    pid: i32,
-) -> Option<String> {
-    if platform == Platform::Windows {
-        return system_powershell_command(platform, table, pid);
-    }
+/// The command `run_command` gave the Unix shell `pid`, which has a terminal.
+pub(super) fn run_command_script(table: &dyn ProcessTable, pid: i32) -> Option<String> {
     table
         .has_terminal(pid)
         .then(|| shell_command(table, pid))

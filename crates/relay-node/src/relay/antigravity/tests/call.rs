@@ -266,18 +266,24 @@ fn a_ticket_the_chat_wrote_itself_is_only_text() {
         chats.helper.display(),
         "0".repeat(32)
     );
-    for written in [made_up, old] {
+    // Each shell has a pid of its own: two that start in one millisecond
+    // under the same pid would be the same process.
+    for (pid, written) in [(300, made_up), (310, old)] {
         chats.records(SID_B, &written);
         // Its hook ran: the command has a ticket of its own.
         let answer = chats.hook(SID_B, &written).unwrap();
         let script = answer["overwrite"]["CommandLine"].as_str().unwrap();
         assert!(script.ends_with(&format!("; {written}")), "{script}");
-        chats.shell(300, script);
-        assert_eq!(chats.present(300, script), Some(true));
-        assert_eq!(chats.name(300).as_deref(), Ok(SID_B));
+        chats.shell(pid, script);
+        assert_eq!(chats.present(pid, script), Some(true));
+        assert_eq!(chats.name(pid).as_deref(), Ok(SID_B));
         // Its hook did not run: A may have run what follows the ticket.
-        chats.shell(301, &written);
-        assert_eq!(chats.name(301), Err(caller::Miss::Unproven), "{written}");
+        chats.shell(pid + 1, &written);
+        assert_eq!(
+            chats.name(pid + 1),
+            Err(caller::Miss::Unproven),
+            "{written}"
+        );
     }
 }
 
@@ -452,14 +458,7 @@ fn a_copied_ticket_stays_nobodys_when_one_chat_is_left() {
         let child = chats.table.process(pid);
         // The rule for one chat on `agy` and Windows would name it.
         let host = (host, Host::Cli);
-        let chat = call::chat_of(
-            proof::PLATFORM,
-            &chats.config,
-            &chats.table,
-            host,
-            child,
-            &held,
-        );
+        let chat = call::chat_of(&chats.config, &chats.table, host, child, &held);
         assert_eq!(chat, Some(None));
         assert_eq!(chats.name(pid), Err(caller::Miss::Unproven));
     }
@@ -491,48 +490,26 @@ fn a_ticket_names_only_a_chat_the_runtime_still_holds() {
     assert_eq!(chats.name(300), Err(caller::Miss::Unproven));
 }
 
+#[cfg(unix)]
 #[test]
 fn only_a_command_that_may_call_agent_relay_is_changed() {
-    for command in [
-        "agent-relay-probe whoami",
-        "/Users/me/.agentworkforce/desktop/bin/agent-relay-probe-app send",
-        "AGENT-RELAY-PROBE.EXE whoami",
-        "curl --unix-socket ~/com.agentrelay.desktop/run/relay.sock http://x/whoami",
-        r"& 'C:\Program Files\Agent Relay\agent-relay-probe.exe' whoami",
-        "x=$(agent-relay-probe whoami)",
-        "'/Applications/Agent Relay.app/Contents/Helpers/Agent Relay Helper' whoami",
-    ] {
-        assert!(may_call_relay(command), "{command}");
-    }
-    for command in [
-        "ls -la",
-        "npm test",
-        "",
-        "ls /Users/agentrelay/Projects",
-        "git clone https://github.com/agent-relay/x.git",
-    ] {
-        assert!(!may_call_relay(command), "{command}");
-    }
+    assert!(may_call_relay(COMMAND));
     assert!(!may_call_relay(&format!(
-        "agent-relay {}",
+        "{COMMAND} {}",
         "x".repeat(65 * 1024)
     )));
-    if !proof::SUPPORTED {
-        return;
-    }
     let chats = chats(&[SID_A, SID_B]);
     assert_eq!(chats.hook(SID_A, "npm test"), Some(json!({})));
     // A conversation this runtime does not hold gets none.
     assert_eq!(chats.hook(SID_C, COMMAND), None);
 }
 
+/// Under `cmd` a line for PowerShell would break the person's command, and the
+/// hook is not told which of them runs it.
 #[test]
-fn windows_commands_are_given_a_powershell_line() {
+fn a_windows_command_is_never_changed() {
     let home = tempfile::tempdir().unwrap();
     let config = AntigravityConfig::from_env(&|_| None, home.path());
-    config.set_helper(PathBuf::from(
-        r"C:\Program Files\Agent Relay\it's O’Brien.exe",
-    ));
     let runtime = ProcessInfo {
         pid: 101,
         parent: 100,
@@ -540,28 +517,12 @@ fn windows_commands_are_given_a_powershell_line() {
         start: 20,
     };
     let payload = json!({"toolCall": {"name": "run_command", "args": {"CommandLine": COMMAND}}});
-    let issue = |host| {
-        call::issue(
-            proof::Platform::Windows,
-            &config,
-            &FakeProcesses::default(),
-            runtime,
-            host,
-            SID_A,
-            &payload,
-        )
+    let issue = |platform| {
+        let table = FakeProcesses::default();
+        call::issue(platform, &config, &table, runtime, SID_A, &payload)
     };
-    let answer = issue(Host::Desktop);
-    let script = answer["overwrite"]["CommandLine"].as_str().unwrap();
-    assert!(
-        script.starts_with(
-            r"& 'C:\Program Files\Agent Relay\it''s O’’Brien.exe' antigravity-call --ticket="
-        ),
-        "{script}"
-    );
-    assert!(script.ends_with(&format!("; {COMMAND}")), "{script}");
-    // How the CLI starts its shells there is not known.
-    assert_eq!(issue(Host::Cli), json!({}));
+    assert_eq!(issue(proof::Platform::Windows), json!({}));
+    assert!(issue(proof::Platform::Linux)["overwrite"]["CommandLine"].is_string());
 }
 
 /// The ticket goes through the program the command itself names, so that a
@@ -591,7 +552,6 @@ fn a_ticket_is_presented_by_the_name_the_command_uses() {
         ("agent-relay-other whoami".into(), helper.as_str()),
         ("agent-relay-probe whoami".into(), helper.as_str()),
         ("./agent-relay-probe-app whoami".into(), helper.as_str()),
-        ("echo 'unclosed agent-relay".into(), helper.as_str()),
     ] {
         let answer = chats.hook(SID_A, &command).unwrap();
         let script = answer["overwrite"]["CommandLine"].as_str().unwrap();
@@ -599,75 +559,4 @@ fn a_ticket_is_presented_by_the_name_the_command_uses() {
         assert!(script.starts_with(&start), "{command}: {script}");
         assert!(script.ends_with(&format!("; {command}")), "{script}");
     }
-}
-
-/// Two chats' PowerShells that show the same command are told apart by their
-/// tickets, by the rules for Windows whatever system runs the test.
-#[test]
-fn windows_shells_are_named_by_the_ticket_they_show() {
-    let windows = proof::Platform::Windows;
-    let home = tempfile::tempdir().unwrap();
-    let (config, mut table, _) = setup_fake_antigravity(home.path(), &[SID_A, SID_B]);
-    table.clock = Some(crate::relay::process::StartClock::Micros);
-    let chats = Chats {
-        helper: PathBuf::from(r"C:\Program Files\Agent Relay\agent-relay-probe.exe"),
-        _home: home,
-        config,
-        table,
-    };
-    chats.config.set_helper(chats.helper.clone());
-    let runtime = chats.table.process(101).unwrap();
-    let held = [SID_A.to_owned(), SID_B.to_owned()];
-    let powershell = |pid: i32, executable: PathBuf, script: &str| {
-        let shown = format!(
-            "try {{ $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-             [Console]::OutputEncoding = $OutputEncoding }} catch {{}}; {script}"
-        );
-        chats.table.insert(
-            pid,
-            FakeProcess {
-                parent: 101,
-                uid: 501,
-                start: micros(5),
-                executable: Some(executable),
-                arguments: vec!["powershell".into(), "-Command".into(), shown],
-                ..Default::default()
-            },
-        );
-    };
-    let name = |pid: i32| {
-        let child = chats.table.process(pid);
-        let host = (runtime, Host::Desktop);
-        call::chat_of(windows, &chats.config, &chats.table, host, child, &held)
-    };
-    let system = proof::windows_powershell().unwrap();
-    let payload = json!({"toolCall": {"name": "run_command", "args": {"CommandLine": COMMAND}}});
-    let scripts = [SID_A, SID_B].map(|sid| {
-        chats.records(sid, COMMAND);
-        let (config, table) = (&chats.config, &chats.table);
-        let answer = call::issue(
-            windows,
-            config,
-            table,
-            runtime,
-            Host::Desktop,
-            sid,
-            &payload,
-        );
-        answer["overwrite"]["CommandLine"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    });
-    powershell(301, system.clone(), &scripts[1]);
-    powershell(300, system.clone(), &scripts[0]);
-    assert_eq!(name(300), Some(Some(SID_A.to_owned())));
-    assert_eq!(name(301), Some(Some(SID_B.to_owned())));
-    // Another program that shows the ticket is no shell of `run_command`.
-    powershell(302, r"C:\Users\me\powershell.exe".into(), &scripts[0]);
-    assert_eq!(name(302), None);
-    // A second PowerShell that shows it makes it nobody's.
-    powershell(303, system, &scripts[0]);
-    assert_eq!(name(303), Some(None));
-    assert_eq!(name(300), Some(None));
 }

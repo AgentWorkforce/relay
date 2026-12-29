@@ -150,7 +150,7 @@ pub(super) fn name_on(
     }
     // A ticket this shell was given decides alone: every rule below infers
     // from times and recorded text what the ticket was issued for.
-    if let Some(chat) = call::chat_of(platform, config, table, (host, kind), direct_child, &held) {
+    if let Some(chat) = call::chat_of(config, table, (host, kind), direct_child, &held) {
         return chat.ok_or(Miss::Unproven);
     }
     // A desktop runtime can briefly close one chat's database while that
