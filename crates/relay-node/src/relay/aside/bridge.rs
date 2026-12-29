@@ -33,17 +33,7 @@ pub fn bridge_session(
         return None;
     }
     let (_, connection, chat) = find(config, claimed).ok()??;
-    // The status alone could be left over from a turn that ended badly.
-    let in_turn: bool = connection
-        .query_row(
-            "SELECT s.status = 'running' AND t.finished_at IS NULL AND t.aborted_at IS NULL \
-             FROM session_turns t JOIN sessions s ON s.id = t.session_id \
-             WHERE t.session_id = ?1 ORDER BY t.id DESC LIMIT 1",
-            [claimed],
-            |row| row.get(0),
-        )
-        .optional()
-        .ok()??;
+    let in_turn = turn_open(&connection, claimed).ok()??;
     if !chat.personal || chat.archived || !in_turn {
         return None;
     }

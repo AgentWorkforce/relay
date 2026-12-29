@@ -13,6 +13,7 @@ turns in that chat, and its answer goes back. The code is
 | List chats                      | Yes   | Yes, not tried on a real one | No: Aside has no Linux browser |
 | Deliver a message (wake a chat) | Yes   | Yes, not tried on a real one | Refused with that reason       |
 | Send the chat's answer back     | Yes   | Yes, not tried on a real one | No chats to answer             |
+| Live work status                | Yes   | Yes, not tried on a real one | No chats to read               |
 | Send from a chat (the bridge)   | Yes   | Yes, not tried on a real one | Refused, `aside_not_supported` |
 
 **Linux.** Aside is a macOS and Windows browser. What it ships for Linux is only
@@ -77,6 +78,16 @@ recognised by its process title, but by its owner and:
   against code already running as this person.
 
 Listing and polling run nothing of Aside's.
+
+## Work status
+
+While the daemon runs, a chat on the relay reports whether a turn is open in
+it: `in_progress` when its newest turn has neither finished nor been stopped
+and the chat is running, otherwise `idle`. A closed Aside gives no status, since
+what it left behind may be from a turn that ended badly. The core cannot see a
+chat waiting for the person's permission, so that reads as `in_progress`. It is
+a catalog in `relay/local/adapters.rs`, like the other harnesses
+([runtime adapters](../../crates/relay-node/docs/harness-adapters.md)).
 
 ## Opening Aside for a message
 

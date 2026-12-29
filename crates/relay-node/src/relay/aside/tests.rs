@@ -829,3 +829,28 @@ fn a_claim_on_a_chat_that_is_not_mid_turn_or_not_the_persons_is_refused() {
         assert!(!world.claims(BRIDGE, id), "{id}");
     }
 }
+
+#[test]
+fn work_is_the_newest_turn_and_unknown_while_aside_cannot_say() {
+    let work = |world: &World| in_turn(&world.config, &world.table, UID, CHAT);
+    // No turn yet is idle; an open one is work.
+    assert_eq!(work(&world()), Some(false));
+    assert_eq!(work(&bridged()), Some(true));
+    for (change, expected) in [
+        ("UPDATE sessions SET status = 'idle'", Some(false)),
+        ("UPDATE session_turns SET finished_at = 1", Some(false)),
+        ("UPDATE session_turns SET aborted_at = 1", Some(false)),
+        ("UPDATE sessions SET incognito = 1", None),
+        ("UPDATE sessions SET archived_at = 1", None),
+        ("ALTER TABLE sessions RENAME COLUMN status TO state", None),
+    ] {
+        let world = bridged();
+        world.db.execute_batch(change).unwrap();
+        assert_eq!(work(&world), expected, "{change}");
+    }
+    // A closed Aside leaves its last status behind: that is not evidence.
+    let world = bridged();
+    world.table.trusted_aside.lock().unwrap().clear();
+    assert_eq!(work(&world), None);
+    assert_eq!(in_turn(&world.config, &world.table, UID, "another-chat"), None);
+}

@@ -69,6 +69,7 @@ What Relay can do with a session depends on the harness and where it runs.
 | <img src="docs/assets/harness-icons/copilot.svg" width="20" align="absmiddle" alt=""> Copilot · app                       |    🟡     |        ✅        |       ❌       |    🟡     |      ❌       |
 | <img src="docs/assets/harness-icons/antigravity.svg" width="20" align="absmiddle" alt=""> Antigravity · CLI               |    🟡     |        ✅        |       ❌       |    🟡     |      🟡       |
 | <img src="docs/assets/harness-icons/antigravity.svg" width="20" align="absmiddle" alt=""> Antigravity · desktop           |    🟡     |        ✅        |       ❌       |    ❌     |      ❌       |
+| Aside                                                                                                                     |    ✅     |        ✅        |       ❌       |    ❌     |      ❌       |
 | <img src="docs/assets/harness-icons/openclaw.svg" width="20" align="absmiddle" alt=""> OpenClaw                           |    🟡     |        ❌        |       ❌       |    ❌     |      ❌       |
 | <img src="docs/assets/harness-icons/hermes.svg" width="20" align="absmiddle" alt=""> Hermes                               |    🟡     |        ❌        |       ❌       |    ❌     |      ❌       |
 | Factory Droid                                                                                                             |    ❌     |        ❌        |       ❌       |    ❌     |      ❌       |

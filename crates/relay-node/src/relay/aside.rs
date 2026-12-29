@@ -360,6 +360,38 @@ pub fn present(config: &AsideConfig, table: &dyn ProcessTable, uid: u32, id: &st
         })
 }
 
+/// Whether the chat's newest turn is still open: `None` for a chat that has
+/// had no turn. The status alone could be left over from a turn that ended
+/// badly.
+fn turn_open(connection: &Connection, id: &str) -> rusqlite::Result<Option<bool>> {
+    connection
+        .query_row(
+            "SELECT s.status = 'running' AND t.finished_at IS NULL AND t.aborted_at IS NULL \
+             FROM session_turns t JOIN sessions s ON s.id = t.session_id \
+             WHERE t.session_id = ?1 ORDER BY t.id DESC LIMIT 1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+/// Whether a turn is running in the chat `id` now, for its work status.
+/// `None`, not idle, while Aside is closed, its state cannot be read, or the
+/// chat is not one a person can put on the relay. A chat that has had no turn
+/// is idle.
+pub fn in_turn(config: &AsideConfig, table: &dyn ProcessTable, uid: u32, id: &str) -> Option<bool> {
+    if !is_session_id(id) || !running(config, table, uid) {
+        return None;
+    }
+    let (_, connection, chat) = find(config, id).ok()??;
+    if !chat.personal || chat.archived {
+        return None;
+    }
+    let open = turn_open(&connection, id).ok()?.unwrap_or(false);
+    // A daemon that went away during the read leaves a stale row behind.
+    running(config, table, uid).then_some(open)
+}
+
 /// The ones of `ids` the person archived in Aside.
 pub fn archived_ids(config: &AsideConfig, ids: &[&str]) -> HashSet<String> {
     ids.iter()
