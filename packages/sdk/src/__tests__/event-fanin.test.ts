@@ -132,6 +132,40 @@ describe('createEventFanIn', () => {
     expect(received).toHaveLength(2);
   });
 
+  it.each([
+    { text: 'Passed', updatedAt: '2026-01-01T00:00:01Z' },
+    { text: 'Passed', updatedAt: '2026-01-01T00:00:00Z' },
+    { text: 'Pending', updatedAt: '2026-01-01T00:00:01Z' },
+  ])('keeps a distinct edit from another source ($text at $updatedAt)', ({ text, updatedAt }) => {
+    const fanIn = createEventFanIn(undefined, { now: () => 1000 });
+    const a = createFakeEventsSurface();
+    const b = createFakeEventsSurface();
+    fanIn.addSource(a.surface);
+    fanIn.addSource(b.surface);
+    fanIn.connect();
+
+    const received: RelayMessagingEvent[] = [];
+    fanIn.on('messageUpdated', (event) => {
+      received.push(event);
+    });
+    const edit = (text: string, updatedAt: string): RelayMessagingEvent => ({
+      type: 'messageUpdated',
+      channel: 'general',
+      message: { id: 'm1', messageId: 'm1', from: { name: 'Reviewer' }, text, updatedAt },
+    });
+    const first = edit('Pending', '2026-01-01T00:00:00Z');
+    const second = edit(text, updatedAt);
+
+    a.emit(first);
+    b.emit(second);
+    expect(received).toEqual([first, second]);
+
+    // Late copies from the other source still collapse.
+    a.emit(second);
+    b.emit(first);
+    expect(received).toEqual([first, second]);
+  });
+
   it('disconnect() stops forwarding; connect() resumes it', async () => {
     const fanIn = createEventFanIn(undefined);
     const { surface, emit } = createFakeEventsSurface();
