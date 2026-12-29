@@ -55,7 +55,7 @@ impl Default for SystemAuthority {
 }
 
 impl SystemAuthority {
-    pub fn new(processes: Arc<dyn ProcessTable>) -> Self {
+    pub(crate) fn new(processes: Arc<dyn ProcessTable>) -> Self {
         Self { processes }
     }
 }
@@ -82,7 +82,7 @@ pub struct ExistingLeaderAuthority {
 }
 
 impl ExistingLeaderAuthority {
-    pub fn new(processes: Arc<dyn ProcessTable>) -> Self {
+    pub(crate) fn new(processes: Arc<dyn ProcessTable>) -> Self {
         Self { processes }
     }
 }
@@ -407,7 +407,7 @@ pub struct SystemAcpTransport {
 }
 
 impl SystemAcpTransport {
-    pub fn new(authority: Arc<dyn Authority>) -> Self {
+    pub(crate) fn new(authority: Arc<dyn Authority>) -> Self {
         Self { authority }
     }
 }
@@ -415,7 +415,7 @@ impl SystemAcpTransport {
 /// Read the provider-minted model/version and prove that the requested
 /// resident session can be loaded through the exact probe-owned leader. No
 /// prompt is sent, so this is safe for picker registration and restart checks.
-pub fn inspect_session(
+pub(crate) fn inspect_session(
     binding: &Binding,
     authority: Arc<dyn Authority>,
     timeout: Duration,

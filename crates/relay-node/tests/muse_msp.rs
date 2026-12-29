@@ -92,7 +92,7 @@ fn managed_muse_process_socket_and_durable_acceptance_round_trip() {
     let environment = vec![("PATH".into(), std::env::var_os("PATH").unwrap())];
     let engine = SystemMspHost::launch(binding.clone(), &environment, Duration::from_secs(5))
         .expect("fake MSP host initializes and resumes the exact session");
-    let manager = Arc::new(HostManager::bind(binding, Box::new(engine)).unwrap());
+    let manager = Arc::new(HostManager::bind(binding, engine).unwrap());
     let bound = manager.binding().clone();
     let adapter = Arc::new(MuseMspAdapter::new(agent_relay_node::relay::existing_session::muse::MuseMspConfig {
         workspace_id: bound.workspace_id.clone(),

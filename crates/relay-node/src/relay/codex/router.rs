@@ -331,7 +331,7 @@ impl CodexRouter {
         }
     }
 
-    pub fn with_stop_hook(mut self, inbox: Arc<StopHookInbox>) -> CodexRouter {
+    pub(crate) fn with_stop_hook(mut self, inbox: Arc<StopHookInbox>) -> CodexRouter {
         self.stop_hook = Some(inbox);
         self
     }
@@ -859,7 +859,7 @@ impl SystemCodexRoutes {
         SystemCodexRoutes::with_runner(config, table, uid, Arc::new(SystemRunner))
     }
 
-    pub fn with_runner(
+    pub(crate) fn with_runner(
         config: CodexConfig,
         table: Arc<dyn ProcessTable>,
         uid: u32,

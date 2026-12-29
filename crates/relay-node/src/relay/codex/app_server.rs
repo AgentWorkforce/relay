@@ -10,7 +10,7 @@ mod mcp_reload;
 pub mod recovery;
 mod websocket;
 pub(crate) use delivery::send_spawned_checked;
-pub use delivery::{send_if_loaded, send_spawned, send_to_spawned};
+pub use delivery::{send_if_loaded, send_to_spawned};
 pub(crate) use hook_trust::refresh_hook_trust;
 pub use mcp_reload::{connected_server, refresh_mcp, reload_mcp, McpReloadReport};
 use websocket::control_frame;
@@ -752,7 +752,7 @@ fn omit_null_config_fields(value: &mut Value) {
     }
 }
 
-pub fn start_spawned_thread(
+pub(crate) fn start_spawned_thread(
     mut stream: Box<dyn ProxyStream>,
     directory: &str,
     access: Access,
@@ -807,7 +807,7 @@ pub fn archive_thread(
 #[cfg(test)]
 pub(crate) mod tests {
     mod spawned;
-    use super::delivery::{send_if_loaded_fast, send_if_loaded_fast_with_receipt};
+    use super::delivery::{send_if_loaded_fast, send_if_loaded_fast_with_receipt, send_spawned};
     use super::*;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};

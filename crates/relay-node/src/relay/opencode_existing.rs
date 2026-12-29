@@ -894,7 +894,7 @@ pub struct OpenCodeInjector {
 }
 
 impl OpenCodeInjector {
-    pub fn new(
+    pub(crate) fn new(
         table: Arc<dyn ProcessTable>,
         http: Arc<dyn HttpTransport>,
         clock: Arc<dyn Clock>,
@@ -910,7 +910,7 @@ impl OpenCodeInjector {
 
     /// This computer's injector. On Windows, where OpenCode's served and
     /// plugin routes are not available, an error that says so.
-    pub fn system(table: Arc<dyn ProcessTable>, journal_directory: &Path) -> std::io::Result<Self> {
+    pub(crate) fn system(table: Arc<dyn ProcessTable>, journal_directory: &Path) -> std::io::Result<Self> {
         if let Some(reason) = platform::unsupported("OpenCode") {
             return Err(std::io::Error::new(ErrorKind::Unsupported, reason));
         }

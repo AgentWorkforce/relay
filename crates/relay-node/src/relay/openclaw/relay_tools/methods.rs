@@ -48,7 +48,7 @@ async fn status(
 }
 
 /// Answers `method`, or `None` when this module has no such method.
-pub async fn call(core: &Arc<Core>, method: &str, raw: Value) -> Option<Result<Value, RpcError>> {
+pub(crate) async fn call(core: &Arc<Core>, method: &str, raw: Value) -> Option<Result<Value, RpcError>> {
     let tools = core
         .plugins
         .settings

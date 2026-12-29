@@ -107,7 +107,8 @@ pub fn send_to_spawned(
 /// `send_to_spawned`, but the app-server connection is kept open through
 /// the turn so its approval requests can be answered (`drive`), until the
 /// turn completes or `ended` says it is over.
-pub fn send_spawned(
+#[cfg(test)]
+pub(crate) fn send_spawned(
     stream: Box<dyn ProxyStream>,
     (claim, ended): (drive::Claim, drive::Ended),
     (text, message_id): (&str, &str),

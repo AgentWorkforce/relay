@@ -66,12 +66,6 @@ impl Default for SystemAuthority {
     }
 }
 
-impl SystemAuthority {
-    pub fn new(processes: Arc<dyn ProcessTable>) -> Self {
-        Self { processes }
-    }
-}
-
 impl Authority for SystemAuthority {
     fn verify(&self, binding: &Binding) -> bool {
         if binding.provider != Provider::Muse
@@ -527,7 +521,7 @@ impl Drop for BoundSocketGuard {
 }
 
 impl HostManager {
-    pub fn bind(mut binding: Binding, engine: Box<dyn MspEngine>) -> std::io::Result<Self> {
+    pub fn bind(mut binding: Binding, engine: impl MspEngine + 'static) -> std::io::Result<Self> {
         if binding.provider != Provider::Muse
             || binding.transport != Transport::Msp
             || binding.owner_uid != current_uid()
@@ -590,7 +584,7 @@ impl HostManager {
         let manager = Self {
             binding,
             listener,
-            engine: Mutex::new(engine),
+            engine: Mutex::new(Box::new(engine)),
         };
         guard.disarm();
         Ok(manager)
@@ -1463,7 +1457,7 @@ mod tests {
         let manager = Arc::new(
             HostManager::bind(
                 binding(&directory.path().join("control.sock")),
-                Box::new(engine),
+                engine,
             )
             .unwrap(),
         );
@@ -1526,13 +1520,13 @@ mod tests {
         // CLOEXEC is installed just after socket creation, let any transient
         // inherited descriptor close before proving stale-path recovery.
         std::thread::sleep(Duration::from_millis(50));
-        let manager = HostManager::bind(binding(&path), Box::new(FakeEngine::default())).unwrap();
+        let manager = HostManager::bind(binding(&path), FakeEngine::default()).unwrap();
         assert!(fs::symlink_metadata(&path).unwrap().file_type().is_socket());
         drop(manager);
         assert!(!path.exists());
 
         let live = UnixListener::bind(&path).unwrap();
-        let error = HostManager::bind(binding(&path), Box::new(FakeEngine::default()))
+        let error = HostManager::bind(binding(&path), FakeEngine::default())
             .err()
             .unwrap();
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
@@ -1541,7 +1535,7 @@ mod tests {
         fs::remove_file(&path).unwrap();
 
         fs::write(&path, b"do not replace").unwrap();
-        let error = HostManager::bind(binding(&path), Box::new(FakeEngine::default()))
+        let error = HostManager::bind(binding(&path), FakeEngine::default())
             .err()
             .unwrap();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
@@ -1573,9 +1567,9 @@ mod tests {
         let manager = Arc::new(
             HostManager::bind(
                 binding(&directory.path().join("control.sock")),
-                Box::new(FakeEngine {
+                FakeEngine {
                     calls: calls.clone(),
-                }),
+                },
             )
             .unwrap(),
         );
@@ -1601,9 +1595,9 @@ mod tests {
         let manager = Arc::new(
             HostManager::bind(
                 binding(&directory.path().join("control.sock")),
-                Box::new(FakeEngine {
+                FakeEngine {
                     calls: calls.clone(),
-                }),
+                },
             )
             .unwrap(),
         );
@@ -1633,9 +1627,9 @@ mod tests {
         let manager = Arc::new(
             HostManager::bind(
                 binding(&directory.path().join("control.sock")),
-                Box::new(FakeEngine {
+                FakeEngine {
                     calls: calls.clone(),
-                }),
+                },
             )
             .unwrap(),
         );
@@ -1988,7 +1982,7 @@ mod tests {
         let manager = Arc::new(
             HostManager::bind(
                 binding(&directory.path().join("control.sock")),
-                Box::new(ReplayEngine {
+                ReplayEngine {
                     outcomes: vec![
                         Outcome::InDoubt(Failure::TimedOut),
                         Outcome::Retry(Failure::EndpointUnavailable),
@@ -1999,7 +1993,7 @@ mod tests {
                     .into(),
                     commands: commands.clone(),
                     calls: calls.clone(),
-                }),
+                },
             )
             .unwrap(),
         );

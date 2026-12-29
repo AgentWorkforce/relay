@@ -133,7 +133,7 @@ pub struct MuseCourierAdapter {
 }
 
 impl MuseCourierAdapter {
-    pub fn new(courier: Arc<dyn Courier>, receipts: Arc<dyn Receipts>) -> Self {
+    pub(crate) fn new(courier: Arc<dyn Courier>, receipts: Arc<dyn Receipts>) -> Self {
         Self {
             courier,
             receipts,

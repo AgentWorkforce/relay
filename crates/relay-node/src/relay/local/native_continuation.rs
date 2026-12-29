@@ -4,7 +4,7 @@ use super::*;
 impl LocalInjector {
     /// Spawned OpenCode agents use the managed OpenCode route whatever its
     /// flag says, so its injector is always ready.
-    pub fn with_managed(mut self, managed: Arc<ManagedSessions>) -> Self {
+    pub(crate) fn with_managed(mut self, managed: Arc<ManagedSessions>) -> Self {
         self.opencode = opencode_existing::OpenCodeInjector::system(
             self.table.clone(),
             &managed.journal("opencode"),

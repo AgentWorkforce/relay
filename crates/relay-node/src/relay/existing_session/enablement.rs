@@ -423,7 +423,7 @@ pub fn discover(registry: &Registry, authority: &dyn Authority) -> Vec<Discovere
 /// directory are used, and only while `still_open` says Grok still runs the
 /// session there. `Ok(None)` when there is nothing to rebind: no stored
 /// binding, a leader not proven dead, or a session Grok no longer lists.
-pub fn rebind_replaced_leader(
+pub(crate) fn rebind_replaced_leader(
     registry: &Registry,
     processes: Arc<dyn ProcessTable>,
     session_id: &str,
@@ -462,7 +462,7 @@ pub fn rebind_replaced_leader(
 /// Sends one already-registered session through the proved adapter. A missing
 /// or stale binding, or one other than `expected_reference` when given, is
 /// refused before the transport is asked to prompt.
-pub fn deliver(
+pub(crate) fn deliver(
     registry: &Registry,
     journal_dir: &Path,
     authority: Arc<dyn Authority>,
@@ -555,7 +555,8 @@ pub struct OpenLeaderRequest {
 /// rather than guessed. The binding is stored only after the authority proves
 /// it and `inspect` reads back the model and version from a `session/load`
 /// of that exact session.
-pub fn register_open_leader(
+#[cfg(test)]
+pub(crate) fn register_open_leader(
     registry: &Registry,
     processes: Arc<dyn ProcessTable>,
     request: &OpenLeaderRequest,
@@ -569,7 +570,7 @@ pub fn register_open_leader(
 /// to, when known. Leaders outlive their TUIs, so several can be open at
 /// once; the one the TUI talks to is the session's, and the others are
 /// ignored rather than refused.
-pub fn register_open_leader_preferring(
+pub(crate) fn register_open_leader_preferring(
     registry: &Registry,
     processes: Arc<dyn ProcessTable>,
     request: &OpenLeaderRequest,

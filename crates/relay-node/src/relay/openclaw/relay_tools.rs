@@ -34,7 +34,7 @@ mod methods;
 mod servers;
 
 pub use cli::Cli;
-pub use methods::call;
+pub(crate) use methods::call;
 pub use servers::{authorization, entry, Authorization, Entry};
 
 /// The name Connect gives the server it adds.

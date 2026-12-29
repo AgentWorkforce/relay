@@ -527,7 +527,7 @@ impl Outbound {
         }
     }
 
-    pub fn setup(&self) -> &Arc<Setup> {
+    pub(crate) fn setup(&self) -> &Arc<Setup> {
         &self.setup
     }
 

@@ -380,7 +380,7 @@ pub struct ManagedSessions {
 }
 
 impl ManagedSessions {
-    pub fn system(
+    pub(crate) fn system(
         app_data_dir: &Path,
         table: Arc<dyn ProcessTable>,
         env: &dyn Fn(&str) -> Option<String>,
@@ -403,7 +403,7 @@ impl ManagedSessions {
         )
     }
 
-    pub fn new(
+    pub(crate) fn new(
         root: PathBuf,
         enabled: HashSet<SessionKind>,
         runtime: Arc<dyn ManagedRuntime>,

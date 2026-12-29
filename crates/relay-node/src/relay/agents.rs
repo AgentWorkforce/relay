@@ -173,7 +173,7 @@ pub fn normalize_name(raw: &str) -> Option<String> {
 pub struct KeyedLocks(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
 
 impl KeyedLocks {
-    pub fn get(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn get(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.0
             .lock()
             .unwrap()

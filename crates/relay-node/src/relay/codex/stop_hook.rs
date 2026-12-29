@@ -205,7 +205,7 @@ pub struct CodexStopHookSettings {
 impl CodexStopHookSettings {
     /// `codex` is the Codex the core found (`CodexConfig::executable`),
     /// whose app-server trusts the hook when Conductor bundles none.
-    pub fn new(
+    pub(crate) fn new(
         codex_home: PathBuf,
         command: String,
         codex: Option<PathBuf>,
@@ -246,7 +246,7 @@ impl CodexStopHookSettings {
     }
 
     /// Names the probe in the rules by `alias` when its path needs quoting.
-    pub fn with_probe_alias(
+    pub(crate) fn with_probe_alias(
         mut self,
         alias: std::sync::Arc<crate::relay::probe_alias::ProbeAlias>,
     ) -> Self {

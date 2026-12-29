@@ -228,7 +228,8 @@ pub struct SpawnNode {
 }
 
 impl SpawnNode {
-    pub fn start(config: NodeConfig, host: Arc<dyn NodeHost>) -> SpawnNode {
+    #[cfg(test)]
+    pub(crate) fn start(config: NodeConfig, host: Arc<dyn NodeHost>) -> SpawnNode {
         SpawnNode::start_with(config, host, Arc::default())
     }
 

@@ -36,7 +36,7 @@ use frames::{Frame, Frames, HungUp};
 
 /// Accepts connections until shutdown. Another user's connection is closed
 /// without a reply.
-pub async fn accept_loop(
+pub(crate) async fn accept_loop(
     mut listener: CoreListener,
     core: Arc<Core>,
     mut stop: watch::Receiver<bool>,

@@ -268,7 +268,7 @@ impl LocalSessions {
         }
     }
 
-    pub fn with_managed(mut self, managed: Arc<ManagedSessions>) -> Self {
+    pub(crate) fn with_managed(mut self, managed: Arc<ManagedSessions>) -> Self {
         self.managed = Some(managed);
         self
     }
