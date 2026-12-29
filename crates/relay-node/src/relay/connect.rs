@@ -33,7 +33,7 @@ pub mod control;
 pub mod desktop_seat;
 mod reply_hint;
 
-use control::{ControlInvitation, ControlRequest, ControlRoomSeat};
+use control::{ControlInvitation, ControlJoin, ControlRequest, ControlRoomSeat};
 use reply_hint::connect_reply_hint;
 #[cfg(test)]
 use reply_hint::connect_reply_line;
@@ -977,19 +977,21 @@ impl ConnectSession {
     /// join answer, or a host bearer `connect create` received. `status`,
     /// when read with the bearer, supplies the roster, role and current
     /// expiry.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_control(
         target: Target,
         site: &str,
-        connect_id: &str,
         invitation: &ControlInvitation,
-        token: Secret,
-        seat: ControlRoomSeat,
-        identity: (String, String),
-        expires_at: String,
+        joined: ControlJoin,
         status: Option<&Value>,
     ) -> Result<Self, OutboundError> {
-        let (mut role, agent_name) = identity;
+        let ControlJoin {
+            connect_id,
+            mut role,
+            agent_name,
+            token,
+            expires_at,
+            seat,
+        } = joined;
         let roster = status.map(control::roster).unwrap_or_default();
         let mut participants: Vec<Participant> = roster
             .iter()
@@ -1023,7 +1025,7 @@ impl ConnectSession {
             .to_string();
         let session = Self {
             target,
-            connect_id: connect_id.to_string(),
+            connect_id,
             task,
             expires_at,
             host: ConnectHost {
@@ -2543,13 +2545,17 @@ impl Core {
         adopted: ConnectSession,
         held: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<(), OutboundError> {
-        self.connect.lock().unwrap().insert(adopted).map_err(|_| {
-            OutboundError::new(
-                500,
-                "connect_save_failed",
-                "This Connect could not be saved locally.",
-            )
-        })?;
+        self.connect
+            .lock()
+            .expect("connect lock holder panicked")
+            .insert(adopted)
+            .map_err(|_| {
+                OutboundError::new(
+                    500,
+                    "connect_save_failed",
+                    "This Connect could not be saved locally.",
+                )
+            })?;
         drop(held);
         if let Some(core) = self.arc() {
             tokio::spawn(async move {
@@ -2650,7 +2656,7 @@ impl Core {
         let saved = self
             .connect
             .lock()
-            .unwrap()
+            .expect("connect lock holder panicked")
             .sessions
             .get(&session.target.key())
             .filter(|saved| saved.agent_id == session.agent_id)
@@ -2676,7 +2682,7 @@ impl Core {
             && self
                 .connect
                 .lock()
-                .unwrap()
+                .expect("connect lock holder panicked")
                 .expiry_retry_pending(&session.agent_id, now.timestamp_millis())
         {
             return ExpiryCheck::Open(Box::new(session));
@@ -2703,10 +2709,13 @@ impl Core {
                         return ExpiryCheck::Gone(code);
                     }
                     Ok(ConnectAvailability::Active) => {
-                        self.connect.lock().unwrap().record_expiry_check(
-                            &session.agent_id,
-                            Some(Utc::now().timestamp_millis() + CONNECT_EXPIRY_RETRY_MS),
-                        );
+                        self.connect
+                            .lock()
+                            .expect("connect lock holder panicked")
+                            .record_expiry_check(
+                                &session.agent_id,
+                                Some(Utc::now().timestamp_millis() + CONNECT_EXPIRY_RETRY_MS),
+                            );
                         return ExpiryCheck::Open(Box::new(session));
                     }
                     // Unknown: as for an unreachable room, below.
@@ -2725,20 +2734,23 @@ impl Core {
         };
         let now = Utc::now();
         let unreachable = matches!(&answer, Err(error) if !terminal_connect_error(error));
-        self.connect.lock().unwrap().record_expiry_check(
-            &session.agent_id,
-            unreachable.then(|| now.timestamp_millis() + CONNECT_EXPIRY_RETRY_MS),
-        );
+        self.connect
+            .lock()
+            .expect("connect lock holder panicked")
+            .record_expiry_check(
+                &session.agent_id,
+                unreachable.then(|| now.timestamp_millis() + CONNECT_EXPIRY_RETRY_MS),
+            );
         match answer {
             Ok(Some(at))
                 if DateTime::parse_from_rfc3339(&at)
                     .is_ok_and(|at| at.with_timezone(&Utc) > now) =>
             {
-                let updated = self.connect.lock().unwrap().set_expiry(
-                    &session.target,
-                    &session.agent_id,
-                    &at,
-                );
+                let updated = self
+                    .connect
+                    .lock()
+                    .expect("connect lock holder panicked")
+                    .set_expiry(&session.target, &session.agent_id, &at);
                 match updated {
                     Ok(Some(updated)) => ExpiryCheck::Open(Box::new(updated)),
                     Ok(None) => ExpiryCheck::Gone("connect_ended".into()),
@@ -2879,7 +2891,7 @@ impl Core {
             if !self.connect_target_reachable(&session.target).await {
                 self.connect
                     .lock()
-                    .unwrap()
+                    .expect("connect lock holder panicked")
                     .forget_heartbeat(&session.agent_id);
                 return;
             }
@@ -2905,7 +2917,7 @@ impl Core {
             } else {
                 let heartbeat_due = {
                     let now = crate::relay::state::now_ms();
-                    let state = self.connect.lock().unwrap();
+                    let state = self.connect.lock().expect("connect lock holder panicked");
                     heartbeat_due(
                         state.last_heartbeat_ms.get(&session.agent_id).copied(),
                         now,
@@ -2915,7 +2927,7 @@ impl Core {
                 if heartbeat_due && self.relaycast_write_allowed(&workspace) {
                     self.connect
                         .lock()
-                        .unwrap()
+                        .expect("connect lock holder panicked")
                         .last_heartbeat_ms
                         .insert(session.agent_id.clone(), crate::relay::state::now_ms());
                     let result = client::heartbeat(&session.base_url, &session.token).await;
@@ -2980,7 +2992,7 @@ impl Core {
                 }
                 let ledger = format!("{}:{}", session.agent_id, delivery.id);
                 let settled = {
-                    let state = &mut *self.connect.lock().unwrap();
+                    let state = &mut *self.connect.lock().expect("connect lock holder panicked");
                     state.settled(&ledger).map(|outcome| {
                         let detail = state
                             .handled_detail(&ledger)
@@ -3051,7 +3063,7 @@ impl Core {
                 if let Some(sender) = sender.filter(|_| !session.is_control_room()) {
                     self.connect
                         .lock()
-                        .unwrap()
+                        .expect("connect lock holder panicked")
                         .observe_participant(&session, sender);
                 }
                 if let Decision::Skip(_) = policy::decide(&delivery, None, None) {
@@ -3068,14 +3080,14 @@ impl Core {
                 if self
                     .connect
                     .lock()
-                    .unwrap()
+                    .expect("connect lock holder panicked")
                     .remember_pending(ledger.clone(), delivery.message_id.clone())
                     .is_err()
                 {
                     break;
                 }
                 let (pending_action, already_accepted) = {
-                    let state = self.connect.lock().unwrap();
+                    let state = self.connect.lock().expect("connect lock holder panicked");
                     let ttl_ms = connect_handoff_ttl_ms(
                         self.config
                             .env
@@ -3180,7 +3192,7 @@ impl Core {
                         if self
                             .connect
                             .lock()
-                            .unwrap()
+                            .expect("connect lock holder panicked")
                             .remember_handled(
                                 ledger,
                                 recorded_message_id,
@@ -3211,7 +3223,7 @@ impl Core {
                         if self
                             .connect
                             .lock()
-                            .unwrap()
+                            .expect("connect lock holder panicked")
                             .remember_handled(
                                 ledger,
                                 recorded_message_id,
@@ -3242,7 +3254,7 @@ impl Core {
                         if self
                             .connect
                             .lock()
-                            .unwrap()
+                            .expect("connect lock holder panicked")
                             .remember_failed(
                                 ledger,
                                 recorded_message_id,
@@ -3262,13 +3274,17 @@ impl Core {
                         }
                     }
                     Ok(InjectOutcome::Retry(reason)) => {
-                        let remembered = self.connect.lock().unwrap().remember_unaccepted_attempt(
-                            &ledger,
-                            recorded_message_id,
-                            PendingDeliveryKind::Retry,
-                            &reason,
-                            final_attempt,
-                        );
+                        let remembered = self
+                            .connect
+                            .lock()
+                            .expect("connect lock holder panicked")
+                            .remember_unaccepted_attempt(
+                                &ledger,
+                                recorded_message_id,
+                                PendingDeliveryKind::Retry,
+                                &reason,
+                                final_attempt,
+                            );
                         match remembered {
                             Ok(Some(detail)) => {
                                 self.settle_connect_delivery(
@@ -3284,13 +3300,17 @@ impl Core {
                         }
                     }
                     Ok(InjectOutcome::Waiting(reason)) => {
-                        let remembered = self.connect.lock().unwrap().remember_unaccepted_attempt(
-                            &ledger,
-                            recorded_message_id,
-                            PendingDeliveryKind::Waiting,
-                            &reason,
-                            final_attempt,
-                        );
+                        let remembered = self
+                            .connect
+                            .lock()
+                            .expect("connect lock holder panicked")
+                            .remember_unaccepted_attempt(
+                                &ledger,
+                                recorded_message_id,
+                                PendingDeliveryKind::Waiting,
+                                &reason,
+                                final_attempt,
+                            );
                         match remembered {
                             Ok(Some(detail)) => {
                                 self.settle_connect_delivery(
@@ -3308,11 +3328,11 @@ impl Core {
                     Ok(InjectOutcome::Accepted(ref reason))
                     | Ok(InjectOutcome::WaitingForTurn(ref reason)) => {
                         let behind_turn = matches!(outcome, Ok(InjectOutcome::WaitingForTurn(_)));
-                        let changed = self.connect.lock().unwrap().remember_accepted(
-                            &ledger,
-                            behind_turn,
-                            reason,
-                        );
+                        let changed = self
+                            .connect
+                            .lock()
+                            .expect("connect lock holder panicked")
+                            .remember_accepted(&ledger, behind_turn, reason);
                         match changed {
                             Ok(changed) => {
                                 if changed {
@@ -3337,7 +3357,7 @@ impl Core {
                         if self
                             .connect
                             .lock()
-                            .unwrap()
+                            .expect("connect lock holder panicked")
                             .remember_handled(
                                 ledger,
                                 recorded_message_id,
@@ -3468,11 +3488,14 @@ impl Core {
         let unreachable = matches!(&answer, Err(error) if error.status >= 500
             && error.code != "connect_busy"
             && error.code != "connect_internal_error");
-        self.connect.lock().unwrap().record_origin_result(
-            &session.base_url,
-            unreachable,
-            Utc::now().timestamp_millis(),
-        );
+        self.connect
+            .lock()
+            .expect("connect lock holder panicked")
+            .record_origin_result(
+                &session.base_url,
+                unreachable,
+                Utc::now().timestamp_millis(),
+            );
         if let Err(error) = &answer {
             if error.status >= 500 || error.status == 429 {
                 log_connect_failure(
@@ -3507,7 +3530,7 @@ impl Core {
         if self
             .connect
             .lock()
-            .unwrap()
+            .expect("connect lock holder panicked")
             .control_not_before_ms
             .get(&session.agent_id)
             .is_some_and(|after| *after > now)
@@ -3537,7 +3560,7 @@ impl Core {
             .as_ref()
             .is_ok_and(|inbox| !inbox.deliveries.is_empty());
         {
-            let mut state = self.connect.lock().unwrap();
+            let mut state = self.connect.lock().expect("connect lock holder panicked");
             match pause_ms {
                 Some(ms) => {
                     state
@@ -4377,12 +4400,15 @@ mod tests {
         let session = ConnectSession::from_control(
             target.clone(),
             PUBLIC_CONNECT_SITE,
-            room,
             &invitation,
-            Secret::new("rc_seat_private"),
-            seat.clone(),
-            ("guest".into(), "guest".into()),
-            invitation.expires_at.clone(),
+            ControlJoin {
+                connect_id: room.into(),
+                role: "guest".into(),
+                agent_name: "guest".into(),
+                token: Secret::new("rc_seat_private"),
+                expires_at: invitation.expires_at.clone(),
+                seat: seat.clone(),
+            },
             Some(&status),
         )
         .unwrap();
@@ -4505,17 +4531,20 @@ mod tests {
             ConnectSession::from_control(
                 target.clone(),
                 PUBLIC_CONNECT_SITE,
-                room,
                 &invitation,
-                Secret::new("rc_seat_private"),
-                ControlRoomSeat {
-                    claim_secret: Some(Secret::new(claim)),
-                    claim_expires_at: Some("2099-11-01T00:00:00.000Z".into()),
-                    keep_link: None,
-                    saved_by_default: true,
+                ControlJoin {
+                    connect_id: room.into(),
+                    role: "guest".into(),
+                    agent_name: "guest".into(),
+                    token: Secret::new("rc_seat_private"),
+                    expires_at: invitation.expires_at.clone(),
+                    seat: ControlRoomSeat {
+                        claim_secret: Some(Secret::new(claim)),
+                        claim_expires_at: Some("2099-11-01T00:00:00.000Z".into()),
+                        keep_link: None,
+                        saved_by_default: true,
+                    },
                 },
-                ("guest".into(), "guest".into()),
-                invitation.expires_at.clone(),
                 None,
             )
             .unwrap()

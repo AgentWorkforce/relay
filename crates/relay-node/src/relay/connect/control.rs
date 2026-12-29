@@ -259,7 +259,18 @@ fn join_origin(join_url: &str, connect_id: &str) -> Option<String> {
     .filter(|origin| origin != "null")
 }
 
-/// A guest's join answer.
+/// The seat `Core::control_seat` joins, or with `seat_token` adopts, in the
+/// room `connect_id` that `site` issued.
+pub(crate) struct ControlSeatRequest<'a> {
+    pub site: &'a str,
+    pub connect_id: &'a str,
+    pub name: Option<String>,
+    pub claim: Option<String>,
+    pub seat_token: Option<Secret>,
+    pub invitation: ControlInvitation,
+}
+
+/// A guest's join answer, or the same facts of an adopted host bearer.
 #[derive(Clone, Debug)]
 pub struct ControlJoin {
     pub connect_id: String,

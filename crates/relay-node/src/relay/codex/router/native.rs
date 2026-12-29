@@ -514,7 +514,7 @@ impl CodexRouter {
         let guarded = crate::relay::inject::CheckedAdmission(|| {
             let result = admit.check();
             if let Err(outcome) = &result {
-                *denied.lock().unwrap() = Some(outcome.clone());
+                *denied.lock().expect("only this assignment locks it") = Some(outcome.clone());
             }
             result
         });
@@ -559,7 +559,7 @@ impl CodexRouter {
                 waiting @ (InjectOutcome::Waiting(_)
                 | InjectOutcome::WaitingForTurn(_)
                 | InjectOutcome::Retry(_)),
-            ) = denied.into_inner().unwrap()
+            ) = denied.into_inner().expect("its only holder just assigns")
             {
                 let state = self.save_native(path, key, id, State::Unsent)?;
                 return Ok(outcome(&state).unwrap_or(waiting));

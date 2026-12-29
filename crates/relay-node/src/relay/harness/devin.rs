@@ -232,7 +232,7 @@ fn deliver_from_runtime(
     let check = || {
         if let Some(admit) = admit {
             if let Err(outcome) = admit.check() {
-                *denied.lock().unwrap() = Some(outcome);
+                *denied.lock().expect("only this assignment locks it") = Some(outcome);
                 return false;
             }
         }
@@ -244,7 +244,7 @@ fn deliver_from_runtime(
         json!({"op":"prompt", "id":id, "text":text}),
         &check,
     );
-    if let Some(outcome) = denied.into_inner().unwrap() {
+    if let Some(outcome) = denied.into_inner().expect("its only holder just assigns") {
         return Some(observe_receipt(&record, table, id).unwrap_or(outcome));
     }
     Some(

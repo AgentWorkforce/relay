@@ -146,7 +146,10 @@ impl Outbox {
 
     /// Sends (or resolves) the protected request identified by `agent` and
     /// `request_key`, journaling it first.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "states, keys and client are separate collaborators and the other four identify one request; grouping them would rewrite every journal test before this API has a production caller"
+    )]
     pub fn send(
         &self,
         states: &SenderStates,

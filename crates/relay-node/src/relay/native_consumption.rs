@@ -514,13 +514,17 @@ impl Core {
             if current != registration
                 && std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes")
             {
-                let a = serde_json::to_value(current).unwrap();
-                let b = serde_json::to_value(registration).unwrap();
+                let a = serde_json::to_value(current).expect("the store saves it as JSON");
+                let b = serde_json::to_value(registration).expect("the store saves it as JSON");
                 let fields: BTreeSet<_> = a
                     .as_object()
-                    .unwrap()
+                    .expect("a struct serializes to an object")
                     .keys()
-                    .chain(b.as_object().unwrap().keys())
+                    .chain(
+                        b.as_object()
+                            .expect("a struct serializes to an object")
+                            .keys(),
+                    )
                     .filter(|key| a[*key] != b[*key])
                     .collect();
                 eprintln!("native QA: changed registration fields: {fields:?}");
@@ -701,7 +705,10 @@ impl Core {
             {
                 continue;
             }
-            let text = binding.input_text.as_ref().unwrap();
+            let text = binding
+                .input_text
+                .as_ref()
+                .expect("eligible rows were filtered on input_text.is_some()");
             if text_digest(text) != binding.text_sha256 {
                 continue;
             }
@@ -796,7 +803,10 @@ impl Core {
             let result = sdk_gaps::consume_native_delivery(
                 &http,
                 &binding.delivery_id,
-                attempt.consumption.as_ref().unwrap(),
+                attempt
+                    .consumption
+                    .as_ref()
+                    .expect("pending rows were filtered on consumption.is_some()"),
             )
             .await;
             self.observe_relaycast_write_result(&scope, &result);

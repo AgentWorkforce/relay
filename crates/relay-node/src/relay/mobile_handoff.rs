@@ -515,7 +515,7 @@ impl Core {
         if let Some(before) = self
             .owner_input_before_mobile_journal
             .lock()
-            .unwrap()
+            .expect("an earlier test hook panicked")
             .take()
         {
             before();
@@ -588,7 +588,12 @@ impl Core {
                     }
                 }
                 #[cfg(all(test, unix))]
-                if let Some(before) = self.owner_input_before_mobile_commit.lock().unwrap().take() {
+                if let Some(before) = self
+                    .owner_input_before_mobile_commit
+                    .lock()
+                    .expect("an earlier test hook panicked")
+                    .take()
+                {
                     before();
                 }
                 let saved = if let Some(authority) = &authority {

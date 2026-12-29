@@ -88,12 +88,16 @@ struct OpenFilesSlot<'a>(&'a OpenFilesWalks);
 
 impl OpenFilesWalks {
     fn acquire(&self, deadline: Instant) -> Result<OpenFilesSlot<'_>, OpenFilesError> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = self.active.lock().expect("holders only count and wait");
         while *active >= MAX_OPEN_FILES_WALKS {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or(OpenFilesError::Saturated)?;
-            active = self.available.wait_timeout(active, remaining).unwrap().0;
+            active = self
+                .available
+                .wait_timeout(active, remaining)
+                .expect("holders only count and wait")
+                .0;
         }
         if Instant::now() >= deadline {
             // We may be the only waiter a finished walk woke. Pass that
@@ -108,7 +112,7 @@ impl OpenFilesWalks {
 
 impl Drop for OpenFilesSlot<'_> {
     fn drop(&mut self) {
-        *self.0.active.lock().unwrap() -= 1;
+        *self.0.active.lock().expect("holders only count and wait") -= 1;
         self.0.available.notify_one();
     }
 }
@@ -371,7 +375,6 @@ fn command_line_arguments(pid: u32) -> Option<Vec<String>> {
 /// The leading fields of `SYSTEM_PROCESS_INFORMATION`, which is all that is
 /// read; the entry is longer, `next_entry_offset` leads to the next one.
 #[repr(C)]
-#[allow(dead_code)]
 struct ProcessEntry {
     next_entry_offset: u32,
     number_of_threads: u32,
@@ -608,7 +611,6 @@ const MAX_HANDLE_TABLE: usize = 512 << 20;
 /// `SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX`. Only the pid and handle value are
 /// read; the rest is there for the layout.
 #[repr(C)]
-#[allow(dead_code)]
 struct HandleEntry {
     object: usize,
     process: usize,
@@ -622,7 +624,6 @@ struct HandleEntry {
 
 /// The header of `SYSTEM_HANDLE_INFORMATION_EX`; the entries follow it.
 #[repr(C)]
-#[allow(dead_code)]
 struct HandleTableHeader {
     count: usize,
     reserved: usize,
