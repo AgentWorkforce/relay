@@ -4,9 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 
-const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
-const sdkSrc = path.join(repoRoot, 'packages/sdk/src');
-const vitestBin = path.join(repoRoot, 'node_modules/vitest/vitest.mjs');
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const SDK_SRC = path.join(REPO_ROOT, 'packages/sdk/src');
+const VITEST_BIN = path.join(REPO_ROOT, 'node_modules/vitest/vitest.mjs');
 
 function listSdkTestFiles(directory: string): string[] {
   const files: string[] = [];
@@ -17,7 +17,7 @@ function listSdkTestFiles(directory: string): string[] {
       continue;
     }
     if (entry.name.endsWith('.test.ts') || entry.name.endsWith('.test.mts')) {
-      files.push(path.relative(repoRoot, fullPath).split(path.sep).join('/'));
+      files.push(path.relative(REPO_ROOT, fullPath).split(path.sep).join('/'));
     }
   }
   return files.sort();
@@ -26,8 +26,8 @@ function listSdkTestFiles(directory: string): string[] {
 function listCollectedSdkFiles(): string[] {
   let listed = '';
   try {
-    listed = execFileSync(process.execPath, [vitestBin, 'list', 'packages/sdk', '--filesOnly'], {
-      cwd: repoRoot,
+    listed = execFileSync(process.execPath, [VITEST_BIN, 'list', 'packages/sdk', '--filesOnly'], {
+      cwd: REPO_ROOT,
       encoding: 'utf8',
       timeout: 30_000,
     });
@@ -45,7 +45,7 @@ function listCollectedSdkFiles(): string[] {
 }
 
 it('lets the root vitest suite collect packages/sdk tests', () => {
-  const expected = listSdkTestFiles(sdkSrc);
+  const expected = listSdkTestFiles(SDK_SRC);
   expect(expected).toContain('packages/sdk/src/__tests__/relaycast-translate.test.ts');
   expect(expected).toContain('packages/sdk/src/messaging/placement.test.mts');
   expect(listCollectedSdkFiles()).toEqual(expected);
