@@ -192,8 +192,6 @@ mod windows_tests {
 
     #[test]
     fn signed_windows_app_chat_takes_a_relay_offer_from_its_stop_hook() {
-        use crate::relay::copilot::proof::tests::HOOK_SHELL;
-
         const HELPER: &str =
             r"C:\Users\me\AppData\Local\Programs\AgentRelay\bin\agent-relay-probe.exe";
         let (_temporary, config, table) = fixture();
@@ -209,13 +207,8 @@ mod windows_tests {
         let hooks: Value =
             serde_json::from_slice(&std::fs::read(config.hooks_file()).unwrap()).unwrap();
         let set_hook = |event: &str, hook: &str| {
-            let command = hooks["hooks"][hook][0]["powershell"].as_str().unwrap();
+            assert_eq!(hooks["hooks"][hook][0]["exec"], HELPER);
             let mut processes = table.processes.lock().unwrap();
-            processes.get_mut(&105).unwrap().arguments =
-                [HOOK_SHELL, "-nop", "-nol", "-c", command]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
             let process = processes.get_mut(&103).unwrap();
             process.executable = Some(HELPER.into());
             process.arguments = [HELPER, "copilot-hook", "--event", event]

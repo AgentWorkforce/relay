@@ -1053,3 +1053,21 @@ fn a_conversation_no_longer_given_to_its_window_ends_the_wait() {
         assert_eq!(staged(&config), 1, "{case}");
     }
 }
+
+#[test]
+fn followup_clears_only_optional_activity_and_keeps_turn_history() {
+    let (_temp, config, _) = editor();
+    stop_seen(&config, &stop("gen-1"));
+    let path = activity_path(&config, SESSION);
+    std::fs::write(&path, b"malformed").unwrap();
+    let record = turn_file(&config, SESSION);
+    let before = std::fs::read(&record).unwrap();
+    continued(&config, &stop("gen-1")).unwrap();
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(record).unwrap(), before);
+    // CLI follow-ups may skip beforeSubmitPrompt.
+    stop_seen(&config, &stop("gen-2"));
+    let next = read_turn(&config, SESSION).unwrap();
+    assert_eq!(next.generation, "gen-2");
+    assert_eq!(next.earlier, ["gen-1"]);
+}

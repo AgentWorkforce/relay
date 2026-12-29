@@ -24,16 +24,24 @@ interface SerializableConversationEntry {
 
 type SerializableReplayEntry = SerializableHistoryEntry | SerializableConversationEntry;
 
+interface TimedEntry {
+  entry: ReplayTimelineEntry;
+  ordinal: number;
+  millis: number;
+  tail: string;
+}
+
 /** Merge the per-node journal and workspace-wide conversation by wall-clock time. */
 export function buildReplayTimeline(
   turns: readonly Turn[],
   conversation: ReplayConversationResult
 ): ReplayTimelineEntry[] {
-  const entries: Array<{ entry: ReplayTimelineEntry; ordinal: number }> = [];
+  const entries: TimedEntry[] = [];
   turns.forEach((turn, ordinal) => {
     entries.push({
       entry: { source: 'relayhistory', timestamp: turn.timestamp, turn: cloneTurn(turn) },
       ordinal,
+      ...parseTimestamp(turn.timestamp),
     });
   });
   conversation.messages.forEach((message, index) => {
@@ -44,11 +52,12 @@ export function buildReplayTimeline(
         message: structuredClone(message),
       },
       ordinal: turns.length + index,
+      ...parseTimestamp(message.createdAt),
     });
   });
 
   entries.sort((left, right) => {
-    const byTime = compareTimestamps(left.entry.timestamp, right.entry.timestamp);
+    const byTime = compareTimestamps(left, right);
     if (byTime !== 0) return byTime;
     return left.ordinal - right.ordinal;
   });
@@ -171,16 +180,45 @@ function boundEntries(
   return { entries: kept, omittedCount: serialized.length - kept.length };
 }
 
-function compareTimestamps(left: string, right: string): number {
-  const leftTime = Date.parse(left);
-  const rightTime = Date.parse(right);
-  if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) {
-    return leftTime - rightTime;
+function clockFraction(timestamp: string): RegExpExecArray | null {
+  // Date.parse accepts nested comments before or after the clock. Ignore colons inside them.
+  let depth = 0;
+  for (let i = 0; i < timestamp.length; i++) {
+    const ch = timestamp[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    else if (ch === ':' && depth === 0) return /^:\d{1,2}:\d{1,2}\.(\d{3})(\d+)/u.exec(timestamp.slice(i));
   }
-  if (Number.isFinite(leftTime) !== Number.isFinite(rightTime)) {
-    return Number.isFinite(leftTime) ? -1 : 1;
+  return null;
+}
+
+function parseTimestamp(timestamp: string): { millis: number; tail: string } {
+  const millis = Date.parse(timestamp);
+  if (!Number.isFinite(millis)) return { millis, tail: '' };
+
+  const fraction = clockFraction(timestamp);
+  if (!fraction) return { millis, tail: '' };
+
+  // V8 can misread fractions longer than nine digits with leading zeros.
+  // Floor to the UTC second even before 1970, then use the written milliseconds.
+  const second = Math.floor(millis / 1000) * 1000;
+  const tail = fraction[2]!;
+  // Without trailing zeros, digit strings compare exactly without padding.
+  let end = tail.length;
+  while (end > 0 && tail[end - 1] === '0') end -= 1;
+  return { millis: second + Number(fraction[1]), tail: tail.slice(0, end) };
+}
+
+function compareTimestamps(left: TimedEntry, right: TimedEntry): number {
+  if (Number.isFinite(left.millis) && Number.isFinite(right.millis)) {
+    if (left.millis !== right.millis) return left.millis - right.millis;
+    if (left.tail === right.tail) return 0;
+    return left.tail < right.tail ? -1 : 1;
   }
-  return left.localeCompare(right);
+  if (Number.isFinite(left.millis) !== Number.isFinite(right.millis)) {
+    return Number.isFinite(left.millis) ? -1 : 1;
+  }
+  return left.entry.timestamp.localeCompare(right.entry.timestamp);
 }
 
 function sanitizeHeaderText(value: string): string {

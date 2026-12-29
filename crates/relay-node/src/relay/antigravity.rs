@@ -21,6 +21,7 @@ mod live_tests;
 pub mod proof;
 mod receipts;
 mod sessions;
+pub(crate) use sessions::{activity, hook_with_advisory, owners};
 mod settings;
 mod sidecar_settings;
 #[cfg(test)]
@@ -33,7 +34,11 @@ pub use delivery::{
 pub use proof::Host;
 pub use receipts::final_answer;
 pub use sessions::{discover, hook_answer, session};
-pub use settings::{AntigravitySettings, SETTING as DIRECT_DELIVERY_SETTING};
+pub use settings::{AntigravitySettings, QUESTION_FLAG, SETTING as DIRECT_DELIVERY_SETTING};
+/// Antigravity's ask-the-user tool, as its hooks name it (`ask_question`,
+/// agy 1.6.1): its `PreToolUse` hands the question to question escalation
+/// (`relay::question`).
+pub const QUESTION_TOOL: &str = "ask_question";
 pub use wake::wake_candidate;
 
 #[derive(Clone)]

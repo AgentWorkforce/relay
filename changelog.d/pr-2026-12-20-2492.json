@@ -1,0 +1,10 @@
+{
+  "number": 2492,
+  "title": "feat(relay-node): discover and wake native Orca Codex chats on macOS",
+  "author": "replicas-connector[bot]",
+  "mergedAt": "2026-12-20T08:46:22Z",
+  "mergeCommit": "65430c4e84508a9f8aec0f53285293a7ad9bbce4",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

@@ -23,8 +23,20 @@ mod fake_relaycast;
 struct SignedIn {
     base: String,
     owner: String,
+    /// The owner-input verdict Cloud gives; `None` is the default adapter's
+    /// `Unsupported`.
+    owner_input: Mutex<Option<crate::relay::cloud_session::OwnerInputVerdict>>,
 }
 impl CloudAccess for SignedIn {
+    fn attest_owner_input(
+        &self,
+        _: crate::relay::cloud_session::OwnerInputBinding,
+    ) -> BoxFuture<'_, crate::relay::cloud_session::OwnerInputVerdict> {
+        let verdict = self.owner_input.lock().unwrap().clone();
+        Box::pin(async move {
+            verdict.unwrap_or(crate::relay::cloud_session::OwnerInputVerdict::Unsupported)
+        })
+    }
     fn account(&self) -> Option<CloudAccount> {
         Some(CloudAccount {
             site_url: self.base.clone(),
@@ -57,6 +69,7 @@ impl CloudAccess for SignedIn {
 #[derive(Default)]
 struct Managed {
     codex_app_host: AtomicBool,
+    claude_host: AtomicBool,
 }
 impl SessionDirectory for Managed {
     fn sessions(&self) -> Vec<DiscoveredSession> {
@@ -64,6 +77,10 @@ impl SessionDirectory for Managed {
     }
     fn codex_app_host_owns_input(&self, target: &Target) -> Option<bool> {
         (target.kind == SessionKind::Codex).then(|| self.codex_app_host.load(Ordering::SeqCst))
+    }
+    fn claude_host_owns_input(&self, target: &Target) -> Option<bool> {
+        (target.kind == SessionKind::ClaudeTerminal)
+            .then(|| self.claude_host.load(Ordering::SeqCst))
     }
     fn managed_authority(&self, target: &Target) -> Option<ManagedAuthority> {
         (target.kind == SessionKind::OpenCode).then(|| ManagedAuthority {
@@ -177,6 +194,7 @@ struct Fixture {
     _home: tempfile::TempDir,
     _server: fake_relaycast::FakeRelaycast,
     core: Arc<Core>,
+    cloud: Arc<SignedIn>,
     routes: Arc<Routes>,
     sessions: Arc<Managed>,
     registration: Registration,
@@ -184,6 +202,11 @@ struct Fixture {
     owner: Delivery,
 }
 async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
+    fixture_of(kind, mobile, true).await
+}
+
+/// [`fixture`], its session spawned here or opened by a person.
+async fn fixture_of(kind: SessionKind, mobile: bool, spawned: bool) -> Fixture {
     let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     let owner = server.seed_agent("owner", "human", json!({}));
     let requester = server.seed_agent("requester", "agent", json!({}));
@@ -202,13 +225,15 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
         push_timing: Default::default(),
         delivery_timing: Default::default(),
     };
+    let cloud = Arc::new(SignedIn {
+        base: server.base_url.clone(),
+        owner: owner.id.clone(),
+        owner_input: Mutex::new(None),
+    });
     let (core, _) = Core::with_plugins(
         config,
         Plugins {
-            cloud: Arc::new(SignedIn {
-                base: server.base_url.clone(),
-                owner: owner.id.clone(),
-            }),
+            cloud: cloud.clone(),
             sessions: sessions.clone(),
             injector: routes.clone(),
             spawner: routes.clone(),
@@ -230,6 +255,9 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
             "harness":harness,"requester":{"name":requester.name,"agentID":requester.id}}
     })).unwrap();
     registration.target.kind = kind;
+    if !spawned {
+        registration.spawn = None;
+    }
     core.store
         .update(|store| {
             store.cloud = Some(CloudWorkspace {
@@ -275,6 +303,7 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
         _home: home,
         _server: server,
         core,
+        cloud,
         routes,
         sessions,
         registration,
@@ -475,8 +504,7 @@ async fn deliver(f: &Fixture, delivery: &Delivery) -> (InputSource, String) {
 #[tokio::test]
 async fn copilot_session_text_uses_compact_reply_routing_and_claude_cloud_keeps_its_hint() {
     for kind in [SessionKind::Copilot, SessionKind::ClaudeCloud] {
-        let mut f = fixture(kind, false).await;
-        f.registration.spawn = None;
+        let f = fixture_of(kind, false, false).await;
         let mut delivery = f.requester.clone();
         delivery.message_id = "42".into();
         delivery.sender_address = Some("requester@remote".into());
@@ -497,6 +525,17 @@ async fn copilot_session_text_uses_compact_reply_routing_and_claude_cloud_keeps_
             "{text}"
         );
         assert!(text.contains("send_relay_message to=\"requester@remote\" reply_to=\"42\""));
+        // In a channel thread others read, an exact address is refused: the
+        // reply command names the sender instead.
+        let mut shared = delivery.clone();
+        shared.reason = Some("thread-reply".into());
+        shared.channel_id = Some("ch_team".into());
+        let lines = f.core.dm_reply_lines(&f.registration, &shared).await;
+        let lines = lines.unwrap();
+        assert!(
+            lines.contains("send_relay_message to=\"requester\" reply_to=\"42\""),
+            "{lines}"
+        );
         assert!(text.contains(&format!("join_relay desktop_address=\"{link_address}\"")));
         if kind == SessionKind::Copilot {
             assert!(text.contains("Never switch connectors; report failure."));
@@ -1317,3 +1356,6 @@ fn default_checked_spawner_refuses_an_unguarded_native_writer() {
     ));
     assert_eq!(route.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+#[path = "owner_delegate_tests.rs"]
+mod owner_delegate;

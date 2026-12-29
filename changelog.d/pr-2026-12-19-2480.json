@@ -1,0 +1,10 @@
+{
+  "number": 2480,
+  "title": "feat(cli): run share and connect through the installed Desktop helper",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-19T19:48:51Z",
+  "mergeCommit": "69ed57075ebb42bb07be88d85fab79716ba1e6e8",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

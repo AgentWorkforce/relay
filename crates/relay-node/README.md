@@ -19,6 +19,8 @@ with what they add through its plugins.
 
 - [`docs/relay-core.md`](docs/relay-core.md): the daemon, its bridge
   contract, delivery and the relay-send socket.
+- [`docs/observe.md`](docs/observe.md): `agent-relay-node observe`, for tools
+  that show sessions and what each is doing.
 
 For a headless server joining the same Cloud workspace as Desktop, use the
 [account-aware Linux service setup](../../docs/headless-server.md). The
@@ -37,7 +39,8 @@ the core uses `~/.codex`. Extra accounts have separate homes.
 To check idle delivery, send another session a DM from the tab. Have
 that session reply to the exact sender address and ask for a short
 acknowledgement. Leave the tab idle while Codex polls its queue. This
-check covers local terminals. Orca's native Chat uses a separate server.
+check covers local terminals. For Orca's separate native Chat server, see
+[Codex in Orca on macOS and Windows](../../docs/harnesses/orca.md).
 
 ## Layout
 

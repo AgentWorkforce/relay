@@ -43,8 +43,9 @@ use tokio::sync::{mpsc, watch};
 pub mod key_rotation;
 mod plugins;
 pub use plugins::{
-    AccountPlugin, CallContext, ConnectionCaller, ExternalCaller, MethodExtension, Permit, Plugins,
-    SessionPolicy, SpawnCall, SpawnCallers, SpawnRequest, TurnEndAdvisories, TurnEndAdvisory,
+    AccountPlugin, CallContext, ConnectSeats, ConnectionCaller, ExternalCaller, MethodExtension,
+    NoConnectSeats, Permit, Plugins, SessionPolicy, SpawnCall, SpawnCallers, SpawnRequest,
+    TurnEndAdvisories, TurnEndAdvisory,
 };
 mod relaycast_writes;
 mod workspace_verification;
@@ -80,6 +81,9 @@ pub struct ServeOptions {
     /// are applied, because the CLI turns on exactly the settings the person
     /// chose (and turns them off again on `relay init --uninstall`).
     pub cli_managed: bool,
+    /// Only discover sessions and report on them (`relay::observer`), beside
+    /// whichever core owns messaging here.
+    pub observer: bool,
 }
 
 /// Everything the core reads from its surroundings, fixed at start. Its
@@ -121,8 +125,18 @@ impl Config {
         let lookup = |key: &str| env.get(key).cloned();
         let paths = CorePaths::resolve(options.socket.as_deref(), lookup, &home)
             .map_err(|error| SafeError(error.to_string()))?;
-        let app_data_dir =
-            app_store::resolve_data_dir(options.app_data_dir.as_deref(), &lookup, &home);
+        // An observer never opens the store of a core that owns messaging.
+        let data_dir = options.app_data_dir.as_deref().or(options
+            .observer
+            .then_some(Path::new(crate::relay::observer::DATA_DIR)));
+        let app_data_dir = app_store::resolve_data_dir(data_dir, &lookup, &home);
+        if options.observer && !crate::relay::observer::is_data_dir(&app_data_dir) {
+            return Err(SafeError(format!(
+                "An observer's --app-data-dir must be a folder named {}, not a link to one.",
+                crate::relay::observer::DATA_DIR
+            ))
+            .into());
+        }
         Ok(Config {
             paths,
             home,
@@ -156,6 +170,14 @@ pub struct Core {
     pub store: StoreHandle,
     #[doc(hidden)]
     pub plugins: Plugins,
+    pub(crate) native_input_cursor: std::sync::atomic::AtomicUsize,
+    pub(crate) native_recovery_cursor: std::sync::atomic::AtomicUsize,
+    pub(crate) native_unsaved_inputs: Mutex<
+        std::collections::BTreeMap<
+            std::path::PathBuf,
+            crate::relay::native_consumption::RecoveredInput,
+        >,
+    >,
     /// Retry fences for native selections whose durable save failed.
     /// Separate from the store so a failed pin cannot poison later writes.
     pub(crate) owner_input_unsaved: Mutex<std::collections::BTreeSet<(String, String, String)>>,
@@ -207,6 +229,10 @@ pub struct Core {
     /// `idle` or `active`. Retried every lifecycle pass until the update
     /// succeeds, so an outage never leaves an ended agent shown active.
     pub(crate) presence_pending: std::sync::Mutex<std::collections::BTreeMap<String, &'static str>>,
+    /// Desktop agents whose owner recovery could not be settled yet, by id.
+    /// Tried again every discovery pass until Relaycast answers.
+    pub(crate) desktop_recovery_pending: std::sync::Mutex<BTreeMap<String, u64>>,
+    pub(crate) desktop_recovery_sequence: std::sync::atomic::AtomicU64,
     /// Agents being renamed away from: what is already addressed to them
     /// is still delivered, to the same session, until they are removed.
     pub(crate) retiring: Mutex<BTreeMap<String, (Registration, Secret)>>,
@@ -237,6 +263,11 @@ pub struct Core {
     /// (`apply_integration_defaults`). Off for a core the relay CLI manages
     /// (`--cli-managed`): it turns on only the tools the person chose.
     pub(crate) integration_defaults: std::sync::atomic::AtomicBool,
+    /// This core only observes (`--observer`): the bridge answers
+    /// `observer::METHODS` and nothing shared with other cores is written.
+    pub(crate) observer: std::sync::atomic::AtomicBool,
+    /// Bridge connections open now; an observer stops once it has none.
+    pub(crate) bridge_clients: tokio::sync::watch::Sender<usize>,
     /// The spawn node, while spawns are on (`relay::spawn`).
     pub(crate) spawn_node: tokio::sync::Mutex<Option<crate::relay::spawn::node::SpawnNode>>,
     /// The workspace's leaders, read on first need (`relay::leaders`).
@@ -245,6 +276,9 @@ pub struct Core {
     pub(crate) delegation_keys: crate::relay::delegation::Keys,
     /// Which of a session's identities received each verified approval.
     pub(crate) delegation_recipients: crate::relay::delegation::Recipients,
+    /// Provider credentials leased to this computer's sessions, in memory
+    /// only (`relay::credential_lease`).
+    pub(crate) credential_leases: crate::relay::credential_lease::Leases,
     /// Leaders' and delegates' approval DM copies whose tries are over.
     #[cfg(test)]
     pub(crate) notice_copies_settled: std::sync::atomic::AtomicUsize,
@@ -284,7 +318,7 @@ impl Core {
         let relaycast_backoff = Arc::new(RelaycastBackoff::default());
         let (shutdown, _) = watch::channel(false);
         let store = StoreHandle::open_agent_store(
-            config.app_data_dir.join(app_store::STORE_FILE),
+            app_store::store_path(&config.app_data_dir),
             &machine_prefix,
         );
         // Persist the installation-scoped Cloud reconciliation id before
@@ -337,6 +371,9 @@ impl Core {
             session_snapshot: Default::default(),
             runtime_presence: Default::default(),
             roster_revision: std::sync::atomic::AtomicU64::new(0),
+            native_input_cursor: Default::default(),
+            native_recovery_cursor: Default::default(),
+            native_unsaved_inputs: Default::default(),
             owner_input_unsaved: Mutex::default(),
             #[cfg(test)]
             owner_input_clock: std::sync::atomic::AtomicI64::new(0),
@@ -353,6 +390,8 @@ impl Core {
             presence_announced: std::sync::atomic::AtomicBool::new(false),
             integration_settings: std::sync::Mutex::new(()),
             presence_pending: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            desktop_recovery_pending: std::sync::Mutex::default(),
+            desktop_recovery_sequence: std::sync::atomic::AtomicU64::new(0),
             retiring: Mutex::default(),
             gate_locks: KeyedLocks::default(),
             gate_renewals: Mutex::default(),
@@ -367,10 +406,13 @@ impl Core {
             messaging: Mutex::default(),
             integration_lock: tokio::sync::Mutex::new(()),
             integration_defaults: std::sync::atomic::AtomicBool::new(true),
+            observer: Default::default(),
+            bridge_clients: Default::default(),
             spawn_node: tokio::sync::Mutex::new(None),
             leaders: Default::default(),
             delegation_keys: Default::default(),
             delegation_recipients: Default::default(),
+            credential_leases: Default::default(),
             #[cfg(test)]
             notice_copies_settled: Default::default(),
             me: me.clone(),
@@ -571,7 +613,7 @@ impl Core {
 
     /// Reconciles the spawn node in the background, when there is a
     /// runtime to do it on.
-    fn sync_spawn_node_soon(&self) {
+    pub(crate) fn sync_spawn_node_soon(&self) {
         if let (Some(core), Ok(runtime)) = (self.arc(), tokio::runtime::Handle::try_current()) {
             runtime.spawn(async move { core.sync_spawn_node().await });
         }
@@ -628,6 +670,8 @@ impl Core {
 
     /// Stops every push channel and tells clients the daemon is going.
     pub async fn stop(&self) {
+        // Leased provider credentials never outlive the core.
+        self.credential_leases.close();
         self.hub.shutting_down();
         self.push.lock().await.stop().await;
         self.stop_spawn_node().await;
@@ -779,20 +823,26 @@ pub fn serve_with(options: ServeOptions, build: PluginBuilder) -> Result<()> {
         // Before the socket exists: a client that sees it may signal at once.
         let stop_signals = StopSignals::register();
         let socket = BoundSocket::bind(&config.paths)?;
-        // A CLI-managed core writes into Pi's folder only once relay init
-        // turns `pi_extension` on for a person who chose Pi.
-        let mut local = crate::relay::local::plugins_with_options(
-            &config,
-            None,
-            (build.profile)(&config),
-            !options.cli_managed,
-            (build.session_sources)(&config),
-        );
-        if let Some(relay_send) = &mut local.relay_send {
-            relay_send.agent_led_defaults_at_start = own_defaults(&options).agent_led;
-        }
-        let plugins = (build.finish)(local, &config, &options);
+        let plugins = if options.observer {
+            crate::relay::local::discovery_plugins(&config, (build.profile)(&config))
+        } else {
+            // A CLI-managed core writes into Pi's folder only once relay init
+            // turns `pi_extension` on for a person who chose Pi.
+            let mut local = crate::relay::local::plugins_with_options(
+                &config,
+                None,
+                (build.profile)(&config),
+                !options.cli_managed,
+                (build.session_sources)(&config),
+            );
+            if let Some(relay_send) = &mut local.relay_send {
+                relay_send.agent_led_defaults_at_start = own_defaults(&options).agent_led;
+            }
+            (build.finish)(local, &config, &options)
+        };
         let (core, signals) = Core::with_plugins(config, plugins);
+        core.observer
+            .store(options.observer, std::sync::atomic::Ordering::SeqCst);
         core.integration_defaults.store(
             own_defaults(&options).integration,
             std::sync::atomic::Ordering::SeqCst,
@@ -809,6 +859,15 @@ pub fn serve_with(options: ServeOptions, build: PluginBuilder) -> Result<()> {
         }
         if options.exit_on_stdin_eof {
             watch_stdin(core.clone());
+        }
+        if options.observer {
+            return crate::relay::observer::run(
+                core,
+                socket,
+                stop_signals,
+                !options.exit_on_stdin_eof,
+            )
+            .await;
         }
         run_with(core, socket, signals, stop_signals).await
     });
@@ -929,15 +988,20 @@ async fn run_with(
     let listener = socket
         .take_listener()
         .context("the socket is already being served")?;
+    // Before the first client: `sessions.list` must say discovery is under way.
+    let watchers = watchers::start(&core);
     let server = tokio::spawn(server::accept_loop(
         listener,
         core.clone(),
         core.shutdown_requested(),
     ));
     let relay_send = serve_relay_send(&core);
-    let watchers = watchers::start(&core);
 
     tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
+    // Questions a managed OpenCode session's question tool asks.
+    tokio::spawn(core.clone().opencode_question_loop());
+    // Owner-inbox items an earlier run left open, with nothing to read them.
+    tokio::spawn(core.clone().cancel_left_inbox_items_loop());
     let _ = stopping.wait_for(|stop| *stop).await;
 
     if let Some(relay_send) = relay_send {
@@ -1065,7 +1129,7 @@ impl StopSignals {
     }
 }
 
-async fn stop_on_signals(core: Arc<Core>, signals: Option<StopSignals>) {
+pub(crate) async fn stop_on_signals(core: Arc<Core>, signals: Option<StopSignals>) {
     let Some(mut signals) = signals else { return };
     signals.recv().await;
     core.request_shutdown();
@@ -1123,7 +1187,7 @@ struct OwnDefaults {
 fn own_defaults(options: &ServeOptions) -> OwnDefaults {
     OwnDefaults {
         agent_led: options.headless && !options.cli_managed && !options.connect_ephemeral,
-        integration: !options.cli_managed && !options.connect_ephemeral,
+        integration: !options.cli_managed && !options.connect_ephemeral && !options.observer,
     }
 }
 
@@ -1140,6 +1204,7 @@ mod connect_startup_tests {
             headless: true,
             connect_ephemeral: true,
             cli_managed: false,
+            observer: false,
         };
         assert_eq!(
             own_defaults(&options),
@@ -1159,6 +1224,7 @@ mod connect_startup_tests {
             headless,
             connect_ephemeral: false,
             cli_managed,
+            observer: false,
         };
         assert_eq!(
             own_defaults(&options(true, true)),
@@ -1243,6 +1309,7 @@ mod key_migration_tests {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            registered_target: None,
             gate: None,
             control_url: None,
         }

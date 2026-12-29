@@ -831,3 +831,102 @@ fn an_unreadable_native_journal_cannot_reset_the_identity_receipt_epoch() {
     .is_none());
     assert!(!config.state().join(format!("{sid}.json")).exists());
 }
+
+#[test]
+fn copilot_status_requires_native_hold_and_matching_completed_final_turn() {
+    use crate::relay::{
+        local::{LocalConfig, LocalSessions},
+        process::StartClock,
+        session_status::SessionWorkState as State,
+        sessions::SessionDirectory,
+        state::now_ms,
+        store::{SessionKind, Target},
+    };
+    let (home, config, mut table, lock) = proof::tests::fixture();
+    table.clock = Some(StartClock::Micros);
+    let now = now_ms();
+    let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed148";
+    CopilotSettings::new(&config, "/opt/agent-relay-desktop-probe".into())
+        .set_enabled(true)
+        .unwrap();
+    named_hook(&table, "start");
+    assert!(hook_answer(
+        &config,
+        &table,
+        501,
+        103,
+        &json!({"sessionId":sid,"relayEvent":"start"})
+    )
+    .is_some());
+    let mut settings = LocalConfig::from_env(&|_| None, home.path());
+    settings.uid = 501;
+    settings.copilot = config;
+    let table = Arc::new(table);
+    let local = LocalSessions::new(settings, table.clone());
+    let t = Target::new(SessionKind::Copilot, sid);
+    let state = || {
+        local
+            .work_observations(std::slice::from_ref(&t))
+            .get(&t)
+            .map(|w| w.state)
+    };
+    assert!(local.navigation(&t).pid.is_none());
+    let path = lock.parent().unwrap().join("events.jsonl");
+    let event = |kind: &str, turn: &str, at: i64| {
+        json!({"timestamp":chrono::DateTime::from_timestamp_millis(at).unwrap().to_rfc3339(),
+        "type":kind,"data":{"turnId":turn,"content":"response","phase":"final_answer","toolRequests":[]}}).to_string()
+    };
+    let begin = event("assistant.turn_start", "1", now - 2000);
+    let answer = event("assistant.message", "1", now - 1500);
+    let end = event("assistant.turn_end", "1", now - 1000);
+    let check = |rows: String, expected| {
+        std::fs::write(&path, rows).unwrap();
+        assert_eq!(state(), expected);
+    };
+    check(begin.clone(), Some(State::InProgress));
+    check(format!("{begin}\n{end}"), None);
+    check(
+        format!(
+            "{begin}\n{answer}\n{}",
+            event("assistant.turn_end", "2", now - 1000)
+        ),
+        None,
+    );
+    check(format!("{begin}\n{answer}\n{end}"), Some(State::Idle));
+    check(
+        format!("{begin}\n{}", event("abort", "1", now - 1000)),
+        Some(State::Interrupted),
+    );
+    check(
+        format!("{begin}\n{}", event("session.error", "1", now - 1000)),
+        Some(State::Failed),
+    );
+    check(format!("{begin}\n{{"), None);
+    check(
+        format!(
+            "{begin}\n{}",
+            json!({"type":"hook.start","data":{"input":{"sessionId":"other"}}})
+        ),
+        None,
+    );
+    check(event("assistant.turn_start", "1", now - 31000), None);
+    check(event("assistant.turn_start", "1", now + 60000), None);
+    let mut second = table.process_record(102).unwrap();
+    let other = lock.parent().unwrap().join("inuse.202.hold");
+    std::fs::write(&other, b"").unwrap();
+    second.open_files = vec![other];
+    second.start = 202;
+    table.insert(202, second);
+    check(begin.clone(), None);
+    table.remove(202);
+    check(begin.clone(), Some(State::InProgress));
+    table
+        .processes
+        .lock()
+        .unwrap()
+        .get_mut(&102)
+        .unwrap()
+        .open_files
+        .clear();
+    check(begin, None);
+}

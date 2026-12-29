@@ -1,0 +1,40 @@
+{
+  "_source": "Captured 2026-12-21 from a real Pi 1.2.0 TUI (in a pseudo-terminal, isolated PI_CODING_AGENT_DIR) with @juicesharp/rpiv-ask-user-question 2.16.0 installed by 'pi install npm:...' (the most-installed Pi question extension, ~39k downloads a week): its ask_user_question tool, Claude's AskUserQuestion shape. It declares the tool only in the TUI. A tool_call handler's {block: true, reason} refused the tool, and the reason reached the model as the tool's error (the model went on). The tool's arguments are what a deterministic loopback model (the only stand-in) gave; the event envelope and the tool's own schema are the CLI's.",
+  "event": {
+    "type": "tool_call",
+    "toolName": "ask_user_question",
+    "toolCallId": "call_1797881855329",
+    "input": {
+      "questions": [
+        {
+          "question": "Which test framework should we use?",
+          "header": "Framework",
+          "options": [
+            {
+              "label": "Vitest",
+              "description": "Fast, ESM native"
+            },
+            {
+              "label": "Jest",
+              "description": "Mature"
+            }
+          ],
+          "multiSelect": false
+        }
+      ]
+    }
+  },
+  "tools_loaded": [
+    "read",
+    "bash",
+    "powershell",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "ask_user_question",
+    "codemode",
+    "tool_search"
+  ]
+}

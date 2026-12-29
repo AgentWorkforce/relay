@@ -44,7 +44,7 @@ function createConnectedState(
   const state = new RelayState();
   state.connected = true;
   state.agentName = 'Lead';
-  state.workspace = 'rk_live_1234567890abcdef';
+  state.workspace = 'rk_live_12345678_fixture';
   state.token = 'tok_test';
   const inboxMock = vi.fn(inbox);
   const deliveriesMock = overrides.deliveries ?? vi.fn(async () => []);

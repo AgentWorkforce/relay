@@ -1,0 +1,31 @@
+{
+  "_source": "GitHub Copilot CLI 1.0.112 on Linux x64 (2026-12-21), the one-field form a single choice asks. Captured live: the preToolUse hook's stdin, read by a command hook in a repository's .github/hooks while the interactive CLI called ask_user, whose deny answer {permissionDecision: deny, permissionDecisionReason} Copilot honoured (the model was told 'Denied by preToolUse hook: <reason>' and carried on). This is the runtime's 'elicitation' ask_user variant ({message, requestedSchema}, its schema read from the runtime's runtime.node); the 'legacy' variant is copilot-1.0.94-pre-tool-use-ask-user.json. Only cwd is replaced.",
+  "input": {
+    "sessionId": "b261d05e-7137-4f14-8173-5e067f323651",
+    "timestamp": 1797880363957,
+    "cwd": "/work/project",
+    "toolCallId": "call_MDFjIPlg9vgL7AeChTFbspfv",
+    "toolName": "ask_user",
+    "toolArgs": {
+      "message": "Which colour should the button be?",
+      "requestedSchema": {
+        "properties": {
+          "colour": {
+            "type": "string",
+            "title": "Colour",
+            "oneOf": [
+              {
+                "const": "Red",
+                "title": "Red"
+              },
+              {
+                "const": "Blue",
+                "title": "Blue"
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

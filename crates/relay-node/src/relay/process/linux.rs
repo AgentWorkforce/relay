@@ -1,11 +1,38 @@
 //! The process table on Linux, read from `/proc`.
 
 use super::*;
-use std::fs;
 use std::os::unix::fs::MetadataExt;
+use std::{fs, io};
 
 fn proc(pid: i32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}"))
+}
+
+fn descriptor_files(
+    fd_dir: &Path,
+    mut read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
+) -> io::Result<impl Iterator<Item = io::Result<OpenedFile>>> {
+    Ok(fs::read_dir(fd_dir)?.filter_map(move |entry| {
+        let file = || {
+            let fd = entry?.path();
+            let path = match read_link(&fd) {
+                Ok(path) => path,
+                // A descriptor closed after enumeration no longer holds a file.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if !path.is_absolute() {
+                return Ok(None);
+            }
+            // Follow the descriptor itself. It names the held inode even
+            // if a descendant replaced the file at its path.
+            Ok(Some(OpenedFile {
+                birth_ns: birth_of_proc_fd(&fd),
+                path,
+            }))
+        };
+        file().transpose()
+    }))
 }
 
 #[cfg(test)]
@@ -117,20 +144,7 @@ impl ProcessTable for SystemProcesses {
     }
 
     fn is_trusted_codex(&self, executable: &Path) -> bool {
-        let uid = crate::relay::peer::current_uid();
-        executable.file_name().is_some_and(|name| name == "codex")
-            && (codex_location_trusted(
-                executable,
-                crate::relay::paths::home().ok(),
-                std::env::var_os("CODEX_HOME").map(PathBuf::from),
-            ) || crate::relay::paths::home().ok().is_some_and(|home| {
-                in_mise_installs(
-                    executable,
-                    &crate::relay::codex::mise_data_dir(&|key| std::env::var(key).ok(), &home),
-                )
-            }))
-            && fs::metadata(executable)
-                .is_ok_and(|m| (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0)
+        trusted_codex_at(executable, crate::relay::codex_dirs::install_homes_here)
     }
 
     fn is_trusted_cursor(&self, executable: &Path) -> bool {
@@ -181,27 +195,29 @@ impl ProcessTable for SystemProcesses {
     }
 
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
-        fs::read_dir(proc(pid).join("fd"))
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter_map(|entry| {
-                        let fd = entry.path();
-                        let target = fs::read_link(&fd).ok()?;
-                        if !target.is_absolute() {
-                            return None;
-                        }
-                        // Follow `/proc/pid/fd/N` itself. That names the
-                        // inode this descriptor holds, not a path that a
-                        // descendant replaced afterward.
-                        Some(OpenedFile {
-                            birth_ns: birth_of_proc_fd(&fd),
-                            path: target,
-                        })
-                    })
-                    .collect()
-            })
+        descriptor_files(&proc(pid).join("fd"), |fd| fs::read_link(fd))
+            .map(|files| files.flatten().collect())
             .unwrap_or_default()
+    }
+
+    fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, OpenFilesError> {
+        Ok(self
+            .scan_opened_files(pid)?
+            .into_iter()
+            .map(|file| file.path)
+            .collect())
+    }
+
+    fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        let before = self.process(pid).ok_or(OpenFilesError::Unavailable)?;
+        scan_descriptor_files(
+            &proc(pid).join("fd"),
+            |fd| fs::read_link(fd),
+            || {
+                self.process(pid)
+                    .is_some_and(|after| after.start == before.start && after.uid == before.uid)
+            },
+        )
     }
 
     fn cwd(&self, pid: i32) -> Option<PathBuf> {
@@ -263,9 +279,48 @@ impl ProcessTable for SystemProcesses {
         linux_has_terminal(stdin.as_deref(), fields.get(4).copied())
     }
 
+    fn terminal_path(&self, pid: i32) -> Option<PathBuf> {
+        use std::os::unix::fs::FileTypeExt;
+        // A controlling tty can survive stdin redirection. Only a concrete
+        // slave device visible as the same inode in our namespace is usable.
+        let fd = proc(pid).join("fd/0");
+        let path = fs::read_link(&fd).ok()?;
+        let text = path.to_str()?;
+        let number = text
+            .strip_prefix("/dev/pts/")
+            .or_else(|| text.strip_prefix("/dev/tty"))?;
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) || text == "/dev/tty0" {
+            return None;
+        }
+        let named = fs::symlink_metadata(&path).ok()?;
+        let held = fs::metadata(&fd).ok()?;
+        if !named.file_type().is_char_device()
+            || (named.dev(), named.ino(), named.rdev()) != (held.dev(), held.ino(), held.rdev())
+            || fs::read_link(fd).ok()? != path
+        {
+            return None;
+        }
+        Some(path)
+    }
+
     fn start_clock(&self) -> StartClock {
         StartClock::Ticks
     }
+}
+
+fn scan_descriptor_files(
+    fd_dir: &Path,
+    read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
+    is_current: impl FnOnce() -> bool,
+) -> Result<Vec<OpenedFile>, OpenFilesError> {
+    let files = descriptor_files(fd_dir, read_link)
+        .and_then(Iterator::collect)
+        .map_err(|_| OpenFilesError::Unavailable)?;
+    // Only accept the observation for the process whose fd directory we read.
+    if !is_current() {
+        return Err(OpenFilesError::Unavailable);
+    }
+    Ok(files)
 }
 
 /// Whether `pid`'s running image is the file at `executable`: the inode
@@ -485,6 +540,30 @@ fn codex_location_trusted(
         || in_codex_install(executable, None, default_codex_home.as_deref())
 }
 
+/// Whether `executable` is a `codex` this user may trust: in a place Codex
+/// installs to (`codex_location_trusted`, mise's installs, or the
+/// `packages/` or `bin/codex` of a watched Codex home, which
+/// `watched_homes` lists and is asked only when nothing else matched),
+/// owned by root or this user and writable by no one else.
+fn trusted_codex_at(executable: &Path, watched_homes: impl FnOnce() -> Vec<PathBuf>) -> bool {
+    let uid = crate::relay::peer::current_uid();
+    executable.file_name().is_some_and(|name| name == "codex")
+        && (codex_location_trusted(
+            executable,
+            crate::relay::paths::home().ok(),
+            std::env::var_os("CODEX_HOME").map(PathBuf::from),
+        ) || crate::relay::paths::home().ok().is_some_and(|home| {
+            in_mise_installs(
+                executable,
+                &crate::relay::codex::mise_data_dir(&|key| std::env::var(key).ok(), &home),
+            )
+        }) || watched_homes()
+            .into_iter()
+            .any(|home| codex_location_trusted(executable, None, Some(home))))
+        && fs::metadata(executable)
+            .is_ok_and(|m| (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0)
+}
+
 /// Whether `executable` is under mise's own `installs` folder in `data_dir`
 /// (`MISE_DATA_DIR`, else `$XDG_DATA_HOME/mise`, else `~/.local/share/mise`;
 /// `codex::mise_data_dir`), canonicalised: where Agent Relay finds a Codex
@@ -510,6 +589,136 @@ fn unescape_mount(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_path_requires_the_actual_stdin_device() {
+        use std::{
+            os::fd::FromRawFd,
+            process::{Command, Stdio},
+        };
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: both outputs are valid and the optional settings are null.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: openpty returned two fresh descriptors, each adopted once.
+        let (_master, slave) =
+            unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+        let expected = fs::read_link(proc(std::process::id() as i32).join(format!(
+            "fd/{slave_fd}",
+            slave_fd = std::os::fd::AsRawFd::as_raw_fd(&slave)
+        )))
+        .unwrap();
+        let query = |stdin: Stdio| {
+            let mut child = Command::new("/bin/cat")
+                .stdin(stdin)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let result = SystemProcesses::default().terminal_path(child.id() as i32);
+            let _ = child.kill();
+            child.wait().unwrap();
+            result
+        };
+        assert_eq!(query(slave.into()), Some(expected));
+        assert_eq!(query(Stdio::piped()), None);
+    }
+
+    #[test]
+    fn incomplete_descriptor_reads_are_distinct_from_an_empty_scan() {
+        use std::os::unix::fs::symlink;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let fd_dir = temporary.path().join("fd");
+        let scan = || scan_descriptor_files(&fd_dir, |fd| fs::read_link(fd), || true);
+        assert!(matches!(scan(), Err(OpenFilesError::Unavailable)));
+
+        fs::create_dir(&fd_dir).unwrap();
+        assert!(scan().unwrap().is_empty());
+        symlink("socket:[123]", fd_dir.join("1")).unwrap();
+        assert!(scan().unwrap().is_empty());
+
+        let path = temporary.path().join("held.lock");
+        fs::File::create(&path).unwrap();
+        symlink(&path, fd_dir.join("2")).unwrap();
+        let files = scan().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, path);
+
+        let unreadable = fd_dir.join("1");
+        assert!(matches!(
+            scan_descriptor_files(
+                &fd_dir,
+                |fd| {
+                    if fd == unreadable {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    fs::read_link(fd)
+                },
+                || true,
+            ),
+            Err(OpenFilesError::Unavailable)
+        ));
+
+        fs::File::create(fd_dir.join("3")).unwrap();
+        assert!(matches!(scan(), Err(OpenFilesError::Unavailable)));
+        assert_eq!(
+            descriptor_files(&fd_dir, |fd| fs::read_link(fd))
+                .unwrap()
+                .flatten()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_closed_descriptor_leaves_other_locks_visible_to_the_strict_scan() {
+        use std::os::unix::fs::symlink;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let fd_dir = temporary.path().join("fd");
+        fs::create_dir(&fd_dir).unwrap();
+        let lock_dir = temporary.path().join("thread-writer-locks");
+        fs::create_dir(&lock_dir).unwrap();
+        let lock = lock_dir.join("11111111-2222-3333-4444-555555555555.lock");
+        fs::File::create(&lock).unwrap();
+        symlink(&lock, fd_dir.join("1")).unwrap();
+
+        let closed = fd_dir.join("2");
+        for is_current in [true, false] {
+            symlink("socket:[123]", &closed).unwrap();
+            let files = scan_descriptor_files(
+                &fd_dir,
+                |fd| {
+                    if fd == closed {
+                        // The iterator has yielded this entry. Close it
+                        // before the lookup so read_link reports NotFound.
+                        fs::remove_file(fd)?;
+                    }
+                    fs::read_link(fd)
+                },
+                || is_current,
+            );
+            assert!(
+                !closed.is_symlink(),
+                "the scan attempted the closed descriptor"
+            );
+            if is_current {
+                let files = files.unwrap();
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].path, lock);
+            } else {
+                assert!(matches!(files, Err(OpenFilesError::Unavailable)));
+            }
+        }
+    }
 
     #[test]
     fn agy_is_trusted_only_where_its_installer_or_a_system_bin_puts_it() {
@@ -712,6 +921,52 @@ mod tests {
             None,
             Some(Path::new("relative"))
         ));
+    }
+
+    /// A Codex installed or updated into another watched home
+    /// (`~/.codex-2/packages/…`) is trusted; one under a home learned only
+    /// from a running process's `CODEX_HOME`, in an unrelated folder, or
+    /// writable by others is not.
+    #[test]
+    fn codex_under_a_watched_home_is_trusted_but_not_one_only_a_process_named() {
+        use crate::relay::codex_dirs::{CodexHomes, FILE};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let default = root.join(".codex");
+        fs::create_dir(&default).unwrap();
+        let install = |home: &Path, mode: u32| {
+            let bin = home.join("packages/standalone/releases/1/bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(home.join("auth.json"), "{}").unwrap();
+            let codex = bin.join("codex");
+            fs::write(&codex, "").unwrap();
+            fs::set_permissions(&codex, fs::Permissions::from_mode(mode)).unwrap();
+            codex
+        };
+        let sibling = install(&root.join(".codex-2"), 0o755);
+        let running_home = root.join("running");
+        let running = install(&running_home, 0o755);
+        let unrelated = install(&root.join("elsewhere"), 0o755);
+        let open = install(&root.join(".codex-open"), 0o777);
+        let homes = CodexHomes::at(Some(root.join("relay").join(FILE)), Vec::new());
+        homes.record_running(std::slice::from_ref(&running_home));
+        let watched = || homes.install_homes(&default);
+        assert!(trusted_codex_at(&sibling, watched));
+        assert!(!trusted_codex_at(&running, watched));
+        assert!(!trusted_codex_at(&unrelated, watched));
+        assert!(!trusted_codex_at(&open, watched));
+        // Added in Settings, the same folder is trusted.
+        homes
+            .set_added(&[running_home.display().to_string()], &root)
+            .unwrap();
+        assert!(trusted_codex_at(&running, || homes.install_homes(&default)));
+        // Only a program named `codex`, and no `..` way in.
+        let renamed = sibling.with_file_name("codex-copy");
+        fs::copy(&sibling, &renamed).unwrap();
+        assert!(!trusted_codex_at(&renamed, watched));
+        let dotted = root.join(".codex-2/packages/../packages/standalone/releases/1/bin/codex");
+        assert!(!trusted_codex_at(&dotted, watched));
     }
 
     #[test]

@@ -2,6 +2,10 @@
 
 A thin operator console for an agent workforce: connect your agent tools with `relay init`, message and coordinate the agents in a workspace, and place workers on fleet nodes or Cloud sandboxes. Each command is a shallow wrapper over a backing package (`@agent-relay/sdk`, `@agent-relay/cloud`).
 
+`agent-relay share --help` and `agent-relay connect --help` show the locally installed Agent Relay Desktop helper commands; install or update Desktop to use them. For a private Share link, pass `-` and pipe the link through stdin so it does not appear in the command line: `printf '%s' "$LINK" | agent-relay share open -`. The older Connect helper requires its invite as a command argument; follow the installed helper's `connect join --help` instructions.
+
+For a custom Desktop installation, set `AGENT_RELAY_PROBE` to the absolute helper path. The CLI does not discover helpers through `PATH`.
+
 ## Install
 
 Requires Node.js 22 or newer.
@@ -9,6 +13,17 @@ Requires Node.js 22 or newer.
 ```bash
 npm install -g agent-relay
 ```
+
+For a first run without a global install, run `npx -y agent-relay init` from
+a new empty folder or a project you trust. Init installs an exact CLI version in
+Relay's own folder when an agent tool needs MCP. It saves an absolute Node.js
+and CLI path, never an `npx` command; run init again if Node.js moves. If your
+company registry is configured only through `npm_config_*` in your shell, put
+that setting in `~/.npmrc` for this private install. Project
+MCP files with those paths need init on each machine that uses them. Existing
+saved temporary package entries are replaced when init owns them; hand-made
+`npx`, `bunx`, `npm exec`, `pnpm dlx`, and `yarn dlx` entries are left in place
+with a warning.
 
 ## Common commands
 
@@ -65,6 +80,25 @@ that resolves wins:
 The repository pin always beats the machine-global active workspace, so
 `agent-relay workspace switch <name>` never silently re-homes a checkout that
 already pinned one.
+
+The CLI reads supported connection settings from a `.env` file in the current
+folder. If you set an address there, put its credential in the same file, for example
+`RELAY_BASE_URL` with `RELAY_WORKSPACE_KEY` or `RELAYHISTORY_URL` with
+`RELAYHISTORY_TOKEN`. An address with no credential or two possible credentials
+is ignored. An HTTP address on a local network is also ignored; project HTTP
+addresses must use localhost or a loopback IP. If another credential is
+selected, the CLI ignores the project address and writes one line to stderr
+with the reason. A credential without an address stays available only in the
+CLI process. Relay and Relayhistory each use only their own `.env` connection;
+a credential from the launching environment takes precedence within its service.
+A saved credential keeps its saved address. To choose an
+address explicitly, set it in the launching environment. Runtime options,
+executable paths and install locations must also be set in the launching
+environment. Unrelated `.env` entries, such as `POSTHOG_*` or `NODE_OPTIONS`,
+are ignored without a warning. The file command does not use `RELAYFILE_URL` or
+`RELAYFILE_TOKEN` from a project `.env`; set them in the launching environment
+instead. Workflow child processes do not inherit project `.env` connections.
+Set a workflow's connection in its launch environment or its own configuration.
 
 `workspace create`, `join`, and `switch` select a named workspace globally and
 pin it to the current project. A changed selection records the old name, so an

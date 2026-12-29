@@ -55,6 +55,54 @@ pub const LOADED_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a send waits for the list, and then for the turn to start.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// How many characters of a WebSocket close reason an error carries.
+const CLOSE_REASON_CHARS: usize = 200;
+
+/// `Codex app-server closed the proxy`, with what is known of why. The
+/// close frame's reason is redacted and bounded as the proxy's stderr is:
+/// the error can travel on to a release or delivery failure.
+pub(crate) fn closed_error(websocket: Option<String>, proxy: Option<String>) -> io::Error {
+    let mut message = String::from("Codex app-server closed the proxy");
+    if let Some(reason) = websocket {
+        let reason: String = crate::relay::harness::diagnostics::redact_uncapped(&reason)
+            .chars()
+            .take(CLOSE_REASON_CHARS)
+            .collect();
+        message.push_str(&format!(" (WebSocket close {reason})"));
+    }
+    if let Some(reason) = proxy {
+        message.push_str(&format!(" (proxy {reason})"));
+    }
+    io::Error::new(ErrorKind::UnexpectedEof, message)
+}
+
+/// Whether a failed write means the proxy has gone: its input is closed.
+fn proxy_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::WriteZero | ErrorKind::ConnectionReset
+    )
+}
+
+/// Writes `bytes` to the proxy by `deadline`. A proxy that has gone says
+/// why, as a read that finds it closed does, keeping the write's error
+/// kind; any other failure (a timeout) is returned as it is.
+fn write_to(
+    stream: &mut dyn ProxyStream,
+    websocket: Option<String>,
+    bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    stream.write_all(bytes, deadline).map_err(|error| {
+        if proxy_gone(&error) {
+            let closed = closed_error(websocket, stream.closed_reason(deadline));
+            io::Error::new(error.kind(), closed.to_string())
+        } else {
+            error
+        }
+    })
+}
+
 /// The threads a `thread/loaded/list` response (id 2) names.
 pub fn decode_loaded(payload: &[u8]) -> Option<BTreeSet<String>> {
     let value: Value = serde_json::from_slice(payload).ok()?;
@@ -104,7 +152,7 @@ impl<'a> Client<'a> {
         deadline: Instant,
         experimental: bool,
     ) -> io::Result<Client<'a>> {
-        stream.write_all(&upgrade_request(&random()?), deadline)?;
+        write_to(stream, None, &upgrade_request(&random()?), deadline)?;
         let mut client = Client {
             stream,
             decoder: Decoder::default(),
@@ -128,22 +176,20 @@ impl<'a> Client<'a> {
 
     fn send(&mut self, message: &Value, deadline: Instant) -> io::Result<()> {
         let payload = serde_json::to_vec(message).map_err(io::Error::other)?;
-        self.stream.write_all(&frame(&payload, random()?), deadline)
+        self.write(&frame(&payload, random()?), deadline)
+    }
+
+    fn write(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+        write_to(self.stream, self.decoder.close_reason(), bytes, deadline)
     }
 
     fn read(&mut self, deadline: Instant) -> io::Result<()> {
         if self.decoder.is_closed() {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "Codex app-server closed the proxy",
-            ));
+            return Err(self.closed(deadline));
         }
         let chunk = self.stream.read(deadline)?;
         if chunk.is_empty() {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "Codex app-server closed the proxy",
-            ));
+            return Err(self.closed(deadline));
         }
         let payloads = self.decoder.consume(&chunk).map_err(|_| {
             io::Error::new(
@@ -152,7 +198,7 @@ impl<'a> Client<'a> {
             )
         })?;
         for ping in self.decoder.take_pings() {
-            self.stream.write_all(
+            self.write(
                 &control_frame(0x0A, &ping, random()?),
                 Instant::now() + Duration::from_secs(1),
             )?;
@@ -170,6 +216,15 @@ impl<'a> Client<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The proxy ended: the error says why, as far as the WebSocket close
+    /// frame and the proxy process (its exit status and stderr) tell.
+    fn closed(&mut self, deadline: Instant) -> io::Error {
+        closed_error(
+            self.decoder.close_reason(),
+            self.stream.closed_reason(deadline),
+        )
     }
 
     fn into_state(self) -> ClientState {
@@ -460,6 +515,8 @@ pub struct StartedThread {
 /// What a thread start does beyond starting the thread.
 #[derive(Clone, Copy, Default)]
 pub struct StartOptions<'a> {
+    pub model: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
     /// Told the thread's id once it is usable, before its first turn, so a
     /// caller that stops in between still knows the thread.
     pub created: Option<&'a dyn Fn(&str)>,
@@ -506,6 +563,13 @@ fn start_thread_state(
         Access::Full => full_access_params(&mut client, directory, deadline)?,
     };
     params["cwd"] = json!(directory);
+    if let Some(model) = options.model {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = options.reasoning_effort {
+        // Preserve any per-tool overrides set by full_access_params.
+        params["config"]["model_reasoning_effort"] = json!(effort);
+    }
     let method = match options.fork {
         Some(source) => {
             params["threadId"] = json!(source);
@@ -594,11 +658,7 @@ fn full_access_params(
 /// Adds to `overrides` what makes every tool of each entry of `table`
 /// (`mcp_servers` or `apps`, as Codex's effective config lists them)
 /// approve without asking. `apps._default` is set apart.
-fn approve_tools(
-    overrides: &mut Value,
-    table: &str,
-    entries: &serde_json::Map<String, Value>,
-) {
+fn approve_tools(overrides: &mut Value, table: &str, entries: &serde_json::Map<String, Value>) {
     // Each tool policy set explicitly (`tools.<tool>.approval_mode`) and,
     // for an app, each connected account's default
     // (`links.<link>.default_tools_approval_mode`).
@@ -653,9 +713,7 @@ fn approve_tools(
             if let Some(map) = overrides.as_object_mut() {
                 map.remove("apps._default.default_tools_approval_mode");
             }
-            let default = table_value
-                .entry("_default")
-                .or_insert_with(|| json!({}));
+            let default = table_value.entry("_default").or_insert_with(|| json!({}));
             if !default.is_object() {
                 *default = json!({});
             }
@@ -1015,6 +1073,100 @@ pub(crate) mod tests {
         let mut decoder = Decoder::default();
         assert!(decoder.consume(&closed).unwrap().is_empty());
         assert!(decoder.is_closed());
+    }
+
+    #[test]
+    fn a_close_frame_says_why_the_app_server_closed() {
+        let mut decoder = Decoder::default();
+        assert_eq!(decoder.close_reason(), None);
+        let mut data = UPGRADED.to_vec();
+        let reason = b"\x03\xf3server shutting down";
+        data.extend([0x88, reason.len() as u8]);
+        data.extend(reason);
+        decoder.consume(&data).unwrap();
+        assert_eq!(
+            decoder.close_reason().as_deref(),
+            Some("code 1011: server shutting down")
+        );
+        let message = closed_error(
+            decoder.close_reason(),
+            Some("exit status 0; stderr empty".into()),
+        )
+        .to_string();
+        assert_eq!(
+            message,
+            "Codex app-server closed the proxy (WebSocket close code 1011: server shutting down) (proxy exit status 0; stderr empty)"
+        );
+        assert_eq!(
+            closed_error(None, None).to_string(),
+            "Codex app-server closed the proxy"
+        );
+    }
+
+    /// A proxy that exited before taking any input: every write fails as
+    /// `kind` does, and it can say why it closed.
+    struct GoneProxy {
+        kind: ErrorKind,
+        asked: Option<Instant>,
+    }
+
+    impl ProxyStream for GoneProxy {
+        fn write_all(&mut self, _: &[u8], _: Instant) -> io::Result<()> {
+            Err(io::Error::new(self.kind, "write failed"))
+        }
+
+        fn read(&mut self, _: Instant) -> io::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn closed_reason(&mut self, deadline: Instant) -> Option<String> {
+            self.asked = Some(deadline);
+            Some("exit status 1; stderr: Error: no control socket".into())
+        }
+    }
+
+    // Devin, Greptile and CodeRabbit on #2569: a proxy gone before the
+    // upgrade is written says why, as one found closed by a read does.
+    #[test]
+    fn a_write_to_a_gone_proxy_says_why_it_closed() {
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::WriteZero,
+            ErrorKind::ConnectionReset,
+        ] {
+            let mut gone = GoneProxy { kind, asked: None };
+            let error = try_loaded_threads(&mut gone, Duration::from_secs(5)).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(
+                error.to_string(),
+                "Codex app-server closed the proxy (proxy exit status 1; stderr: Error: no control socket)"
+            );
+            // Asked with the caller's deadline, not a fresh one.
+            assert!(gone.asked.unwrap() <= Instant::now() + Duration::from_secs(5));
+        }
+        // A write that timed out is not a closed proxy: it is left as it is.
+        let mut slow = GoneProxy {
+            kind: ErrorKind::TimedOut,
+            asked: None,
+        };
+        let error = try_loaded_threads(&mut slow, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "write failed");
+        assert_eq!(slow.asked, None);
+    }
+
+    #[test]
+    fn a_close_reason_is_redacted_and_bounded() {
+        let message = closed_error(
+            Some(format!(
+                "code 1011: Authorization: Bearer sk-live-abcdefghijklmnop {}",
+                "x".repeat(500)
+            )),
+            None,
+        )
+        .to_string();
+        assert!(!message.contains("sk-live-abcdefghijklmnop"), "{message}");
+        assert!(message.chars().count() < 300, "{message}");
     }
 
     #[test]
@@ -1489,6 +1641,37 @@ pub(crate) mod tests {
         assert_eq!(thread, THREAD);
         assert!(!before.iter().any(|m| m == "turn/start"));
         assert!(started.turn.is_ok());
+    }
+
+    #[test]
+    fn spawn_options_preserve_access_and_set_thread_defaults() {
+        for access in [Access::Full, Access::Workspace] {
+            let mut server = spawning_server();
+            start_thread(
+                &mut server,
+                "/tmp",
+                access,
+                "hello",
+                "m1",
+                SEND_TIMEOUT,
+                StartOptions {
+                    model: Some("gpt-6.3-astra"),
+                    reasoning_effort: Some("ultra"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let seen = server.seen.lock().unwrap();
+            let params = &seen.iter().find(|r| r["method"] == "thread/start").unwrap()["params"];
+            assert_eq!(params["model"], "gpt-6.3-astra");
+            assert_eq!(params["config"]["model_reasoning_effort"], "ultra");
+            if access == Access::Full {
+                assert_eq!(
+                    params["config"]["apps._default.default_tools_approval_mode"],
+                    "approve"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2221,7 +2404,10 @@ pub(crate) mod tests {
             "full-message-id-123"
         );
         let notice = await_notice(THREAD);
-        assert_eq!(notice.description, "Codex requests permission to run a command. Command text is withheld because it may contain credentials.");
+        assert_eq!(
+            notice.description,
+            "Codex requests permission to run a command.\n```\ncargo test\n```"
+        );
         assert_eq!(
             drive::answer(
                 THREAD,
@@ -2298,7 +2484,7 @@ pub(crate) mod tests {
 
     #[test]
     fn owner_only_tool_confirmation_rejects_requester_and_accepts_owner_choice() {
-        const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bdb7e";
+        const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bdb7f";
         let server = FakeAppServer::new(|request| match request["method"].as_str() {
             Some("thread/loaded/list") => {
                 Some(server_frame(&json!({"id":2,"result":{"data":[THREAD]}})))

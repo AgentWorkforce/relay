@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { RelayPlacementError } from '@agent-relay/sdk';
 
 import { runSdk, withSdkDefaults, type SdkCommandDeps } from './sdk-command.js';
+import { ManagedCliInstallError } from './managed-cli-install.js';
 
 // relay#1751 CodeRabbit thread / relay#1563: `runSdk` prints a structured
 // error body for `RelayPlacementError`, including `err.receipt`. That
@@ -115,5 +116,15 @@ describe('runSdk structured error output', () => {
 
     expect(sdkDeps.exit).toHaveBeenCalledWith(1);
     expect(errors.join('\n')).toBe('boom');
+  });
+
+  it('does not describe an npm install failure as a Relay server failure', async () => {
+    const { deps: sdkDeps, errors } = deps();
+    await runSdk(sdkDeps, async () => {
+      throw new ManagedCliInstallError('Installing Relay for MCP failed. npm error code ECONNREFUSED');
+    });
+    expect(sdkDeps.exit).toHaveBeenCalledWith(1);
+    expect(errors.join('\n')).toContain('Installing Relay for MCP failed');
+    expect(errors.join('\n')).not.toContain('Could not reach the Relay server');
   });
 });

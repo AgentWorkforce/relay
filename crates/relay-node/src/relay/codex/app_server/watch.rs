@@ -297,21 +297,34 @@ impl Watch {
     /// process the app-server started for it. The first process to match
     /// binds the command; any other is refused from then on.
     pub(crate) fn vouch(&mut self, thread: &str, call: &str, spawned: &Spawned) -> bool {
+        self.vouch_diagnostic(thread, call, spawned).is_ok()
+    }
+
+    fn vouch_diagnostic(
+        &mut self,
+        thread: &str,
+        call: &str,
+        spawned: &Spawned,
+    ) -> Result<(), &'static str> {
         let Some(command) = self.running.get_mut(call) else {
-            return false;
+            return Err("codex_watch_call_not_announced");
         };
-        let matches = command.thread.eq_ignore_ascii_case(thread)
-            && (spawned.start_ms - command.started_ms).abs() <= START_SKEW_MS
-            && runs_command(&command.argv, &spawned.argv);
-        if !matches {
-            return false;
+        if !command.thread.eq_ignore_ascii_case(thread) {
+            return Err("codex_watch_thread_mismatch");
+        }
+        if (spawned.start_ms - command.started_ms).abs() > START_SKEW_MS {
+            return Err("codex_watch_start_time_mismatch");
+        }
+        if !runs_command(&command.argv, &spawned.argv) {
+            return Err("codex_watch_command_mismatch");
         }
         match command.bound {
             None => {
                 command.bound = Some((spawned.pid, spawned.start));
-                true
+                Ok(())
             }
-            Some(bound) => bound == (spawned.pid, spawned.start),
+            Some(bound) if bound == (spawned.pid, spawned.start) => Ok(()),
+            Some(_) => Err("codex_watch_already_bound"),
         }
     }
 
@@ -430,7 +443,15 @@ pub fn ensure(executable: &Path, home: &Path, sqlite_home: &Path) {
         let shared = Arc::clone(shared);
         let spawned = std::thread::Builder::new()
             .name("codex-command-watch".into())
-            .spawn(move || run(&shared, &SystemRunner));
+            .spawn(move || {
+                // Trust is checked again at each launch: a Codex trusted only
+                // through a watched home's grant (Linux) is not run once that
+                // grant is withdrawn.
+                let table = crate::relay::process::SystemProcesses::default();
+                run(&shared, &SystemRunner, &|executable: &Path| {
+                    crate::relay::process::ProcessTable::is_trusted_codex(&table, executable)
+                })
+            });
         if let Err(error) = spawned {
             crate::relay::diagnostics::write(format_args!(
                 "codex command watch did not start: {error}"
@@ -444,21 +465,43 @@ pub fn ensure(executable: &Path, home: &Path, sqlite_home: &Path) {
 /// (see [`Watch::vouch`]), waiting up to `wait` for the announcement. False
 /// while the watcher is not connected.
 pub fn vouch(thread: &str, call: &str, spawned: &Spawned, wait: Duration) -> bool {
+    vouch_diagnostic(thread, call, spawned, wait).is_ok()
+}
+
+pub(crate) fn vouch_diagnostic(
+    thread: &str,
+    call: &str,
+    spawned: &Spawned,
+    wait: Duration,
+) -> Result<(), &'static str> {
     if !is_call_id(call) {
-        return false;
+        return Err("codex_watch_call_id_invalid");
     }
-    let shared = shared();
+    vouch_from(shared(), thread, call, spawned, wait)
+}
+
+fn vouch_from(
+    shared: &Shared,
+    thread: &str,
+    call: &str,
+    spawned: &Spawned,
+    wait: Duration,
+) -> Result<(), &'static str> {
     let deadline = Instant::now() + wait;
     let mut watch = shared.watch.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(current) = watch.as_mut() {
             if current.running.contains_key(call) {
-                return current.vouch(thread, call, spawned);
+                return current.vouch_diagnostic(thread, call, spawned);
             }
         }
         let now = Instant::now();
         if now >= deadline {
-            return false;
+            return Err(if watch.is_none() {
+                "codex_watch_disconnected"
+            } else {
+                "codex_watch_call_not_announced"
+            });
         }
         watch = shared
             .changed
@@ -541,17 +584,10 @@ pub(crate) fn seed_turn(thread: &str, call: &str, argv: &[&str], started_ms: i64
     }
 }
 
-fn run(shared: &Shared, runner: &dyn CodexRunner) {
+fn run(shared: &Shared, runner: &dyn CodexRunner, trusted: &dyn Fn(&Path) -> bool) {
     let mut failures = 0usize;
     loop {
-        let outcome = match current_target(shared) {
-            Some(target) => runner
-                .proxy_in_home(&target.executable, &target.home, &target.sqlite_home)
-                .and_then(|mut stream| {
-                    watch_until_closed(shared, stream.as_mut(), &target, &mut failures)
-                }),
-            None => Err(io::Error::new(ErrorKind::NotFound, "no Codex to ask")),
-        };
+        let outcome = connect(shared, runner, trusted, &mut failures);
         *shared.watch.lock().unwrap_or_else(|e| e.into_inner()) = None;
         shared
             .answers
@@ -575,6 +611,33 @@ fn run(shared: &Shared, runner: &dyn CodexRunner) {
         std::thread::sleep(RECONNECT[failures.min(RECONNECT.len() - 1)]);
         failures += 1;
     }
+}
+
+/// Launches the proxy for the current target and watches over it. A target
+/// whose executable is no longer a trusted Codex is cleared, not launched:
+/// discovery sets it again once a trusted app-server is found.
+fn connect(
+    shared: &Shared,
+    runner: &dyn CodexRunner,
+    trusted: &dyn Fn(&Path) -> bool,
+    failures: &mut usize,
+) -> io::Result<()> {
+    let Some(target) = current_target(shared) else {
+        return Err(io::Error::new(ErrorKind::NotFound, "no Codex to ask"));
+    };
+    if !trusted(&target.executable) {
+        let mut current = shared.target.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_ref() == Some(&target) {
+            *current = None;
+        }
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "the shared app-server's Codex is no longer trusted",
+        ));
+    }
+    runner
+        .proxy_in_home(&target.executable, &target.home, &target.sqlite_home)
+        .and_then(|mut stream| watch_until_closed(shared, stream.as_mut(), &target, failures))
 }
 
 /// Watches over one proxy connection until it fails, or until the target

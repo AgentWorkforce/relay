@@ -25,10 +25,11 @@
     "GEMINI.md",
     "hooks",
     "relay-server.js",
+    "relay-launch.js",
     "README.md"
   ],
   "scripts": {
-    "check": "node --check relay-server.js && sh -n hooks/after-tool-inbox.sh && sh -n hooks/after-agent-inbox.sh && sh -n hooks/before-model-inject.sh && sh -n hooks/session-start.sh && sh -n hooks/session-end.sh"
+    "check": "node --check relay-server.js && node --check relay-launch.js && node --test relay-launch.test.js && sh -n hooks/after-tool-inbox.sh && sh -n hooks/after-agent-inbox.sh && sh -n hooks/before-model-inject.sh && sh -n hooks/session-start.sh && sh -n hooks/session-end.sh"
   },
   "engines": {
     "node": ">=18.0.0"

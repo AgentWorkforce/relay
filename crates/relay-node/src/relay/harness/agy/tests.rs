@@ -32,6 +32,9 @@ fn adapter(home: &Path, table: Arc<dyn ProcessTable>) -> AgyAdapter {
 
 fn intent(target: Option<&str>, process: Option<SpawnedProcess>) -> Intent {
     Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: "inv-1".into(),
         gate_launch: false,
         name: "a1".into(),
@@ -447,6 +450,10 @@ done
         agy.executable = Some(executable);
         agy.antigravity = Some(AntigravityConfig::from_env(&|_| None, &root));
         let launch = Launch {
+            model_options: crate::relay::spawn::wire::ModelOptions {
+                model: Some("gemini".into()),
+                reasoning_effort: Some("medium".into()),
+            },
             harness: ID,
             name: "a1".into(),
             text: text.into(),
@@ -455,6 +462,7 @@ done
             message_id: "first".into(),
             session_id: LAUNCH.into(),
             fork: None,
+            account: None,
         };
         let started = Mutex::new(Vec::new());
         let launched = agy
@@ -519,7 +527,13 @@ done
         let args = std::fs::read_to_string(spawned.workspace.join("args")).unwrap();
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
-            arguments(true),
+            [
+                ["--model", "gemini", "--effort", "medium"]
+                    .map(String::from)
+                    .to_vec(),
+                arguments(true)
+            ]
+            .concat(),
             "started in its workspace as asked"
         );
         assert_eq!(
@@ -687,6 +701,7 @@ done
         let mut agy = adapter(&root, table.clone());
         agy.executable = Some(executable);
         let launch = Launch {
+            model_options: Default::default(),
             harness: ID,
             name: "a1".into(),
             text: "the task".into(),
@@ -695,6 +710,7 @@ done
             message_id: "first".into(),
             session_id: LAUNCH.into(),
             fork: None,
+            account: None,
         };
         let process = Mutex::new(None);
         let error = agy

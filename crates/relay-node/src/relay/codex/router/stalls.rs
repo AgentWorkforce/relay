@@ -47,7 +47,18 @@ impl CodexRouter {
         text: &str,
         spawned: bool,
     ) -> InjectOutcome {
-        self.wait_for_turn_checked(thread, message_id, text, spawned, None)
+        self.wait_for_turn_inner(thread, message_id, text, spawned, true, None)
+    }
+
+    pub(crate) fn wait_for_turn_with(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        spawned: bool,
+        allow_recovery: bool,
+    ) -> InjectOutcome {
+        self.wait_for_turn_inner(thread, message_id, text, spawned, allow_recovery, None)
     }
 
     pub(crate) fn wait_for_turn_checked(
@@ -58,6 +69,20 @@ impl CodexRouter {
         spawned: bool,
         admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
     ) -> InjectOutcome {
+        self.wait_for_turn_inner(thread, message_id, text, spawned, true, admit)
+    }
+
+    fn wait_for_turn_inner(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        spawned: bool,
+        allow_recovery: bool,
+        admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
+    ) -> InjectOutcome {
+        // Another Codex home's turns are never steered or interrupted.
+        let allow_recovery = allow_recovery && self.recovery;
         let waiting = || InjectOutcome::Waiting(BUSY.into());
         let progress = self.routes.progress(thread);
         let now = (self.now)();
@@ -66,7 +91,8 @@ impl CodexRouter {
             let watch = stalls.entry(thread.into()).or_default();
             watch.refresh(progress.clone(), now);
             watch.waiting(message_id, now);
-            if watch.recovering
+            if !allow_recovery
+                || watch.recovering
                 || watch.interrupted
                 || watch.in_doubt
                 || watch.report(now, self.stall_timing.stall).is_none()

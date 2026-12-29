@@ -55,6 +55,8 @@ pub struct ReportBack {
     pub final_answer: bool,
     /// Whether the recipient needs Codex's macOS tool-shell guidance.
     pub codex: bool,
+    /// A confined OpenCode session reaches the inbox through plugin tools.
+    pub opencode_owner_tools: bool,
 }
 
 impl ReportBack {
@@ -73,6 +75,7 @@ impl ReportBack {
         let runs_commands = full_access || harness != crate::relay::harness::opencode::ID;
         ReportBack {
             requester,
+            opencode_owner_tools: !runs_commands && socket.is_some(),
             socket: socket.filter(|_| runs_commands),
             probe,
             message_ref: MessageRef::of(message_id),
@@ -93,6 +96,41 @@ impl ReportBack {
             "[via Agent Relay — spawned as @{name} ({address}){from} · ref {}]",
             self.message_ref
         )
+    }
+
+    /// Access to the owner inbox is independent of the spawn requester.
+    pub(super) fn owner_rule(&self) -> String {
+        use crate::relay::hosted_mcp;
+        if self.opencode_owner_tools {
+            return "Raise blockers immediately through your owner's Agent Relay inbox if both owner-inbox tools \
+                    are available in this session. Use the ask_owner_question tool with a unique \
+                    idempotency key and severity \"blocking\" when dependent work has stopped, \
+                    \"urgent\" when the answer is time-sensitive, or \"normal\". Set yes_no for a yes/no \
+                    question; for other fixed answers give 2–10 choices, with multi_select or \
+                    allow_other when they apply, and expires_in_minutes to wait longer than 60 \
+                    minutes. Never ask your owner a question in your chat output. Reuse the key on \
+                    retry, and use a new key to ask again once it reads expired. Keep the returned ID and use get_owner_question to check \
+                    the answer; its choice_ids name the chosen answers. If either tool is missing \
+                    or returns an error, immediately report the blocker and the missing tool or error to \
+                    whoever assigned the work."
+                .into();
+        }
+        let probe = self
+            .probe
+            .clone()
+            .or_else(crate::relay::outbound::fetch::probe_executable);
+        let Some(rule) = self
+            .socket
+            .as_deref()
+            .and_then(|socket| hosted_mcp::socket_owner_rule(socket, probe.as_deref(), false))
+        else {
+            return hosted_mcp::OWNER_RULE_IF_AVAILABLE.to_owned();
+        };
+        if self.codex {
+            hosted_mcp::with_socket_shell_guidance(rule, SessionKind::Codex)
+        } else {
+            rule
+        }
     }
 
     /// The lines after the header: how to message the requester (or any
@@ -511,6 +549,7 @@ mod tests {
             message_ref: "0123456789ab".into(),
             final_answer: true,
             codex: false,
+            opencode_owner_tools: false,
         }
     }
 
@@ -566,6 +605,20 @@ mod tests {
     }
 
     #[test]
+    fn spawned_sessions_are_told_how_to_raise_blockers_even_without_a_requester() {
+        let mut spawned = report(None, Some("/tmp/relay.sock"));
+        spawned.probe = Some("/tmp/agent-relay-probe".into());
+        let text =
+            crate::relay::spawn::first_text("worker", "worker@test", "Review this.", &spawned);
+        assert!(text.contains("Raise blockers immediately"));
+        assert!(text.contains("\"urgent\" when the answer is time-sensitive, or \"normal\""));
+        assert!(text.contains("--yes-no"));
+        assert!(text.contains("ask-owner-question --socket /tmp/relay.sock"));
+        assert!(text.contains("get-owner-question --socket /tmp/relay.sock"));
+        assert!(text.ends_with("\n\nReview this."));
+    }
+
+    #[test]
     fn only_a_harness_whose_final_answer_is_read_is_promised_it_is_sent() {
         use crate::relay::harness::{codex, devin, grok, muse, opencode};
         let socket = Some(PathBuf::from("/run/user/1000/agent-relay/relay.sock"));
@@ -611,6 +664,12 @@ mod tests {
             false,
         );
         assert_eq!(confined.lines(), None);
+        let rule = confined.owner_rule();
+        assert!(rule.contains("ask_owner_question tool"));
+        assert!(rule.contains("get_owner_question"));
+        assert!(rule.contains("If either tool is missing or returns an error"));
+        assert!(!rule.contains('+'));
+        assert!(!rule.contains("--socket"));
         let open = ReportBack::new(
             opencode::ID,
             "spawn-inv_1",
@@ -797,6 +856,7 @@ mod tests {
             message_ref: MessageRef::of("spawn-inv_1"),
             final_answer: true,
             codex: false,
+            opencode_owner_tools: false,
         };
         let text =
             crate::relay::spawn::first_text("w1", "w1@mac-desktop", "Write the README", &report);

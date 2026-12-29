@@ -512,6 +512,64 @@ mod tests {
         (home, core, registration)
     }
 
+    /// The reply lines a packaged profile build gives its Codex chats name
+    /// that profile's own MCP entry, in channel posts and DMs alike; other
+    /// sessions keep the stock entry.
+    #[tokio::test]
+    async fn a_profile_builds_codex_replies_name_its_own_mcp_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(
+                home.path().join("core.com.agentrelay.desktop.alpha.sock"),
+            )
+            .unwrap(),
+            home: home.path().into(),
+            app_data_dir: home.path().join("com.agentrelay.desktop.alpha"),
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "channel-test".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        let (core, _) = Core::with_plugins(config, crate::relay::daemon::Plugins::default());
+        let registration = |name: &str, kind: &str, id: &str| -> Registration {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "agentID": format!("agent-{name}"),
+                "target": {"kind": kind, "id": id}, "title": "API",
+                "baseURL": "http://127.0.0.1:1", "registeredAt": "2026-11-17T00:00:00Z",
+                "mcp": crate::relay::hosted_mcp::SERVER_NAME,
+            }))
+            .unwrap()
+        };
+        let codex = registration("codex-api", "codex", "thread-1");
+        let claude = registration("claude-api", "claude-terminal", "claude-1");
+        for row in [&codex, &claude] {
+            assert!(core
+                .store
+                .update(|store| store.add(row.clone(), Secret::new("token")))
+                .unwrap());
+        }
+        let dm = Delivery {
+            id: "d-1".into(),
+            message_id: "m-1".into(),
+            sender: Some("alice".into()),
+            ..Delivery::default()
+        };
+        for (row, server) in [(&codex, "agent-relay-alpha"), (&claude, "agent-relay")] {
+            let channel = core
+                .channel_prompt_lines(row, "swarm", &[post("1", "alice")])
+                .await;
+            let dm = core.dm_reply_lines(row, &dm).await.unwrap();
+            for lines in [channel, dm] {
+                assert!(lines.contains(&format!("({server} MCP")), "{lines}");
+                if server != "agent-relay" {
+                    assert!(!lines.contains("agent-relay MCP"), "{lines}");
+                }
+            }
+        }
+    }
+
     fn post(id: &str, sender: &str) -> Delivery {
         Delivery {
             id: id.into(),

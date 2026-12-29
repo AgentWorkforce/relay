@@ -1,0 +1,10 @@
+{
+  "number": 2583,
+  "title": "fix(relay-node): identify OpenCode 2 shell replies (supersedes #2549)",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-28T09:47:05Z",
+  "mergeCommit": "ea0d6b35ef0ec51c7f79250cb497c1544cc6454c",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

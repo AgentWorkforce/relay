@@ -45,6 +45,28 @@ afterEach(() => {
 });
 
 describe('cloud worker register token sources', () => {
+  it.each(['', '   ', '${CLOUD_URL}'])(
+    'refuses an empty or unresolved --base-url %j before reading an enrollment token',
+    async (baseUrl) => {
+      const { program, fetchImpl } = harness();
+      await expect(
+        program.parseAsync([
+          'node',
+          'relay',
+          'cloud',
+          'worker',
+          'register',
+          '--name',
+          'fixture',
+          '--base-url',
+          baseUrl,
+          '--token',
+          'fixture-private-enrollment-token',
+        ])
+      ).rejects.toThrow(/--base-url needs a server URL/);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
+  );
   it.each(['legacy', 'file', 'stdin'])(
     'passes %s input only through the official registration API',
     async (source) => {

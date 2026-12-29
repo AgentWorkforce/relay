@@ -67,14 +67,19 @@ pub(super) fn threads(
         {
             continue;
         }
-        if let Some(backend) = t3_code::windows_backend(table, uid, process.parent) {
-            if table.process(pid) == Some(process) && !table.zombie(pid) {
-                backends
-                    .entry(backend.process.pid)
-                    .or_insert_with(|| (backend, BTreeSet::new()))
-                    .1
-                    .insert(pid);
+        match t3_code::windows_backend_for_agent(table, uid, pid, &|_| false) {
+            Ok(backend) => {
+                if table.process(pid) == Some(process) && !table.zombie(pid) {
+                    backends
+                        .entry(backend.process.pid)
+                        .or_insert_with(|| (backend, BTreeSet::new()))
+                        .1
+                        .insert(pid);
+                } else {
+                    t3_code::rejected("codex", pid, "agent incarnation changed or exited");
+                }
             }
+            Err(reason) => t3_code::rejected("codex", pid, reason),
         }
     }
 
@@ -90,15 +95,26 @@ pub(super) fn threads(
                 .iter()
                 .all(|pid| profile_matches(config, table, *pid))
         {
+            t3_code::rejected(
+                "codex",
+                backend.process.pid,
+                "ambiguous app-server or profile mismatch",
+            );
             continue;
         }
         let Some(database) = database(table, &backend) else {
+            t3_code::rejected("codex", backend.process.pid, "no unique live catalog file");
             continue;
         };
         let Some(base) = database.parent().and_then(Path::parent) else {
             continue;
         };
         let Some(bindings) = bindings(&database, ids) else {
+            t3_code::rejected(
+                "codex",
+                backend.process.pid,
+                "catalog unavailable or unsupported schema",
+            );
             continue;
         };
         let host = Host {
@@ -106,6 +122,11 @@ pub(super) fn threads(
             base: base.to_owned(),
         };
         if !host.current_runtime(table) {
+            t3_code::rejected(
+                "codex",
+                host.backend.process.pid,
+                "backend runtime or listener proof mismatch",
+            );
             continue;
         }
         for (native, id, active) in bindings {
@@ -121,6 +142,11 @@ pub(super) fn threads(
             if first.is_some_and(|holder| !servers.contains(&holder.pid))
                 || writers.any(|holder| !servers.contains(&holder.pid))
             {
+                t3_code::rejected(
+                    "codex",
+                    host.backend.process.pid,
+                    "thread writer belongs to another process",
+                );
                 continue;
             }
             if (active || first.is_some())
@@ -133,6 +159,11 @@ pub(super) fn threads(
                             && proof.current(table, uid, &config.home)
                     })
             {
+                t3_code::rejected(
+                    "codex",
+                    host.backend.process.pid,
+                    "active thread lacks current app-server proof",
+                );
                 continue;
             }
             found.insert(
@@ -546,6 +577,60 @@ mod tests {
             let ids = BTreeSet::from([NATIVE.into(), SIBLING.into()]);
             let held = processes::process_sessions(&self.table, 42, &ids);
             threads(&self.config, &self.table, 42, &ids, &held)
+        }
+    }
+
+    #[test]
+    fn windows_t3_wrapper_ancestry_preserves_thread_proofs() {
+        for (wrappers, accepted) in [
+            (vec![], true),
+            (vec!["cmd.exe"], true),
+            (vec!["node.exe", "cmd.exe"], true),
+            (vec!["cmd.exe"; 4], true),
+            (vec!["cmd.exe"; 5], false),
+            (vec!["foreign.exe"], false),
+        ] {
+            let mut fixture = Fixture::new();
+            let mut parent = 11;
+            for (index, wrapper) in wrappers.iter().rev().enumerate() {
+                let pid = 20 + index as i32;
+                fixture.table.insert(
+                    pid,
+                    FakeProcess {
+                        parent,
+                        uid: 42,
+                        start: 11,
+                        executable: Some(format!(r"C:\Program Files\nodejs\{wrapper}").into()),
+                        arguments: vec![
+                            (*wrapper).into(),
+                            r"C:\npm\node_modules\.bin\..\@openai\codex\bin\codex.js".into(),
+                            "app-server".into(),
+                        ],
+                        ..Default::default()
+                    },
+                );
+                parent = pid;
+            }
+            fixture.server.parent = parent;
+            fixture.table.insert(12, fixture.server.clone());
+            assert_eq!(!fixture.targets().is_empty(), accepted, "{wrappers:?}");
+            if !wrappers.is_empty() && accepted {
+                fixture.table.insert(99, fixture.server.clone());
+                assert!(
+                    fixture.targets().is_empty(),
+                    "two app-servers behind wrappers"
+                );
+                fixture.table.processes.lock().unwrap().remove(&99);
+                fixture
+                    .table
+                    .processes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&parent)
+                    .unwrap()
+                    .uid = 99;
+                assert!(fixture.targets().is_empty(), "different wrapper uid");
+            }
         }
     }
 

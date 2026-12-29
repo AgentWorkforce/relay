@@ -269,6 +269,22 @@ mod tests {
         assert!(input(serde_json::to_vec(&relay).unwrap().as_slice(), "before").is_none());
     }
 
+    /// The Copilot CLI 1.0.112's own `preToolUse` input for `ask_user` (its
+    /// `elicitation` form, captured live) is forwarded whole.
+    #[test]
+    fn before_forwards_the_cli_form_ask_user() {
+        for fixture in [
+            include_str!("../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user.json"),
+            include_str!("../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user-form.json"),
+        ] {
+            let payload = serde_json::from_str::<Value>(fixture).unwrap()["input"].clone();
+            let value = input(serde_json::to_vec(&payload).unwrap().as_slice(), "before").unwrap();
+            assert_eq!(value["toolName"], "ask_user");
+            assert_eq!(value["toolArgs"], payload["toolArgs"]);
+            assert_eq!(value["sessionId"], payload["sessionId"]);
+        }
+    }
+
     #[test]
     fn before_rejects_empty_and_unrelated_names_without_creating_a_call() {
         for name in [
