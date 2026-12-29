@@ -139,6 +139,38 @@ export interface RelayStoredAttachment {
   sizeBytes?: wire.FileAttachment['size_bytes'];
 }
 
+/** A stored Relaycast file, as returned by `files.upload`/`files.get`. */
+export interface RelayFileInfo {
+  id: wire.FileInfo['id'];
+  filename: wire.FileInfo['filename'];
+  contentType: wire.FileInfo['content_type'];
+  sizeBytes: wire.FileInfo['size_bytes'];
+  status?: NonNullable<wire.FileInfo['status']>;
+  /** Short-lived URL to GET the bytes; present once the upload is complete. */
+  downloadUrl?: string;
+  uploadedBy?: NonNullable<wire.FileInfo['uploaded_by']>;
+  createdAt?: NonNullable<wire.FileInfo['created_at']>;
+}
+
+export interface RelayUploadFileInput {
+  filename: string;
+  /** Defaults to `application/octet-stream`. */
+  contentType?: string;
+  data: Uint8Array | ArrayBuffer;
+}
+
+/** Cancellation and timeout controls for the signed byte-transfer request. */
+export interface RelayFileTransferOptions {
+  signal?: AbortSignal;
+  /** Signed PUT/GET timeout in milliseconds. Defaults to 30 seconds. */
+  timeoutMs?: number;
+}
+
+export interface RelayDownloadedFile {
+  file: RelayFileInfo;
+  data: Uint8Array;
+}
+
 export interface RelayTextAttachment {
   type: 'text';
   text: string;
@@ -220,6 +252,148 @@ export type RelayMessageTarget =
   | { kind: 'group_dm'; conversationId: string }
   | { kind: string; [key: string]: unknown };
 
+/** Action classes a delegate's owner approval may name (wire contract v1). */
+export type RelayDelegationActionClass =
+  | 'merge'
+  /** Pull request operations: target `owner/repo#N:<op>` (`open`, `close`, `reopen`, `label=<name>`, `unlabel=<name>`, `request_review=<login>`, `rerun_ci`, `comment`). */
+  | 'pr_ops'
+  | 'deploy'
+  | 'release'
+  | 'secret_change'
+  | 'destructive'
+  | 'spend'
+  | 'external_comms'
+  /** Approve or deny one pending core request: target `<session agent id>:<ref>:approve` or `:deny`; no conditions. */
+  | 'prompt_approval'
+  /**
+   * Change one setting of the recipient session: target
+   * `<agent id>:<setting>=<value>`, exact. Single use; the recipient redeems
+   * it, then makes the change itself.
+   */
+  | 'config_change'
+  /** Push one commit to a feature branch (`owner/repo:<branch>@<sha40>`) or open a pull request (`owner/repo:pr-open:<head>[-><base>]`). */
+  | 'push';
+
+/** A structured condition Agent Relay Cloud checks when an approval is redeemed. */
+export type RelayDelegationCondition =
+  | { type: 'ci_green' }
+  | { type: 'head_sha'; sha: string }
+  | { type: 'reviews_approved'; min: number }
+  | { type: 'mergeable' }
+  | { type: 'not_before'; at: string };
+
+/** One action an owner approval names. */
+export interface RelayDelegationAction {
+  class: RelayDelegationActionClass;
+  target: string;
+  conditions?: RelayDelegationCondition[];
+  note?: string;
+}
+
+/**
+ * The structured approval a delegate sends with a message, quoting its
+ * owner. Relaycast stores it immutably; recipients never see it unverified.
+ */
+export interface RelayOwnerApprovalInput {
+  ownerId: string;
+  actions: RelayDelegationAction[];
+  quote?: string;
+  quotedAt?: string;
+  quoteSource?: string;
+  expiresAt?: string;
+  approvalRef?: string | null;
+}
+
+/**
+ * A delegate approval this SDK or the recipient's node verified: Agent
+ * Relay Cloud's signed attestation, checked against Cloud's published keys.
+ * Present on a message only when verified.
+ */
+export interface RelayMessageDelegation {
+  verified: true;
+  tier: 'D' | 'O';
+  standing: 'own_owner' | 'code_owner';
+  ownerId: string;
+  ownerDisplay?: string;
+  delegateAgentId: string;
+  grantId: string;
+  approvalId: string;
+  actions: RelayDelegationAction[];
+  singleUse: boolean;
+  /** The owner's words as the delegate quoted them (signed); absent once redacted. */
+  quote?: string;
+  /** When the attestation expires (ISO 8601). */
+  expiresAt: string;
+  jws: string;
+}
+
+export interface RelayDeliveryRecipient {
+  agent_id: string;
+  agent_name: string;
+  delivery_id: string;
+}
+
+/** Provenance reported by Relaycast after a recipient writes v1 evidence. */
+export interface RelayRecordedDeliveryEvidence {
+  message_id: string;
+  delivery_id: string;
+  recipient_agent_id: string;
+  evidence_id: string;
+  adapter: string;
+  session_id: string;
+  turn_id: string | null;
+  source_at: string | null;
+  source_authority: string | null;
+  observed_at: string;
+  recorded_at: string;
+}
+
+/** Persisted sender-scoped evidence, using Relaycast's wire field names. */
+export interface RelaySentDelivery {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  status: string;
+  state: string;
+  created_at: string;
+  delivered_at: string | null;
+  accepted_at: string | null;
+  /** Legacy transport consumers can ACK automatically. This is not semantic acknowledgement. */
+  acked_at: string | null;
+  /** Relaycast's read marker, which can also be written by legacy auto-ACK. */
+  read_at: string | null;
+  /** Attested native acceptance with exact-row settlement. */
+  settlement?: (RelayRecordedDeliveryEvidence & { kind: 'native_accepted' }) | null;
+  /** Independently attested consumption, possibly in a later turn of the same session. */
+  explicit_consume?:
+    | (RelayRecordedDeliveryEvidence & {
+        kind: 'explicit_consume';
+        consume_turn_id?: string;
+      })
+    | null;
+  replied_at: string | null;
+  reply_message_id: string | null;
+  dead_lettered_at: string | null;
+  error: string | null;
+}
+
+/** Persisted disposition returned by a direct send. The response identifies the recipient. */
+export interface RelayDirectSendDelivery {
+  id: string;
+  status: string;
+  state: string;
+  accepted_at: string | null;
+  replied_at: string | null;
+  reply_message_id: string | null;
+  expires_at: string | null;
+  error: string | null;
+}
+
+export interface RelaySentDeliverySnapshot {
+  message_id: string;
+  deliveries: RelaySentDelivery[];
+}
+
 export interface RelayMessage {
   id: wire.MessageWithMeta['id'];
   /** Public identifier for the message; mirrors `id`. */
@@ -230,6 +404,8 @@ export interface RelayMessage {
   target?: RelayMessageTarget;
   channel?: RelayMessageChannelRef;
   conversationId?: string;
+  deliveryRecipients?: RelayDeliveryRecipient[];
+  delivery?: RelayDirectSendDelivery | null;
   threadId?: NonNullable<wire.MessageWithMeta['thread_id']>;
   parentId?: string;
   mode?: RelayMessageMode;
@@ -242,6 +418,8 @@ export interface RelayMessage {
   reactions?: RelayMessageReaction[];
   readByCount?: wire.MessageWithMeta['read_by_count'];
   mentions?: NonNullable<wire.MessageWithMeta['mentions']>;
+  /** A verified delegate approval (`verifyDelegationAttestation`); never set unverified. */
+  delegation?: RelayMessageDelegation;
 }
 
 export interface RelayThread {
@@ -359,6 +537,8 @@ export interface RelayMessageListOptions {
 export interface RelaySendChannelMessageInput {
   channel: string;
   text: string;
+  /** Sent as a delegate, quoting the owner's approval for these actions. */
+  ownerApproval?: RelayOwnerApprovalInput;
   blocks?: RelayMessageBlock[];
   attachments?: RelayMessageAttachmentInput[];
   mode?: RelayMessageMode;
@@ -377,6 +557,8 @@ export interface RelayReplyMessageInput {
 export interface RelaySendDirectMessageInput {
   to: string;
   text: string;
+  /** Sent as a delegate, quoting the owner's approval for these actions. */
+  ownerApproval?: RelayOwnerApprovalInput;
   attachments?: RelayMessageAttachmentInput[];
   mode?: RelayMessageMode;
   idempotencyKey?: string;
@@ -480,6 +662,7 @@ export interface RelayCreateWebhookInput {
 
 export interface RelayEventSubscription {
   id: string;
+  events?: string[];
   event?: string;
   createdAt?: string;
   [key: string]: unknown;
@@ -566,6 +749,8 @@ export interface RelayActionInvocation {
   actionName: string;
   callerId?: string | null;
   callerName?: string | null;
+  handlerNodeId?: string | null;
+  dispatchedNodeId?: string | null;
   input?: Record<string, unknown>;
   output?: Record<string, unknown> | null;
   status: string;
@@ -592,10 +777,7 @@ export type RelayPlacementRejectReason =
   | 'unmapped_repo';
 
 export type RelayPlacementReconcileReason =
-  | 'no_eligible_node'
-  | 'target_offline'
-  | 'unmapped_repo'
-  | 'sandbox_policy_mismatch';
+  'no_eligible_node' | 'target_offline' | 'unmapped_repo' | 'sandbox_policy_mismatch';
 
 export interface RelayPlacementReconcileEvent {
   action: 'queued' | 'failed';
@@ -674,7 +856,7 @@ export interface RelaySpawnPlacementInput {
    * How long to wait for that terminal result. Must exceed the node's own
    * readiness window (the broker's `verify_ready` mode holds the action open
    * for up to 90s, and starts that clock only once the launch completes).
-   * Defaults to 120000; `fleet spawn` enforces a 95000 floor for verified
+   * Defaults to 360000; `fleet spawn` enforces a 95000 floor for verified
    * targeted spawns so the two windows nest.
    */
   confirmTimeoutMs?: number;
@@ -726,9 +908,7 @@ export interface RelayWorkspaceInfo {
  * status).
  */
 export type InboxItemState =
-  | Extract<wire.DeliveryStatus, 'queued' | 'delivered' | 'failed'>
-  | 'deferred'
-  | 'read';
+  Extract<wire.DeliveryStatus, 'queued' | 'delivered' | 'failed'> | 'deferred' | 'read';
 
 export interface InboxItem {
   id: string;
@@ -865,6 +1045,19 @@ export interface RelayMessageReadEvent {
   readAt?: wire.MessageReadEvent['read_at'];
 }
 
+/** A sender receipt is a snapshot invalidation hint. Query the persisted row for current state. */
+export interface RelaySentDeliveryEvent {
+  type: 'sentDelivery';
+  status: 'delivered' | 'acked' | 'replied';
+  deliveryId: string;
+  messageId: string;
+  recipientId: string;
+  recipientName: string;
+  at: string;
+  accepted?: boolean;
+  replyMessageId?: string;
+}
+
 export interface RelayReactionEvent {
   type: 'reactionAdded' | 'reactionRemoved';
   messageId: wire.MessageReactedEvent['message_id'];
@@ -907,6 +1100,7 @@ export type RelayMessagingEvent =
   | RelayChannelArchivedEvent
   | RelayChannelMembershipEvent
   | RelayMessageReadEvent
+  | RelaySentDeliveryEvent
   | RelayReactionEvent
   | RelayActionInvokedEvent
   | RelayConnectionEvent
@@ -937,9 +1131,10 @@ export interface RelayMessagingClient {
     get(name: string): Promise<RelayAgent>;
     register(input: RelayRegisterAgentInput): Promise<RelayAgentRegistration>;
     /**
-     * Register an agent, adopting the existing identity (with a rotated
-     * token) when the name is already taken. Optional: backends without
-     * rotation support fall back to plain `register`.
+     * Compatibility alias for `register`. Current Relaycast SDKs implement it
+     * as create-only registration: an existing name is rejected with
+     * `name_conflict` and its token is not rotated. Optional: when absent,
+     * callers fall back to plain `register`.
      */
     registerOrRotate?(input: RelayRegisterAgentInput): Promise<RelayAgentRegistration>;
     /** Resolve the identity of the agent the client is authenticated as. */
@@ -975,6 +1170,14 @@ export interface RelayMessagingClient {
     send(input: RelaySendChannelMessageInput): Promise<RelayMessage>;
     list(channel: string, options?: RelayMessageListOptions): Promise<RelayMessage[]>;
     get(id: string): Promise<RelayMessage>;
+    /**
+     * Retrieve the persisted per-recipient delivery snapshot using the original
+     * sending agent's credential in the workspace where the message was sent.
+     *
+     * @param messageId - The message ID returned by the original send.
+     * @returns The message ID and its recipient delivery records.
+     */
+    sentDeliveries?(messageId: string): Promise<RelaySentDeliverySnapshot>;
     reply(input: RelayReplyMessageInput): Promise<RelayMessage>;
     direct(input: RelaySendDirectMessageInput): Promise<RelayMessage>;
     groupDirect(input: RelaySendGroupDirectMessageInput): Promise<RelayMessage>;
@@ -1069,6 +1272,16 @@ export interface RelayMessagingClient {
   };
   readonly workspace: {
     info(): Promise<RelayWorkspaceInfo>;
+  };
+  /**
+   * Stored file attachments. `upload` runs the full upload (request, byte
+   * PUT, complete) and returns a file whose `id` can be passed in a message's
+   * `attachments`.
+   */
+  readonly files?: {
+    upload(input: RelayUploadFileInput, options?: RelayFileTransferOptions): Promise<RelayFileInfo>;
+    get(id: string): Promise<RelayFileInfo>;
+    download(id: string, options?: RelayFileTransferOptions): Promise<RelayDownloadedFile>;
   };
 }
 

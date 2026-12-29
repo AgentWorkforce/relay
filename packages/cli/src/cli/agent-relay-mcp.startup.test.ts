@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 type LoadOptions = {
   connectThrows?: boolean;
@@ -287,9 +290,17 @@ async function loadAgentRelayMcpModule(options: LoadOptions = {}) {
       output: { spawned: true, ready: true },
     })),
   };
+  const agentRelayNodesGet = vi.fn(
+    async (name: string) => (await agentRelayNodesList()).find((node) => node.name === name) ?? null
+  );
+  const agentRelayAgentsGet = vi.fn(async (): Promise<unknown> => {
+    throw { status: 404 };
+  });
+  const agentRelayAgentsList = vi.fn(async (): Promise<Array<{ name: string }>> => []);
   const AgentRelayMock = vi.fn(function (this: unknown) {
     return {
-      nodes: { list: agentRelayNodesList },
+      nodes: { list: agentRelayNodesList, get: agentRelayNodesGet },
+      agents: { get: agentRelayAgentsGet, list: agentRelayAgentsList },
       messaging: {
         commands: agentRelayMessagingCommands,
       },
@@ -333,13 +344,21 @@ async function loadAgentRelayMcpModule(options: LoadOptions = {}) {
       },
     };
   });
-  vi.doMock('@relaycast/sdk', () => ({
+  vi.doMock('@relaycast/sdk', async () => ({
+    ...(await vi.importActual<Record<string, unknown>>('@relaycast/sdk')),
     RelayCast,
     SDK_VERSION: 'test-sdk-version',
   }));
   vi.doMock('@agent-relay/sdk', async () => {
     const actual = await vi.importActual<Record<string, unknown>>('@agent-relay/sdk');
-    return { ...actual, AgentRelay: AgentRelayMock };
+    // A real realtime client keeps reconnecting after its test ends, and a
+    // reconnect's connect timeout then lands on a later test's fake clock.
+    const createRealtimeClient = () => ({
+      on: () => () => undefined,
+      connect: () => undefined,
+      disconnect: () => undefined,
+    });
+    return { ...actual, AgentRelay: AgentRelayMock, createRealtimeClient };
   });
   vi.doMock('./telemetry/index.js', () => ({
     initTelemetry: telemetryInit,
@@ -376,12 +395,28 @@ async function loadAgentRelayMcpModule(options: LoadOptions = {}) {
       RelayCast,
       FakeTransport,
       agentRelayMessagingCommands,
+      agentRelayNodesList,
+      agentRelayNodesGet,
+      agentRelayAgentsGet,
+      agentRelayAgentsList,
       agentClients,
     },
   };
 }
 
 beforeEach(() => {
+  for (const name of [
+    'RELAY_BASE_URL',
+    'RELAY_WORKSPACE_KEY',
+    'AGENT_RELAY_WORKSPACE_KEY',
+    'RELAY_API_KEY',
+    'RELAY_AGENT_TOKEN',
+    'RELAYHISTORY_URL',
+    'RELAYHISTORY_TOKEN',
+    'RELAYHISTORY_ACCESS_TOKEN',
+  ]) {
+    vi.stubEnv(name, undefined);
+  }
   vi.stubEnv('AGENT_RELAY_HARNESS', '');
   vi.stubEnv('AGENT_RELAY_ORCHESTRATOR_HARNESS', '');
   vi.stubEnv('RELAYCAST_HARNESS', '');
@@ -401,6 +436,33 @@ afterEach(() => {
 });
 
 describe('agent-relay-mcp startup helpers', () => {
+  // relay#1930 review (CodeRabbit): a retained spawn key is scoped to the
+  // acting identity, so a key reused after register_agent moves the session
+  // default starts that identity's own spawn instead of replaying the first.
+  it('scopes a retained spawn idempotency key to the acting identity', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    mod.createAgentRelayMcpServer({
+      workspaceKey: 'rk_live_scope',
+      agentToken: 'at_live_fleet',
+      agentName: 'orchestrator',
+    });
+    const server = mocks.serverInstances[0];
+    const spawn = server.tools.get('spawn')!.handler;
+    const input = { name: 'ScopedWorker', cli: 'codex', idempotency_key: 'same-key' };
+    await spawn(input, { sessionId: 'mcp-session', requestId: 1 });
+    await spawn(input, { sessionId: 'mcp-session', requestId: 2 });
+    expect(mocks.agentRelayMessagingCommands.invoke).toHaveBeenCalledTimes(1);
+
+    await server.tools.get('register_agent')!.handler({ name: 'WorkerB' });
+    mocks.agentRelayMessagingCommands.invoke.mockResolvedValueOnce({
+      invocationId: 'inv_scoped',
+      actionName: 'spawn',
+    });
+    await spawn(input, { sessionId: 'mcp-session', requestId: 3 });
+    expect(mocks.agentRelayMessagingCommands.invoke).toHaveBeenCalledTimes(2);
+    // Three spawns through the real confirmation path; allow for a loaded host.
+  }, 20_000);
+
   it('coalesces replayed MCP request ids without collapsing separate same-name spawns', async () => {
     const { mod, mocks } = await loadAgentRelayMcpModule();
     mod.createAgentRelayMcpServer({ agentToken: 'at_live_fleet', agentName: 'orchestrator' });
@@ -493,6 +555,63 @@ describe('agent-relay-mcp startup helpers', () => {
     expect(mocks.agentRelayMessagingCommands.invoke).toHaveBeenCalledTimes(2);
   });
 
+  it('refuses a workspace key that belongs to another server than this MCP session', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    mod.createAgentRelayMcpServer({ agentToken: 'at_live_fleet', agentName: 'orchestrator' });
+    await expect(
+      mocks.serverInstances[0].tools.get('set_workspace_key')!.handler({ workspace_key: 'ar_ws_elsewhere' })
+    ).rejects.toThrow(/belongs to https:\/\/armadillo\.agentrelay\.com/);
+  });
+
+  it('accepts only the project key when the MCP session uses its paired address', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    const { loadLocalEnv } = await import('./lib/local-env.js');
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-pair-'));
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      'RELAY_BASE_URL=https://project.example\nRELAY_WORKSPACE_KEY=rk_live_project\n'
+    );
+    try {
+      loadLocalEnv(folder);
+      mod.createAgentRelayMcpServer({
+        workspaceKey: 'rk_live_project',
+        baseUrl: 'https://project.example',
+        baseUrlSource: 'project',
+      });
+      const setKey = mocks.serverInstances[0].tools.get('set_workspace_key')!.handler;
+      await expect(setKey({ workspace_key: 'rk_live_other' })).rejects.toThrow(
+        'only its matching workspace key can be set'
+      );
+      expect(mocks.persistWorkspaceSession).not.toHaveBeenCalled();
+      await expect(setKey({ workspace_key: 'rk_live_project' })).resolves.toBeDefined();
+    } finally {
+      fs.writeFileSync(path.join(folder, '.env'), '');
+      loadLocalEnv(folder);
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it('allows a different key when the project pair is not the selected session', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    const { loadLocalEnv } = await import('./lib/local-env.js');
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-unused-pair-'));
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      'RELAY_BASE_URL=https://project.example\nRELAY_WORKSPACE_KEY=rk_live_project\n'
+    );
+    try {
+      loadLocalEnv(folder);
+      mod.createAgentRelayMcpServer({ workspaceKey: 'rk_live_saved', baseUrl: 'https://own.example' });
+      await expect(
+        mocks.serverInstances[0].tools.get('set_workspace_key')!.handler({ workspace_key: 'rk_live_other' })
+      ).resolves.toBeDefined();
+    } finally {
+      fs.writeFileSync(path.join(folder, '.env'), '');
+      loadLocalEnv(folder);
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
   it('reuses a completed add_agent result only for an explicit idempotency key', async () => {
     const { mod, mocks } = await loadAgentRelayMcpModule();
     mod.createAgentRelayMcpServer({ agentToken: 'at_live_fleet', agentName: 'orchestrator' });
@@ -545,6 +664,9 @@ describe('agent-relay-mcp startup helpers', () => {
 
     expect(retry).toEqual(first);
     expect(mocks.agentClients.reduce((count, client) => count + client.dm.mock.calls.length, 0)).toBe(1);
+    expect(mocks.agentClients.flatMap((client) => client.dm.mock.calls)).toEqual([
+      [input.to, input.text, expect.objectContaining({ idempotencyKey: input.idempotency_key })],
+    ]);
   });
 
   it('parses startup options and helper flags from the environment', async () => {
@@ -570,6 +692,7 @@ describe('agent-relay-mcp startup helpers', () => {
     expect(mod.optionsFromEnv()).toEqual({
       workspaceKey: 'rk_live_env',
       baseUrl: 'https://relay.example.com///',
+      baseUrlSource: 'explicit',
       agentToken: 'at_live_env',
       agentName: 'FallbackClaw',
       agentType: 'human',
@@ -591,7 +714,8 @@ describe('agent-relay-mcp startup helpers', () => {
 
     expect(mod.optionsFromEnv()).toMatchObject({
       workspaceKey: 'rk_live_persisted',
-      agentName: 'orchestrator',
+      agentName: undefined,
+      autoRegister: { cwd: process.cwd() },
     });
     expect(mocks.resolveWorkspaceSessionKey).toHaveBeenCalledTimes(1);
   });
@@ -610,8 +734,22 @@ describe('agent-relay-mcp startup helpers', () => {
     expect(mod.optionsFromEnv()).toMatchObject({
       workspaceKey: 'rk_live_persisted',
       agentToken: undefined,
-      agentName: 'orchestrator',
+      agentName: undefined,
+      autoRegister: { cwd: process.cwd() },
     });
+  });
+
+  it('names a blank launch agent token before resuming a saved workspace at a launch address', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule({
+      persistedWorkspaceKey: 'rk_live_persisted',
+    });
+    vi.stubEnv('RELAY_BASE_URL', 'https://relay.example.com');
+    vi.stubEnv('RELAY_AGENT_TOKEN', '   ');
+
+    expect(() => mod.optionsFromEnv()).toThrow(
+      'RELAY_AGENT_TOKEN is set but empty or an unresolved placeholder.'
+    );
+    expect(mocks.resolveWorkspaceSessionKey).not.toHaveBeenCalled();
   });
 
   it('keeps an agent token paired with an explicitly configured agent-relay workspace key', async () => {
@@ -1029,14 +1167,126 @@ describe('createAgentRelayMcpServer', () => {
     expect(result.structuredContent).toEqual({
       workspaceKey: 'rk_live_created',
       workspaceName: 'Test Workspace',
+      baseUrl: 'https://relay.example.com/',
       warning:
         'Workspace created, but its session could not be persisted locally: project directory is read-only. ' +
         'Keep the returned workspace key and retry persistence before starting another session.',
     });
     expect(mocks.RelayCast.createWorkspace).toHaveBeenCalledTimes(1);
 
+    const retry = await server.tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' });
+    expect(retry.structuredContent.message).toContain('persisted');
+    expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({ workspaceKey: 'rk_live_created' });
+
     await server.tools.get('register_agent')?.handler({ name: 'WorkerAfterWarning' });
     expect(mocks.relayInstances.some((instance) => instance.config.apiKey === 'rk_live_created')).toBe(true);
+  });
+
+  it('does not replace another process’s named workspace on a persistence retry', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    const named = new Map<string, string>();
+    mocks.persistWorkspaceSession.mockImplementation((options: { name?: string; workspaceKey: string }) => {
+      if (options.name && named.size === 0) throw new Error('first save failed');
+      if (options.name) named.set(options.name, options.workspaceKey);
+      return {};
+    });
+
+    mod.createAgentRelayMcpServer({ baseUrl: 'https://relay.example.com/' });
+    const server = mocks.serverInstances[0];
+    await server.tools.get('create_workspace')?.handler({ name: 'Test Workspace' });
+    named.set('Test Workspace', 'rk_live_other_process');
+
+    const retry = await server.tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' });
+    expect(retry.structuredContent.message).toContain('persisted');
+    expect(named.get('Test Workspace')).toBe('rk_live_other_process');
+    expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({ workspaceKey: 'rk_live_created' });
+  });
+
+  it('binds a newly created key even when an embedded origin preflight does nothing', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-origin-home-'));
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    try {
+      const { mod, mocks } = await loadAgentRelayMcpModule();
+      const { boundOrigin } = await import('./lib/relaycast-origin-binding.js');
+      const preflight = vi.fn();
+      mod.createAgentRelayMcpServer({
+        baseUrl: 'https://relay.example.com/',
+        recordWorkspaceOrigin: preflight,
+      });
+
+      const result = await mocks.serverInstances[0].tools
+        .get('create_workspace')
+        ?.handler({ name: 'Created Workspace' });
+
+      expect(result.structuredContent.warning).toBeUndefined();
+      expect(preflight).toHaveBeenCalledWith('rk_live_created', 'https://relay.example.com/');
+      expect(boundOrigin('rk_live_created')).toBe('https://relay.example.com');
+      expect(mocks.persistWorkspaceSession).toHaveBeenCalledWith({
+        name: 'Test Workspace',
+        workspaceKey: 'rk_live_created',
+      });
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('records a created workspace on its server when a project pairs that address with another key', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-created-home-'));
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-created-project-'));
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://relay.example.com/\nRELAY_AGENT_TOKEN=at_live_project_only\n'
+    );
+    try {
+      const { mod, mocks } = await loadAgentRelayMcpModule();
+      const { loadLocalEnv, localEnvPair } = await import('./lib/local-env.js');
+      const { boundOrigin } = await import('./lib/relaycast-origin-binding.js');
+      loadLocalEnv(project);
+      expect(localEnvPair('RELAY_BASE_URL')).toBeDefined();
+      const options = mod.optionsFromEnv();
+      expect(options.baseUrlSource).toBe('project');
+      let failed = false;
+      options.recordWorkspaceOrigin = () => {
+        if (!failed) {
+          failed = true;
+          throw new Error('origin store unavailable');
+        }
+      };
+      mod.createAgentRelayMcpServer(options);
+      const created = await mocks.serverInstances[0].tools
+        .get('create_workspace')
+        ?.handler({ name: 'Created Workspace' });
+      expect(created.structuredContent.warning).toContain('could not be recorded');
+      expect(boundOrigin('rk_live_created')).toBeUndefined();
+      await expect(
+        mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' })
+      ).resolves.toBeDefined();
+      expect(boundOrigin('rk_live_created')).toBe('https://relay.example.com');
+      expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({ workspaceKey: 'rk_live_created' });
+      await expect(
+        mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' })
+      ).resolves.toBeDefined();
+      expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({ workspaceKey: 'rk_live_created' });
+
+      const createdAndSaved = await mocks.serverInstances[0].tools
+        .get('create_workspace')
+        ?.handler({ name: 'Another Workspace' });
+      expect(createdAndSaved.structuredContent.warning).toBeUndefined();
+      await expect(
+        mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' })
+      ).resolves.toBeDefined();
+      expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({ workspaceKey: 'rk_live_created' });
+      await expect(
+        mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_other' })
+      ).rejects.toThrow('matching workspace key');
+    } finally {
+      fs.rmSync(path.join(project, '.env'));
+      const { loadLocalEnv } = await import('./lib/local-env.js');
+      loadLocalEnv(project);
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(project, { recursive: true, force: true });
+    }
   });
 
   it('follows a persona provider result to the nested verified spawn invocation', async () => {
@@ -1146,11 +1396,11 @@ describe('createAgentRelayMcpServer', () => {
           (error: unknown) => error
         ),
         new Promise<string>((resolve) =>
-          setTimeout(() => resolve('nested timeout test did not finish'), 130_001)
+          setTimeout(() => resolve('nested timeout test did not finish'), 132_001)
         ),
       ]);
 
-      await vi.advanceTimersByTimeAsync(130_001);
+      await vi.advanceTimersByTimeAsync(132_001);
 
       await expect(outcome).resolves.toMatchObject({
         isError: true,
@@ -1191,20 +1441,20 @@ describe('createAgentRelayMcpServer', () => {
           (error: unknown) => error
         ),
         new Promise<string>((resolve) =>
-          setTimeout(() => resolve('still pending after the persona spawn deadline'), 130_001)
+          setTimeout(() => resolve('still pending after the persona spawn deadline'), 132_001)
         ),
       ]);
 
-      await vi.advanceTimersByTimeAsync(130_001);
+      await vi.advanceTimersByTimeAsync(132_001);
 
       await expect(outcome).resolves.toMatchObject({
         isError: true,
         structuredContent: {
           error: {
             code: 'spawn_unconfirmed',
-            state: 'unconfirmed_may_be_running',
+            state: 'pending',
             dispatchState: 'unknown',
-            message: expect.stringContaining('may still be running'),
+            message: expect.stringContaining('outcome is pending'),
           },
         },
       });
@@ -1215,7 +1465,7 @@ describe('createAgentRelayMcpServer', () => {
 
   it('preserves an unconfirmed receipt when authorization is revoked after acceptance', async () => {
     const { mod, mocks } = await loadAgentRelayMcpModule();
-    mocks.agentRelayMessagingCommands.getInvocation.mockRejectedValueOnce(new Error('401 unauthorized'));
+    mocks.agentRelayMessagingCommands.getInvocation.mockRejectedValue(new Error('401 unauthorized'));
     mod.createAgentRelayMcpServer({
       workspaceKey: 'rk_live_existing',
       agentToken: 'at_live_fleet',
@@ -1231,14 +1481,156 @@ describe('createAgentRelayMcpServer', () => {
       structuredContent: {
         error: {
           code: 'spawn_unconfirmed',
-          state: 'unconfirmed_may_be_running',
+          state: 'pending',
           dispatchState: 'unknown',
           invocationId: 'inv_1',
-          message: expect.stringContaining('may still be running'),
+          message: expect.stringContaining('outcome is pending'),
         },
       },
     });
   });
+
+  it('recovers a terminal spawn result on the final invocation read', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    mocks.agentRelayMessagingCommands.getInvocation.mockRejectedValueOnce(new Error('401 unauthorized'));
+    mod.createAgentRelayMcpServer({ agentToken: 'at_live_fleet', agentName: 'orchestrator' });
+    const result = await mocks.serverInstances[0].tools
+      .get('spawn')!
+      .handler({ name: 'worker', cli: 'codex' });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent.placement).toMatchObject({ state: 'ready', confirmed: true });
+    expect(mocks.agentRelayMessagingCommands.getInvocation).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a late persona child acknowledgement pending with its own correlation', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    mocks.agentRelayMessagingCommands.getInvocation
+      .mockRejectedValueOnce(new Error('401 unauthorized'))
+      .mockResolvedValueOnce({
+        status: 'completed',
+        output: {
+          invocationId: 'inv_child',
+          actionName: 'spawn',
+          status: 'dispatched',
+          handlerNodeId: 'child-node',
+        },
+      } as never);
+    mod.createAgentRelayMcpServer({ agentToken: 'at_live_fleet', agentName: 'orchestrator' });
+    const result = await mocks.serverInstances[0].tools
+      .get('spawn')!
+      .handler({ name: 'worker', persona: 'reviewer' });
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: { code: 'spawn_unconfirmed', invocationId: 'inv_child', node: 'child-node' },
+      },
+    });
+    // The terminal parent stays locatable in the activity log.
+    expect(JSON.stringify(result)).toContain('inv_1');
+  });
+
+  it.each(['live', 'live_elsewhere', 'stale', 'unknown'] as const)(
+    'keeps the spawn pending on %s evidence without manufacturing success',
+    async (evidence) => {
+      const { mod, mocks } = await loadAgentRelayMcpModule();
+      mocks.agentRelayMessagingCommands.invoke.mockResolvedValueOnce({} as never);
+      const record = {
+        name: evidence === 'live_elsewhere' ? 'other' : 'node-a',
+        status: 'online',
+        lastHeartbeatAt: new Date(Date.now() - (evidence === 'stale' ? 40_000 : 0)).toISOString(),
+        capabilities: [{ name: 'relay:live-agents:v1', metadata: { names: ['worker'] } }],
+      };
+      mocks.agentRelayNodesList.mockResolvedValue([record]);
+      mod.createAgentRelayMcpServer({
+        agentToken: 'at_live_fleet',
+        agentName: 'orchestrator',
+        ...(evidence !== 'unknown' ? { workspaceKey: 'rk_test' } : {}),
+      });
+      const result = await mocks.serverInstances[0].tools
+        .get('spawn')!
+        .handler({ name: 'worker', cli: 'codex', target_node: 'node-a' });
+      // A heartbeat names a worker but not the invocation that created it,
+      // so even fresh target-node presence leaves the spawn pending.
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: { error: { code: 'spawn_unconfirmed', state: 'pending', liveness: { evidence } } },
+      });
+    }
+  );
+
+  // relay#1930 review: the tool description must name the pending shape the
+  // handler actually returns (asserted above), not a `confirmed` field.
+  it('describes pending spawns by the shape the spawn tool returns', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    mod.createAgentRelayMcpServer({ agentToken: 'at_live_fleet', agentName: 'orchestrator' });
+    const { description } = mocks.serverInstances[0].tools.get('spawn')!.config as { description: string };
+    expect(description).toContain('spawn_unconfirmed');
+    expect(description).toContain('state: "pending"');
+    expect(description).not.toContain('confirmed:false');
+  });
+
+  // The broker formats the collision readably; its Rust test asserts no
+  // `Fatal(...)` debug text, so this MCP test covers classification only.
+  it('classifies MCP registration collisions as spawn_name_taken', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    mocks.agentRelayMessagingCommands.getInvocation.mockResolvedValueOnce({
+      status: 'failed',
+      error:
+        "failed to pre-register worker 'worker': agent 'worker' already exists and registration is create-only; use a unique name",
+    } as never);
+    mod.createAgentRelayMcpServer({ agentToken: 'at_live_fleet', agentName: 'orchestrator' });
+    const result = await mocks.serverInstances[0].tools
+      .get('spawn')!
+      .handler({ name: 'worker', cli: 'codex' });
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: 'spawn_name_taken', message: expect.stringContaining('--wait') } },
+    });
+  });
+
+  it.each(['cleared', 'present', 'unavailable'] as const)(
+    'remove_agent wait reports registration %s after acknowledgement',
+    async (evidence) => {
+      const { mod, mocks } = await loadAgentRelayMcpModule();
+      if (evidence === 'present') {
+        mocks.agentRelayAgentsGet.mockResolvedValue({ name: 'worker', status: 'released' });
+        mocks.agentRelayAgentsList.mockResolvedValue([{ name: 'worker' }]);
+      } else if (evidence === 'unavailable') {
+        mocks.agentRelayAgentsGet.mockRejectedValue(new Error('403 forbidden'));
+        mocks.agentRelayAgentsList.mockRejectedValue(new Error('403 forbidden'));
+      }
+      mod.createAgentRelayMcpServer({
+        workspaceKey: 'rk_test',
+        agentToken: 'at_live_fleet',
+        agentName: 'orchestrator',
+      });
+      const result = await mocks.serverInstances[0].tools
+        .get('remove_agent')!
+        .handler({ name: 'worker', delete_agent: true, wait: true, wait_timeout_ms: 1 });
+      expect(result.structuredContent.removal).toMatchObject({ cleared: evidence === 'cleared' });
+      expect(result.isError === true).toBe(evidence === 'present');
+    }
+  );
+
+  // relay#1930 review (cubic): an agent-token-only session cannot read the
+  // roster, so it keeps the accepted removal and says why instead of polling.
+  it('remove_agent wait without a workspace key keeps the acknowledgement and does not poll', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    mod.createAgentRelayMcpServer({ agentToken: 'at_live_fleet', agentName: 'orchestrator' });
+    const started = Date.now();
+    const result = await mocks.serverInstances[0].tools
+      .get('remove_agent')!
+      .handler({ name: 'worker', delete_agent: true, wait: true });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent.invocation).toBeDefined();
+    expect(result.structuredContent.removal).toMatchObject({
+      cleared: false,
+      observedPresent: false,
+      readError: expect.stringContaining('Workspace key not configured'),
+    });
+    expect(mocks.agentRelayAgentsGet).not.toHaveBeenCalled();
+  }, 10_000);
 
   it('correlates nested authorization failures to the nested route', async () => {
     const { mod, mocks } = await loadAgentRelayMcpModule();

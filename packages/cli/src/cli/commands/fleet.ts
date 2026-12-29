@@ -1,3 +1,4 @@
+import { readTaskInput, validateTaskSize } from '../lib/task-input.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
@@ -5,15 +6,18 @@ import { InvalidArgumentError, type Command } from 'commander';
 import { findProjectRoot } from '@agent-relay/config';
 import {
   CloudFleetSandboxProvisionError,
+  DEV_CLOUD_API_URL,
+  DEV_RELAYCAST_ORIGIN,
   deleteCloudFleetSandbox,
+  attachCloudFleetSandboxRelayfile,
   ensureCloudFleetSandbox,
   materializeCloudRelayfileRepository,
   resolveWorkspaceByKey,
   type CloudFleetSandboxProviderId,
   type CloudRelayfileRepositoryMaterialization,
+  type EnsureCloudFleetSandboxInput,
   type EnsureCloudFleetSandboxResult,
 } from '@agent-relay/cloud';
-import { HarnessDriverClient } from '@agent-relay/harness-driver';
 import {
   createWorkspaceClient,
   RelayPlacementError,
@@ -24,24 +28,33 @@ import {
 import { withDefaults, type CoreDependencies } from './core.js';
 import {
   buildRows,
-  collectWithRetry,
   formatPretty,
   readRemoteLiveAgents,
-  readLocalBrokerMaps,
   type FleetNodeContribution,
   type RosterAgent,
 } from './fleet-agent.js';
-import { readBrokerConnection } from '../lib/broker-lifecycle.js';
-import { spawnAgentWithClient } from '../lib/client-factory.js';
 import { formatRelativeTime, sanitizeForTerminalLine } from '../lib/formatting.js';
-import { connectProjectBrokerClient } from '../lib/project-broker-client.js';
-import { isAvailableFleetNode } from '../lib/fleet-live-agents.js';
+import { removedBrokerCommandMessage } from '../lib/removed-broker-command.js';
+import {
+  AgentRemovalPendingError,
+  parseRemovalWaitTimeout,
+  waitForAgentRemoval,
+} from '../lib/agent-removal.js';
+import {
+  classifySpawnFailure,
+  mayStillBeRunning,
+  nameTakenSpawnError,
+  pendingSpawnError,
+  probeSpawnLiveness,
+  terminalSpawnOutcome,
+} from '../lib/spawn-liveness.js';
+import { heartbeatAgeMs, MAX_LIVE_HEARTBEAT_AGE_MS, isAvailableFleetNode } from '../lib/fleet-live-agents.js';
 import { declaredWorkforceMetadata } from '../lib/registration-metadata.js';
 import { redactSecrets } from '../lib/redact.js';
 import { attributableReleaseReason } from '../lib/release-reason.js';
 import { retireOwnedIntegrationBindings } from './integration.js';
 import { resolveSandboxRepository, type SandboxRepositorySelection } from '../lib/sandbox-repo.js';
-import { spawnPlacementReceipt } from '../lib/spawn-lifecycle.js';
+import { sanitizedSpawnReceipt, spawnPlacementReceipt } from '../lib/spawn-lifecycle.js';
 import {
   resolveAgentToken,
   resolveWorkspaceSelection,
@@ -58,13 +71,15 @@ import {
   withSdkDefaults,
   type SdkCommandDeps,
 } from '../lib/sdk-command.js';
+import { describeError } from '../lib/describe-error.js';
 
 const FLEET_NODES_ALWAYS_ON_MESSAGE =
   'Fleet nodes need no per-workspace enablement; this command is a no-op.';
 
-const SERVE_REPLACEMENT_MESSAGE =
-  "'fleet serve' has been replaced. Run 'relay node up' (with an optional --config <file>); " +
-  "for Cloud-managed nodes run 'relay cloud enroll --token <token>' first.";
+const LOCAL_SPAWN_REMOVED_MESSAGE =
+  'Spawning on this machine without a target was removed together with the local broker. ' +
+  "Run 'relay init' and spawn through the Agent Relay core (the Agent Relay MCP spawn tools or the " +
+  'desktop app), or pass --node <name>, --auto-place or --sandbox to place the worker on the fleet.';
 
 const FLEET_CLIS = new Set([
   'claude',
@@ -80,15 +95,15 @@ const FLEET_CLIS = new Set([
 /**
  * Floor for `--confirm-timeout` on a verified targeted spawn.
  *
- * The broker holds a verified spawn open for its 90s
- * `VERIFIED_SPAWN_READY_TIMEOUT` (`crates/broker/src/runtime/fleet.rs`), but
+ * A fleet node holds a verified spawn open for its 90s readiness window
+ * (`VERIFIED_SPAWN_READY_TIMEOUT` on broker-backed nodes), but
  * starts that clock only after `spawn_worker_from_request` returns — i.e. after
  * process creation, the stability window, agent registration and token minting.
  * The requester's budget starts earlier, at the dispatch ack, so the two
  * windows only nest when the requester's is strictly larger. The 5s margin
  * covers the invoke round-trip, that launch work, and one
  * `DEFAULT_CONFIRM_POLL_MS` (500ms) confirmation poll. Below this floor a worker
- * the broker already released with `spawn_readiness_timeout` is reported as
+ * the node already released with `spawn_readiness_timeout` is reported as
  * `spawn_unconfirmed` — the failure shape this confirmation exists to remove.
  */
 const MIN_VERIFIED_CONFIRM_TIMEOUT_MS = 95_000;
@@ -131,31 +146,45 @@ function pathContains(parent: string, child: string): boolean {
   );
 }
 
-function liveRelayfileMountPaths(
-  materialization: CloudRelayfileRepositoryMaterialization,
-  requested: readonly string[] | undefined
+function liveRelayfileRepositoryRoots(repository: string): {
+  contentRoot: string;
+  sentinelRoot: string;
+} {
+  // Mirror of expectedRelayfileRepositoryPaths in @agent-relay/cloud; the
+  // materialization response is asserted against the same paths, so the
+  // predicted roots are authoritative even before materialization runs.
+  const [owner, repo] = repository.split('/');
+  const root = `/github/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(repo!)}`;
+  return { contentRoot: `${root}/contents`, sentinelRoot: `${root}/.relayfile` };
+}
+
+function liveRelayfileMountPaths(roots: { contentRoot: string; sentinelRoot: string }): string[] {
+  return [`${roots.contentRoot}/**`, `${roots.sentinelRoot}/**`, '/.skills/**'];
+}
+
+function scopedSandboxRelayfilePaths(
+  requested: readonly string[],
+  inferredContentRoot: string | undefined
 ): string[] {
-  const contentRoot = materialization.contentRoot;
-  const sentinelRoot = path.posix.dirname(materialization.sentinelPath);
-  const requestedPaths = requested ?? [];
-  if (requestedPaths.length > 13) {
-    throw new Error(
-      '--sandbox-relayfile-path accepts at most 13 paths when a live repository, its source metadata, and workspace skills are mounted.'
-    );
+  // Cloud accepts at most 16 mount paths; an explicit list carries no implicit
+  // repository roots, so the full budget is available here.
+  if (requested.length > 16) {
+    throw new Error('--sandbox-relayfile-path accepts at most 16 paths.');
   }
-  const contentAncestor = requestedPaths.find((candidate) => {
-    const root = candidate
-      .trim()
-      .replace(/\/\*\*$/, '')
-      .replace(/\/$/, '');
-    return contentRoot === root || contentRoot.startsWith(`${root}/`);
-  });
-  if (contentAncestor && contentAncestor.trim() !== `${contentRoot}/**`) {
-    throw new Error(
-      `Relayfile path ${JSON.stringify(contentAncestor)} contains the repository source root; omit it so Relay can mount ${contentRoot}/** as a decoded working tree.`
-    );
+  if (inferredContentRoot !== undefined) {
+    const contentAncestor = requested.find((candidate) => {
+      const normalized = candidate.trim();
+      if (normalized === `${inferredContentRoot}/**`) return false;
+      const root = normalized.replace(/\/\*\*$/, '').replace(/\/$/, '');
+      return inferredContentRoot === root || inferredContentRoot.startsWith(`${root}/`);
+    });
+    if (contentAncestor) {
+      throw new Error(
+        `Relayfile path ${JSON.stringify(contentAncestor)} contains the repository source root; mount ${inferredContentRoot}/** explicitly to include the decoded working tree.`
+      );
+    }
   }
-  return [...new Set([`${contentRoot}/**`, `${sentinelRoot}/**`, '/.skills/**', ...requestedPaths])];
+  return [...new Set(requested)];
 }
 
 function liveRelayfileWorkerCwd(
@@ -193,13 +222,13 @@ function spawnInvocationWithMergedPlacement(invocation: Record<string, unknown>)
     ...invocation,
     placement: {
       ...(sdkPlacement ?? {}),
-      dispatchState: receipt.dispatchState,
+      dispatchState: sdkPlacement?.dispatchState ?? receipt.dispatchState,
       ...(invocationId ? { invocationId } : {}),
     },
   };
 }
 
-function throwForTerminalSpawnFailure(invocation: Record<string, unknown>): void {
+function throwForTerminalSpawnFailure(invocation: Record<string, unknown>, name: string): void {
   const placement = spawnPlacementReceipt(invocation);
   if (placement.state !== 'failed') return;
   const invocationId = typeof placement.invocationId === 'string' ? placement.invocationId : undefined;
@@ -207,7 +236,7 @@ function throwForTerminalSpawnFailure(invocation: Record<string, unknown>): void
     typeof invocation.error === 'string' && invocation.error.trim()
       ? invocation.error
       : 'Fleet spawn invocation reported a terminal failure.';
-  throw new RelayPlacementError('spawn_failed', message, {
+  const error = new RelayPlacementError('spawn_failed', message, {
     capability: typeof invocation.capability === 'string' ? invocation.capability : 'spawn',
     attempts: 1,
     ...(invocationId ? { invocationId } : {}),
@@ -215,13 +244,31 @@ function throwForTerminalSpawnFailure(invocation: Record<string, unknown>): void
     dispatchState: placement.dispatchState as 'dispatched' | 'not_dispatched' | 'unknown',
     receipt: invocation,
   });
+  throw classifySpawnFailure(message) ? nameTakenSpawnError(name, error) : error;
+}
+
+// Keep placement codes, receipts and cleanup behavior intact while explaining
+// why releasing a process alone does not make its Relaycast name reusable.
+async function runFleetSpawn(deps: SdkCommandDeps, fn: () => Promise<void>): Promise<void> {
+  await runSdk(deps, async () => {
+    try {
+      await fn();
+    } catch (error) {
+      if (error instanceof Error && /\bagent_already_exists\b/.test(error.message)) {
+        error.message +=
+          ' Fleet release keeps the Relaycast identity unless --delete-agent is passed.' +
+          ' To free a name you own, run `agent-relay fleet release <name> --delete-agent --wait`' +
+          ' in the same workspace, then retry spawning once it reports clearance. This permanently' +
+          ' deletes the identity and retires its provider bindings.';
+      }
+      throw error;
+    }
+  });
 }
 
 export interface FleetCommandDependencies {
   core: CoreDependencies;
   sdk: SdkCommandDeps;
-  cwd: () => string;
-  connectLocalBroker: (cwd: string) => Promise<HarnessDriverClient>;
   createFleetWorkspaceClient: (options: SdkClientOptions) => RelayWorkspaceThinClient;
   resolveWorkspaceSelection: typeof resolveWorkspaceSelection;
   resolveSandboxRepository: typeof resolveSandboxRepository;
@@ -231,6 +278,7 @@ export interface FleetCommandDependencies {
   ensureCloudFleetSandbox: typeof ensureCloudFleetSandbox;
   materializeCloudRelayfileRepository: typeof materializeCloudRelayfileRepository;
   deleteCloudFleetSandbox: typeof deleteCloudFleetSandbox;
+  attachCloudFleetSandboxRelayfile: typeof attachCloudFleetSandboxRelayfile;
   log: (...args: unknown[]) => void;
   warn: (...args: unknown[]) => void;
   error: (...args: unknown[]) => void;
@@ -244,8 +292,6 @@ function withFleetDefaults(overrides: Partial<FleetCommandDependencies> = {}): F
   return {
     core,
     sdk,
-    cwd: () => process.cwd(),
-    connectLocalBroker: async (cwd) => connectProjectBrokerClient(cwd),
     createFleetWorkspaceClient: (options) => {
       const { workspaceKey, baseUrl } = resolveWorkspaceTransport(options);
       return createWorkspaceClient({ workspaceKey, baseUrl });
@@ -258,6 +304,7 @@ function withFleetDefaults(overrides: Partial<FleetCommandDependencies> = {}): F
     ensureCloudFleetSandbox,
     materializeCloudRelayfileRepository,
     deleteCloudFleetSandbox,
+    attachCloudFleetSandboxRelayfile,
     log: (...args: unknown[]) => console.log(...args),
     warn: (...args: unknown[]) => console.warn(...args),
     error: (...args: unknown[]) => console.error(...args),
@@ -369,6 +416,7 @@ function mergeFleetNodeListOptions(
   return merged;
 }
 
+/** Register fleet lifecycle and sandbox commands on the root CLI program. */
 export function registerFleetCommands(
   program: Command,
   overrides: Partial<FleetCommandDependencies> = {}
@@ -376,18 +424,22 @@ export function registerFleetCommands(
   const deps = withFleetDefaults(overrides);
   const group = program.command('fleet').description('Inspect and manage Agent Relay fleet nodes');
 
-  // `fleet serve` has moved to `relay node up`. Keep a hidden stub so existing
-  // invocations fail loudly with migration guidance instead of an "unknown
-  // command" error. `allowUnknownOption` lets it swallow the old serve flags.
-  group
-    .command('serve', { hidden: true })
-    .argument('[file]')
-    .allowUnknownOption(true)
-    .allowExcessArguments(true)
-    .action(() => {
-      deps.error(SERVE_REPLACEMENT_MESSAGE);
-      deps.exit(1);
-    });
+  // `fleet serve` and `fleet status` drove the local broker, which was retired.
+  // Keep hidden stubs so existing invocations fail loudly with migration
+  // guidance instead of an "unknown command" error. `allowUnknownOption` lets
+  // them swallow the old flags.
+  for (const command of ['serve', 'status']) {
+    group
+      .command(command, { hidden: true })
+      .argument('[args...]')
+      .allowUnknownOption(true)
+      .allowExcessArguments(true)
+      .helpOption(false)
+      .action(() => {
+        deps.error(removedBrokerCommandMessage(`fleet ${command}`));
+        deps.exit(1);
+      });
+  }
 
   const nodes = group
     .command('nodes')
@@ -402,7 +454,38 @@ export function registerFleetCommands(
     }
   );
 
-  // `fleet agent list` — the fleet-wide answer to `node agent list --pretty`.
+  group
+    .command('relayfile')
+    .description('Attach optional sandbox context')
+    .command('attach')
+    .description('Attach live Relayfile context to an existing sandbox using Cloud sign-in')
+    .requiredOption('--cloud-workspace-id <id>', 'Cloud workspace UUID returned by sandbox provisioning')
+    .requiredOption('--sandbox-id <id>', 'Exact Cloud sandbox identity (sbx_<UUID>)')
+    .option('--path <path...>', 'Only these exact context roots (for example /linear)')
+    .option('--cloud-api-url <url>', 'Cloud API origin, including /cloud when required')
+    .option('--timeout <ms>', 'Attachment timeout in milliseconds', '300000')
+    .action(async (options: Record<string, unknown>) => {
+      await runSdk(deps.sdk, async () => {
+        const result = await deps.attachCloudFleetSandboxRelayfile(
+          {
+            cloudWorkspaceId: requiredText(options.cloudWorkspaceId, 'Cloud workspace ID'),
+            sandboxId: requiredText(options.sandboxId, 'Sandbox ID'),
+            ...(options.path === undefined
+              ? {}
+              : { paths: optionalTextList(options.path, 'Relayfile context path') }),
+          },
+          {
+            timeoutMs: Number(requiredText(options.timeout, 'Attachment timeout')),
+            ...(options.cloudApiUrl === undefined
+              ? {}
+              : { apiUrl: requiredText(options.cloudApiUrl, 'Cloud API URL') }),
+          }
+        );
+        printJson(deps.sdk, result);
+      });
+    });
+
+  // `fleet agent list` — which agents run on which fleet node.
   // See relay#1553 for the gap this fills and packages/cli/src/cli/commands/
   // fleet-agent.ts for the join logic (three name spaces, per-node contributions).
   const agent = group.command('agent').description('Inspect agents across the fleet');
@@ -412,7 +495,7 @@ export function registerFleetCommands(
       .description('List agents on every reachable fleet node, joined against the workspace roster')
       .option('--pretty', 'Render as a human-readable table')
       .option('--json', 'Render JSON output (default; explicit so the flag advertised in --help works)')
-      .option('--node <name>', 'Return only this node and its live broker agents')
+      .option('--node <name>', 'Return only this node and its live agents')
       .option('--all', 'Include offline/history nodes the way `fleet nodes --all` does')
   ).action(async (options: Record<string, unknown>) => {
     await runFleetAgentList(deps, options);
@@ -420,18 +503,80 @@ export function registerFleetCommands(
 
   addSdkOptions(
     group
+      .command('spawn-status')
+      .description('Read an existing spawn dispatch without launching another agent')
+      .argument('<invocation-id>', 'Invocation ID returned by fleet spawn')
+  ).action(async (invocationId: string, options: Record<string, unknown>) => {
+    await runSdk(deps.sdk, async () => {
+      const clientOptions = sdkOptionsFromOpts(options);
+      let token = resolveAgentToken(clientOptions);
+      let launcherName: string | undefined;
+      let workspace: ReturnType<FleetCommandDependencies['sdk']['createWorkspaceRelay']> | undefined;
+      try {
+        if (!token) {
+          workspace = deps.sdk.createWorkspaceRelay(clientOptions);
+          const name = `fleet-status-launcher-${randomUUID().slice(0, 8)}`;
+          const launcher = await workspace.workspace.register(
+            { name, metadata: { purpose: 'fleet-spawn-status' } },
+            { strict: true }
+          );
+          launcherName = name;
+          token = launcher.token;
+          if (!token) throw new Error('The temporary fleet status launcher did not receive an agent token.');
+        }
+        // A minted launcher token must read from the gateway that minted it, and
+        // never alongside the workspace key that minted it (createAgentRelay
+        // rejects that pair), matching the spawn path's minted-token client.
+        const relay = deps.sdk.createAgentRelay(
+          launcherName
+            ? {
+                token,
+                baseUrl: resolveWorkspaceTransport(clientOptions).baseUrl,
+                baseUrlSource: 'minted' as const,
+              }
+            : { ...clientOptions, token }
+        );
+        const invocation = await relay.messaging.commands.getInvocation('spawn', invocationId);
+        // Keep this read-only surface on the existing safe receipt projection.
+        const receipt = sanitizedSpawnReceipt(invocation as unknown as Record<string, unknown>);
+        const result = spawnInvocationWithPlacement(receipt);
+        const output = receipt.output as Record<string, unknown> | undefined;
+        // --no-confirm dispatches may legitimately report launch without readiness.
+        // Preserve that evidence instead of claiming the launched worker failed.
+        if (
+          ['completed', 'success', 'succeeded'].includes(String(receipt.status).toLowerCase()) &&
+          output?.spawned === true &&
+          output.ready === false
+        ) {
+          result.placement = { ...spawnPlacementReceipt(receipt), state: 'accepted' };
+        }
+        printJson(deps.sdk, { invocation: result });
+      } finally {
+        if (launcherName && workspace) {
+          await workspace.workspace
+            .release({
+              name: launcherName,
+              reason: 'Temporary fleet spawn status launcher completed',
+              deleteAgent: true,
+            })
+            .catch((error) => deps.warn(redactSecrets(String(error))));
+        }
+      }
+    });
+  });
+
+  addSdkOptions(
+    group
       .command('spawn')
-      .description('Spawn locally by default, or select a fleet node or Cloud sandbox explicitly')
+      .description('Spawn on a fleet node (--node or --auto-place) or a fresh Cloud sandbox (--sandbox)')
       .argument('<cli>', 'AI CLI to launch', parseFleetCli)
       .requiredOption('--name <name>', 'Worker agent name')
-      .requiredOption('--task <text>', 'Initial task instructions')
+      .option('--task <text>', 'Initial task instructions')
+      .option('--task-file <path>', 'Read the initial task from a local UTF-8 file')
       .option('--auto-place', 'Request automatic eligible-node placement in the Relay workspace')
       .option('--node <name>', 'Target a specific fleet node')
       .option('--target-node <name>', 'Alias for --node')
-      .option(
-        '--sandbox',
-        'Provision a fresh Cloud sandbox and spawn with a live Relayfile workspace/repository mount'
-      )
+      .option('--sandbox', 'Provision a fresh Cloud sandbox; Git repositories start from an exact checkout')
       .option(
         '--checkout',
         'Materialize the current Git checkout at its exact pushed HEAD (static; requires --sandbox)'
@@ -440,20 +585,24 @@ export function registerFleetCommands(
         '--sandbox-name <name>',
         'Explicit sandbox node name (custom unless --sandbox-id requires matching fleet-sandbox-<UUID>)'
       )
-      .option('--sandbox-id <id>', 'Reuse a caller-declared sbx_<UUID> identity for an exact replay')
+      .option(
+        '--sandbox-id <id>',
+        'Reuse a caller-declared sbx_<UUID> identity for an exact replay; re-run an interrupted --sandbox spawn with the identity it printed to resume it'
+      )
       .option('--workspace-id <id>', 'Explicit Relay workspace identity required for sandbox provisioning')
       .option('--sandbox-provider <provider>', 'Sandbox provider: daytona, e2b, or agent37')
       .option(
         '--sandbox-relayfile-path <path...>',
         'Mount only these Relayfile subtrees (each path must end in /**)'
       )
+      .option('--sandbox-relayfile', 'Require live Relayfile context before starting the task')
       .option('--no-sandbox-relayfile', 'Provision the sandbox without mounting Relayfile')
       .option('--channel <name>', 'Channel for the worker to join')
       .option('--persona <persona>', 'Worker persona (automatic placement)')
       .option('--model <model>', 'Model powering the worker')
       .option(
         '--cwd <path>',
-        'Working directory: defaults to the caller directory for local spawn; maps a local repo-relative path with --sandbox; otherwise selects a path on the remote node'
+        'Working directory: maps a local repo-relative path with --sandbox; otherwise selects a path on the remote node'
       )
       .option('--organization <organization>', 'Declared organization for workforce reporting')
       .option('--project <project>', 'Declared project for workforce reporting')
@@ -468,13 +617,13 @@ export function registerFleetCommands(
       .option(
         '--confirm-timeout <ms>',
         `How long a targeted spawn waits for harness readiness (minimum ${MIN_VERIFIED_CONFIRM_TIMEOUT_MS}ms)`,
-        '120000'
+        '360000'
       )
   ).action(async (cli: string, options: Record<string, unknown>) => {
-    await runSdk(deps.sdk, async () => {
+    await runFleetSpawn(deps.sdk, async () => {
       const clientOptions = sdkOptionsFromOpts(options);
       const name = requiredText(options.name, 'Worker name');
-      const task = requiredText(options.task, 'Task');
+      const task = (await readTaskInput(options.task, options.taskFile, true))!;
       let targetNode = optionalText(options.targetNode, 'Target node') ?? optionalText(options.node, 'Node');
       const useSandbox = options.sandbox === true;
       // Explicit hosted credentials/transport and personas retain their legacy
@@ -489,7 +638,7 @@ export function registerFleetCommands(
       if (useSandbox || targetNode || automaticPlacement) {
         warnIfInferredFromProjectSession(options, deps.warn);
       }
-      const checkoutRepository = options.checkout === true;
+      let checkoutRepository = options.checkout === true;
       const sandboxName = optionalText(options.sandboxName, 'Sandbox name');
       const sandboxIdOption = optionalText(options.sandboxId, 'Sandbox ID');
       // An explicit sandbox identity is a retained/replayable resource. Never
@@ -512,7 +661,7 @@ export function registerFleetCommands(
       if (sandboxProviderText !== undefined && sandboxProvider === undefined) {
         throw new Error('--sandbox-provider must be daytona, e2b, or agent37.');
       }
-      const mountSandboxRelayfile = options.sandboxRelayfile !== false;
+      let mountSandboxRelayfile = options.sandboxRelayfile !== false;
       const sandboxRelayfilePaths = optionalTextList(options.sandboxRelayfilePath, 'Sandbox Relayfile path');
       if (useSandbox && targetNode) {
         throw new Error('--sandbox cannot be combined with --node or --target-node.');
@@ -532,8 +681,8 @@ export function registerFleetCommands(
       if (!useSandbox && sandboxProvider) {
         throw new Error('--sandbox-provider requires --sandbox.');
       }
-      if (!useSandbox && options.sandboxRelayfile === false) {
-        throw new Error('--no-sandbox-relayfile requires --sandbox.');
+      if (!useSandbox && options.sandboxRelayfile !== undefined) {
+        throw new Error('--sandbox-relayfile and --no-sandbox-relayfile require --sandbox.');
       }
       if (!useSandbox && sandboxRelayfilePaths) {
         throw new Error('--sandbox-relayfile-path requires --sandbox.');
@@ -555,7 +704,7 @@ export function registerFleetCommands(
         { organization, project, workstream, role, objective },
         task
       );
-      const confirmTimeoutText = optionalText(options.confirmTimeout, 'Confirm timeout') ?? '120000';
+      const confirmTimeoutText = optionalText(options.confirmTimeout, 'Confirm timeout') ?? '360000';
       const confirmTimeoutMs = Number(confirmTimeoutText);
       if (!Number.isFinite(confirmTimeoutMs) || confirmTimeoutMs <= 0) {
         throw new Error('--confirm-timeout must be a positive number of milliseconds.');
@@ -576,8 +725,9 @@ export function registerFleetCommands(
       let sandbox: EnsureCloudFleetSandboxResult | undefined;
       let sandboxRepository: SandboxRepositorySelection | undefined;
       let liveRepository: CloudRelayfileRepositoryMaterialization | undefined;
-      let attachProjectRoot: string | undefined;
+      let sandboxMountPaths: string[] | undefined;
       let workspaceRelay: ReturnType<FleetCommandDependencies['sdk']['createWorkspaceRelay']> | undefined;
+      let workspaceRelayTransport: ReturnType<typeof resolveWorkspaceTransport> | undefined;
       let relaycastClientOptions = clientOptions;
       let legacyWorkspaceClientOptions = clientOptions;
       if (useSandbox) {
@@ -585,13 +735,40 @@ export function registerFleetCommands(
         const hasExplicitProjectOverride = Boolean(
           deps.core.env?.AGENT_RELAY_PROJECT?.trim() || process.env.AGENT_RELAY_PROJECT?.trim()
         );
+        // AGENT_RELAY_PROJECT selects the workspace namespace, while static
+        // checkout and live Relayfile source inference remain anchored to
+        // the actual Git tree. This also lets --cwd point at a sibling
+        // checkout when explicitly asked.
+        const repositoryRootHint = hasExplicitProjectOverride ? process.cwd() : coreProjectRoot;
+        // An explicit --sandbox-relayfile-path list only needs the repository
+        // identity for mount scoping and project inference — a clean, pushed
+        // HEAD is re-verified strictly below only when the repository is
+        // actually materialized or checked out.
+        const repositoryIdentityOnly = !checkoutRepository && sandboxRelayfilePaths !== undefined;
         if (checkoutRepository || mountSandboxRelayfile) {
-          // AGENT_RELAY_PROJECT selects the workspace namespace, while static
-          // checkout and live Relayfile source inference remain anchored to
-          // the actual Git tree. This also lets --cwd point at a sibling
-          // checkout when explicitly asked.
-          const repositoryRootHint = hasExplicitProjectOverride ? process.cwd() : coreProjectRoot;
-          sandboxRepository = deps.resolveSandboxRepository(repositoryRootHint, requestedCwd);
+          sandboxRepository = deps.resolveSandboxRepository(
+            repositoryRootHint,
+            requestedCwd,
+            undefined,
+            repositoryIdentityOnly ? 'identity' : 'strict'
+          );
+          // A repo-backed task can start from Git without waiting for the
+          // optional context mirror. Explicit mount intent keeps live mode.
+          if (
+            sandboxRepository &&
+            options.sandboxRelayfile === undefined &&
+            sandboxRelayfilePaths === undefined
+          ) {
+            checkoutRepository = true;
+            mountSandboxRelayfile = false;
+          }
+          if (
+            checkoutRepository &&
+            options.sandboxRelayfile !== true &&
+            sandboxRelayfilePaths === undefined
+          ) {
+            mountSandboxRelayfile = false;
+          }
           if (checkoutRepository && !sandboxRepository) {
             throw new Error('--checkout requires a GitHub checkout with a clean, pushed commit.');
           }
@@ -607,11 +784,11 @@ export function registerFleetCommands(
                 : undefined;
           }
         }
+        const localCwdIsHostPath =
+          requestedCwd !== undefined && !/^\/(?:srv\/agent-workforce|workspace)(?:\/|$)/.test(requestedCwd);
         const localRequestedCwd =
-          sandboxRepository &&
-          requestedCwd &&
-          !/^\/(?:srv\/agent-workforce|workspace)(?:\/|$)/.test(requestedCwd)
-            ? path.resolve(process.cwd(), requestedCwd)
+          sandboxRepository && localCwdIsHostPath
+            ? path.resolve(process.cwd(), requestedCwd as string)
             : undefined;
         // With --checkout, `--cwd` selects both the local checkout subdirectory
         // and its Relay project namespace. Resolve an intentional nested pin
@@ -624,9 +801,6 @@ export function registerFleetCommands(
             : sandboxRepository && pathContains(sandboxRepository.projectRoot, coreProjectRoot)
               ? coreProjectRoot
               : (sandboxRepository?.projectRoot ?? coreProjectRoot);
-        if (path.resolve(workspaceProjectRoot) !== path.resolve(coreProjectRoot)) {
-          attachProjectRoot = workspaceProjectRoot;
-        }
         const sandboxClientOptions = {
           ...clientOptions,
           projectRoot: workspaceProjectRoot,
@@ -666,6 +840,7 @@ export function registerFleetCommands(
           );
         }
         if (!relayWorkspaceId && sandboxProvider !== undefined && sandboxProvider !== 'agent37') {
+          workspaceRelayTransport = resolveWorkspaceTransport(legacyWorkspaceClientOptions);
           workspaceRelay = deps.sdk.createWorkspaceRelay(legacyWorkspaceClientOptions);
           const workspaceInfo = await workspaceRelay.workspace.info();
           relayWorkspaceId = workspaceInfo.id?.trim();
@@ -684,7 +859,56 @@ export function registerFleetCommands(
         ) {
           throw new Error('--workspace-id does not match the captured workspace identity.');
         }
-        if (!checkoutRepository && mountSandboxRelayfile && sandboxRepository) {
+        const inferredRelayfileRoots =
+          !checkoutRepository && mountSandboxRelayfile && sandboxRepository
+            ? liveRelayfileRepositoryRoots(sandboxRepository.repository)
+            : undefined;
+        // --sandbox-relayfile-path is the complete subtree list: an explicit
+        // selection replaces the inferred repository/skills roots instead of
+        // unioning with them, so a scoped spawn from inside a large checkout
+        // is not forced to mount the whole repository.
+        sandboxMountPaths =
+          sandboxRelayfilePaths === undefined
+            ? inferredRelayfileRoots
+              ? liveRelayfileMountPaths(inferredRelayfileRoots)
+              : undefined
+            : scopedSandboxRelayfilePaths(sandboxRelayfilePaths, inferredRelayfileRoots?.contentRoot);
+        const mountsInferredRepository =
+          inferredRelayfileRoots !== undefined &&
+          (sandboxMountPaths?.includes(`${inferredRelayfileRoots.contentRoot}/**`) ?? false);
+        // A local --cwd is only meaningful when it maps into a mounted
+        // repository. With an explicit scoped list it must be rejected whether
+        // the repository was resolved-but-excluded or never resolved at all —
+        // otherwise the host path leaks through verbatim as worker_cwd.
+        if (
+          localCwdIsHostPath &&
+          sandboxRelayfilePaths !== undefined &&
+          !checkoutRepository &&
+          !mountsInferredRepository
+        ) {
+          throw new Error(
+            inferredRelayfileRoots !== undefined
+              ? `--cwd ${JSON.stringify(requestedCwd)} resolves inside the inferred repository, but --sandbox-relayfile-path does not mount it; include ${inferredRelayfileRoots.contentRoot}/** or omit --cwd.`
+              : `--cwd ${JSON.stringify(requestedCwd)} is a local path and no repository is mounted; use an absolute sandbox path or omit --cwd.`
+          );
+        }
+        if (sandboxRepository && mountsInferredRepository) {
+          if (repositoryIdentityOnly) {
+            // The scoped mount does include the inferred repository, so the
+            // exact pushed HEAD is required after all — re-resolve strictly.
+            const strictSelection = deps.resolveSandboxRepository(repositoryRootHint, requestedCwd);
+            if (!strictSelection) {
+              throw new Error(
+                'The inferred repository is no longer resolvable; run from its checkout or remove its contents/** path from --sandbox-relayfile-path.'
+              );
+            }
+            if (strictSelection.repository !== sandboxRepository.repository) {
+              throw new Error(
+                'The repository identity changed between mount planning and materialization; retry the spawn.'
+              );
+            }
+            sandboxRepository = strictSelection;
+          }
           liveRepository = await deps.materializeCloudRelayfileRepository({
             workspaceId: relayWorkspaceId,
             repository: sandboxRepository.repository,
@@ -713,17 +937,23 @@ export function registerFleetCommands(
           sandboxProvider === undefined || sandboxProvider === 'agent37'
             ? 'long-running-agent'
             : 'standard-long-running-agent';
+        const useAsyncPreparation =
+          sandboxId !== undefined && (sandboxProvider === undefined || sandboxProvider === 'agent37');
+        if (useAsyncPreparation && sandboxIdOption === undefined) {
+          // The generated identity is not persisted. Print it before Cloud work
+          // starts so an interrupted run can be resumed instead of duplicated.
+          deps.warn(
+            `Cloud sandbox identity: ${sandboxId}. If this command is interrupted, re-run it with --sandbox-id ${sandboxId} to resume the same sandbox instead of creating another.`
+          );
+        }
         try {
-          sandbox = await deps.ensureCloudFleetSandbox({
+          const ensureInput: EnsureCloudFleetSandboxInput = {
             workspaceId: relayWorkspaceId,
             requiredCapability: `spawn:${cli}`,
+            ...(useAsyncPreparation ? { preparationMode: 'async-v1' as const } : {}),
             maxAgents: 1,
             mountRelayfile: mountSandboxRelayfile,
-            ...(liveRepository
-              ? { relayfilePaths: liveRelayfileMountPaths(liveRepository, sandboxRelayfilePaths) }
-              : sandboxRelayfilePaths === undefined
-                ? {}
-                : { relayfilePaths: sandboxRelayfilePaths }),
+            ...(sandboxMountPaths === undefined ? {} : { relayfilePaths: sandboxMountPaths }),
             ...(sandboxId === undefined ? {} : { sandboxId }),
             forceProvision: true,
             ...(sandboxProvider === undefined ? {} : { providerId: sandboxProvider }),
@@ -734,10 +964,27 @@ export function registerFleetCommands(
             ...(checkoutRepository && sandboxRepository
               ? { repoRevisions: { [sandboxRepository.repository]: sandboxRepository.revision } }
               : {}),
-          });
+          };
+          sandbox = useAsyncPreparation
+            ? await deps.ensureCloudFleetSandbox(ensureInput, {
+                onPreparationProgress: (progress) => {
+                  deps.warn(
+                    `Cloud sandbox preparation: ${progress.phase} (${progress.state}, generation ${progress.generation}).`
+                  );
+                },
+              })
+            : await deps.ensureCloudFleetSandbox(ensureInput);
           assertSandboxRepositoryRevision(sandbox, checkoutRepository ? sandboxRepository : undefined);
         } catch (error) {
-          if (
+          if (error instanceof CloudFleetSandboxProvisionError && error.sandboxAbsent) {
+            // Cloud's terminal record for this exact identity already proves the
+            // provider sandbox is gone; a delete here would only race its reaper.
+            deps.warn(
+              `${error.message} Cloud confirmed sandbox '${
+                error.sandboxId ?? sandboxId ?? 'the requested sandbox'
+              }' is not running; no sandbox was left running.`
+            );
+          } else if (
             shouldCleanupSandbox &&
             error instanceof CloudFleetSandboxProvisionError &&
             error.confirmedProvisioned &&
@@ -752,11 +999,13 @@ export function registerFleetCommands(
               })
               .catch((cleanupError) => {
                 deps.warn(
-                  `Provisioning failed after Cloud confirmed sandbox '${error.sandboxId}', and automatic cleanup failed: ${
-                    cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-                  }`
+                  `Provisioning failed after Cloud confirmed sandbox '${error.sandboxId}', and automatic cleanup failed: ${describeError(
+                    cleanupError
+                  )}`
                 );
               });
+          } else if (error instanceof CloudFleetSandboxProvisionError && error.noSandboxCreated) {
+            deps.warn(error.message);
           } else if (error instanceof CloudFleetSandboxProvisionError && error.outcomeUnknown) {
             deps.warn(
               `Cloud did not return a complete provisioning response. The outcome is unknown; check Cloud Fleet for node '${
@@ -779,9 +1028,9 @@ export function registerFleetCommands(
               })
               .catch((cleanupError) => {
                 deps.warn(
-                  `Provisioning failed after Cloud created sandbox '${error.sandboxId}', and automatic cleanup failed: ${
-                    cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-                  }`
+                  `Provisioning failed after Cloud created sandbox '${error.sandboxId}', and automatic cleanup failed: ${describeError(
+                    cleanupError
+                  )}`
                 );
               });
           }
@@ -794,9 +1043,9 @@ export function registerFleetCommands(
               })
               .catch((cleanupError) => {
                 deps.warn(
-                  `Sandbox repository verification failed and cleanup also failed: ${
-                    cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-                  }`
+                  `Sandbox repository verification failed and cleanup also failed: ${describeError(
+                    cleanupError
+                  )}`
                 );
               });
           }
@@ -813,22 +1062,18 @@ export function registerFleetCommands(
             const returnedRelayWorkspaceId =
               'relayWorkspaceId' in sandbox ? sandbox.relayWorkspaceId?.trim() : undefined;
             if (
-              (sandboxProvider === 'agent37' && target.route !== 'agent37-isolated') ||
               (returnedRelayWorkspaceId !== undefined &&
                 target.workspaceId.trim() !== returnedRelayWorkspaceId) ||
               (sandbox.outcome === 'provisioned' && !returnedRelayWorkspaceId)
             ) {
-              throw new Error(
-                sandboxProvider === 'agent37' && target.route !== 'agent37-isolated'
-                  ? 'Explicit Agent37 provisioning requires the isolated Agent37 Relaycast target.'
-                  : 'Cloud returned a Relaycast target for a different workspace.'
-              );
+              throw new Error('Cloud returned a Relaycast target for a different workspace.');
             }
             relaycastClientOptions = {
               ...relaycastClientOptions,
               workspaceKey: target.relaycastApiKey,
               baseUrl: target.baseUrl,
             };
+            workspaceRelayTransport = resolveWorkspaceTransport(relaycastClientOptions);
             workspaceRelay = deps.sdk.createWorkspaceRelay(relaycastClientOptions);
             const postEnsureWorkspace = await workspaceRelay.workspace.info();
             const postEnsureWorkspaceId = postEnsureWorkspace.id?.trim();
@@ -841,7 +1086,19 @@ export function registerFleetCommands(
                 'Cloud returned a Relaycast workspace that could not be verified on the selected gateway.'
               );
             }
-            if (!deps.persistWorkspaceRelaycastTarget(workspaceSelection, target)) {
+            const persistedTarget = sandbox.relaycastCloudApiUrl
+              ? deps.persistWorkspaceRelaycastTarget(workspaceSelection, target, sandbox.relaycastCloudApiUrl)
+              : deps.persistWorkspaceRelaycastTarget(workspaceSelection, target);
+            if (!persistedTarget) {
+              if (
+                target.route === 'canonical' &&
+                target.baseUrl === DEV_RELAYCAST_ORIGIN &&
+                sandbox.relaycastCloudApiUrl !== DEV_CLOUD_API_URL
+              ) {
+                throw new Error(
+                  `Cloud returned the DEV canonical Relaycast target, but relaycastCloudApiUrl was not exactly ${DEV_CLOUD_API_URL}; refusing to persist an untrusted route.`
+                );
+              }
               throw new Error(
                 'Cloud returned a Relaycast target, but no durable project session is available for follow-up attach.'
               );
@@ -856,9 +1113,9 @@ export function registerFleetCommands(
                 })
                 .catch((cleanupError) => {
                   deps.warn(
-                    `Relaycast workspace verification failed and sandbox cleanup also failed: ${
-                      cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-                    }`
+                    `Relaycast workspace verification failed and sandbox cleanup also failed: ${describeError(
+                      cleanupError
+                    )}`
                   );
                 });
             }
@@ -881,9 +1138,7 @@ export function registerFleetCommands(
               })
               .catch((error) => {
                 deps.warn(
-                  `The timed-out sandbox could not be cleaned up automatically: ${
-                    error instanceof Error ? error.message : String(error)
-                  }`
+                  `The timed-out sandbox could not be cleaned up automatically: ${describeError(error)}`
                 );
               });
           }
@@ -904,9 +1159,9 @@ export function registerFleetCommands(
               })
               .catch((error) => {
                 deps.warn(
-                  `The unmounted sandbox could not be cleaned up automatically and may still be running: ${
-                    error instanceof Error ? error.message : String(error)
-                  }`
+                  `The unmounted sandbox could not be cleaned up automatically and may still be running: ${describeError(
+                    error
+                  )}`
                 );
               });
           }
@@ -943,9 +1198,13 @@ export function registerFleetCommands(
           // not carry enough provenance to prove they belong to that transport.
           let agentToken = sandbox ? undefined : resolveAgentToken(clientOptions);
           if (!agentToken) {
-            workspaceRelay ??= deps.sdk.createWorkspaceRelay(
-              sandbox?.relaycastTarget ? relaycastClientOptions : legacyWorkspaceClientOptions
-            );
+            if (!workspaceRelay) {
+              const launcherOptions = sandbox?.relaycastTarget
+                ? relaycastClientOptions
+                : legacyWorkspaceClientOptions;
+              workspaceRelayTransport = resolveWorkspaceTransport(launcherOptions);
+              workspaceRelay = deps.sdk.createWorkspaceRelay(launcherOptions);
+            }
             const pendingLauncherName = `fleet-spawn-launcher-${randomUUID().slice(0, 8)}`;
             const launcher = await workspaceRelay.workspace.register(
               {
@@ -967,8 +1226,12 @@ export function registerFleetCommands(
           // passing both authorities to the agent client is rejected by the
           // SDK and would prevent every sandbox placement from dispatching.
           const relay = deps.sdk.createAgentRelay(
-            sandbox
-              ? { token: agentToken, baseUrl: relaycastClientOptions.baseUrl }
+            launcherName
+              ? {
+                  token: agentToken,
+                  baseUrl: workspaceRelayTransport?.baseUrl,
+                  baseUrlSource: 'minted' as const,
+                }
               : { ...relaycastClientOptions, token: agentToken }
           );
           // Placement alone only proves the node accepted the dispatch. A node
@@ -978,44 +1241,96 @@ export function registerFleetCommands(
           const confirm = options.confirm !== false;
           const liveSandboxContext =
             sandbox?.outcome === 'provisioned' && liveRepository && sandboxRepository
-              ? `Agent Relay sandbox context: ${liveRepository.repository} is mounted as a live Relayfile working tree at ${liveRelayfileWorkerCwd(
-                  sandbox.relayfileMountPath ?? '/workspace',
-                  liveRepository,
-                  ''
-                )}. Its exact source revision is ${liveRepository.revision}; the same attestation is recorded at ${mountedRelayfilePath(
-                  sandbox.relayfileMountPath ?? '/workspace',
-                  liveRepository.sentinelPath
-                )}. Workspace skills are under ${mountedRelayfilePath(
-                  sandbox.relayfileMountPath ?? '/workspace',
-                  '/.skills'
-                )}. The Relayfile daemon synchronizes this tree; it intentionally has no .git directory.`
+              ? [
+                  `Agent Relay sandbox context: ${liveRepository.repository} is mounted as a live Relayfile working tree at ${liveRelayfileWorkerCwd(
+                    sandbox.relayfileMountPath ?? '/workspace',
+                    liveRepository,
+                    ''
+                  )}. Its exact source revision is ${liveRepository.revision}.`,
+                  ...(sandboxMountPaths?.includes(`${path.posix.dirname(liveRepository.sentinelPath)}/**`)
+                    ? [
+                        `The same attestation is recorded at ${mountedRelayfilePath(
+                          sandbox.relayfileMountPath ?? '/workspace',
+                          liveRepository.sentinelPath
+                        )}.`,
+                      ]
+                    : []),
+                  ...(sandboxMountPaths?.includes('/.skills/**')
+                    ? [
+                        `Workspace skills are under ${mountedRelayfilePath(
+                          sandbox.relayfileMountPath ?? '/workspace',
+                          '/.skills'
+                        )}.`,
+                      ]
+                    : []),
+                  'The Relayfile daemon synchronizes this tree; it intentionally has no .git directory.',
+                ].join(' ')
               : undefined;
-          const invocation = await relay.messaging.placement.spawn({
-            capability: `spawn:${cli}`,
-            node: targetNode,
-            failFast: true,
-            confirm,
-            ...(confirm ? { confirmTimeoutMs: confirmTimeoutMs } : {}),
-            input: {
+          const spawnTask =
+            sandbox &&
+            checkoutRepository &&
+            sandboxRepository &&
+            mountSandboxRelayfile &&
+            sandbox.outcome === 'provisioned'
+              ? `${task}\n\nAgent Relay sandbox context: Relayfile records are available at ${sandbox.relayfileMountPath ?? '/workspace'}. The source checkout is separate; use ${workerCwd ?? 'the worker checkout'} for repository files and the mount for Relayfile records.`
+              : liveSandboxContext
+                ? `${task}\n\n${liveSandboxContext}`
+                : task;
+          // The sandbox context is appended after readTaskInput accepted the
+          // task, so the composed task is what the worker must receive.
+          validateTaskSize(spawnTask);
+          let invocation;
+          try {
+            invocation = await relay.messaging.placement.spawn({
+              capability: `spawn:${cli}`,
+              node: targetNode,
+              failFast: true,
+              confirm,
+              ...(confirm ? { confirmTimeoutMs: confirmTimeoutMs } : {}),
+              input: {
+                name,
+                cli,
+                task: spawnTask,
+                ...(channel ? { channels: [channel] } : {}),
+                ...(model ? { model } : {}),
+                ...(workerCwd ? { worker_cwd: workerCwd } : {}),
+                ...registrationMetadata,
+                ...(sessionRef ? { session_ref: sessionRef } : {}),
+              },
+            });
+          } catch (error) {
+            if (!(error instanceof RelayPlacementError)) throw error;
+            if (error.code === 'spawn_failed' && classifySpawnFailure(error.message))
+              throw nameTakenSpawnError(name, error);
+            if (error.code !== 'spawn_unconfirmed') throw error;
+            const liveness = await probeSpawnLiveness({
               name,
-              cli,
-              task:
-                sandbox &&
-                checkoutRepository &&
-                sandboxRepository &&
-                mountSandboxRelayfile &&
-                sandbox.outcome === 'provisioned'
-                  ? `${task}\n\nAgent Relay sandbox context: Relayfile records are available at ${sandbox.relayfileMountPath ?? '/workspace'}. The source checkout is separate; use ${workerCwd ?? 'the worker checkout'} for repository files and the mount for Relayfile records.`
-                  : liveSandboxContext
-                    ? `${task}\n\n${liveSandboxContext}`
-                    : task,
-              ...(channel ? { channels: [channel] } : {}),
-              ...(model ? { model } : {}),
-              ...(workerCwd ? { worker_cwd: workerCwd } : {}),
-              ...registrationMetadata,
-              ...(sessionRef ? { session_ref: sessionRef } : {}),
-            },
-          });
+              targetNode,
+              ...(error.invocationId
+                ? {
+                    getInvocation: () => relay.messaging.commands.getInvocation('spawn', error.invocationId!),
+                  }
+                : {}),
+              createClient: () => {
+                const workspace = deps.sdk.createWorkspaceRelay(relaycastClientOptions);
+                return { nodes: workspace.nodes, agents: workspace.agents };
+              },
+            });
+            if (liveness.evidence === 'invocation_terminal') {
+              try {
+                invocation = terminalSpawnOutcome(liveness.invocation!, error, confirm);
+              } catch (terminalError) {
+                if (
+                  terminalError instanceof RelayPlacementError &&
+                  classifySpawnFailure(terminalError.message)
+                )
+                  throw nameTakenSpawnError(name, terminalError);
+                throw terminalError;
+              }
+            } else {
+              throw pendingSpawnError(name, error, liveness, error.message);
+            }
+          }
           const printableSandbox =
             (sandbox?.outcome === 'provisioned' || sandbox?.outcome === 'reused') && sandbox.relaycastTarget
               ? {
@@ -1028,20 +1343,11 @@ export function registerFleetCommands(
                 }
               : sandbox;
           printJson(deps.sdk, {
-            ...(sandbox
-              ? {
-                  sandbox: printableSandbox,
-                  attachCommand: sandboxAttachCommand(name, attachProjectRoot),
-                }
-              : {}),
+            ...(sandbox ? { sandbox: printableSandbox } : {}),
             invocation: spawnInvocationWithMergedPlacement(invocation as unknown as Record<string, unknown>),
           });
         } catch (error) {
-          if (
-            shouldCleanupSandbox &&
-            sandbox?.outcome === 'provisioned' &&
-            !(error instanceof RelayPlacementError && error.state === 'unconfirmed_may_be_running')
-          ) {
+          if (shouldCleanupSandbox && sandbox?.outcome === 'provisioned' && !mayStillBeRunning(error)) {
             await deps
               .deleteCloudFleetSandbox({
                 cloudWorkspaceId: sandbox.cloudWorkspaceId,
@@ -1050,9 +1356,9 @@ export function registerFleetCommands(
               })
               .catch((cleanupError) => {
                 deps.warn(
-                  `Spawn failed and the sandbox could not be cleaned up automatically: ${
-                    cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-                  }`
+                  `Spawn failed and the sandbox could not be cleaned up automatically: ${describeError(
+                    cleanupError
+                  )}`
                 );
               });
           }
@@ -1066,11 +1372,7 @@ export function registerFleetCommands(
                 deleteAgent: true,
               })
               .catch((error) => {
-                deps.warn(
-                  `Temporary launcher cleanup failed: ${
-                    error instanceof Error ? error.message : String(error)
-                  }`
-                );
+                deps.warn(`Temporary launcher cleanup failed: ${describeError(error)}`);
               });
           }
         }
@@ -1082,28 +1384,7 @@ export function registerFleetCommands(
       }
       const persona = optionalText(options.persona, 'Persona');
       if (!automaticPlacement) {
-        if (organization || project || workstream || role || objective) {
-          throw new Error('Workforce metadata requires --auto-place, --node, or --sandbox.');
-        }
-        const callerCwd = deps.cwd();
-        const localCwd = path.resolve(callerCwd, requestedCwd ?? '.');
-        const local = await deps.connectLocalBroker(deps.findProjectRoot(callerCwd));
-        try {
-          await spawnAgentWithClient(local, {
-            name,
-            cli,
-            task,
-            channels: [channel ?? 'general'],
-            ...(model ? { model } : {}),
-            // A broker can be shared by nested packages. Never inherit its
-            // startup directory when the caller requested a local checkout.
-            cwd: localCwd,
-          });
-          printJson(deps.sdk, { local: { name, cli, cwd: localCwd } });
-        } finally {
-          local.disconnect();
-        }
-        return;
+        throw new Error(LOCAL_SPAWN_REMOVED_MESSAGE);
       }
       const workspace = deps.createFleetWorkspaceClient(clientOptions);
       const invocation = await workspace.agents.spawn({
@@ -1122,7 +1403,7 @@ export function registerFleetCommands(
             }
           : {}),
       });
-      throwForTerminalSpawnFailure(invocation);
+      throwForTerminalSpawnFailure(invocation, name);
       printJson(deps.sdk, { invocation: spawnInvocationWithPlacement(invocation) });
     });
   });
@@ -1133,7 +1414,10 @@ export function registerFleetCommands(
       .description('Release a spawned fleet agent')
       .argument('<name>', 'Worker agent name')
       .option('--reason <reason>', 'Release reason')
-      .option('--delete-agent', 'Permanently delete the agent after release')
+      .option('--delete-agent', 'Permanently delete the agent after release so its name can be reused')
+      .option('--wait', 'With --delete-agent, wait for registration clearance', false)
+      .option('--no-wait', 'Return after release is accepted')
+      .option('--wait-timeout <ms>', 'Registration clearance timeout', '30000')
       .option(
         '--unsubscribe-bindings',
         'Retire provider bindings owned by this identity (implied by --delete-agent)'
@@ -1143,10 +1427,11 @@ export function registerFleetCommands(
       warnIfInferredFromProjectSession(options, deps.warn);
       const workerName = requiredText(name, 'Worker name');
       const deleteAgent = options.deleteAgent === true;
+      const waitTimeoutMs =
+        deleteAgent && options.wait === true ? parseRemovalWaitTimeout(options.waitTimeout) : undefined;
       const sdkOpts = sdkOptionsFromOpts(options);
-      // One transport for both cleanup and release. Cleanup otherwise
-      // substitutes the local broker session whenever --workspace-key is
-      // omitted, even if RELAY_WORKSPACE_KEY selected a different workspace.
+      // One transport for both cleanup and release, so cleanup can never
+      // retire bindings in a different workspace than the one released from.
       const transport = resolveWorkspaceTransport(sdkOpts);
       const cleanupOpts: Record<string, unknown> = {
         ...options,
@@ -1176,7 +1461,7 @@ export function registerFleetCommands(
             error: deps.error,
           });
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+          const message = describeError(error);
           if (deleteAgent) {
             throw new Error(
               `Refusing to delete @${workerName}: could not retire provider bindings (${message}). Identity kept so \`agent-relay integration unsubscribe <provider> --owned-by @${workerName}\` can retry.`
@@ -1191,6 +1476,22 @@ export function registerFleetCommands(
           reason,
           deleteAgent: true,
         });
+        if (waitTimeoutMs !== undefined) {
+          // Construct/read on the same selected transport; unavailable credentials are uncertainty.
+          const removal = await waitForAgentRemoval({
+            name: workerName,
+            getAgent: (name) => deps.sdk.createWorkspaceRelay(transport).agents.get(name),
+            listAgents: () => deps.sdk.createWorkspaceRelay(transport).agents.list(),
+            timeoutMs: waitTimeoutMs,
+          });
+          printJson(deps.sdk, { ...deleted, removal });
+          if (!removal.cleared && removal.observedPresent) throw new AgentRemovalPendingError(workerName);
+          if (!removal.cleared)
+            deps.warn(
+              `Removal was initiated asynchronously; could not verify clearance: ${removal.readError}`
+            );
+          return;
+        }
         printJson(deps.sdk, deleted);
         return;
       }
@@ -1216,17 +1517,6 @@ export function registerFleetCommands(
       }
     });
   }
-
-  addSdkOptions(
-    group.command('status').description('Show local broker status and this node’s provider attachment')
-  ).action(async (options: Record<string, unknown>) => {
-    try {
-      await runFleetStatus(deps, options);
-    } catch (error) {
-      deps.error(error instanceof Error ? error.message : String(error));
-      deps.exit(1);
-    }
-  });
 }
 
 function parseFleetCli(value: string): string {
@@ -1261,16 +1551,6 @@ function optionalTextList(value: unknown, label: string): string[] | undefined {
   return [...new Set(normalized)];
 }
 
-/** Quote untrusted names in the copy-pasteable attach command printed on success. */
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-function sandboxAttachCommand(name: string, projectRoot: string | undefined): string {
-  const attach = `agent-relay node agent attach ${shellQuote(name)} --mode drive`;
-  return projectRoot ? `cd ${shellQuote(projectRoot)} && ${attach}` : attach;
-}
-
 /**
  * Warn (on stderr, so it never pollutes the JSON on stdout) when the workspace
  * key was inferred from the project's persisted session rather than named
@@ -1297,51 +1577,10 @@ function warnIfInferredFromProjectSession(
 }
 
 /**
- * Assemble the local broker's contribution from the raw per-half results.
- * `sessionError` is a hard failure (broker session lookup blew up) — it
- * degrades to a full ERROR row so the operator can see the local machine
- * itself is unreachable. `liveError` / `inventoryError` are partial and are
- * preserved into the contribution so `buildRows` can render one map with a
- * `(?)` marker on the missing half instead of dropping both.
- */
-function buildLocalContribution(
-  node: RelayNode,
-  input: {
-    liveAgents?: Awaited<ReturnType<HarnessDriverClient['listAgents']>>;
-    liveError?: string;
-    inventoryAgents?: Awaited<ReturnType<HarnessDriverClient['listFleetInventory']>>['agents'];
-    inventoryError?: string;
-    sessionError?: string;
-    retried?: boolean;
-    note?: string;
-  }
-): FleetNodeContribution {
-  if (input.sessionError) {
-    return {
-      node,
-      isLocal: true,
-      error: input.note ? `${input.note}: ${input.sessionError}` : input.sessionError,
-      ...(input.retried ? { retried: true } : {}),
-    };
-  }
-  return {
-    node,
-    isLocal: true,
-    ...(input.liveAgents !== undefined ? { liveAgents: input.liveAgents } : {}),
-    ...(input.liveError ? { liveError: input.liveError } : {}),
-    ...(input.inventoryAgents !== undefined ? { inventoryAgents: input.inventoryAgents } : {}),
-    ...(input.inventoryError ? { inventoryError: input.inventoryError } : {}),
-    ...(input.retried ? { retried: true } : {}),
-  };
-}
-
-/**
  * Fan-out for `fleet agent list`. Reads `nodes.list()` for the roster of
- * reachable fleet nodes, `agents.list()` for the workspace agent registry,
- * and — when this machine has a running local broker — both the live worker
- * map and the fleet_inventory snapshot from it. Remote live names arrive in
- * the node heartbeat capabilities returned by the same `nodes.list()` call.
- * A node is never dropped from the output.
+ * reachable fleet nodes and `agents.list()` for the workspace agent registry.
+ * Live names arrive in the node heartbeat capabilities returned by the same
+ * `nodes.list()` call. A node is never dropped from the output.
  *
  * The pure join lives in {@link ./fleet-agent.ts} so it can be tested against
  * fixtures without wiring up the SDK.
@@ -1388,7 +1627,7 @@ async function runFleetAgentList(
         }));
       } catch (error) {
         deps.warn(
-          `roster unavailable (${error instanceof Error ? error.message : String(error)}); ` +
+          `roster unavailable (${describeError(error)}); ` +
             'PRESENCE column will not report roster membership.'
         );
       }
@@ -1404,193 +1643,54 @@ async function runFleetAgentList(
       );
     }
 
-    // Local broker (this machine): read /api/spawned and /api/fleet-inventory.
-    // The broker's node_name identifies which entry in `visibleNodes` is us.
-    const paths = deps.core.getProjectPaths();
-    const conn = readBrokerConnection(paths.dataDir);
-    let localNodeName: string | undefined;
-    let localLive: Awaited<ReturnType<HarnessDriverClient['listAgents']>> | undefined;
-    let localInventory: Awaited<ReturnType<HarnessDriverClient['listFleetInventory']>>['agents'] | undefined;
-    let localLiveError: string | undefined;
-    let localInventoryError: string | undefined;
-    /** Whole-session failure (session lookup blew up before either map ran). */
-    let localSessionError: string | undefined;
-    let localRetried = false;
-
-    if (conn) {
-      const client = new HarnessDriverClient({ baseUrl: conn.url, apiKey: conn.api_key });
-      try {
-        const session = await client.getSession();
-        localNodeName = session.node_name ?? undefined;
-        // `readLocalBrokerMaps` uses Promise.allSettled so a failure in one
-        // half never discards the other. `collectWithRetry` retries the pair
-        // once as a unit; a per-half retry policy is more code for no
-        // observable win when both halves hit the same broker.
-        const result = await collectWithRetry('local broker', () => readLocalBrokerMaps(client));
-        if (result.ok) {
-          localLive = result.value.liveAgents;
-          localLiveError = result.value.liveError;
-          localInventory = result.value.inventoryAgents;
-          localInventoryError = result.value.inventoryError;
-          localRetried = result.retried;
-        } else {
-          // Both halves failed as a unit — record it as a session error so
-          // the contribution below renders an explicit ERROR row rather than
-          // silently pretending both maps were empty.
-          localSessionError = result.error;
-          localRetried = result.retried;
-        }
-      } catch (error) {
-        localSessionError = `local broker: ${error instanceof Error ? error.message : String(error)}`;
-      } finally {
-        client.disconnect();
-      }
-    }
-
-    // Assemble per-node contributions. Brokers encode the live WorkerName set
+    // Assemble per-node contributions. Nodes encode the live WorkerName set
     // in reserved heartbeat capabilities. This path is independent of agent
     // registration and adds no API call beyond nodes.list(): no workspace
     // roster and no node-binding read.
     const contributions: FleetNodeContribution[] = [];
     for (const node of visibleNodes) {
-      if (localNodeName && node.name === localNodeName) {
-        contributions.push(
-          buildLocalContribution(node, {
-            liveAgents: localLive,
-            liveError: localLiveError,
-            inventoryAgents: localInventory,
-            inventoryError: localInventoryError,
-            sessionError: localSessionError,
-            retried: localRetried,
-          })
-        );
-        continue;
-      }
-
       const remote = readRemoteLiveAgents(node);
       if (remote.supported) {
         contributions.push({
           node,
-          isLocal: false,
           remoteAgents: remote.agents,
           ...(remote.warning ? { remoteWarning: remote.warning } : {}),
         });
       } else {
         contributions.push({
           node,
-          isLocal: false,
-          remoteError: 'broker heartbeat does not publish live agent names',
+          remoteError: 'node heartbeat does not publish live agent names',
         });
       }
-    }
-
-    // Guarantee the local machine appears somewhere in the output even if
-    // `nodes.list()` filtered its record out or the workspace never saw it.
-    // Dropping the local machine's contribution silently was one of the
-    // review findings on the first pass — this is the third-state discipline
-    // applied to the local node itself, not just to per-agent rows.
-    const localNodeIsInScope =
-      requestedNodeName === undefined || (localNodeName !== undefined && requestedNodeName === localNodeName);
-    if (
-      localNodeIsInScope &&
-      (localNodeName || localSessionError || conn) &&
-      !contributions.some((c) => c.isLocal)
-    ) {
-      const syntheticNodeName =
-        localNodeName ?? (process.env.AGENT_RELAY_BROKER_NAME?.trim() || undefined) ?? '(local broker)';
-      // Keep the authoritative roster metadata when the node was filtered from
-      // the default visible set. This preserves a known offline/degraded
-      // control-plane state while still showing node-local workers.
-      const knownLocalNode = nodes.find((node) => node.name === syntheticNodeName);
-      const syntheticNode: RelayNode = knownLocalNode ?? {
-        name: syntheticNodeName,
-        status: 'unknown',
-        capabilities: [],
-      };
-      contributions.unshift(
-        buildLocalContribution(syntheticNode, {
-          liveAgents: localLive,
-          liveError: localLiveError,
-          inventoryAgents: localInventory,
-          inventoryError: localInventoryError,
-          sessionError: localSessionError,
-          retried: localRetried,
-          note: 'local broker not in visible node list',
-        })
-      );
     }
 
     const now = new Date();
     const output = buildRows({ contributions, roster }, now);
 
+    const heartbeatNodes = contributions.map(({ node }) => ({
+      name: node.name,
+      lastHeartbeatAt: node.lastHeartbeatAt ?? null,
+      heartbeatAgeMs: heartbeatAgeMs(node, now.getTime()),
+    }));
+    if (
+      heartbeatNodes.some(
+        (node) => node.heartbeatAgeMs !== null && node.heartbeatAgeMs > MAX_LIVE_HEARTBEAT_AGE_MS
+      )
+    ) {
+      deps.warn(
+        'Some node heartbeats are older than 36 seconds. Listings are heartbeat snapshots and can differ within one heartbeat window.'
+      );
+    }
     if (options.pretty === true) {
       deps.log(formatPretty(output));
       return;
     }
     printJson(deps.sdk, {
       generatedAt: now.toISOString(),
-      localNode: localNodeName ?? null,
+      nodes: heartbeatNodes,
       perNode: output.perNode,
       unplacedRoster: output.unplacedRoster,
       errors: output.errors,
     });
   });
-}
-
-async function runFleetStatus(
-  deps: FleetCommandDependencies,
-  options: Record<string, unknown>
-): Promise<void> {
-  const paths = deps.core.getProjectPaths();
-  const conn = readBrokerConnection(paths.dataDir);
-
-  let broker: Record<string, unknown> = { running: false };
-  let nodeName: string | undefined;
-  if (conn) {
-    const client = new HarnessDriverClient({ baseUrl: conn.url, apiKey: conn.api_key });
-    try {
-      const session = await client.getSession();
-      nodeName = session.node_name;
-      broker = {
-        running: true,
-        url: conn.url,
-        pid: conn.pid,
-        workspaceKey: session.workspace_key,
-        brokerVersion: session.broker_version,
-        protocolVersion: session.protocol_version,
-        nodeId: session.node_id,
-        nodeName: session.node_name,
-      };
-    } catch (error) {
-      broker = {
-        running: false,
-        url: conn.url,
-        pid: conn.pid,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    } finally {
-      client.disconnect();
-    }
-  }
-
-  // Provider attachment (per-provider liveness) is owned by the engine now, not a
-  // local status file; read this node's record from the nodes API.
-  let node: unknown;
-  if (nodeName) {
-    try {
-      const relay = deps.sdk.createWorkspaceRelay(sdkOptionsFromOpts(options));
-      const nodes = await relay.nodes.list({ name: nodeName });
-      node = nodes[0] ?? { available: false, reason: `no node named "${nodeName}" in the workspace` };
-    } catch (error) {
-      node = { error: error instanceof Error ? error.message : String(error) };
-    }
-  } else {
-    // A running broker that never reported a node name means the engine lookup
-    // was skipped — say so rather than looking fully checked.
-    node = { available: false, reason: 'broker did not report a node name' };
-  }
-
-  // Redact the node token / workspace key structurally so status output (which a
-  // user may paste into a bug report) never carries a live credential.
-  deps.log(JSON.stringify(redactSecrets({ broker, node }), null, 2));
 }

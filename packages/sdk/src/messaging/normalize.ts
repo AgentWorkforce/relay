@@ -27,6 +27,7 @@ import type {
   InboxItem,
   InboxItemState,
   RelayAgent,
+  RelayFileInfo,
   RelayAgentChannel,
   RelayAgentPresence,
   RelayAgentRegistration,
@@ -47,6 +48,7 @@ import type {
   RelayMessageReaction,
   RelayMessageSender,
   RelayMessagingEvent,
+  RelaySentDeliverySnapshot,
   RelayReadReceipt,
   RelaySearchResult,
   RelayThread,
@@ -80,6 +82,16 @@ const PASSTHROUGH_KEYS = new Set([
 
 function toSnakeKey(key: string): string {
   return key.replace(/[A-Z]/g, (char, index: number) => (index > 0 ? '_' : '') + char.toLowerCase());
+}
+
+/**
+ * Convert the Relaycast HTTP client's camelized receipt keys to wire casing.
+ *
+ * @param value - The decoded sender snapshot, including its delivery rows.
+ * @returns The snapshot with wire-cased keys.
+ */
+export function normalizeSentDeliverySnapshot(value: unknown): RelaySentDeliverySnapshot {
+  return toWire(value) as RelaySentDeliverySnapshot;
 }
 
 function toWire(value: unknown): unknown {
@@ -271,6 +283,38 @@ export function normalizeAgentChannel(input: unknown): RelayAgentChannel {
     name,
     role: channel.role ?? 'member',
     joinedAt: opt(channel.joined_at),
+  });
+}
+
+/** The file id and byte upload URL from a `files.upload` response, in either key casing. */
+export function normalizeFileUpload(input: unknown): { id?: string; uploadUrl?: string } {
+  const wired = toWire(input);
+  const upload = isRecord(wired) ? wired : {};
+  return {
+    id: opt(str(upload, 'id') ?? str(upload, 'file_id')),
+    uploadUrl: opt(str(upload, 'upload_url')),
+  };
+}
+
+export function normalizeFileInfo(input: unknown): RelayFileInfo {
+  const wired = toWire(input);
+  const file = isRecord(wired) ? wired : {};
+  const status = str(file, 'status');
+  return compact<RelayFileInfo>({
+    id: str(file, 'id') ?? str(file, 'file_id') ?? '',
+    filename: str(file, 'filename') ?? '',
+    contentType: str(file, 'content_type') ?? 'application/octet-stream',
+    sizeBytes: num(file, 'size_bytes') ?? 0,
+    // A record that omits `status` but carries a download URL is complete.
+    status:
+      status === 'pending' || status === 'complete' || status === 'deleted'
+        ? status
+        : status === undefined && str(file, 'download_url')
+          ? 'complete'
+          : undefined,
+    downloadUrl: opt(str(file, 'download_url')),
+    uploadedBy: opt(str(file, 'uploaded_by')),
+    createdAt: opt(str(file, 'created_at')),
   });
 }
 
@@ -652,6 +696,39 @@ export function normalizeMessagingEvent(input: unknown): RelayMessagingEvent {
   const sourceType = str(record, 'type');
 
   switch (sourceType) {
+    case 'delivery.delivered':
+    case 'delivery.acked':
+    case 'delivery.replied': {
+      const receipt = isRecord(record.data) ? record.data : record;
+      const deliveryId = str(receipt, 'delivery_id');
+      const messageId = str(receipt, 'message_id');
+      const recipientId = str(receipt, 'agent_id');
+      const recipientName = str(receipt, 'agent_name');
+      const at = str(receipt, 'at');
+      const status = str(receipt, 'status');
+      if (
+        deliveryId &&
+        messageId &&
+        recipientId &&
+        recipientName &&
+        at &&
+        (status === 'delivered' || status === 'acked' || status === 'replied') &&
+        sourceType === `delivery.${status}`
+      ) {
+        return compact<Extract<RelayMessagingEvent, { type: 'sentDelivery' }>>({
+          type: 'sentDelivery',
+          status,
+          deliveryId,
+          messageId,
+          recipientId,
+          recipientName,
+          at,
+          accepted: bool(receipt, 'accepted'),
+          replyMessageId: opt(str(receipt, 'reply_message_id')),
+        });
+      }
+      return { type: 'unknown', sourceType, raw: input };
+    }
     case 'message.created':
     case 'message.updated': {
       const channel = normalizeOptionalChannelName(str(record, 'channel')) ?? '';

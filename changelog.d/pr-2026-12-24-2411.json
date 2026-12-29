@@ -1,0 +1,10 @@
+{
+  "number": 2411,
+  "title": "fix(relay-node): preserve ownership of Codex Desktop registrations",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-24T16:08:15Z",
+  "mergeCommit": "0e20f865a4e86caef2994d9f57a9390a5ba82f76",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

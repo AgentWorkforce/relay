@@ -3,11 +3,26 @@ import os from 'node:os';
 import path from 'node:path';
 
 import type { RelayCliIo, RelayCliSurface } from '@agent-relay/cli-surface';
-import { SessionClient, type ReplaySessionResult } from '@agent-relay/session';
+import { SessionClient, readSetting, type ReplaySessionResult } from '@agent-relay/session';
 import { Command, InvalidArgumentError } from 'commander';
 
 import { defaultExit } from '../lib/exit.js';
 import { resolveWorkspaceSessionKey } from '../lib/workspace-session.js';
+import { describeError } from '../lib/describe-error.js';
+import {
+  localEnvCredential,
+  localEnvCredentialMatches,
+  localEnvPair,
+  localEnvValue,
+  warnIgnoredLocalAddress,
+} from '../lib/local-env.js';
+import {
+  boundOrigin,
+  configuredBaseUrl,
+  guardCredentialOrigin,
+  UNBOUND_CREDENTIAL_ORIGIN,
+} from '../lib/relaycast-origin-binding.js';
+import { launchKeyMissing } from '../lib/launch-key.js';
 
 /** The durable reference is Relay's ai-hist session UUID, never a local alias. */
 const SESSION_REF_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -69,9 +84,9 @@ export function trustedStoredBaseUrl(value: string): string | undefined {
   return undefined;
 }
 
-function nonBlankEnv(...names: string[]): string | undefined {
+function nonBlankEnv(addressName: string, ...names: string[]): string | undefined {
   for (const name of names) {
-    const value = process.env[name]?.trim();
+    const value = readSetting(process.env[name] ?? localEnvCredential(name, addressName));
     if (value) return value;
   }
   return undefined;
@@ -90,10 +105,25 @@ export function resolveRelayhistoryConfig(storedAuth: StoredRelayhistoryAuth | n
   baseUrl: string | undefined;
   token: string | undefined;
 } {
-  return {
-    baseUrl: nonBlankEnv('RELAYHISTORY_URL') ?? storedAuth?.baseUrl,
-    token: nonBlankEnv(...RELAYHISTORY_TOKEN_ENV_VARS) ?? storedAuth?.token,
-  };
+  const pair = localEnvPair('RELAYHISTORY_URL');
+  let baseUrl = pair?.address ?? nonBlankEnv('RELAYHISTORY_URL', 'RELAYHISTORY_URL') ?? storedAuth?.baseUrl;
+  const token =
+    RELAYHISTORY_TOKEN_ENV_VARS.map((name) => nonBlankEnv('RELAYHISTORY_URL', name)).find(Boolean) ??
+    storedAuth?.token;
+  if (!localEnvCredentialMatches('RELAYHISTORY_URL', token)) baseUrl = storedAuth?.baseUrl;
+  if (
+    localEnvValue('RELAYHISTORY_URL') !== undefined &&
+    storedAuth &&
+    token === storedAuth.token &&
+    storedAuth.baseUrl &&
+    baseUrl &&
+    new URL(baseUrl).toString().replace(/\/$/, '') !==
+      new URL(storedAuth.baseUrl).toString().replace(/\/$/, '')
+  ) {
+    warnIgnoredLocalAddress('RELAYHISTORY_URL');
+    baseUrl = storedAuth.baseUrl;
+  }
+  return { baseUrl, token };
 }
 
 /** Resolve the workspace-wide Relaycast replay credential independently of Relayhistory auth. */
@@ -101,12 +131,40 @@ export function resolveRelaycastConfig(persistedWorkspaceKey?: string): {
   baseUrl: string | undefined;
   workspaceKey: string | undefined;
 } {
-  return {
-    baseUrl: nonBlankEnv('RELAY_BASE_URL'),
-    workspaceKey:
-      nonBlankEnv('RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY') ??
-      (persistedWorkspaceKey?.trim() || undefined),
-  };
+  const pair = localEnvPair('RELAY_BASE_URL');
+  let baseUrl = pair?.address ?? nonBlankEnv('RELAY_BASE_URL', 'RELAY_BASE_URL');
+  if (readSetting(process.env.RELAY_BASE_URL) && launchKeyMissing(process.env)) {
+    return { baseUrl: undefined, workspaceKey: undefined };
+  }
+  const launchKey = nonBlankEnv(
+    'RELAY_BASE_URL',
+    'RELAY_WORKSPACE_KEY',
+    'AGENT_RELAY_WORKSPACE_KEY',
+    'RELAY_API_KEY'
+  );
+  const workspaceKey = launchKey ?? (persistedWorkspaceKey?.trim() || undefined);
+  if (pair && !workspaceKey) baseUrl = undefined;
+  if (baseUrl && workspaceKey) {
+    if (!launchKey && !pair) {
+      // A launch address alone must not move a saved key before replay has
+      // authenticated it. Keep the saved route even if the request fails.
+      const savedBaseUrl = boundOrigin(workspaceKey) ?? UNBOUND_CREDENTIAL_ORIGIN;
+      const requested = configuredBaseUrl(baseUrl, 'RELAY_BASE_URL');
+      const saved = configuredBaseUrl(savedBaseUrl, 'saved workspace server');
+      if (requested !== saved) {
+        throw new Error(
+          `This saved workspace key belongs to ${saved}, not ${requested}. ` +
+            'Select the key explicitly with the server address to change its route.'
+        );
+      }
+      baseUrl = savedBaseUrl;
+    } else {
+      baseUrl = guardCredentialOrigin(workspaceKey, baseUrl, process.env, pair ? 'project' : 'explicit');
+    }
+  } else if (workspaceKey && !baseUrl) {
+    baseUrl = boundOrigin(workspaceKey);
+  }
+  return { baseUrl, workspaceKey };
 }
 
 function withDefaults(overrides: Partial<SessionCommandDependencies> = {}): SessionCommandDependencies {
@@ -222,7 +280,7 @@ export function createSessionReplaySurface(
       try {
         sessionId = parseSessionRef(rawId);
       } catch (error) {
-        io.stderr(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+        io.stderr(`error: ${describeError(error)}\n`);
         return 2;
       }
 

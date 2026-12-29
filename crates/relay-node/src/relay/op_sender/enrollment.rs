@@ -1,0 +1,1152 @@
+//! OP sender v3 enrollment, Core side: the per-actor state and the frozen
+//! enroll / renew / retire operation (pins: op106-core-v3-enrollment-input-pins,
+//! sha256 acfda73e…).
+//!
+//! - `approved_enrollment_ref` is a non-secret selector an operator supplies
+//!   per actor from Control's approved enrollment. Core never mints or infers
+//!   it. Without it, OP sending is unconfigured.
+//! - Core mints `enrollment_request_id` and persists the whole operation tuple
+//!   before the first network call. Every retry, after a restart or a lost
+//!   response, reuses that tuple and, once signed, that exact request. It never
+//!   mints a new id, changes key, ref or expected id, or adopts a newer epoch.
+//! - The issued incarnation is stored only when the Engine's answer matches
+//!   the challenge's workspace and actor and this request's key and ref.
+//!
+//! The transport is a trait so isolated tests use a fake Engine. Nothing
+//! here is configured or called by the running core yet.
+
+use super::{bounded, local_id, sync_dir, KeyStore, ProofError, SyncDir};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Operation {
+    Enroll,
+    Renew,
+    Retire,
+}
+
+impl Operation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Operation::Enroll => "enroll",
+            Operation::Renew => "renew",
+            Operation::Retire => "retire",
+        }
+    }
+}
+
+/// The incarnation the Engine issued, as it returned it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Incarnation {
+    pub id: String,
+    pub issued_at: String,
+    /// The Engine's opaque workspace id and actor id, which every send signs.
+    pub workspace_id: String,
+    pub agent_id: String,
+    pub approved_enrollment_ref: String,
+    pub runtime_public_key: String,
+    /// The Engine confirmed this incarnation retired (a `retire` answer).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Challenge {
+    pub challenge_id: String,
+    pub challenge: String,
+    pub workspace_id: String,
+    pub agent_id: String,
+}
+
+/// One explicit operation, frozen from before its first network call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    pub operation: Operation,
+    pub enrollment_request_id: String,
+    pub approved_enrollment_ref: String,
+    pub runtime_public_key: String,
+    pub expected_current_id: Option<String>,
+    pub challenge: Option<Challenge>,
+    pub signature: Option<String>,
+    /// For `retire`: the Engine confirmed the retirement. The operation stays
+    /// pending, signed request and all, until the runtime key's removal is
+    /// durable; a retry then only finishes that cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
+    /// The operation failed definitively (refused, mismatched, or its
+    /// challenge expired): it can never complete, so an operator may
+    /// abandon it. Never set after a lost or unavailable answer, whose
+    /// request may already have succeeded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
+}
+
+/// An actor's OP sender state, saved beside its runtime key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SenderState {
+    /// Operator-supplied, per actor. `None` means OP sending is unconfigured.
+    pub approved_enrollment_ref: Option<String>,
+    pub incarnation: Option<Incarnation>,
+    pub pending: Option<Pending>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ChallengeRequest {
+    pub operation: Operation,
+    pub enrollment_request_id: String,
+    pub approved_enrollment_ref: String,
+    pub runtime_public_key: String,
+    pub expected_current_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EnrollRequest {
+    #[serde(flatten)]
+    pub request: ChallengeRequest,
+    pub challenge_id: String,
+    pub signature: String,
+}
+
+/// Why the Engine (or the way to it) did not answer with success.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportError {
+    /// Nothing is known to have reached the Engine, or no answer came:
+    /// the same request may be retried as it is.
+    Unavailable,
+    /// The challenge expired before enrollment. Surfaced, never papered over.
+    ChallengeExpired,
+    /// The Engine refused. Only a fixed local category is kept; upstream
+    /// error text never reaches Core's errors or logs.
+    Refused(Refusal),
+}
+
+/// The documented refusals, mapped from the Engine's error codes. Anything
+/// unknown or malformed is `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Stale,
+    Invalid,
+    EnrollmentConflict,
+    IdempotencyReused,
+    OriginalUnavailable,
+    Unauthorized,
+    /// Rate limited: nothing was accepted; the same request may be retried later.
+    RateLimited,
+    Other,
+}
+
+/// `POST /v1/agent/sender-incarnation/challenge` and `/enroll`, through
+/// whichever authenticated path (direct or Gate) the actor uses.
+pub trait EnrollmentTransport {
+    fn challenge(&self, request: &ChallengeRequest) -> Result<Challenge, TransportError>;
+    fn enroll(&self, request: &EnrollRequest) -> Result<Incarnation, TransportError>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EnrollError {
+    /// No operator-supplied approved enrollment ref for this actor.
+    Unconfigured,
+    /// Renew or retire with nothing enrolled, or enroll over a live one.
+    NotApplicable,
+    /// Another operation is pending. It must finish (or be resolved by an
+    /// operator) first; it is never silently replaced.
+    OtherOperationPending(Operation),
+    Transport(TransportError),
+    /// The Engine's answer did not match this request: nothing was stored.
+    Mismatch(&'static str),
+    Proof(ProofError),
+    State(&'static str),
+    /// Another call (in this or another process) is working on this actor.
+    /// Nothing was read, minted or sent; try again later.
+    Busy,
+}
+
+impl From<ProofError> for EnrollError {
+    fn from(error: ProofError) -> EnrollError {
+        EnrollError::Proof(error)
+    }
+}
+
+/// Per-actor state files, beside the runtime keys.
+pub struct SenderStates {
+    dir: PathBuf,
+    sync: SyncDir,
+}
+
+/// Exclusive ownership of one actor's OP sender state, held from the first
+/// read through every network call to the final save. An OS file lock
+/// (`flock`): released when its owner exits, so a dead owner never needs a
+/// stale-lock takeover, and a live one is never stolen.
+pub struct ActorLock {
+    _file: std::fs::File,
+}
+
+impl SenderStates {
+    pub fn new(private_dir: &Path) -> SenderStates {
+        SenderStates::with_sync(private_dir, sync_dir)
+    }
+
+    pub fn with_sync(private_dir: &Path, sync: SyncDir) -> SenderStates {
+        SenderStates {
+            dir: private_dir.join("op-sender-state"),
+            sync,
+        }
+    }
+
+    /// Takes the actor's lock without waiting: `Busy` while another call owns it.
+    pub fn lock(&self, agent: &str) -> Result<ActorLock, EnrollError> {
+        use fs2::FileExt as _;
+        let path = self.dir.join(format!("{}.lock", local_id(agent)?));
+        super::private_dir(&self.dir, self.sync)
+            .map_err(|_| EnrollError::State("OP sender state directory could not be created"))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(&path)
+            .map_err(|_| EnrollError::State("OP sender lock could not be opened"))?;
+        file.try_lock_exclusive().map_err(|_| EnrollError::Busy)?;
+        Ok(ActorLock { _file: file })
+    }
+
+    fn path(&self, agent: &str) -> Result<PathBuf, EnrollError> {
+        Ok(self.dir.join(format!("{}.json", local_id(agent)?)))
+    }
+
+    /// Makes whatever state entries are visible durable. A rename whose
+    /// directory sync failed is still visible to the next reader in this
+    /// process; settling first means no call ever acts on state a crash
+    /// could still roll back.
+    pub fn settle(&self) -> Result<(), EnrollError> {
+        super::settle_dir(&self.dir, self.sync)
+            .map_err(|_| EnrollError::State("OP sender state could not be made durable"))
+    }
+
+    pub fn load(&self, agent: &str) -> Result<SenderState, EnrollError> {
+        match std::fs::read(self.path(agent)?) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| EnrollError::State("OP sender state is unreadable")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(SenderState::default())
+            }
+            Err(_) => Err(EnrollError::State("OP sender state could not be read")),
+        }
+    }
+
+    /// Durably replaces the actor's state: write and fsync a temporary file,
+    /// rename it over the state, then fsync the directory. Only after all of
+    /// that succeeds may the caller go on to a network call.
+    fn save(
+        &self,
+        agent: &str,
+        state: &SenderState,
+        _owner: &ActorLock,
+    ) -> Result<(), EnrollError> {
+        let path = self.path(agent)?;
+        let bytes = serde_json::to_vec(state).expect("state always serializes");
+        let temp = path.with_extension(format!("tmp-{}", crate::relay::store::random_uuid()));
+        super::write_private(&self.dir, &temp, &bytes, self.sync)
+            .map_err(|_| EnrollError::State("OP sender state could not be saved"))?;
+        std::fs::rename(&temp, &path).map_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+            EnrollError::State("OP sender state could not be saved")
+        })?;
+        (self.sync)(&self.dir)
+            .map_err(|_| EnrollError::State("OP sender state could not be made durable"))
+    }
+
+    /// The operator's explicit per-actor input. Refused while an operation
+    /// that froze the previous ref is pending.
+    pub fn set_approved_ref(
+        &self,
+        agent: &str,
+        reference: Option<&str>,
+    ) -> Result<(), EnrollError> {
+        if let Some(reference) = reference {
+            bounded(reference, "approved_enrollment_ref")?;
+        }
+        let owner = self.lock(agent)?;
+        let mut state = self.load(agent)?;
+        if let Some(pending) = &state.pending {
+            return Err(EnrollError::OtherOperationPending(pending.operation));
+        }
+        state.approved_enrollment_ref = reference.map(str::to_string);
+        self.save(agent, &state, &owner)
+    }
+
+    /// Operator recovery: drops a pending enroll or renew that failed
+    /// definitively (marked terminal by `run`), so a new operation can
+    /// start. Nothing is sent. One whose answer was lost or unavailable may
+    /// already have succeeded and is never dropped: only `run` resumes it.
+    /// Neither is a pending retirement (the Engine may already have retired
+    /// the incarnation). Returns the dropped operation, if any.
+    pub fn abandon_pending(&self, agent: &str) -> Result<Option<Operation>, EnrollError> {
+        let owner = self.lock(agent)?;
+        self.settle()?;
+        let mut state = self.load(agent)?;
+        match &state.pending {
+            None => Ok(None),
+            Some(pending) if pending.operation == Operation::Retire || !pending.terminal => {
+                Err(EnrollError::OtherOperationPending(pending.operation))
+            }
+            Some(pending) => {
+                let operation = pending.operation;
+                state.pending = None;
+                self.save(agent, &state, &owner)?;
+                Ok(Some(operation))
+            }
+        }
+    }
+}
+
+/// Runs (or resumes) `operation` for the Core-local actor `agent`.
+///
+/// Each step is saved before the network call it precedes, so a crash or a
+/// lost answer resumes the same request. On any error the pending operation
+/// stays as it was for a later retry; a definitive failure also marks it
+/// terminal, which is the only state an operator may abandon.
+pub fn run(
+    states: &SenderStates,
+    keys: &KeyStore,
+    agent: &str,
+    operation: Operation,
+    transport: &dyn EnrollmentTransport,
+) -> Result<Option<Incarnation>, EnrollError> {
+    let owner = states.lock(agent)?;
+    run_locked(states, keys, agent, operation, transport, &owner)
+}
+
+/// [`run`] for a caller already holding `agent`'s exclusive lock `owner`.
+pub fn run_locked(
+    states: &SenderStates,
+    keys: &KeyStore,
+    agent: &str,
+    operation: Operation,
+    transport: &dyn EnrollmentTransport,
+    owner: &ActorLock,
+) -> Result<Option<Incarnation>, EnrollError> {
+    // A retry may yet succeed (or already have): before it can reach the
+    // network again, it loses the permission to be abandoned, durably.
+    let mut state = states.load(agent)?;
+    if let Some(pending) = state
+        .pending
+        .as_mut()
+        .filter(|p| p.operation == operation && p.terminal)
+    {
+        pending.terminal = false;
+        states.save(agent, &state, owner)?;
+    }
+    let result = run_steps(states, keys, agent, operation, transport, owner);
+    if result.as_ref().is_err_and(definitive) {
+        // Best effort: an unmarked failure only means no abandonment.
+        if let Ok(mut state) = states.load(agent) {
+            if let Some(pending) = state.pending.as_mut().filter(|p| p.operation == operation) {
+                pending.terminal = true;
+                let _ = states.save(agent, &state, owner);
+            }
+        }
+    }
+    result
+}
+
+/// A failure the same request can never get past: the Engine refused it,
+/// answered with a mismatch, or its challenge expired. A lost or
+/// unavailable answer, a rate limit or a refused bearer is not definitive:
+/// the request may yet complete (or already have).
+fn definitive(error: &EnrollError) -> bool {
+    match error {
+        EnrollError::Mismatch(_) | EnrollError::Transport(TransportError::ChallengeExpired) => true,
+        EnrollError::Transport(TransportError::Refused(refusal)) => matches!(
+            refusal,
+            Refusal::Stale
+                | Refusal::Invalid
+                | Refusal::EnrollmentConflict
+                | Refusal::IdempotencyReused
+                | Refusal::OriginalUnavailable
+                | Refusal::Other
+        ),
+        _ => false,
+    }
+}
+
+fn run_steps(
+    states: &SenderStates,
+    keys: &KeyStore,
+    agent: &str,
+    operation: Operation,
+    transport: &dyn EnrollmentTransport,
+    owner: &ActorLock,
+) -> Result<Option<Incarnation>, EnrollError> {
+    // Before anything read here can lead to a network call: an earlier save
+    // whose directory sync failed may be visible but not yet durable.
+    states.settle()?;
+    keys.settle()?;
+    let mut state = states.load(agent)?;
+    let mut pending = match state.pending.clone() {
+        Some(pending) if pending.operation == operation => pending,
+        Some(pending) => return Err(EnrollError::OtherOperationPending(pending.operation)),
+        None => {
+            let reference = state
+                .approved_enrollment_ref
+                .clone()
+                .ok_or(EnrollError::Unconfigured)?;
+            let current = state.incarnation.as_ref().map(|i| i.id.clone());
+            let key = match (operation, &current) {
+                (Operation::Enroll, None) => match keys.load(agent)? {
+                    Some(key) => key,
+                    None => keys.create(agent)?,
+                },
+                (Operation::Renew | Operation::Retire, Some(_)) => keys
+                    .load(agent)?
+                    .ok_or(EnrollError::State("runtime key is missing"))?,
+                _ => return Err(EnrollError::NotApplicable),
+            };
+            let pending = Pending {
+                operation,
+                enrollment_request_id: crate::relay::store::random_uuid(),
+                approved_enrollment_ref: reference,
+                runtime_public_key: key.public_key(),
+                expected_current_id: current,
+                challenge: None,
+                signature: None,
+                retired: false,
+                terminal: false,
+            };
+            state.pending = Some(pending.clone());
+            states.save(agent, &state, owner)?;
+            pending
+        }
+    };
+    if pending.retired {
+        // Retirement already confirmed: finish local cleanup, nothing remote.
+        return finish_retirement(states, keys, agent, state, owner);
+    }
+    let request = ChallengeRequest {
+        operation,
+        enrollment_request_id: pending.enrollment_request_id.clone(),
+        approved_enrollment_ref: pending.approved_enrollment_ref.clone(),
+        runtime_public_key: pending.runtime_public_key.clone(),
+        expected_current_id: pending.expected_current_id.clone(),
+    };
+    if pending.challenge.is_none() {
+        let challenge = transport
+            .challenge(&request)
+            .map_err(EnrollError::Transport)?;
+        for (value, field) in [
+            (&challenge.challenge_id, "challenge_id"),
+            (&challenge.challenge, "challenge"),
+            (&challenge.workspace_id, "workspace_id"),
+            (&challenge.agent_id, "agent_id"),
+        ] {
+            bounded(value, field)?;
+        }
+        pending.challenge = Some(challenge);
+        state.pending = Some(pending.clone());
+        states.save(agent, &state, owner)?;
+    }
+    let challenge = pending.challenge.clone().expect("set above");
+    if pending.signature.is_none() {
+        let key = keys
+            .load(agent)?
+            .ok_or(EnrollError::State("runtime key is missing"))?;
+        if key.public_key() != pending.runtime_public_key {
+            return Err(EnrollError::State(
+                "runtime key changed under a pending operation",
+            ));
+        }
+        let signature = key.sign_enrollment(
+            operation.as_str(),
+            &challenge.workspace_id,
+            &challenge.agent_id,
+            &pending.enrollment_request_id,
+            &pending.approved_enrollment_ref,
+            pending.expected_current_id.as_deref(),
+            &challenge.challenge_id,
+            &challenge.challenge,
+        )?;
+        pending.signature = Some(signature);
+        state.pending = Some(pending.clone());
+        states.save(agent, &state, owner)?;
+    }
+    let issued = transport
+        .enroll(&EnrollRequest {
+            request,
+            challenge_id: challenge.challenge_id.clone(),
+            signature: pending.signature.clone().expect("set above"),
+        })
+        .map_err(EnrollError::Transport)?;
+    if issued.workspace_id != challenge.workspace_id || issued.agent_id != challenge.agent_id {
+        return Err(EnrollError::Mismatch("workspace or actor"));
+    }
+    if issued.runtime_public_key != pending.runtime_public_key
+        || issued.approved_enrollment_ref != pending.approved_enrollment_ref
+    {
+        return Err(EnrollError::Mismatch("key or approved enrollment"));
+    }
+    bounded(&issued.id, "incarnation_id")?;
+    if operation == Operation::Renew && Some(&issued.id) != pending.expected_current_id.as_ref() {
+        // Renewal preserves the incarnation; a different one is not adopted.
+        return Err(EnrollError::Mismatch("renewal changed the incarnation"));
+    }
+    if operation == Operation::Retire
+        && (!issued.retired || Some(&issued.id) != pending.expected_current_id.as_ref())
+    {
+        // Only an explicit retirement of exactly this incarnation is confirmed.
+        return Err(EnrollError::Mismatch("retirement not confirmed"));
+    }
+    if operation != Operation::Retire && issued.retired {
+        return Err(EnrollError::Mismatch(
+            "an issued incarnation is already retired",
+        ));
+    }
+    if operation == Operation::Retire {
+        // Record the confirmed retirement before touching the key, so neither
+        // a failed unlink nor a crash forgets it.
+        pending.retired = true;
+        state.pending = Some(pending);
+        states.save(agent, &state, owner)?;
+        return finish_retirement(states, keys, agent, state, owner);
+    }
+    state.pending = None;
+    state.incarnation = Some(issued.clone());
+    states.save(agent, &state, owner)?;
+    Ok(Some(issued))
+}
+
+/// Removes the retired runtime key durably, then commits the cleared state.
+/// Safe to repeat: a key already gone is still synced, and the confirmed
+/// pending retirement stays until the final save succeeds.
+fn finish_retirement(
+    states: &SenderStates,
+    keys: &KeyStore,
+    agent: &str,
+    mut state: SenderState,
+    owner: &ActorLock,
+) -> Result<Option<Incarnation>, EnrollError> {
+    keys.remove(agent)?;
+    state.pending = None;
+    state.incarnation = None;
+    states.save(agent, &state, owner)?;
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A fake Engine: issues `si_<n>`, echoes the request's key and ref, and
+    /// can be told to fail a step once.
+    #[derive(Default)]
+    struct FakeEngine {
+        challenges: RefCell<Vec<ChallengeRequest>>,
+        enrolls: RefCell<Vec<EnrollRequest>>,
+        fail_challenge: RefCell<Option<TransportError>>,
+        fail_enroll: RefCell<Option<TransportError>>,
+        lie: RefCell<Option<&'static str>>,
+        /// Runs while the first call is paused inside its challenge.
+        during_challenge: RefCell<Option<Box<dyn Fn()>>>,
+        /// Runs when enroll is answered, before Core acts on the answer.
+        during_enroll: RefCell<Option<Box<dyn Fn()>>>,
+    }
+
+    impl EnrollmentTransport for FakeEngine {
+        fn challenge(&self, request: &ChallengeRequest) -> Result<Challenge, TransportError> {
+            self.challenges.borrow_mut().push(request.clone());
+            if let Some(hook) = self.during_challenge.borrow_mut().take() {
+                hook();
+            }
+            if let Some(error) = self.fail_challenge.borrow_mut().take() {
+                return Err(error);
+            }
+            let n = self.challenges.borrow().len();
+            Ok(Challenge {
+                challenge_id: format!("ch-{n}"),
+                challenge: format!("nonce{n}"),
+                workspace_id: "rw_test".into(),
+                agent_id: "300000000000000001".into(),
+            })
+        }
+
+        fn enroll(&self, request: &EnrollRequest) -> Result<Incarnation, TransportError> {
+            self.enrolls.borrow_mut().push(request.clone());
+            if let Some(hook) = self.during_enroll.borrow_mut().take() {
+                hook();
+            }
+            if let Some(error) = self.fail_enroll.borrow_mut().take() {
+                return Err(error);
+            }
+            let id = match request.request.operation {
+                Operation::Enroll => format!("si_{}", self.enrolls.borrow().len()),
+                _ => request.request.expected_current_id.clone().unwrap(),
+            };
+            let mut issued = Incarnation {
+                id,
+                issued_at: "2026-12-01T09:00:00.000Z".into(),
+                workspace_id: "rw_test".into(),
+                agent_id: "300000000000000001".into(),
+                approved_enrollment_ref: request.request.approved_enrollment_ref.clone(),
+                runtime_public_key: request.request.runtime_public_key.clone(),
+                retired: request.request.operation == Operation::Retire,
+            };
+            match *self.lie.borrow() {
+                Some("actor") => issued.agent_id = "300000000000000009".into(),
+                Some("key") => issued.runtime_public_key = "other".into(),
+                Some("renew") => issued.id = "si_newer".into(),
+                _ => {}
+            }
+            Ok(issued)
+        }
+    }
+
+    fn setup() -> (tempfile::TempDir, SenderStates, KeyStore) {
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::new(folder.path());
+        let keys = KeyStore::new(folder.path());
+        (folder, states, keys)
+    }
+
+    const AGENT: &str = "gate-local-1";
+
+    #[test]
+    fn without_an_operator_ref_enrollment_is_unconfigured_and_calls_nothing() {
+        let (_f, states, keys) = setup();
+        let engine = FakeEngine::default();
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Enroll, &engine),
+            Err(EnrollError::Unconfigured)
+        );
+        assert!(engine.challenges.borrow().is_empty());
+        assert!(keys.load(AGENT).unwrap().is_none());
+    }
+
+    #[test]
+    fn enroll_signs_the_challenge_and_stores_the_matching_incarnation() {
+        let (_f, states, keys) = setup();
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        let issued = run(&states, &keys, AGENT, Operation::Enroll, &engine)
+            .unwrap()
+            .unwrap();
+        assert_eq!(issued.id, "si_1");
+        let key = keys.load(AGENT).unwrap().unwrap();
+        let sent = &engine.enrolls.borrow()[0];
+        assert_eq!(sent.request.runtime_public_key, key.public_key());
+        assert_eq!(sent.request.expected_current_id, None);
+        // The signature is over the challenge's Engine workspace and actor.
+        let expected = key
+            .sign_enrollment(
+                "enroll",
+                "rw_test",
+                "300000000000000001",
+                &sent.request.enrollment_request_id,
+                "enrollment-test",
+                None,
+                "ch-1",
+                "nonce1",
+            )
+            .unwrap();
+        assert_eq!(sent.signature, expected);
+        let state = states.load(AGENT).unwrap();
+        assert_eq!(state.incarnation, Some(issued));
+        assert_eq!(state.pending, None);
+    }
+
+    #[test]
+    fn a_lost_answer_resumes_the_same_frozen_request_after_a_restart() {
+        let (folder, states, keys) = setup();
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Enroll, &engine),
+            Err(EnrollError::Transport(TransportError::Unavailable))
+        );
+        let frozen = states.load(AGENT).unwrap().pending.unwrap();
+        assert!(frozen.challenge.is_some() && frozen.signature.is_some());
+        // A restart: fresh handles on the same directory.
+        let states = SenderStates::new(folder.path());
+        let keys = KeyStore::new(folder.path());
+        // The operator cannot swap the ref under the pending operation.
+        assert_eq!(
+            states.set_approved_ref(AGENT, Some("other")),
+            Err(EnrollError::OtherOperationPending(Operation::Enroll))
+        );
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+        let enrolls = engine.enrolls.borrow();
+        assert_eq!(enrolls.len(), 2);
+        assert_eq!(
+            enrolls[0], enrolls[1],
+            "the retry is the exact original request"
+        );
+        assert_eq!(
+            engine.challenges.borrow().len(),
+            1,
+            "no new challenge or request id"
+        );
+    }
+
+    #[test]
+    fn a_failed_challenge_keeps_the_frozen_tuple_and_an_expired_one_is_surfaced() {
+        let (_f, states, keys) = setup();
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        *engine.fail_challenge.borrow_mut() = Some(TransportError::Unavailable);
+        assert!(run(&states, &keys, AGENT, Operation::Enroll, &engine).is_err());
+        let first = states.load(AGENT).unwrap().pending.unwrap();
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::ChallengeExpired);
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Enroll, &engine),
+            Err(EnrollError::Transport(TransportError::ChallengeExpired))
+        );
+        let challenges = engine.challenges.borrow();
+        assert_eq!(
+            challenges[0].enrollment_request_id,
+            challenges[1].enrollment_request_id
+        );
+        let still = states.load(AGENT).unwrap().pending.unwrap();
+        assert_eq!(still.enrollment_request_id, first.enrollment_request_id);
+        assert_eq!(states.load(AGENT).unwrap().incarnation, None);
+    }
+
+    #[test]
+    fn a_mismatched_answer_is_never_stored() {
+        for lie in ["actor", "key"] {
+            let (_f, states, keys) = setup();
+            states
+                .set_approved_ref(AGENT, Some("enrollment-test"))
+                .unwrap();
+            let engine = FakeEngine::default();
+            *engine.lie.borrow_mut() = Some(lie);
+            assert!(matches!(
+                run(&states, &keys, AGENT, Operation::Enroll, &engine),
+                Err(EnrollError::Mismatch(_))
+            ));
+            assert_eq!(states.load(AGENT).unwrap().incarnation, None, "{lie}");
+        }
+    }
+
+    #[test]
+    fn renewal_keeps_key_and_incarnation_and_retire_drops_both() {
+        let (_f, states, keys) = setup();
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Renew, &engine),
+            Err(EnrollError::NotApplicable)
+        );
+        let issued = run(&states, &keys, AGENT, Operation::Enroll, &engine)
+            .unwrap()
+            .unwrap();
+        let key = keys.load(AGENT).unwrap().unwrap().public_key();
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Enroll, &engine),
+            Err(EnrollError::NotApplicable),
+            "a live incarnation is never replaced by a fresh enroll"
+        );
+        let renewed = run(&states, &keys, AGENT, Operation::Renew, &engine)
+            .unwrap()
+            .unwrap();
+        assert_eq!(renewed.id, issued.id);
+        assert_eq!(keys.load(AGENT).unwrap().unwrap().public_key(), key);
+        assert_eq!(
+            engine
+                .enrolls
+                .borrow()
+                .last()
+                .unwrap()
+                .request
+                .expected_current_id
+                .as_deref(),
+            Some(issued.id.as_str())
+        );
+        // A renewal answering a different incarnation is not adopted.
+        *engine.lie.borrow_mut() = Some("renew");
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Renew, &engine),
+            Err(EnrollError::Mismatch("renewal changed the incarnation"))
+        );
+        assert_eq!(
+            states.load(AGENT).unwrap().incarnation.unwrap().id,
+            issued.id
+        );
+        *engine.lie.borrow_mut() = None;
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Renew, &engine)
+                .unwrap()
+                .unwrap()
+                .id,
+            issued.id
+        );
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Retire, &engine),
+            Ok(None)
+        );
+        assert_eq!(states.load(AGENT).unwrap().incarnation, None);
+        assert!(
+            keys.load(AGENT).unwrap().is_none(),
+            "retire drops the runtime key"
+        );
+    }
+
+    thread_local! {
+        static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Directory syncs still allowed before `FAIL_SYNC` takes effect.
+        static SYNCS_BEFORE_FAILING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// Fails syncs of exactly this directory name, whatever `FAIL_SYNC` says.
+        static FAIL_DIR: RefCell<Option<&'static str>> = const { RefCell::new(None) };
+    }
+
+    fn flaky_sync(dir: &Path) -> std::io::Result<()> {
+        let named = FAIL_DIR.with(|f| *f.borrow());
+        if let Some(name) = named {
+            if dir.file_name().is_some_and(|n| n == name) {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
+        }
+        if FAIL_SYNC.with(std::cell::Cell::get) {
+            let allowed = SYNCS_BEFORE_FAILING.with(std::cell::Cell::get);
+            if allowed == 0 {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
+            SYNCS_BEFORE_FAILING.with(|n| n.set(allowed - 1));
+        }
+        crate::relay::op_sender::sync_dir(dir)
+    }
+
+    #[test]
+    fn a_failed_directory_sync_stops_before_any_network_call() {
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(folder.path(), flaky_sync);
+        let keys = KeyStore::with_sync(folder.path(), flaky_sync);
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        FAIL_SYNC.with(|f| f.set(true));
+        // The first key's directory entry, then the pending state's rename:
+        // neither durability failure may reach the Engine.
+        assert!(matches!(
+            run(&states, &keys, AGENT, Operation::Enroll, &engine),
+            Err(EnrollError::Proof(_) | EnrollError::State(_))
+        ));
+        assert!(engine.challenges.borrow().is_empty());
+        FAIL_SYNC.with(|f| f.set(false));
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+        // A failure after the challenge is saved stops before enroll.
+        let folder2 = tempfile::tempdir().unwrap();
+        let states2 = SenderStates::with_sync(folder2.path(), flaky_sync);
+        let keys2b = KeyStore::with_sync(folder2.path(), flaky_sync);
+        states2
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine2 = FakeEngine::default();
+        *engine2.during_challenge.borrow_mut() = Some(Box::new(|| FAIL_SYNC.with(|f| f.set(true))));
+        assert!(run(&states2, &keys2b, AGENT, Operation::Enroll, &engine2).is_err());
+        FAIL_SYNC.with(|f| f.set(false));
+        assert!(
+            engine2.enrolls.borrow().is_empty(),
+            "no enroll after an unsynced challenge save"
+        );
+        // Once storage is healthy the same request id resumes.
+        let first_id = engine2.challenges.borrow()[0].enrollment_request_id.clone();
+        run(&states2, &keys2b, AGENT, Operation::Enroll, &engine2).unwrap();
+        assert!(engine2
+            .challenges
+            .borrow()
+            .iter()
+            .all(|c| c.enrollment_request_id == first_id));
+    }
+
+    #[test]
+    fn a_retry_never_acts_on_a_rename_whose_directory_sync_failed() {
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(folder.path(), flaky_sync);
+        let keys = KeyStore::with_sync(folder.path(), flaky_sync);
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        // Each state save makes three directory syncs: the private dir's
+        // parent, the temp file's dir, and the dir after the rename. The
+        // challenge save completes (3), the signature save syncs parent and
+        // temp (2 more) and renames, then the sync after that rename fails:
+        // the signed request is visible but not durable, and nothing was sent.
+        *engine.during_challenge.borrow_mut() = Some(Box::new(|| {
+            SYNCS_BEFORE_FAILING.with(|n| n.set(5));
+            FAIL_SYNC.with(|f| f.set(true));
+        }));
+        assert!(run(&states, &keys, AGENT, Operation::Enroll, &engine).is_err());
+        let pending = states.load(AGENT).unwrap().pending.unwrap();
+        assert!(pending.signature.is_some());
+        assert!(engine.enrolls.borrow().is_empty());
+        // Retry with only the state directory's sync still failing (the lock
+        // and its parent sync succeed): the visible signed request must be
+        // settled before use, so it must not enroll.
+        FAIL_SYNC.with(|f| f.set(false));
+        FAIL_DIR.with(|f| *f.borrow_mut() = Some("op-sender-state"));
+        assert!(matches!(
+            run(&states, &keys, AGENT, Operation::Enroll, &engine),
+            Err(EnrollError::State(_))
+        ));
+        assert!(engine.enrolls.borrow().is_empty());
+        assert_eq!(engine.challenges.borrow().len(), 1);
+        FAIL_DIR.with(|f| *f.borrow_mut() = None);
+        // Healthy again: settles, then resumes the same request.
+        FAIL_SYNC.with(|f| f.set(false));
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+        assert_eq!(engine.enrolls.borrow().len(), 1);
+        assert_eq!(engine.challenges.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_key_entry_whose_sync_failed_is_settled_before_it_is_used() {
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(folder.path(), flaky_sync);
+        let keys = KeyStore::with_sync(folder.path(), flaky_sync);
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        // First key: dir created (parent sync), written and synced under a
+        // temporary name, published, then the key directory's sync fails.
+        // The key file is visible but not durable.
+        SYNCS_BEFORE_FAILING.with(|n| n.set(2));
+        FAIL_SYNC.with(|f| f.set(true));
+        assert!(keys.create(AGENT).is_err());
+        assert!(
+            keys.load(AGENT).unwrap().is_some(),
+            "visible after the failed sync"
+        );
+        // A run while the key directory still cannot be synced fails at
+        // settling the keys (state settles fine) and never reaches the
+        // Engine with it.
+        FAIL_SYNC.with(|f| f.set(false));
+        FAIL_DIR.with(|f| *f.borrow_mut() = Some("op-sender-keys"));
+        let engine = FakeEngine::default();
+        assert!(matches!(
+            run(&states, &keys, AGENT, Operation::Enroll, &engine),
+            Err(EnrollError::Proof(ProofError::Key(_)))
+        ));
+        assert!(engine.challenges.borrow().is_empty());
+        FAIL_DIR.with(|f| *f.borrow_mut() = None);
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+        // Removing an already-missing key still syncs before reporting success.
+        keys.remove(AGENT).unwrap();
+        FAIL_SYNC.with(|f| f.set(true));
+        assert!(
+            keys.remove(AGENT).is_err(),
+            "not-found removal must sync too"
+        );
+        FAIL_SYNC.with(|f| f.set(false));
+        keys.remove(AGENT).unwrap();
+    }
+
+    /// Enrolls, then returns the handles for a retirement test.
+    fn enrolled() -> (tempfile::TempDir, SenderStates, KeyStore, FakeEngine) {
+        let folder = tempfile::tempdir().unwrap();
+        let states = SenderStates::with_sync(folder.path(), flaky_sync);
+        let keys = KeyStore::with_sync(folder.path(), flaky_sync);
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+        (folder, states, keys, engine)
+    }
+
+    #[test]
+    fn an_operator_can_abandon_a_pending_enroll_or_renew_but_not_a_retirement() {
+        let (_folder, states, keys, engine) = enrolled();
+        // A renewal whose answer was unavailable may already have succeeded:
+        // it is never abandoned, only resumed.
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+        assert_eq!(
+            states.abandon_pending(AGENT),
+            Err(EnrollError::OtherOperationPending(Operation::Renew))
+        );
+        // A renewal refused for good stays pending (run never drops it) ...
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Other));
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+        assert_eq!(
+            states.load(AGENT).unwrap().pending.map(|p| p.operation),
+            Some(Operation::Renew)
+        );
+        assert_eq!(
+            states.set_approved_ref(AGENT, Some("other")),
+            Err(EnrollError::OtherOperationPending(Operation::Renew))
+        );
+        // ... until an operator abandons it; the incarnation is untouched.
+        let before = states.load(AGENT).unwrap().incarnation;
+        // A retry of the terminal renewal whose answer is lost may have
+        // succeeded: it is no longer abandonable.
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+        assert_eq!(
+            states.abandon_pending(AGENT),
+            Err(EnrollError::OtherOperationPending(Operation::Renew))
+        );
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Refused(Refusal::Other));
+        assert!(run(&states, &keys, AGENT, Operation::Renew, &engine).is_err());
+        let calls = engine.enrolls.borrow().len();
+        assert_eq!(states.abandon_pending(AGENT), Ok(Some(Operation::Renew)));
+        assert_eq!(engine.enrolls.borrow().len(), calls, "nothing sent");
+        let state = states.load(AGENT).unwrap();
+        assert_eq!((state.pending, state.incarnation), (None, before));
+        assert_eq!(states.abandon_pending(AGENT), Ok(None));
+        // A pending retirement is only ever finished, never dropped.
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+        assert!(run(&states, &keys, AGENT, Operation::Retire, &engine).is_err());
+        assert_eq!(
+            states.abandon_pending(AGENT),
+            Err(EnrollError::OtherOperationPending(Operation::Retire))
+        );
+    }
+
+    #[test]
+    fn a_retirement_whose_key_unlink_fails_is_finished_later_without_the_engine() {
+        let (folder, states, keys, engine) = enrolled();
+        let key_dir = folder.path().join("op-sender-keys");
+        // A 0500 directory blocks the unlink, except for root (a privileged
+        // runner), where this injection does not apply.
+        #[cfg(unix)]
+        if !nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt as _;
+            // The Engine confirms, then the unlink itself fails.
+            let dir = key_dir.clone();
+            *engine.during_enroll.borrow_mut() = Some(Box::new(move || {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            }));
+            assert!(run(&states, &keys, AGENT, Operation::Retire, &engine).is_err());
+            let state = states.load(AGENT).unwrap();
+            assert!(
+                state.pending.as_ref().unwrap().retired,
+                "retirement remembered"
+            );
+            assert!(keys.load(AGENT).unwrap().is_some(), "old key still present");
+            std::fs::set_permissions(&key_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // The same state also stands for a crash between the retired save and
+        // the unlink. Retry finishes cleanup only: no challenge, no enroll.
+        let (challenges, enrolls) = (
+            engine.challenges.borrow().len(),
+            engine.enrolls.borrow().len(),
+        );
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Retire, &engine),
+            Ok(None)
+        );
+        assert_eq!(engine.challenges.borrow().len(), challenges);
+        assert_eq!(engine.enrolls.borrow().len(), enrolls);
+        let state = states.load(AGENT).unwrap();
+        assert_eq!((state.pending, state.incarnation), (None, None));
+        assert!(keys.load(AGENT).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_retirement_whose_final_save_fails_is_finished_without_the_removed_key() {
+        let (_folder, states, keys, engine) = enrolled();
+        // After the Engine confirms: the retired save (3 directory syncs) and
+        // the key removal (1) succeed, then the final state save fails.
+        *engine.during_enroll.borrow_mut() = Some(Box::new(|| {
+            SYNCS_BEFORE_FAILING.with(|n| n.set(4));
+            FAIL_SYNC.with(|f| f.set(true));
+        }));
+        assert!(run(&states, &keys, AGENT, Operation::Retire, &engine).is_err());
+        FAIL_SYNC.with(|f| f.set(false));
+        assert!(keys.load(AGENT).unwrap().is_none(), "key already removed");
+        assert!(states.load(AGENT).unwrap().pending.unwrap().retired);
+        let enrolls = engine.enrolls.borrow().len();
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Retire, &engine),
+            Ok(None)
+        );
+        assert_eq!(
+            engine.enrolls.borrow().len(),
+            enrolls,
+            "no second retirement request"
+        );
+        let state = states.load(AGENT).unwrap();
+        assert_eq!((state.pending, state.incarnation), (None, None));
+        // Not stuck: a fresh enrollment mints a new operation with a new key.
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+    }
+
+    #[test]
+    fn a_second_caller_cannot_mint_replace_or_overwrite_while_one_runs() {
+        let (folder, states, keys) = setup();
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        let dir = folder.path().to_path_buf();
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let record = seen.clone();
+        *engine.during_challenge.borrow_mut() = Some(Box::new(move || {
+            // Separate handles, as another caller or process would have.
+            let other_states = SenderStates::new(&dir);
+            let other_keys = KeyStore::new(&dir);
+            let idle = FakeEngine::default();
+            record.borrow_mut().push(run(
+                &other_states,
+                &other_keys,
+                AGENT,
+                Operation::Enroll,
+                &idle,
+            ));
+            record.borrow_mut().push(
+                other_states
+                    .set_approved_ref(AGENT, Some("other"))
+                    .map(|()| None),
+            );
+            assert!(idle.challenges.borrow().is_empty());
+        }));
+        let issued = run(&states, &keys, AGENT, Operation::Enroll, &engine)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *seen.borrow(),
+            vec![Err(EnrollError::Busy), Err(EnrollError::Busy)]
+        );
+        let state = states.load(AGENT).unwrap();
+        assert_eq!(state.incarnation, Some(issued));
+        assert_eq!(
+            state.approved_enrollment_ref.as_deref(),
+            Some("enrollment-test")
+        );
+        // Released after the call: the next caller proceeds.
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+    }
+
+    #[test]
+    fn another_pending_operation_is_never_replaced() {
+        let (_f, states, keys) = setup();
+        states
+            .set_approved_ref(AGENT, Some("enrollment-test"))
+            .unwrap();
+        let engine = FakeEngine::default();
+        run(&states, &keys, AGENT, Operation::Enroll, &engine).unwrap();
+        *engine.fail_enroll.borrow_mut() = Some(TransportError::Unavailable);
+        assert!(run(&states, &keys, AGENT, Operation::Retire, &engine).is_err());
+        assert_eq!(
+            run(&states, &keys, AGENT, Operation::Renew, &engine),
+            Err(EnrollError::OtherOperationPending(Operation::Retire))
+        );
+    }
+}

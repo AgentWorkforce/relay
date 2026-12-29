@@ -1,13 +1,13 @@
-import type { Command } from 'commander';
-import {
-  launchSubscriptionRecipient,
-  resolveSubscriptionAgentChannel,
-  type RecipientLaunch,
-} from './integration-recipient.js';
+import { Option, type Command } from 'commander';
+import { resolveSubscriptionAgentChannel } from './integration-recipient.js';
 import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { getProjectPaths } from '@agent-relay/config';
-import type { AgentRelayAgent } from '@agent-relay/sdk';
+import {
+  SUBSCRIBABLE_EVENT_TYPES,
+  normalizeWebhookSubscription,
+  type AgentRelayAgent,
+} from '@agent-relay/sdk';
 
 import {
   cleanupEntryKey,
@@ -25,7 +25,7 @@ import {
   withSdkDefaults,
   type SdkCommandDeps,
 } from '../lib/sdk-command.js';
-import { connectProjectBrokerClient } from '../lib/project-broker-client.js';
+import { UNBOUND_CREDENTIAL_ORIGIN } from '../lib/relaycast-origin-binding.js';
 import type { SdkClientOptions } from '../lib/sdk-client.js';
 import {
   MIN_RELAYFILE_VERSION,
@@ -35,6 +35,8 @@ import {
   type RelayfileClientOptions,
 } from '@relayfile/client';
 import { resolveBaseUrl, resolveWorkspaceKey, resolveWorkspaceTransport } from '../lib/sdk-client.js';
+import { describeError } from '../lib/describe-error.js';
+import { explicitUrlOption } from '../lib/explicit-url-option.js';
 
 // Re-export the version gate so existing tests importing it from this module
 // (and any callers) keep working after it moved to the published client package.
@@ -153,9 +155,18 @@ export interface RelayfileBridge {
 
 type RelayfileBindingInput = Parameters<RelayfileBridge['bind']>[0];
 
+const SPAWN_RECIPIENT_REMOVED_MESSAGE =
+  '--spawn (with --spawn-arg, --cwd, --task and --broker-connection) was removed together with the local broker. ' +
+  'Start the recipient agent first (for example with ' +
+  "the Agent Relay MCP spawn tools after 'relay init'), then subscribe it with --to @<name>.";
+
 export type IntegrationCommandDependencies = SdkCommandDeps & {
-  launchRecipient: typeof launchSubscriptionRecipient;
   resolveAgentChannel: typeof resolveSubscriptionAgentChannel;
+  /**
+   * A fallback workspace session to retry with when the selected key is
+   * rejected. The local broker used to supply its session here; nothing does
+   * by default now, so the configured selection is authoritative.
+   */
   resolveLocalRelayOptions: () => Promise<LocalRelayOptions | undefined>;
   relayfile: RelayfileBridge;
   cleanupJournal: CleanupJournal;
@@ -355,41 +366,13 @@ async function promptLine(question: string): Promise<string> {
   }
 }
 
-async function resolveLocalBrokerRelayOptions(): Promise<LocalRelayOptions | undefined> {
-  let client:
-    | {
-        getSession: () => Promise<{ workspace_key?: string; relay_base_url?: string }>;
-        disconnect?: () => void;
-      }
-    | undefined;
-  try {
-    const brokerClient = connectProjectBrokerClient(getProjectPaths().projectRoot);
-    client = brokerClient;
-    const session = await brokerClient.getSession();
-    const workspaceKey = session.workspace_key?.trim();
-    if (!workspaceKey) {
-      return undefined;
-    }
-    const baseUrl = session.relay_base_url?.trim();
-    return {
-      workspaceKey,
-      ...(baseUrl ? { baseUrl } : {}),
-    };
-  } catch {
-    return undefined;
-  } finally {
-    client?.disconnect?.();
-  }
-}
-
 function withIntegrationDefaults(
   overrides: Partial<IntegrationCommandDependencies> = {}
 ): IntegrationCommandDependencies {
   return {
     ...withSdkDefaults(overrides),
-    launchRecipient: launchSubscriptionRecipient,
     resolveAgentChannel: resolveSubscriptionAgentChannel,
-    resolveLocalRelayOptions: resolveLocalBrokerRelayOptions,
+    resolveLocalRelayOptions: async () => undefined,
     relayfile: defaultRelayfileBridge(),
     cleanupJournal: fileCleanupJournal(),
     isInteractive: () => Boolean(process.stdin.isTTY && process.stdout.isTTY),
@@ -415,11 +398,12 @@ function shouldRetryWithLocalWorkspaceKey(error: unknown): boolean {
   );
 }
 
+/** Add a local session as a non-authoritative retry fallback. */
 function localRetryOptions(options: SdkClientOptions, local: LocalRelayOptions): SdkClientOptions {
   return {
     ...options,
     workspaceKey: local.workspaceKey,
-    baseUrl: options.baseUrl ?? local.baseUrl,
+    ...(options.baseUrl === undefined && local.baseUrl ? { fallbackBaseUrl: local.baseUrl } : {}),
   };
 }
 
@@ -456,7 +440,7 @@ async function resolveWriteback(
   commandOpts: Record<string, unknown>,
   channel: string
 ): Promise<{ url: string; secret: string; workspaceId?: string }> {
-  const explicitUrl = typeof commandOpts.bridgeUrl === 'string' ? commandOpts.bridgeUrl.trim() : '';
+  const explicitUrl = explicitUrlOption(commandOpts.bridgeUrl as string | undefined, '--bridge-url') ?? '';
   const explicitSecret = typeof commandOpts.bridgeSecret === 'string' ? commandOpts.bridgeSecret.trim() : '';
 
   if ((explicitUrl && !explicitSecret) || (!explicitUrl && explicitSecret)) {
@@ -544,15 +528,16 @@ function parseRelayfileInboundTargetResponse(body: unknown): { url: string; secr
   return { url: parsedUrl.toString(), secret };
 }
 
+/** Resolve the HTTPS Relaycast transport used to provision an inbound target. */
 function resolveInboundTargetTransport(options: SdkClientOptions, callerOptions: SdkClientOptions) {
   const selected = { ...options };
   // A legacy broker session can advertise its loopback HTTP API. It is not
-  // the Relaycast gateway. Preserve genuine HTTPS session origins, including
-  // custom self-hosts, and let persisted workspace routing validate the pair.
-  if (!callerOptions.baseUrl && selected.baseUrl) {
-    const url = new URL(selected.baseUrl);
+  // the Relaycast gateway. Preserve genuine HTTPS session fallbacks, including
+  // custom self-hosts, while keeping them subordinate to persisted routing.
+  if (!callerOptions.baseUrl && selected.fallbackBaseUrl) {
+    const url = new URL(selected.fallbackBaseUrl);
     if (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
-      selected.baseUrl = undefined;
+      selected.fallbackBaseUrl = undefined;
     }
   }
   const transport = resolveWorkspaceTransport(selected);
@@ -560,7 +545,7 @@ function resolveInboundTargetTransport(options: SdkClientOptions, callerOptions:
 }
 
 function resolveInboundTargetBaseUrl(selectedBaseUrl: string | undefined): string {
-  const baseUrl = selectedBaseUrl ?? 'https://cast.agentrelay.com';
+  const baseUrl = selectedBaseUrl ?? UNBOUND_CREDENTIAL_ORIGIN;
   const parsed = new URL(baseUrl);
   if (parsed.protocol !== 'https:') {
     throw new Error('Inbound relayfile target provisioning requires an https Relaycast base URL.');
@@ -636,6 +621,13 @@ type ListedBinding = RelayfileBinding & {
   lastSuccessAt: string | null;
   lastError: string | null;
   lastChannelMessageAt: string | null;
+  lastDeliverySource: 'control-plane' | 'channel-inferred' | null;
+  writebackSubscription: {
+    id: string;
+    events: string[] | null;
+    active: boolean | null;
+    deliveryStatus: null;
+  } | null;
   githubPrIdentityAuthorized: boolean | null;
 };
 
@@ -657,6 +649,15 @@ async function enrichBindingsForList(
       : []
   ).catch(() => [] as Array<{ name: string; metadata?: Record<string, unknown> }>);
   const channelByName = new Map(channels.map((channel) => [channel.name, channel]));
+
+  // One collection read for every bound row; per-row reads would burst one
+  // request per binding. Missing or unavailable engine status stays unknown.
+  const subscriptionById = bindings.some((binding) => binding.subscriptionId)
+    ? await relay.integrations.subscriptions
+        .list()
+        .then((rows) => new Map(rows.map((raw) => [String(raw.id), raw])))
+        .catch(() => new Map<string, Awaited<ReturnType<typeof relay.integrations.subscriptions.get>>>())
+    : new Map<string, Awaited<ReturnType<typeof relay.integrations.subscriptions.get>>>();
 
   return Promise.all(
     bindings.map(async (binding) => {
@@ -686,6 +687,23 @@ async function enrichBindingsForList(
         ? cloudById.get(binding.webhookSubscriptionId)
         : undefined;
       const health = cloudRow?.health;
+      let writebackSubscription: ListedBinding['writebackSubscription'] = null;
+      const raw = binding.subscriptionId ? subscriptionById.get(binding.subscriptionId) : undefined;
+      if (raw) {
+        try {
+          const subscription = normalizeWebhookSubscription(raw);
+          const active = raw.isActive ?? raw.is_active;
+          writebackSubscription = {
+            id: subscription.id,
+            events: subscription.events ?? null,
+            active: typeof active === 'boolean' ? active : null,
+            // The pinned engine contract exposes configuration, not delivery attempts.
+            deliveryStatus: null,
+          };
+        } catch {
+          /* A malformed engine row remains unknown. */
+        }
+      }
       return {
         ...binding,
         to: agent ? `@${agent.name}` : null,
@@ -696,6 +714,12 @@ async function enrichBindingsForList(
         lastSuccessAt: health?.lastSuccessAt ?? null,
         lastError: health?.lastError ?? null,
         lastChannelMessageAt,
+        lastDeliverySource: health?.lastDeliveryAt
+          ? 'control-plane'
+          : lastChannelMessageAt
+            ? 'channel-inferred'
+            : null,
+        writebackSubscription,
         githubPrIdentityAuthorized: cloudRow?.githubPrIdentityAuthorized ?? null,
       };
     })
@@ -738,7 +762,7 @@ async function promptSubscribeOptions(
   opts: Record<string, unknown>
 ): Promise<{ provider: string; resource: string; to: string }> {
   if (provider && typeof opts.resource === 'string' && typeof opts.to === 'string') {
-    return { provider, resource: opts.resource, to: opts.to };
+    return { provider, resource: opts.resource, to: resolveSelfRecipient(opts.to) };
   }
   if (opts.input === false || !deps.isInteractive()) {
     throw new Error(
@@ -751,7 +775,23 @@ async function promptSubscribeOptions(
       ? opts.resource
       : await deps.prompt('Provider resource: ');
   const to = typeof opts.to === 'string' && opts.to.trim() ? opts.to : await deps.prompt('Relay recipient: ');
-  return { provider: resolvedProvider, resource, to };
+  return { provider: resolvedProvider, resource, to: resolveSelfRecipient(to) };
+}
+
+/**
+ * A relay worker knows its own identity from `RELAY_AGENT_NAME` even when it
+ * is not discoverable through the desktop session socket. `self` (from the
+ * flag or the prompt, surrounding whitespace ignored like other recipients)
+ * becomes that identity, which the existing owner-authorized agent subscription
+ * route verifies.
+ */
+function resolveSelfRecipient(to: string): string {
+  if (to.trim() !== 'self') return to;
+  const name = process.env.RELAY_AGENT_NAME?.trim();
+  if (!name) {
+    throw new Error('--to self requires RELAY_AGENT_NAME from a relay worker; otherwise use --to @agent.');
+  }
+  return `@${name}`;
 }
 
 async function runIntegrationOperation<T>(
@@ -943,7 +983,7 @@ function startLeaseRenewal(
       })
       .catch((err) => {
         if (stopped) return;
-        failed = err instanceof Error ? err.message : String(err);
+        failed = describeError(err);
         deps.error(
           'Warning: could not renew the lifecycle lease; aborting before any further external mutation.'
         );
@@ -998,9 +1038,9 @@ async function tryRecordCleanup(
     return true;
   } catch (journalErr) {
     deps.error(
-      `Warning: could not clean up a ${describeCleanupKind(entry.kind)} for ${context} AND could not record it for retry (${
-        journalErr instanceof Error ? journalErr.message : String(journalErr)
-      }).`
+      `Warning: could not clean up a ${describeCleanupKind(entry.kind)} for ${context} AND could not record it for retry (${describeError(
+        journalErr
+      )}).`
     );
     return false;
   }
@@ -1511,21 +1551,16 @@ async function runSubscribe(
   providerArg: string | undefined,
   opts: Record<string, unknown>
 ): Promise<void> {
-  const recipient: { launch?: RecipientLaunch; committed?: boolean } = {};
-  try {
-    await runSubscribeSetup(deps, providerArg, opts, recipient);
-  } catch (error) {
-    if (recipient.launch && !recipient.committed) {
-      try {
-        await recipient.launch.rollback();
-      } catch (cleanupError) {
-        throw new AggregateError([error, cleanupError], 'Subscribe failed and recipient cleanup needs retry');
-      }
-    }
-    throw error;
-  } finally {
-    recipient.launch?.close();
+  if (
+    opts.spawn !== undefined ||
+    opts.spawnArg !== undefined ||
+    opts.cwd !== undefined ||
+    opts.brokerConnection !== undefined ||
+    opts.task !== undefined
+  ) {
+    throw new Error(SPAWN_RECIPIENT_REMOVED_MESSAGE);
   }
+  await runSubscribeSetup(deps, providerArg, opts);
 }
 
 /** Subscription provisioning and retirement are workspace-owner operations, like
@@ -1550,8 +1585,7 @@ function createSubscriptionRelay(
 async function runSubscribeSetup(
   deps: IntegrationCommandDependencies,
   providerArg: string | undefined,
-  opts: Record<string, unknown>,
-  recipient: { launch?: RecipientLaunch; committed?: boolean }
+  opts: Record<string, unknown>
 ): Promise<void> {
   validateSubscriptionCredentials(sdkOptionsFromOpts(opts));
   await deps.relayfile.ensureCompatible();
@@ -1576,6 +1610,14 @@ async function runSubscribeSetup(
     return;
   }
 
+  const requestedEvents = commaList(opts.events);
+  const events = [...new Set(requestedEvents.length ? requestedEvents : ['message.created', 'thread.reply'])];
+  const supported: readonly string[] = SUBSCRIBABLE_EVENT_TYPES;
+  const unsupported = events.filter((event) => !supported.includes(event));
+  if (unsupported.length)
+    throw new Error(
+      `Unsupported subscription events: ${unsupported.join(', ')}. Supported events: ${supported.join(', ')}.`
+    );
   const { provider, resource, to } = await promptSubscribeOptions(deps, providerArg, opts);
   const local = await deps.resolveLocalRelayOptions();
   await ensureProviderConnected(deps, provider, opts);
@@ -1595,21 +1637,10 @@ async function runSubscribeSetup(
     local && !explicitWorkspaceKey(opts) ? localRetryOptions(relayOptions, local) : relayOptions;
   const relay = createSubscriptionRelay(deps, effectiveRelayOptions);
   const recipientName = agentName(to);
-  if (opts.spawn && !recipientName) throw new Error('--spawn requires an explicit @agent recipient');
-  if (recipientName && typeof opts.spawn === 'string') {
-    recipient.launch = await deps.launchRecipient({
-      name: recipientName,
-      cli: opts.spawn,
-      provider,
-      resource: pathGlob,
-      options: effectiveRelayOptions,
-      ...(typeof opts.cwd === 'string' ? { cwd: opts.cwd } : {}),
-      ...(typeof opts.brokerConnection === 'string' ? { brokerConnectionPath: opts.brokerConnection } : {}),
-      ...(typeof opts.task === 'string' ? { task: opts.task } : {}),
-      ...(Array.isArray(opts.spawnArg) ? { args: opts.spawnArg as string[] } : {}),
-    });
-  } else if (recipientName && !(await relay.agents.list()).some((agent) => agent.name === recipientName)) {
-    throw new Error(`Recipient @${recipientName} does not exist; use --spawn <cli> to launch it.`);
+  if (recipientName && !(await relay.agents.list()).some((agent) => agent.name === recipientName)) {
+    throw new Error(
+      `Recipient @${recipientName} does not exist; start that agent first (for example with the Agent Relay MCP spawn tools after relay init), then subscribe it.`
+    );
   }
   const channel = recipientName
     ? await deps.resolveAgentChannel(recipientName, {
@@ -1617,7 +1648,6 @@ async function runSubscribeSetup(
         baseUrl: resolveInboundTargetTransport(effectiveRelayOptions, relayOptions).baseUrl,
       })
     : targetChannel(to);
-  const events = commaList(opts.events);
   const writeback = await resolveWriteback(deps, opts, channel);
   const inboundTarget = await createRelayfileInboundTarget(opts, local, {
     channel,
@@ -1754,13 +1784,26 @@ async function runSubscribeSetup(
     });
     lease.assertHealthy(`${provider} ${pathGlob}`);
     subscription = await relay.integrations.subscriptions.create({
-      event: events.length === 1 ? events[0]! : 'message.created',
-      events: events.length ? events : ['message.created', 'thread.reply'],
+      event: events[0]!,
+      events,
       filter: { channel },
       url: subscriptionTargetUrl,
       secret: writeback.secret,
     });
     await upgradeAttempt({ subscriptionId: subscription.id });
+    const persistedRaw = await relay.integrations.subscriptions.get(subscription.id);
+    const persisted = normalizeWebhookSubscription(persistedRaw);
+    if (persisted.id !== subscription.id || (persistedRaw.isActive ?? persistedRaw.is_active) === false) {
+      throw new Error(
+        'Writeback subscription read-back returned a different or inactive subscription. Aborting and rolling back.'
+      );
+    }
+    const missingEvents = events.filter((event) => !persisted.events?.includes(event));
+    if (missingEvents.length) {
+      throw new Error(
+        `Writeback subscription did not confirm requested events: ${missingEvents.join(', ')}. Aborting and rolling back.`
+      );
+    }
     lease.assertHealthy(`${provider} ${pathGlob}`);
     bindingInput = {
       provider,
@@ -1778,7 +1821,6 @@ async function runSubscribeSetup(
         : {}),
     };
     await deps.relayfile.bind(bindingInput);
-    recipient.committed = true;
   } catch (err) {
     // The new binding never fully landed: roll back only what we just created,
     // leave any prior working binding untouched, and keep/record a durable
@@ -1873,7 +1915,17 @@ async function runSubscribeSetup(
   const boundLabel = pathGlob === resource ? resource : `${resource} (${pathGlob})`;
   deps.log(`✓ ${provider} ${boundLabel} bound -> ${to}`);
   deps.log('✓ Server-side inbound webhook subscription created.');
-  deps.log('✓ Listening. Replies will post back in-thread.');
+  const cloudRows = await listWebhookSubscriptionsForBindings(deps.relayfile, [bindingInput]);
+  const authorized = cloudRows.get(bindingInput.webhookSubscriptionId!)?.githubPrIdentityAuthorized;
+  if (!events.includes('thread.reply')) {
+    deps.log('✓ Listening. In-thread writeback is disabled: thread.reply was not requested.');
+  } else if (provider === 'github' && authorized !== true) {
+    deps.log(
+      `✓ Listening. GitHub in-thread writeback is unverified: GitHub PR identity authorization is ${authorized === false ? 'not granted' : 'not reported'}.`
+    );
+  } else {
+    deps.log('✓ Listening. In-thread writeback is configured; provider delivery is not yet confirmed.');
+  }
 }
 
 async function runUnsubscribeOwnedBy(
@@ -2091,20 +2143,17 @@ export function registerIntegrationCommands(
       .command('subscribe [provider]')
       .description('Subscribe a relay recipient to a relayfile integration')
       .option('--resource <value>', 'Provider-native resource (channel, project, label, etc.)')
-      .option('--to <target>', 'Relay recipient, e.g. @agent or #channel')
-      .option('--spawn <cli>', 'Launch and confirm a live recipient before subscribing the explicit resource')
-      .option(
-        '--spawn-arg <value>',
-        'Literal harness argument, repeatable (use --spawn-arg=--flag for flags)',
-        (value: string, prior: string[]) => [...prior, value],
-        []
+      .option('--to <target>', 'Relay recipient: @agent, #channel, or self (this relay worker)')
+      // Removed with the local broker; kept hidden so old scripts get the replacement.
+      .addOption(new Option('--spawn <cli>').hideHelp())
+      .addOption(
+        new Option('--spawn-arg <value>')
+          .hideHelp()
+          .argParser((value: string, prior: string[] = []) => [...prior, value])
       )
-      .option('--cwd <path>', 'Working directory for the spawned recipient')
-      .option(
-        '--broker-connection <path>',
-        'Explicit broker connection.json for --spawn; workspace must match'
-      )
-      .option('--task <text>', 'Task for the spawned recipient; resource scope comes only from --resource')
+      .addOption(new Option('--cwd <path>').hideHelp())
+      .addOption(new Option('--broker-connection <path>').hideHelp())
+      .addOption(new Option('--task <text>').hideHelp())
       .option('--events <list>', 'Comma-separated relay event names', 'message.created,thread.reply')
       .option('--bridge-url <url>', 'Writeback bridge URL')
       .option('--bridge-secret <secret>', 'HMAC signing secret for the writeback bridge')
@@ -2241,13 +2290,14 @@ export function registerIntegrationCommands(
   ).action(async (event: string, o: Record<string, unknown>) => {
     await runSdk(deps, async () => {
       const filter = typeof o.filter === 'string' ? parseFilter(o.filter) : undefined;
+      const url = explicitUrlOption(o.url as string | undefined, '--url');
       printJson(
         deps,
         await runIntegrationOperation(deps, o, (relay) =>
           relay.integrations.subscriptions.create({
             event,
             ...(filter ? { filter } : {}),
-            ...(typeof o.url === 'string' ? { url: o.url } : {}),
+            ...(url ? { url } : {}),
             ...(typeof o.secret === 'string' ? { secret: o.secret } : {}),
           })
         )

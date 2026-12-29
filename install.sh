@@ -6,15 +6,56 @@ set -e
 #
 # Options (set as environment variables):
 #   AGENT_RELAY_VERSION              - Specific version to install (default: latest)
-#   AGENT_RELAY_INSTALL_DIR          - Installation directory (default: ~/.agentworkforce/relay)
-#   AGENT_RELAY_BIN_DIR              - Binary directory (default: ~/.local/bin)
+#   AGENT_RELAY_INSTALL_DIR          - Installation directory (default: $AGENT_RELAY_HOME, else ~/.agentworkforce/relay)
+#   AGENT_RELAY_BIN_DIR              - Launcher directory on PATH (default: ~/.local/bin)
+#   AGENT_RELAY_SKIP_RELAYCAST_ENGINE - Set to 1 to skip the local Relaycast server download
+#   AGENT_RELAY_INSTALL_METHOD       - Set to "standalone" to fail instead of falling back to npm/source
+#                                      (used by `agent-relay update` on standalone installs)
 #   AGENT_RELAY_TELEMETRY_DISABLED   - Disable anonymous install telemetry (default: false)
+#
+# Where everything lives: every Agent Relay binary is installed into ONE
+# directory, $INSTALL_DIR/bin (default ~/.agentworkforce/relay/bin):
+#   agent-relay          standalone CLI
+#   relaycast-engine     local Relaycast server (when published for the platform)
+# The CLI and the desktop app resolve binaries from there. $BIN_DIR only holds
+# launchers. An agent-relay-broker binary an older release installed (in either
+# directory) is no longer installed or checked and is left untouched.
 
 REPO_RELAY="AgentWorkforce/relay"
 VERSION="${AGENT_RELAY_VERSION:-latest}"
-INSTALL_DIR="${AGENT_RELAY_INSTALL_DIR:-$HOME/.agentworkforce/relay}"
+DEFAULT_INSTALL_DIR="$HOME/.agentworkforce/relay"
+
+# Normalise an install root exactly as the runtime resolver does
+# (packages/cli/src/cli/lib/install-paths.ts): surrounding whitespace is
+# trimmed, a blank value counts as unset (prints nothing), and a relative path
+# is made absolute against the current directory, so launchers never embed a
+# path that only works from where the installer ran.
+normalize_install_root() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    [ -n "$value" ] || return 0
+    case "$value" in
+        /*) ;;
+        *) value="$PWD/$value" ;;
+    esac
+    while [ "${#value}" -gt 1 ] && [ "${value%/}" != "$value" ]; do
+        value="${value%/}"
+    done
+    printf '%s\n' "$value"
+}
+
+INSTALL_DIR="$(normalize_install_root "${AGENT_RELAY_INSTALL_DIR:-}")"
+[ -n "$INSTALL_DIR" ] || INSTALL_DIR="$(normalize_install_root "${AGENT_RELAY_HOME:-}")"
+[ -n "$INSTALL_DIR" ] || INSTALL_DIR="$DEFAULT_INSTALL_DIR"
 BIN_DIR="${AGENT_RELAY_BIN_DIR:-$HOME/.local/bin}"
 ORIGINAL_PATH="${PATH:-}"
+
+# Local Relaycast server. The version is pinned here and only here; it is
+# downloaded from the relaycast GitHub release as
+# relaycast-engine-<version>-<os>-<arch> plus a .sha256 sidecar.
+REPO_RELAYCAST="AgentWorkforce/relaycast"
+RELAYCAST_ENGINE_VERSION="11.1.0"
 STANDALONE_FAILURE_REASON=""
 
 # Colors
@@ -111,16 +152,77 @@ write_executable_file() {
 
     mkdir -p "$(dirname "$target")"
     safe_remove_path "$temp"
-    cat > "$temp"
-    chmod +x "$temp"
+    # Never move a partial or non-executable file over a working one (disk full).
+    if ! cat > "$temp" || ! chmod +x "$temp"; then
+        safe_remove_path "$temp"
+        return 1
+    fi
     mv -f "$temp" "$target"
+}
+
+# A relocated install root must also be visible at runtime, or the CLI would
+# look for its binaries under the default root. Prints nothing by default.
+launcher_env_lines() {
+    if [ "$INSTALL_DIR" != "$DEFAULT_INSTALL_DIR" ]; then
+        # shellcheck disable=SC2016  # the ${...} default is expanded by the launcher, not here
+        printf 'export AGENT_RELAY_INSTALL_DIR="${AGENT_RELAY_INSTALL_DIR:-%s}"\n' "$INSTALL_DIR"
+    fi
+}
+
+# Every launcher this installer writes carries this line. It is how a later run
+# (and `agent-relay uninstall`) tells our `relay` launcher apart from an
+# unrelated `relay` executable that happens to live in $BIN_DIR.
+LAUNCHER_MARKER="# agent-relay launcher (written by the Agent Relay installer)"
+
+# 0 when <path> is a launcher written by this installer (a regular file, not a
+# symlink, carrying LAUNCHER_MARKER).
+is_our_launcher() {
+    [ -f "$1" ] && [ ! -L "$1" ] && grep -qF "$LAUNCHER_MARKER" "$1" 2>/dev/null
+}
+
+# The short `relay` command is a second launcher next to `agent-relay`. It is
+# skipped (never an install failure) when $BIN_DIR/relay is something else, or
+# when main() could not back up our existing one (RELAY_LAUNCHER_SKIP=1).
+RELAY_LAUNCHER_SKIP=0
+relay_launcher_allowed() {
+    local relay="$BIN_DIR/relay"
+    [ "$RELAY_LAUNCHER_SKIP" -eq 1 ] && return 1
+    if [ -e "$relay" ] || [ -L "$relay" ]; then
+        is_our_launcher "$relay" && return 0
+        # Remember the skip (so the warning is printed once and a rollback
+        # never removes the foreign file).
+        RELAY_LAUNCHER_SKIP=1
+        case "$(readlink "$relay" 2>/dev/null)" in
+            # npm's own `relay` bin for the agent-relay package already runs this CLI
+            */node_modules/agent-relay/*) info "$relay is the agent-relay npm package's own \`relay\` command; leaving it alone." ;;
+            *) warn "$relay already exists and was not installed by Agent Relay; leaving it alone. Use \`agent-relay\` instead of \`relay\`." ;;
+        esac
+        return 1
+    fi
+    return 0
+}
+
+# Write the launcher body on stdin to $BIN_DIR/agent-relay and, when allowed,
+# to $BIN_DIR/relay (same body: both run the same CLI).
+write_launchers() {
+    local body
+    body="$(cat)"
+    printf '%s\n' "$body" | write_executable_file "$BIN_DIR/agent-relay"
+    if relay_launcher_allowed; then
+        if ! printf '%s\n' "$body" | write_executable_file "$BIN_DIR/relay"; then
+            safe_remove_path "$BIN_DIR/relay.tmp.$$"
+            warn "Could not write the $BIN_DIR/relay launcher; use \`agent-relay\` instead of \`relay\`."
+        fi
+    fi
 }
 
 install_binary_launcher() {
     local target_binary="$1"
 
-    write_executable_file "$BIN_DIR/agent-relay" << WRAPPER
+    write_launchers << WRAPPER
 #!/usr/bin/env bash
+$LAUNCHER_MARKER
+$(launcher_env_lines)
 exec "$target_binary" "\$@"
 WRAPPER
 }
@@ -128,8 +230,10 @@ WRAPPER
 install_node_launcher() {
     local target_dir="$1"
 
-    write_executable_file "$BIN_DIR/agent-relay" << WRAPPER
+    write_launchers << WRAPPER
 #!/usr/bin/env bash
+$LAUNCHER_MARKER
+$(launcher_env_lines)
 cd "$target_dir" && exec node dist/src/cli/index.js "\$@"
 WRAPPER
 }
@@ -151,8 +255,8 @@ record_standalone_failure() {
     local message="$1"
     STANDALONE_FAILURE_REASON="$message"
     warn "$message"
-    safe_remove_path "$BIN_DIR/agent-relay"
-    safe_remove_path "$INSTALL_DIR/bin/agent-relay"
+    # The rejected binary only ever existed as a temp file, so any previously
+    # installed binary and launcher are still intact and are left alone.
 }
 
 # Detect OS and architecture
@@ -210,37 +314,433 @@ check_node() {
     return 1
 }
 
-# Download broker binary (Rust broker for workflow/SDK agent spawning)
-download_broker_binary() {
-    step "Downloading broker binary..."
+# ---------------------------------------------------------------------------
+# Atomic, verified binary installation
+#
+# Rules (see https://github.com/AgentWorkforce/relay/issues/1885):
+#   * Never write to, sign or run a live destination path. Everything
+#     happens on a temp file in the destination directory; the final step is an
+#     atomic rename. A process running the old binary keeps its old inode.
+#   * Compare the downloaded bytes with the SHA-256 GitHub publishes per asset.
+#   * Re-hash after the rename and restore the previous binary on mismatch.
+# ---------------------------------------------------------------------------
 
-    local binary_name="agent-relay-broker-${PLATFORM}"
-    local download_url="https://github.com/$REPO_RELAY/releases/download/v${VERSION}/${binary_name}"
-    local target_path="$INSTALL_DIR/bin/agent-relay-broker"
+TEMP_FILES=""
+KEEP_PREV=0
+DIGEST_VERIFIED=0   # set by verify_asset_digest when the last fetched asset matched its published digest
+# One transaction covers the standalone CLI and the launchers. TXN_STATE lists
+# the armed components ("cli"); the install commits with a SINGLE assignment
+# (TXN_STATE=""), so an interrupt either rolls every component back or finds
+# nothing to roll back, never a mixture.
+TXN_STATE=""
+TXN_SUFFIX=".prev.$$"   # run-unique backup suffix: a stale .prev from an older run is never mistaken for ours
+BACKUP_SUFFIX=""        # empty = default ".prev"; the transactional installs set TXN_SUFFIX
+CLI_PRE=0
+LAUNCHER_PRE=0
+LAUNCHER_BACKUP=""
+RELAY_LAUNCHER_PRE=0      # our $BIN_DIR/relay launcher existed before this run
+RELAY_LAUNCHER_BACKUP=""
+RELEASE_JSON=""
+RELEASE_JSON_STATE=""   # "", "ok" or "failed"
 
-    mkdir -p "$INSTALL_DIR/bin"
-    mkdir -p "$BIN_DIR"
+register_temp() {
+    TEMP_FILES="${TEMP_FILES}${TEMP_FILES:+
+}$1"
+}
 
-    if curl -fsSL "$download_url" -o "$target_path" 2>/dev/null; then
-        chmod +x "$target_path"
-        strip_quarantine "$target_path"
-        # Verify binary works (Rust clap binary supports --help)
-        if "$target_path" --help &>/dev/null; then
-            # Also install to BIN_DIR so it's discoverable on PATH
-            safe_remove_path "$BIN_DIR/agent-relay-broker"
-            cp "$target_path" "$BIN_DIR/agent-relay-broker"
-            chmod +x "$BIN_DIR/agent-relay-broker"
-            success "Downloaded broker binary (workflow agent spawning)"
-            return 0
-        else
-            warn "broker binary failed verification"
-            rm -f "$target_path"
-            return 1
-        fi
+cleanup_temp_files() {
+    local f
+    [ -n "$TEMP_FILES" ] || return 0
+    while IFS= read -r f; do
+        [ -n "$f" ] && rm -f "$f" 2>/dev/null
+    done <<EOT
+$TEMP_FILES
+EOT
+    TEMP_FILES=""
+    return 0
+}
+
+# Create a temp file in DIR (same filesystem as the destination, so that a
+# rename is atomic). The path is returned in MADE_TEMP, NOT on stdout: it must
+# run in the caller's shell so that register_temp updates the TEMP_FILES that
+# the EXIT/INT/TERM cleanup reads (a $(...) subshell would lose the entry).
+MADE_TEMP=""
+make_temp_file() {
+    local dir="$1"
+    local label="$2"
+    MADE_TEMP=""
+    MADE_TEMP=$(mktemp "$dir/.${label}.XXXXXX") || return 1
+    register_temp "$MADE_TEMP"
+}
+
+# SHA-256 of a file (or of stdin when no file is given). Prints the lowercase
+# hex digest; returns 1 when no hashing tool is available.
+sha256_of() {
+    local out=""
+    if command -v shasum >/dev/null 2>&1; then
+        out=$(shasum -a 256 "$@" 2>/dev/null) || return 1
+    elif command -v sha256sum >/dev/null 2>&1; then
+        out=$(sha256sum "$@" 2>/dev/null) || return 1
+    elif command -v openssl >/dev/null 2>&1; then
+        # Output looks like "SHA256(file)= <hex>" or "(stdin)= <hex>"
+        out=$(openssl dgst -sha256 "$@" 2>/dev/null | awk '{print $NF}') || return 1
     else
-        warn "No prebuilt broker binary for $PLATFORM"
         return 1
     fi
+    out=$(printf '%s' "$out" | awk '{print tolower($1)}')
+    [ -n "$out" ] || return 1
+    printf '%s\n' "$out"
+}
+
+# Fetch (once) the release metadata for v$VERSION. Sets RELEASE_JSON and
+# RELEASE_JSON_STATE in the current shell; never aborts the install.
+load_release_metadata() {
+    [ -z "$RELEASE_JSON_STATE" ] || return 0
+    local url="https://api.github.com/repos/$REPO_RELAY/releases/tags/v${VERSION}"
+    local json=""
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        json=$(curl -fsSL -H "Authorization: token $GITHUB_TOKEN" "$url" 2>/dev/null) || json=""
+    else
+        json=$(curl -fsSL "$url" 2>/dev/null) || json=""
+    fi
+    if [ -n "$json" ]; then
+        RELEASE_JSON="$json"
+        RELEASE_JSON_STATE="ok"
+    else
+        RELEASE_JSON=""
+        RELEASE_JSON_STATE="failed"
+    fi
+    return 0
+}
+
+# Structural parser (no jq): reads release JSON on stdin and prints the
+# lowercase hex sha256 of asset $1. It walks the JSON character by character,
+# tracks object/array depth and string state, and only looks at the DIRECT
+# properties (name, digest) of each object in the top-level "assets" array, so
+# nested objects (uploader, author, ...) with their own "name" keys, braces
+# inside strings, and any key order are all handled.
+parse_asset_digest_awk() {
+    awk -v asset="$1" 'BEGIN { RS = "\001" }
+    {
+        s = $0; n = length(s)
+        depth = 0; instr = 0; inassets = 0; ad = 0
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (instr) {
+                if (c == "\\") { i++; tok = tok substr(s, i, 1); continue }
+                if (c == "\"") {
+                    instr = 0
+                    j = i + 1
+                    while (j <= n && substr(s, j, 1) ~ /[ \t\r\n]/) j++
+                    if (substr(s, j, 1) == ":") { key[depth] = tok; haskey[depth] = 1 }
+                    else if (haskey[depth]) {
+                        k = key[depth]
+                        if (inassets && depth == ad + 1) {
+                            if (k == "name") cname = tok
+                            else if (k == "digest") cdig = tok
+                        }
+                        haskey[depth] = 0
+                    }
+                    tok = ""
+                }
+                else tok = tok c
+                continue
+            }
+            if (c == "\"") { instr = 1; tok = ""; continue }
+            if (c == "{" || c == "[") {
+                if (c == "[" && depth == 1 && haskey[1] && key[1] == "assets") { inassets = 1; ad = depth + 1 }
+                depth++
+                haskey[depth] = 0
+                if (inassets && depth == ad + 1) { cname = ""; cdig = "" }
+                continue
+            }
+            if (c == "}" || c == "]") {
+                if (inassets && c == "}" && depth == ad + 1 && cname == asset && cdig ~ /^sha256:[0-9a-fA-F]+$/) {
+                    d = substr(cdig, 8); print tolower(d); exit
+                }
+                if (inassets && c == "]" && depth == ad) inassets = 0
+                haskey[depth] = 0
+                depth--
+                haskey[depth] = 0
+                continue
+            }
+            if (c ~ /[ \t\r\n,:]/) continue
+            # bare literal (number, true, false, null): value of the current key
+            haskey[depth] = 0
+        }
+    }'
+}
+
+parse_asset_digest_jq() {
+    jq -r --arg n "$1" '[.assets[]? | select(.name == $n) | .digest // empty][0] // empty' 2>/dev/null \
+        | sed -n 's/^sha256:\([0-9a-fA-F][0-9a-fA-F]*\)$/\1/p' | tr 'A-F' 'a-f'
+}
+
+# Print the published sha256 (lowercase hex) of release asset $1, or nothing if
+# the release lists no digest for it. Uses jq when installed, otherwise the
+# structural awk parser above (both are tested against the same fixtures).
+fetch_asset_expected_sha256() {
+    local asset="$1"
+    load_release_metadata
+    [ "$RELEASE_JSON_STATE" = "ok" ] || return 0
+    if has_command jq; then
+        printf '%s' "$RELEASE_JSON" | parse_asset_digest_jq "$asset"
+    else
+        printf '%s' "$RELEASE_JSON" | parse_asset_digest_awk "$asset"
+    fi
+}
+
+# Compare file $2 with the digest the release publishes for asset $1.
+# 0 = verified, 1 = MISMATCH (reject), 2 = could not verify (warned, continue).
+verify_asset_digest() {
+    local asset="$1"
+    local file="$2"
+    local expected actual
+
+    load_release_metadata
+    expected=$(fetch_asset_expected_sha256 "$asset")
+    if [ -z "$expected" ]; then
+        if [ "$RELEASE_JSON_STATE" = "failed" ]; then
+            warn "Could not fetch release metadata from the GitHub API (rate limit or network); cannot verify the SHA-256 of $asset. Continuing with the post-download check only."
+        else
+            warn "Release v${VERSION} publishes no SHA-256 digest for $asset; cannot verify its integrity. Continuing with the post-download check only."
+        fi
+        return 2
+    fi
+    if ! actual=$(sha256_of "$file"); then
+        warn "No SHA-256 tool found (shasum, sha256sum or openssl); cannot verify $asset. Continuing with the post-download check only."
+        return 2
+    fi
+    if [ "$actual" != "$expected" ]; then
+        warn "SHA-256 mismatch for $asset: expected $expected, got $actual. Refusing to install it."
+        return 1
+    fi
+    info "Verified SHA-256 of $asset ($expected)"
+    DIGEST_VERIFIED=1
+    return 0
+}
+
+# Download release asset $1 into a fresh temp file in directory $2. $3 is "raw"
+# or "gz" (gunzip into a second temp file). On success FETCHED_TMP holds a
+# digest-verified, not yet signed file. Returns 0 on success, 1 when the asset
+# is unavailable or undecodable, 2 on an integrity failure, 3 when no temp file
+# could be created in $2 (a local problem, not a property of the release).
+fetch_release_asset() {
+    local asset="$1"
+    local dir="$2"
+    local mode="${3:-raw}"
+    local url="https://github.com/$REPO_RELAY/releases/download/v${VERSION}/${asset}"
+    local dl out rc
+
+    FETCHED_TMP=""
+    DIGEST_VERIFIED=0
+    make_temp_file "$dir" "download" || return 3
+    dl="$MADE_TEMP"
+    if ! curl -fsSL "$url" -o "$dl" 2>/dev/null; then
+        rm -f "$dl"
+        return 1
+    fi
+
+    if [ "$mode" = "gz" ]; then
+        # Reject error pages that are not gzip data
+        if ! head -c 2 "$dl" 2>/dev/null | od -An -tx1 | tr -d ' \n' | grep -q "^1f8b"; then
+            rm -f "$dl"
+            return 1
+        fi
+    fi
+
+    rc=0
+    verify_asset_digest "$asset" "$dl" || rc=$?
+    if [ "$rc" -eq 1 ]; then
+        rm -f "$dl"
+        return 2
+    fi
+
+    if [ "$mode" = "gz" ]; then
+        local h_file h_stream
+        make_temp_file "$dir" "decoded" || { rm -f "$dl"; return 3; }
+        out="$MADE_TEMP"
+        if ! gunzip -c "$dl" > "$out" 2>/dev/null; then
+            rm -f "$dl" "$out"
+            return 1
+        fi
+        # The bytes on disk must equal a clean second decode of the same archive.
+        h_file=$(sha256_of "$out" || true)
+        h_stream=$(gunzip -c "$dl" 2>/dev/null | sha256_of || true)
+        rm -f "$dl"
+        if [ -n "$h_file" ] && [ "$h_file" != "$h_stream" ]; then
+            warn "Decompressed $asset differs from a clean decode; refusing to install it."
+            rm -f "$out"
+            return 2
+        fi
+        dl="$out"
+    fi
+
+    FETCHED_TMP="$dl"
+    return 0
+}
+
+# Checks used with install_binary_atomic.
+check_cli_binary() {
+    # Captured in memory, not in a temp file: an unwritable TMPDIR must not be
+    # reported as a failed verification of the binary (#1963).
+    local out
+    if out=$("$1" --version 2>&1); then
+        return 0
+    fi
+    CLI_CHECK_OUTPUT=$(printf '%s\n' "$out" | head -n 1)
+    return 1
+}
+
+check_help_binary() {
+    "$1" --help >/dev/null 2>&1
+}
+
+# Install prepared temp file $1 (in the destination directory) as $2.
+#   $3  check function run on the TEMP file (default: none)
+#   $4  "sign" (default) to strip quarantine / sign the temp file, "nosign" when
+#       the file was already signed and verified (a plain copy)
+# The destination is only touched by one atomic `mv -f`. The previous binary is
+# kept as "$2.prev" until the installed bytes are re-hashed and match; on any
+# failure it is restored and 1 is returned. The temp file is always consumed.
+install_binary_atomic() {
+    local tmp="$1"
+    local dest="$2"
+    local check_fn="${3:-true}"
+    local sign="${4:-sign}"
+    local prev="${dest}${BACKUP_SUFFIX:-.prev}"
+    local had_prev=0 signed_hash installed_hash
+
+
+    chmod +x "$tmp" || { rm -f "$tmp"; return 1; }
+    if [ "$sign" = "sign" ] && ! prepare_downloaded_binary "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+
+    if ! "$check_fn" "$tmp"; then
+        warn "Verification of the new binary failed; $dest left untouched"
+        rm -f "$tmp"
+        return 1
+    fi
+
+    if ! signed_hash=$(sha256_of "$tmp"); then
+        signed_hash=""
+        warn "No SHA-256 tool found; skipping the post-install read-back check for $dest"
+    fi
+
+    local rotated=0
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        # An existing backup (e.g. from an interrupted earlier upgrade) is only
+        # touched now that the new binary is verified and about to be committed,
+        # and it is rotated to .prev.1 rather than deleted.
+        if [ -e "$prev" ] || [ -L "$prev" ]; then
+            mv -f "$prev" "${prev}.1" && rotated=1
+        fi
+        if [ -L "$dest" ]; then
+            cp -pP "$dest" "$prev" 2>/dev/null && had_prev=1
+        else
+            { ln "$dest" "$prev" 2>/dev/null || cp -p "$dest" "$prev" 2>/dev/null; } && had_prev=1
+        fi
+        if [ "$had_prev" -ne 1 ]; then
+            warn "Could not keep a backup of $dest; leaving it untouched"
+            [ "$rotated" -eq 1 ] && mv -f "${prev}.1" "$prev"
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+
+    if ! mv -f "$tmp" "$dest"; then
+        warn "Could not move the new binary into place at $dest"
+        rm -f "$tmp"
+        if [ "$had_prev" -eq 1 ]; then
+            rm -f "$prev"
+            [ "$rotated" -eq 1 ] && mv -f "${prev}.1" "$prev"
+        fi
+        return 1
+    fi
+
+    if [ -n "$signed_hash" ]; then
+        installed_hash=$(sha256_of "$dest" || true)
+        if [ "$installed_hash" != "$signed_hash" ]; then
+            warn "Installed $dest does not match the verified file (expected $signed_hash, got ${installed_hash:-unreadable}); restoring the previous binary"
+            if [ "$had_prev" -eq 1 ]; then
+                mv -f "$prev" "$dest"
+                [ "$rotated" -eq 1 ] && mv -f "${prev}.1" "$prev"
+            else
+                rm -f "$dest"
+            fi
+            return 1
+        fi
+    fi
+
+    # KEEP_PREV=1 lets a caller (the transactional install) roll back later if a
+    # dependent step fails; the caller then owns removing the backup.
+    if [ "$had_prev" -eq 1 ] && [ "${KEEP_PREV:-0}" != "1" ]; then
+        rm -f "$prev"
+    fi
+    return 0
+}
+
+# Idempotent undo of one destination: put this run's backup back; a destination
+# that did not exist before is removed; otherwise leave it alone.
+undo_destination() { # undo_destination <dest> <existed-before: 0|1>
+    local dest="$1" pre="$2" backup="$1${TXN_SUFFIX}"
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+        mv -f "$backup" "$dest"
+    elif [ "$pre" -eq 0 ]; then
+        rm -f "$dest"
+    fi
+}
+
+# Undo the standalone CLI install: restore (or remove) the CLI binary and the
+# launcher independently. Sets ROLLBACK_OUTCOME.
+ROLLBACK_OUTCOME=""
+undo_cli() {
+    local cli="$INSTALL_DIR/bin/agent-relay"
+    local launcher="$BIN_DIR/agent-relay"
+    undo_destination "$cli" "$CLI_PRE"
+    if [ "$CLI_PRE" -eq 1 ]; then
+        ROLLBACK_OUTCOME="the previous CLI ($( { "$cli" --version 2>/dev/null || true; } | head -n 1)) was restored"
+    else
+        ROLLBACK_OUTCOME="the new CLI was removed (there was no previous install)"
+    fi
+    # A launcher from an earlier npm/source install must survive byte-identical.
+    if [ -n "$LAUNCHER_BACKUP" ] && [ -e "$LAUNCHER_BACKUP" ]; then
+        mv -f "$LAUNCHER_BACKUP" "$launcher"
+        LAUNCHER_BACKUP=""
+        ROLLBACK_OUTCOME="${ROLLBACK_OUTCOME}; the existing $launcher launcher was restored"
+    elif [ "$LAUNCHER_PRE" -eq 0 ]; then
+        rm -f "$launcher"
+    fi
+    # The short `relay` launcher is rolled back the same way. One we skipped
+    # (a foreign `relay`, or a failed backup) was never touched.
+    local relay="$BIN_DIR/relay"
+    if [ -n "$RELAY_LAUNCHER_BACKUP" ] && [ -e "$RELAY_LAUNCHER_BACKUP" ]; then
+        mv -f "$RELAY_LAUNCHER_BACKUP" "$relay"
+        RELAY_LAUNCHER_BACKUP=""
+    elif [ "$RELAY_LAUNCHER_PRE" -eq 0 ] && [ "$RELAY_LAUNCHER_SKIP" -eq 0 ]; then
+        rm -f "$relay"
+    fi
+}
+
+# INT/TERM/HUP: undo whatever is armed, then clean up and exit. TXN_STATE is
+# read once, so a commit (TXN_STATE="") either happened before this point
+# (nothing is rolled back) or did not (everything is).
+handle_signal() {
+    trap '' INT TERM HUP
+    local code="$1"
+    local st="$TXN_STATE"
+    TXN_STATE=""
+    case " $st " in
+        *" cli "*)
+            undo_cli
+            warn "Interrupted: ${ROLLBACK_OUTCOME}."
+            ;;
+    esac
+    cleanup_temp_files
+    trap - EXIT
+    exit "$code"
 }
 
 # Check if a command exists
@@ -248,18 +748,46 @@ has_command() {
     command -v "$1" &> /dev/null
 }
 
-# Prepare a downloaded macOS binary so Gatekeeper does not kill it during
-# first execution.
-strip_quarantine() {
-    if [ "$OS" = "darwin" ]; then
-        if has_command xattr; then
-            xattr -d com.apple.quarantine "$1" 2>/dev/null || true
-        fi
-        if has_command codesign; then
-            codesign --remove-signature "$1" >/dev/null 2>&1 || true
-            codesign --force --sign - "$1" >/dev/null 2>&1 || true
-        fi
+# Prepare a downloaded temp binary (never a live path). On macOS this removes
+# the quarantine flag and checks the code signature:
+#   * The published binaries ship an ad-hoc signature whose page hashes cover
+#     every page, so `codesign --verify --strict` is an OFFLINE integrity check
+#     (a zero-filled page fails it). A damaged download is rejected (return 1).
+#   * A valid shipped signature is kept as is, so the installed bytes equal the
+#     published bytes. Re-signing is only done for a binary that ships unsigned
+#     (Apple Silicon refuses to run unsigned code). Re-signing a damaged file is
+#     exactly what hid the corruption in #1885, so it is never done blindly.
+prepare_downloaded_binary() {
+    local f="$1"
+    [ "$OS" = "darwin" ] || return 0
+    if has_command xattr; then
+        xattr -d com.apple.quarantine "$f" 2>/dev/null || true
     fi
+    if ! has_command codesign; then
+        # Without codesign neither verification nor a required signature is
+        # possible. Only a verified published digest can vouch for the bytes.
+        if [ "$DIGEST_VERIFIED" = "1" ]; then
+            warn "codesign not found: cannot verify or apply a code signature. Continuing because the download matched its published SHA-256."
+            return 0
+        fi
+        warn "codesign not found and no published SHA-256 was verified: cannot establish the integrity of the downloaded binary. Refusing to install it."
+        return 1
+    fi
+    local out
+    if out=$(codesign --verify --strict "$f" 2>&1); then
+        return 0
+    fi
+    case "$out" in
+        *"not signed at all"*)
+            if codesign --force --sign - "$f" >/dev/null 2>&1; then
+                return 0
+            fi
+            warn "Could not apply an ad-hoc code signature to the downloaded binary; Apple Silicon will not run it unsigned. Refusing to install it."
+            return 1
+            ;;
+    esac
+    warn "Code signature check failed for the downloaded binary (${out}); it is damaged or modified. Refusing to install it."
+    return 1
 }
 
 # Download relay-acp binary for Zed editor integration
@@ -267,71 +795,35 @@ download_relay_acp() {
     step "Downloading relay-acp binary (Zed editor integration)..."
 
     local binary_name="relay-acp-${PLATFORM}"
-    local compressed_url="https://github.com/$REPO_RELAY/releases/download/v${VERSION}/${binary_name}.gz"
-    local uncompressed_url="https://github.com/$REPO_RELAY/releases/download/v${VERSION}/${binary_name}"
     local target_path="$BIN_DIR/relay-acp"
-    local temp_file="/tmp/relay-acp-download-$$"
+    local file_size
 
     mkdir -p "$BIN_DIR"
 
-    # Setup cleanup trap for temp files
-    trap 'rm -f "${temp_file}.gz" "${temp_file}"' EXIT
-
     # Try compressed binary first
     if has_command gunzip; then
-        if curl -fsSL "$compressed_url" -o "${temp_file}.gz" 2>/dev/null; then
-            local is_gzip=false
-            if has_command file; then
-                file "${temp_file}.gz" 2>/dev/null | grep -q "gzip" && is_gzip=true
-            else
-                head -c 2 "${temp_file}.gz" 2>/dev/null | od -An -tx1 | grep -q "1f 8b" && is_gzip=true
+        if fetch_release_asset "${binary_name}.gz" "$BIN_DIR" gz; then
+            if install_binary_atomic "$FETCHED_TMP" "$target_path" check_help_binary; then
+                success "Downloaded relay-acp binary (Zed ACP bridge)"
+                return 0
             fi
-
-            if [ "$is_gzip" = true ]; then
-                if gunzip -c "${temp_file}.gz" > "$target_path" 2>/dev/null; then
-                    rm -f "${temp_file}.gz"
-                    chmod +x "$target_path"
-                    strip_quarantine "$target_path"
-
-                    if "$target_path" --help &>/dev/null; then
-                        success "Downloaded relay-acp binary (Zed ACP bridge)"
-                        trap - EXIT
-                        return 0
-                    else
-                        warn "relay-acp binary failed verification, trying uncompressed..."
-                        rm -f "$target_path"
-                    fi
-                else
-                    rm -f "${temp_file}.gz" "$target_path"
-                fi
-            else
-                rm -f "${temp_file}.gz"
-            fi
+            warn "relay-acp binary failed verification, trying uncompressed..."
         fi
     fi
 
     # Fall back to uncompressed binary
-    if curl -fsSL "$uncompressed_url" -o "$target_path" 2>/dev/null; then
-        local file_size
-        file_size=$(stat -f%z "$target_path" 2>/dev/null || stat -c%s "$target_path" 2>/dev/null || echo "0")
-
+    if fetch_release_asset "$binary_name" "$BIN_DIR" raw; then
+        file_size=$(stat -f%z "$FETCHED_TMP" 2>/dev/null || stat -c%s "$FETCHED_TMP" 2>/dev/null || echo "0")
         if [ "$file_size" -gt 1000000 ]; then
-            chmod +x "$target_path"
-            strip_quarantine "$target_path"
-
-            if "$target_path" --help &>/dev/null; then
+            if install_binary_atomic "$FETCHED_TMP" "$target_path" check_help_binary; then
                 success "Downloaded relay-acp binary (Zed ACP bridge)"
-                trap - EXIT
                 return 0
-            else
-                rm -f "$target_path"
             fi
         else
-            rm -f "$target_path"
+            rm -f "$FETCHED_TMP"
         fi
     fi
 
-    trap - EXIT
     info "No relay-acp binary available for $PLATFORM"
     return 1
 }
@@ -356,6 +848,96 @@ install_acp_bridge() {
     return 1
 }
 
+# 0 when version $1 is strictly greater than $2 (major.minor.patch, numeric;
+# prerelease suffixes are ignored).
+version_gt() {
+    local IFS=.
+    # shellcheck disable=SC2206  # intentional field splitting on dots
+    local a=(${1%%-*}) b=(${2%%-*})
+    local i
+    for i in 0 1 2; do
+        if [ "${a[i]:-0}" -gt "${b[i]:-0}" ] 2>/dev/null; then return 0; fi
+        if [ "${a[i]:-0}" -lt "${b[i]:-0}" ] 2>/dev/null; then return 1; fi
+    done
+    return 1
+}
+
+# Version a binary reports for --version, or nothing.
+binary_version() {
+    { "$1" --version 2>/dev/null || true; } | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n 1
+}
+
+# Install the local Relaycast server into $INSTALL_DIR/bin/relaycast-engine.
+# Optional and best effort: it always returns 0. An unpublished asset is
+# skipped with a message; a missing or mismatched .sha256 rejects the download;
+# an existing binary is only replaced by a verified one, never by an older one.
+install_relaycast_engine() {
+    if [ "${AGENT_RELAY_SKIP_RELAYCAST_ENGINE:-}" = "1" ]; then
+        info "Skipping the local Relaycast server (AGENT_RELAY_SKIP_RELAYCAST_ENGINE=1)"
+        return 0
+    fi
+    step "Installing local Relaycast server (relaycast-engine v${RELAYCAST_ENGINE_VERSION})..."
+
+    local asset="relaycast-engine-${RELAYCAST_ENGINE_VERSION}-${OS}-${ARCH}"
+    local base="https://github.com/$REPO_RELAYCAST/releases/download/v${RELAYCAST_ENGINE_VERSION}"
+    local target="$INSTALL_DIR/bin/relaycast-engine"
+    local installed="" dl sums expected actual
+
+    if [ -x "$target" ]; then
+        installed=$(binary_version "$target")
+        if [ "$installed" = "$RELAYCAST_ENGINE_VERSION" ]; then
+            success "relaycast-engine v$installed already installed"
+            return 0
+        fi
+        if [ -n "$installed" ] && version_gt "$installed" "$RELAYCAST_ENGINE_VERSION"; then
+            info "Keeping newer relaycast-engine v$installed (this installer pins v$RELAYCAST_ENGINE_VERSION)"
+            return 0
+        fi
+    fi
+
+    mkdir -p "$INSTALL_DIR/bin"
+    make_temp_file "$INSTALL_DIR/bin" "relaycast-engine" || return 0
+    dl="$MADE_TEMP"
+    # Bounded: this step is optional and must never hold up a finished install.
+    if ! curl -fsSL --connect-timeout 15 --max-time 300 "$base/$asset" -o "$dl" 2>/dev/null; then
+        rm -f "$dl"
+        info "relaycast-engine v${RELAYCAST_ENGINE_VERSION} could not be downloaded for $PLATFORM (no release asset $asset, or the download failed or timed out); skipping. The local Relaycast server is optional."
+        return 0
+    fi
+    make_temp_file "$INSTALL_DIR/bin" "relaycast-engine-sha256" || { rm -f "$dl"; return 0; }
+    sums="$MADE_TEMP"
+    if ! curl -fsSL --connect-timeout 15 --max-time 60 "$base/$asset.sha256" -o "$sums" 2>/dev/null; then
+        rm -f "$dl" "$sums"
+        warn "relaycast-engine v${RELAYCAST_ENGINE_VERSION} publishes no $asset.sha256; not installing an unverified binary."
+        return 0
+    fi
+    expected=$(awk 'NR == 1 { print tolower($1) }' "$sums")
+    rm -f "$sums"
+    if ! printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+        rm -f "$dl"
+        warn "$asset.sha256 is not a SHA-256 digest; not installing relaycast-engine."
+        return 0
+    fi
+    if ! actual=$(sha256_of "$dl"); then
+        rm -f "$dl"
+        warn "No SHA-256 tool found (shasum, sha256sum or openssl); not installing an unverified relaycast-engine."
+        return 0
+    fi
+    if [ "$actual" != "$expected" ]; then
+        rm -f "$dl"
+        warn "SHA-256 mismatch for $asset: expected $expected, got $actual. Not installing it."
+        return 0
+    fi
+    info "Verified SHA-256 of $asset ($expected)"
+    DIGEST_VERIFIED=1
+    if install_binary_atomic "$dl" "$target"; then
+        success "Installed relaycast-engine v${RELAYCAST_ENGINE_VERSION} to $target"
+    else
+        warn "Could not install relaycast-engine; the local Relaycast server is optional, continuing."
+    fi
+    return 0
+}
+
 # Download with progress indicator
 download_with_progress() {
     local url="$1"
@@ -370,68 +952,51 @@ download_with_progress() {
     fi
 }
 
+# A temp file could not be created next to the destination. That is a local
+# problem (permissions, disk full), not a bad release, so it is reported as such
+# and never falls back to npm: the npm path writes to the same directory.
+temp_file_failure() {
+    STANDALONE_FAILURE_REASON="Cannot create a temporary file in $1 (not writable, or disk full)"
+    error "$STANDALONE_FAILURE_REASON; nothing was changed. Fix the directory's permissions or free some space, then re-run the installer."
+}
+
+# AGENT_RELAY_INSTALL_METHOD=standalone (set by `agent-relay update` on a
+# standalone install): a failed standalone install is a failure, never a cue to
+# install a second, npm-managed copy that the standalone launcher would not run.
+refuse_fallback_if_standalone_only() {
+    [ "${AGENT_RELAY_INSTALL_METHOD:-}" = "standalone" ] || return 0
+    error "Standalone install of v${VERSION} failed${STANDALONE_FAILURE_REASON:+: $STANDALONE_FAILURE_REASON}. The existing install in $INSTALL_DIR/bin was left untouched (not falling back to npm because AGENT_RELAY_INSTALL_METHOD=standalone)."
+}
+
 # Download standalone agent-relay binary (no Node.js required)
 download_standalone_binary() {
     step "Checking for standalone binary..."
 
     local binary_name="agent-relay-${PLATFORM}"
-    local compressed_url="https://github.com/$REPO_RELAY/releases/download/v${VERSION}/${binary_name}.gz"
-    local uncompressed_url="https://github.com/$REPO_RELAY/releases/download/v${VERSION}/${binary_name}"
     local target_path="$INSTALL_DIR/bin/agent-relay"
-    local temp_file="/tmp/agent-relay-download-$$"
-    local verify_log="/tmp/agent-relay-verify-$$.log"
+    local file_size verify_output rc
 
     mkdir -p "$INSTALL_DIR/bin"
     mkdir -p "$BIN_DIR"
-    safe_remove_path "$target_path"
-
-    # Setup cleanup trap for temp files
-    trap 'rm -f "${temp_file}.gz" "${temp_file}" "${verify_log}"' EXIT
 
     # Try compressed binary first (faster download, ~60-70% smaller)
     # Only if gunzip is available
     if has_command gunzip; then
-        if curl -fsSL "$compressed_url" -o "${temp_file}.gz" 2>/dev/null; then
-            # Check if we got a valid gzip file (not an error page)
-            # Use file command if available, otherwise check magic bytes
-            local is_gzip=false
-            if has_command file; then
-                file "${temp_file}.gz" 2>/dev/null | grep -q "gzip" && is_gzip=true
-            else
-                # Check gzip magic bytes (1f 8b)
-                head -c 2 "${temp_file}.gz" 2>/dev/null | od -An -tx1 | grep -q "1f 8b" && is_gzip=true
+        rc=0
+        fetch_release_asset "${binary_name}.gz" "$INSTALL_DIR/bin" gz || rc=$?
+        [ "$rc" -eq 3 ] && temp_file_failure "$INSTALL_DIR/bin"
+        if [ "$rc" -eq 0 ]; then
+            CLI_CHECK_OUTPUT=""
+            if install_binary_atomic "$FETCHED_TMP" "$target_path" check_cli_binary; then
+                install_binary_launcher "$target_path"
+                prepend_bin_dir_to_path
+                success "Downloaded standalone agent-relay binary"
+                return 0
             fi
-
-            if [ "$is_gzip" = true ]; then
-                # Decompress
-                if gunzip -c "${temp_file}.gz" > "$target_path" 2>/dev/null; then
-                    rm -f "${temp_file}.gz"
-                    chmod +x "$target_path"
-                    strip_quarantine "$target_path"
-
-                    # Verify the binary works
-                    if "$target_path" --version >"$verify_log" 2>&1; then
-                        install_binary_launcher "$target_path"
-                        prepend_bin_dir_to_path
-                        success "Downloaded standalone agent-relay binary"
-                        trap - EXIT  # Clear trap
-                        return 0
-                    else
-                        local verify_output=""
-                        verify_output=$(head -n 1 "$verify_log" 2>/dev/null || true)
-                        record_standalone_failure "Standalone binary verification failed for $target_path${verify_output:+: $verify_output}. Trying uncompressed binary..."
-                    fi
-                else
-                    warn "Decompression failed, trying uncompressed binary..."
-                    rm -f "${temp_file}.gz" "$target_path"
-                fi
-            else
-                info "Compressed binary not available, trying uncompressed..."
-                rm -f "${temp_file}.gz"
-            fi
+            verify_output="$CLI_CHECK_OUTPUT"
+            record_standalone_failure "Standalone binary verification failed for $target_path${verify_output:+: $verify_output}. Trying uncompressed binary..."
         else
             info "Compressed binary not available, trying uncompressed..."
-            rm -f "${temp_file}.gz"
         fi
     else
         info "gunzip not available, trying uncompressed binary..."
@@ -440,35 +1005,34 @@ download_standalone_binary() {
     # Fall back to uncompressed binary
     info "Downloading standalone binary..."
 
-    if curl -fsSL "$uncompressed_url" -o "$target_path" 2>/dev/null; then
+    rc=0
+    fetch_release_asset "$binary_name" "$INSTALL_DIR/bin" raw || rc=$?
+    [ "$rc" -eq 3 ] && temp_file_failure "$INSTALL_DIR/bin"
+    if [ "$rc" -eq 0 ]; then
         # Check file size - error pages are typically small (<1MB)
-        local file_size
-        file_size=$(stat -f%z "$target_path" 2>/dev/null || stat -c%s "$target_path" 2>/dev/null || echo "0")
+        file_size=$(stat -f%z "$FETCHED_TMP" 2>/dev/null || stat -c%s "$FETCHED_TMP" 2>/dev/null || echo "0")
 
         if [ "$file_size" -gt 1000000 ]; then
-            chmod +x "$target_path"
-            strip_quarantine "$target_path"
-
-            # Verify the binary works
-            if "$target_path" --version >"$verify_log" 2>&1; then
+            CLI_CHECK_OUTPUT=""
+            if install_binary_atomic "$FETCHED_TMP" "$target_path" check_cli_binary; then
                 install_binary_launcher "$target_path"
                 prepend_bin_dir_to_path
                 success "Downloaded standalone agent-relay binary (no Node.js required!)"
-                trap - EXIT  # Clear trap
                 return 0
-            else
-                local verify_output=""
-                verify_output=$(head -n 1 "$verify_log" 2>/dev/null || true)
-                record_standalone_failure "Standalone binary verification failed for $target_path${verify_output:+: $verify_output}"
             fi
+            verify_output="$CLI_CHECK_OUTPUT"
+            record_standalone_failure "Standalone binary verification failed for $target_path${verify_output:+: $verify_output}"
         else
             info "Uncompressed binary not available (file too small: ${file_size} bytes)"
-            rm -f "$target_path"
+            rm -f "$FETCHED_TMP"
         fi
     fi
 
-    trap - EXIT  # Clear trap
-    info "No standalone binary available for $PLATFORM, falling back to npm"
+    if [ "${AGENT_RELAY_INSTALL_METHOD:-}" = "standalone" ]; then
+        STANDALONE_FAILURE_REASON="${STANDALONE_FAILURE_REASON:-no standalone binary could be downloaded for $PLATFORM}"
+    else
+        info "No standalone binary available for $PLATFORM, falling back to npm"
+    fi
     return 1
 }
 
@@ -571,8 +1135,7 @@ Or use nvm: curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.0/instal
     # Install ACP bridge for Zed editor integration
     install_acp_bridge || true
 
-    # Download broker binary for workflow/SDK agent spawning
-    download_broker_binary || true
+    install_relaycast_engine
 
     success "Installed via npm"
 }
@@ -585,29 +1148,38 @@ install_from_source() {
         error "Node.js 22+ is required for source installation"
     fi
 
+    # The checkout lives in its own directory, never the install root itself:
+    # the root also holds bin/ and, when it doubles as AGENT_RELAY_HOME (the
+    # default), saved workspaces and Relaycast credentials, so replacing the
+    # checkout must not delete it. Older installers cloned straight into the
+    # root; keep updating such a checkout in place.
+    local source_dir="$INSTALL_DIR/source"
+    if [ -d "$INSTALL_DIR/.git" ]; then
+        source_dir="$INSTALL_DIR"
+    fi
     mkdir -p "$INSTALL_DIR"
 
     if command -v git &> /dev/null; then
-        if [ -d "$INSTALL_DIR/.git" ]; then
+        if [ -d "$source_dir/.git" ]; then
             info "Updating existing installation..."
-            cd "$INSTALL_DIR" && git fetch && git checkout "v$VERSION" 2>/dev/null || git pull
+            cd "$source_dir" && git fetch && git checkout "v$VERSION" 2>/dev/null || git pull
         else
             info "Cloning repository..."
-            rm -rf "$INSTALL_DIR"
-            git clone --depth 1 --branch "v$VERSION" "https://github.com/$REPO_RELAY.git" "$INSTALL_DIR" 2>/dev/null || \
-            git clone --depth 1 "https://github.com/$REPO_RELAY.git" "$INSTALL_DIR"
+            rm -rf "$source_dir"
+            git clone --depth 1 --branch "v$VERSION" "https://github.com/$REPO_RELAY.git" "$source_dir" 2>/dev/null || \
+            git clone --depth 1 "https://github.com/$REPO_RELAY.git" "$source_dir"
         fi
     else
         info "Downloading source tarball..."
         curl -fsSL "https://github.com/$REPO_RELAY/archive/v$VERSION.tar.gz" -o /tmp/relay.tar.gz 2>/dev/null || \
         curl -fsSL "https://github.com/$REPO_RELAY/archive/main.tar.gz" -o /tmp/relay.tar.gz
-        rm -rf "$INSTALL_DIR"
-        mkdir -p "$INSTALL_DIR"
-        tar -xzf /tmp/relay.tar.gz -C "$INSTALL_DIR" --strip-components=1
+        rm -rf "$source_dir"
+        mkdir -p "$source_dir"
+        tar -xzf /tmp/relay.tar.gz -C "$source_dir" --strip-components=1
         rm /tmp/relay.tar.gz
     fi
 
-    cd "$INSTALL_DIR"
+    cd "$source_dir"
 
     # Install dependencies and build
     info "Installing dependencies..."
@@ -621,7 +1193,7 @@ install_from_source() {
     npm run build
 
     # Create wrapper script
-    install_node_launcher "$INSTALL_DIR"
+    install_node_launcher "$source_dir"
     prepend_bin_dir_to_path
 
     success "Installed from source"
@@ -667,6 +1239,13 @@ verify_installation() {
         elif [[ ":$ORIGINAL_PATH:" != *":$BIN_DIR:"* ]]; then
             setup_path "$ORIGINAL_PATH"
         fi
+        if is_our_launcher "$BIN_DIR/relay"; then
+            local original_relay=""
+            original_relay=$(resolve_command_in_path relay "$ORIGINAL_PATH")
+            if [ -n "$original_relay" ] && [ "$original_relay" != "$BIN_DIR/relay" ]; then
+                warn "Another \`relay\` at $original_relay comes before $BIN_DIR/relay on your PATH; use \`agent-relay\`, or put $BIN_DIR first."
+            fi
+        fi
         return 0
     fi
 
@@ -684,14 +1263,22 @@ print_usage() {
     echo ""
     echo -e "${BOLD}Quick Start:${NC}"
     echo ""
-    echo "  # Start the local broker (detached so this terminal stays free)"
-    echo "  agent-relay up --background"
+    # `init` is the setup entry point of current releases; a pinned older
+    # AGENT_RELAY_VERSION may predate it, so point at --help as well.
+    echo "  # Set up Relay and the Agent Relay core on this machine (see: agent-relay init --help)"
+    echo "  agent-relay init"
     echo ""
     echo "  # Check status"
     echo "  agent-relay status"
     echo ""
-    echo "  # Stop the broker"
-    echo "  agent-relay down"
+    echo "  # Everything else"
+    echo "  agent-relay --help"
+    echo ""
+    local launchers="$BIN_DIR/agent-relay"
+    if is_our_launcher "$BIN_DIR/relay"; then
+        launchers="$launchers, $BIN_DIR/relay"
+    fi
+    echo -e "${BOLD}Binaries:${NC} $INSTALL_DIR/bin (launchers: $launchers)"
     echo ""
     echo -e "${BOLD}Documentation:${NC} https://github.com/AgentWorkforce/relay"
     echo ""
@@ -702,6 +1289,11 @@ main() {
     echo ""
     echo -e "${YELLOW}${BOLD}⚡ Agent Relay${NC} Installer"
     echo ""
+
+    # Remove any leftover temp files on exit
+    trap cleanup_temp_files EXIT
+    trap 'handle_signal 130' INT
+    trap 'handle_signal 143' TERM HUP
 
     # Initialize telemetry
     generate_install_id
@@ -718,18 +1310,90 @@ main() {
     # 3. source (fallback)
 
     # Try standalone binary first - works without Node.js
-    if download_standalone_binary; then
+    # Back up an existing launcher first: the standalone step overwrites it and
+    # a rollback must be able to put it back unchanged.
+    LAUNCHER_BACKUP=""
+    LAUNCHER_PRE=0
+    local skip_standalone=0
+    if [ -e "$BIN_DIR/agent-relay" ] || [ -L "$BIN_DIR/agent-relay" ]; then
+        LAUNCHER_PRE=1
+        mkdir -p "$BIN_DIR"
+        if make_temp_file "$BIN_DIR" "launcher"; then
+            if cp -pP "$BIN_DIR/agent-relay" "$MADE_TEMP" 2>/dev/null; then
+                LAUNCHER_BACKUP="$MADE_TEMP"
+            else
+                rm -f "$MADE_TEMP"
+            fi
+        fi
+        if [ -z "$LAUNCHER_BACKUP" ]; then
+            # Without a backup a rollback could not restore the existing launcher,
+            # so do not replace it: skip the standalone install.
+            skip_standalone=1
+            STANDALONE_FAILURE_REASON="could not back up the existing $BIN_DIR/agent-relay launcher"
+            warn "Could not back up the existing $BIN_DIR/agent-relay launcher (disk full or permissions?); not replacing it, skipping the standalone install."
+        fi
+    fi
+    # Same for our short `relay` launcher. A foreign $BIN_DIR/relay is never
+    # backed up or replaced (relay_launcher_allowed warns and skips it), and a
+    # failed backup only skips `relay`: it is not worth failing the install over.
+    RELAY_LAUNCHER_BACKUP=""
+    RELAY_LAUNCHER_PRE=0
+    RELAY_LAUNCHER_SKIP=0
+    if is_our_launcher "$BIN_DIR/relay"; then
+        RELAY_LAUNCHER_PRE=1
+        if make_temp_file "$BIN_DIR" "relay-launcher"; then
+            if cp -pP "$BIN_DIR/relay" "$MADE_TEMP" 2>/dev/null; then
+                RELAY_LAUNCHER_BACKUP="$MADE_TEMP"
+            else
+                rm -f "$MADE_TEMP"
+            fi
+        fi
+        if [ -z "$RELAY_LAUNCHER_BACKUP" ]; then
+            RELAY_LAUNCHER_SKIP=1
+            warn "Could not back up the existing $BIN_DIR/relay launcher (disk full or permissions?); leaving it unchanged."
+        fi
+    else
+        relay_launcher_allowed || true   # warn now about a foreign `relay`
+    fi
+    CLI_PRE=0
+    if [ -e "$INSTALL_DIR/bin/agent-relay" ] || [ -L "$INSTALL_DIR/bin/agent-relay" ]; then CLI_PRE=1; fi
+    # Arm the transaction BEFORE the CLI is touched; every undo step is idempotent.
+    TXN_STATE="cli"
+    KEEP_PREV=1
+    BACKUP_SUFFIX="$TXN_SUFFIX"
+    local standalone_ok=0
+    if [ "$skip_standalone" -eq 0 ]; then
+        download_standalone_binary && standalone_ok=1
+    fi
+    KEEP_PREV=0
+    BACKUP_SUFFIX=""
+    if [ "$standalone_ok" -eq 1 ]; then
         INSTALL_METHOD="binary"
-        # Download broker binary for workflow/SDK agent spawning
-        download_broker_binary || true
+        # COMMIT: one assignment; everything after this is cleanup of backups.
+        TXN_STATE=""
+        rm -f "$INSTALL_DIR/bin/agent-relay${TXN_SUFFIX}"
+        [ -n "$LAUNCHER_BACKUP" ] && rm -f "$LAUNCHER_BACKUP"
+        LAUNCHER_BACKUP=""
+        [ -n "$RELAY_LAUNCHER_BACKUP" ] && rm -f "$RELAY_LAUNCHER_BACKUP"
+        RELAY_LAUNCHER_BACKUP=""
         # Install ACP bridge for Zed editor (requires Node.js)
         install_acp_bridge || true
+        install_relaycast_engine
         verify_installation && print_usage && track_event "install_completed" && exit 0
     fi
 
+    # Standalone path not taken: nothing was replaced, disarm and drop the backup
+    TXN_STATE=""
+    [ -n "$LAUNCHER_BACKUP" ] && rm -f "$LAUNCHER_BACKUP"
+    LAUNCHER_BACKUP=""
+    [ -n "$RELAY_LAUNCHER_BACKUP" ] && rm -f "$RELAY_LAUNCHER_BACKUP"
+    RELAY_LAUNCHER_BACKUP=""
+
+    refuse_fallback_if_standalone_only
+
     # Fall back to npm if Node.js is available
     if [ -n "$STANDALONE_FAILURE_REASON" ]; then
-        info "Falling back to npm/source install after standalone verification cleanup."
+        info "Falling back to npm/source install after standalone verification failed."
     fi
 
     if check_node; then
@@ -741,7 +1405,7 @@ main() {
     else
         echo ""
         if [ -n "$STANDALONE_FAILURE_REASON" ]; then
-            warn "Standalone install was cleaned up after verification failed."
+            warn "Standalone install was rejected after verification failed (any previous install was left untouched)."
             echo "  $STANDALONE_FAILURE_REASON"
             echo "  Install Node.js 22+ to use the npm fallback, then rerun this installer."
             echo ""
@@ -794,6 +1458,11 @@ main() {
     fi
 }
 
+# Allow tests to source the functions without running the installer
+if [ "${AGENT_RELAY_INSTALL_SOURCE_ONLY:-}" = "1" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
 # Handle command line arguments
 case "${1:-}" in
     --help|-h)
@@ -803,8 +1472,10 @@ case "${1:-}" in
         echo ""
         echo "Environment variables:"
         echo "  AGENT_RELAY_VERSION              Specific version to install (default: latest)"
-        echo "  AGENT_RELAY_INSTALL_DIR          Installation directory (default: ~/.agentworkforce/relay)"
-        echo "  AGENT_RELAY_BIN_DIR              Binary directory (default: ~/.local/bin)"
+        echo "  AGENT_RELAY_INSTALL_DIR          Installation directory; binaries go in its bin/ (default: \$AGENT_RELAY_HOME, else ~/.agentworkforce/relay)"
+        echo "  AGENT_RELAY_BIN_DIR              Launcher directory on PATH (default: ~/.local/bin)"
+        echo "  AGENT_RELAY_SKIP_RELAYCAST_ENGINE Set to 1 to skip the local Relaycast server (relaycast-engine)"
+        echo "  AGENT_RELAY_INSTALL_METHOD       Set to \"standalone\" to fail instead of falling back to npm/source"
         echo "  AGENT_RELAY_TELEMETRY_DISABLED   Disable anonymous install telemetry (default: false)"
         echo ""
         echo "Telemetry: This installer collects anonymous usage data to improve the product."

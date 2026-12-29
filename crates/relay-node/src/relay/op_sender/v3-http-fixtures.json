@@ -1,0 +1,827 @@
+{
+  "artifact": "OP sender v3 HTTP envelope/status fixtures",
+  "evidence": "REAL ACTUAL BUILT GATE+ENGINE RESPONSE CAPTURES; Control DTO samples are FAKE resolver values, not Control HTTP evidence",
+  "pins": {
+    "gate": {
+      "commit": "c6eaa993aedc14f06b8af359719103544c73cb38",
+      "tree": "74c7fd2181cc3825e32d0049243625ec181492ab",
+      "cleanTrackedSource": true,
+      "untrackedNonSourceJournalCount": 0
+    },
+    "publishedGate": "51a41b02ab11e9151b12645c9c84e09a71873020",
+    "engine": {
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "tree": "7399a79a936c70cfa12fb0655a9023170d226852",
+      "cleanTrackedSource": true,
+      "untrackedNonSourceJournalCount": 1
+    }
+  },
+  "composition": {
+    "path": "relaygate-engine-op-composition-final-20261201.json",
+    "sha256": "34dba17837baa7cb606b5875847ae57449a75f0c4cfed26e9b7ed2bfa261efbc",
+    "harness": "relaygate-engine-op-composition-final-20261201.mjs",
+    "harness_sha256": "e69269c6160a537b46dd0ea6bddbb414c132bc5d46be422319babdd2b8a39630",
+    "result": "PASS via aw-heavy; exact clean tracked source guards before/after",
+    "network": "none; in-process Hono Request/Response only",
+    "authority": "fake canonical Control resolver; public TEST runtime/translator keys only",
+    "steps": [
+      "real Gate registration derives numeric Engine actor separately from Gate UUID",
+      "actual Gate challenge/enrollment reaches actual Engine proof/CAS and fake canonical Control",
+      "actual Engine accepts allowed transformation; lost201 recovers identical original receipt with exactly1 dispatch/message",
+      "purpose observer sees exact original actor/epoch/intent and unchanged text hash without message text",
+      "actual Gate participant/inbox checks and Engine atomic admission qualify exact-parent DM reply",
+      "actual Engine rejects valid-HMAC wrong canonical recipient and leaves no extra message",
+      "copied bearer cannot sign; ordinary renewed Gate token stays unbound until same-key Engine renewal preserves epoch",
+      "actual public epoch, accepted/missing outcomes, signed retire confirmation, retired outcome-only recovery and deleted410 envelopes captured"
+    ]
+  },
+  "publicIds": {
+    "workspace_id": "253483973064822784",
+    "sender_agent_id": "253483973186457600",
+    "recipient_agent_id": "253483973194846208",
+    "incarnation_id": "si_253483973240983552",
+    "message_id": "253483973287120896",
+    "reply_id": "253483973354229760"
+  },
+  "fixtures": [
+    {
+      "name": "challenge",
+      "capture_index": 1,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/challenge",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "challenge_id": "sc_253483973228400640",
+          "challenge": "wRI-J_N0nuuIRp3YsRFsK8fH_YJDXDmZGDODRWfpa_0",
+          "expires_at": "2026-12-01T11:35:48.722Z",
+          "workspace_id": "253483973064822784",
+          "agent_id": "253483973186457600"
+        }
+      }
+    },
+    {
+      "name": "enroll",
+      "capture_index": 3,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/enroll",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "sender_incarnation": {
+            "id": "si_253483973240983552",
+            "issued_at": "2026-12-01T11:34:48.000Z",
+            "workspace_id": "253483973064822784",
+            "agent_id": "253483973186457600",
+            "approved_enrollment_ref": "approved-composition-test",
+            "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+          }
+        }
+      }
+    },
+    {
+      "name": "renew_same_epoch",
+      "capture_index": 25,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/enroll",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "sender_incarnation": {
+            "id": "si_253483973240983552",
+            "issued_at": "2026-12-01T11:34:48.000Z",
+            "workspace_id": "253483973064822784",
+            "agent_id": "253483973186457600",
+            "approved_enrollment_ref": "approved-composition-test",
+            "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+          }
+        }
+      }
+    },
+    {
+      "name": "retire_confirmation",
+      "capture_index": 34,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/enroll",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "retired": true,
+          "sender_incarnation": {
+            "id": "si_253483973240983552",
+            "issued_at": "2026-12-01T11:34:48.000Z",
+            "workspace_id": "253483973064822784",
+            "agent_id": "253483973186457600",
+            "approved_enrollment_ref": "approved-composition-test",
+            "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+          }
+        }
+      },
+      "notes": [
+        "operation:retire uses /enroll with fresh signed challenge; require data.retired===true. No /retire endpoint. Enrollment result omits retired_at; public epoch separately exposes timestamp."
+      ]
+    },
+    {
+      "name": "public_epoch_active",
+      "capture_index": 27,
+      "layer": "Gate public",
+      "method": "GET",
+      "path": "/v1/agent/sender-incarnations/si_253483973240983552",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "id": "si_253483973240983552",
+          "workspace_id": "253483973064822784",
+          "agent_id": "253483973186457600",
+          "approved_enrollment_ref": "approved-composition-test",
+          "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+          "issued_at": "2026-12-01T11:34:48.000Z",
+          "retired_at": null
+        }
+      }
+    },
+    {
+      "name": "public_epoch_retired",
+      "capture_index": 36,
+      "layer": "Gate public",
+      "method": "GET",
+      "path": "/v1/agent/sender-incarnations/si_253483973240983552",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "id": "si_253483973240983552",
+          "workspace_id": "253483973064822784",
+          "agent_id": "253483973186457600",
+          "approved_enrollment_ref": "approved-composition-test",
+          "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+          "issued_at": "2026-12-01T11:34:48.000Z",
+          "retired_at": "2026-12-01T11:34:48.000Z"
+        }
+      }
+    },
+    {
+      "name": "qualified_dm_fresh_engine",
+      "capture_index": 6,
+      "layer": "Engine actual upstream",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 201,
+      "json": {
+        "ok": true,
+        "data": {
+          "conversation_id": "dm_736d2d92512824ac0774429d",
+          "message": {
+            "id": "253483973287120896",
+            "agent_id": "253483973186457600",
+            "agent_name": "composition-sender",
+            "agent_address": "composition-sender@direct",
+            "text": "approved composition test",
+            "injection_mode": "wait",
+            "attachments": [],
+            "metadata": {
+              "case": "source-only",
+              "relaygate": {
+                "agent": "composition-sender",
+                "groups": [
+                  "source-dev"
+                ]
+              },
+              "injection_mode": "wait"
+            },
+            "reply_to_message_id": null
+          },
+          "created_at": "2026-12-01T11:34:48.000Z",
+          "id": "253483973287120896",
+          "from_agent_id": "253483973186457600",
+          "to": "composition-worker",
+          "text": "approved composition test",
+          "injection_mode": "wait",
+          "attachments": [],
+          "metadata": {
+            "case": "source-only",
+            "relaygate": {
+              "agent": "composition-sender",
+              "groups": [
+                "source-dev"
+              ]
+            },
+            "injection_mode": "wait"
+          },
+          "delivery": {
+            "id": "del_253483973287120897",
+            "status": "queued",
+            "state": "queued",
+            "accepted_at": null,
+            "replied_at": null,
+            "reply_message_id": null,
+            "error": null,
+            "expires_at": "2026-12-01T12:34:48.000Z"
+          }
+        }
+      },
+      "notes": [
+        "Actual Engine201 captured before intentional post-commit response loss. No fresh Gate201 DM was separately captured; Gate503 after lost response and recovered200 are captured. Fresh Gate reply201 is captured."
+      ]
+    },
+    {
+      "name": "qualified_dm_gate_lost_response",
+      "capture_index": 7,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 503,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_incarnation_unavailable",
+          "message": "sender_incarnation_unavailable"
+        }
+      }
+    },
+    {
+      "name": "qualified_dm_gate_recovered_original",
+      "capture_index": 10,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "conversation_id": "dm_736d2d92512824ac0774429d",
+          "message": {
+            "id": "253483973287120896",
+            "agent_id": "253483973186457600",
+            "agent_name": "composition-sender",
+            "agent_address": "composition-sender@direct",
+            "text": "approved composition test",
+            "injection_mode": "wait",
+            "attachments": [],
+            "metadata": {
+              "case": "source-only",
+              "relaygate": {
+                "agent": "composition-sender",
+                "groups": [
+                  "source-dev"
+                ]
+              },
+              "injection_mode": "wait"
+            },
+            "reply_to_message_id": null
+          },
+          "created_at": "2026-12-01T11:34:48.000Z",
+          "id": "253483973287120896",
+          "from_agent_id": "253483973186457600",
+          "to": "composition-worker",
+          "text": "approved composition test",
+          "injection_mode": "wait",
+          "attachments": [],
+          "metadata": {
+            "case": "source-only",
+            "relaygate": {
+              "agent": "composition-sender",
+              "groups": [
+                "source-dev"
+              ]
+            },
+            "injection_mode": "wait"
+          },
+          "delivery": {
+            "id": "del_253483973287120897",
+            "status": "queued",
+            "state": "queued",
+            "accepted_at": null,
+            "replied_at": null,
+            "reply_message_id": null,
+            "error": null,
+            "expires_at": "2026-12-01T12:34:48.000Z"
+          }
+        }
+      },
+      "notes": [
+        "Original public receipt directly under data; not data.status/outcome. No resend: initial accepted DM plus retry made exactly one translated DM dispatch."
+      ]
+    },
+    {
+      "name": "dm_reply_fresh_gate",
+      "capture_index": 14,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/messages/253483973287120896/replies",
+      "status": 201,
+      "json": {
+        "ok": true,
+        "data": {
+          "id": "253483973354229760",
+          "channel_id": "dmch_736d2d92512824ac0774429d",
+          "channel_name": "dm-736d2d92512824ac0774429d",
+          "conversation_id": "dm_736d2d92512824ac0774429d",
+          "agent_id": "253483973186457600",
+          "agent_name": "composition-sender",
+          "agent_address": "composition-sender@direct",
+          "thread_id": "253483973287120896",
+          "reply_to_message_id": "253483973287120896",
+          "text": "approved composition reply",
+          "blocks": null,
+          "metadata": {
+            "relaygate": {
+              "agent": "composition-sender",
+              "groups": [
+                "source-dev"
+              ]
+            }
+          },
+          "has_attachments": false,
+          "created_at": "2026-12-01T11:34:48.000Z"
+        }
+      }
+    },
+    {
+      "name": "outcome_accepted_engine",
+      "capture_index": 28,
+      "layer": "Engine actual upstream",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "status": "accepted",
+          "message_id": "253483973287120896",
+          "outcome": {
+            "conversation_id": "dm_736d2d92512824ac0774429d",
+            "message": {
+              "id": "253483973287120896",
+              "agent_id": "253483973186457600",
+              "agent_name": "composition-sender",
+              "agent_address": "composition-sender@direct",
+              "text": "approved composition test",
+              "injection_mode": "wait",
+              "attachments": [],
+              "metadata": {
+                "case": "source-only",
+                "relaygate": {
+                  "agent": "composition-sender",
+                  "groups": [
+                    "source-dev"
+                  ]
+                },
+                "injection_mode": "wait"
+              },
+              "reply_to_message_id": null
+            },
+            "created_at": "2026-12-01T11:34:48.000Z",
+            "id": "253483973287120896",
+            "from_agent_id": "253483973186457600",
+            "to": "composition-worker",
+            "text": "approved composition test",
+            "injection_mode": "wait",
+            "attachments": [],
+            "metadata": {
+              "case": "source-only",
+              "relaygate": {
+                "agent": "composition-sender",
+                "groups": [
+                  "source-dev"
+                ]
+              },
+              "injection_mode": "wait"
+            },
+            "delivery": {
+              "id": "del_253483973287120897",
+              "status": "queued",
+              "state": "queued",
+              "accepted_at": null,
+              "replied_at": null,
+              "reply_message_id": null,
+              "error": null,
+              "expires_at": "2026-12-01T12:34:48.000Z"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "outcome_accepted_gate",
+      "capture_index": 29,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "status": "accepted",
+          "message_id": "253483973287120896",
+          "outcome": {
+            "conversation_id": "dm_736d2d92512824ac0774429d",
+            "message": {
+              "id": "253483973287120896",
+              "agent_id": "253483973186457600",
+              "agent_name": "composition-sender",
+              "agent_address": "composition-sender@direct",
+              "text": "approved composition test",
+              "injection_mode": "wait",
+              "attachments": [],
+              "metadata": {
+                "case": "source-only",
+                "relaygate": {
+                  "agent": "composition-sender",
+                  "groups": [
+                    "source-dev"
+                  ]
+                },
+                "injection_mode": "wait"
+              },
+              "reply_to_message_id": null
+            },
+            "created_at": "2026-12-01T11:34:48.000Z",
+            "id": "253483973287120896",
+            "from_agent_id": "253483973186457600",
+            "to": "composition-worker",
+            "text": "approved composition test",
+            "injection_mode": "wait",
+            "attachments": [],
+            "metadata": {
+              "case": "source-only",
+              "relaygate": {
+                "agent": "composition-sender",
+                "groups": [
+                  "source-dev"
+                ]
+              },
+              "injection_mode": "wait"
+            },
+            "delivery": {
+              "id": "del_253483973287120897",
+              "status": "queued",
+              "state": "queued",
+              "accepted_at": null,
+              "replied_at": null,
+              "reply_message_id": null,
+              "error": null,
+              "expires_at": "2026-12-01T12:34:48.000Z"
+            }
+          }
+        }
+      },
+      "notes": [
+        "outcome is raw public receipt data, not another {ok,data}. outcome.id equals message_id. New Enginef021 public outcome includes delivery shaped from stored admission record; do not use old0a fixture omission."
+      ]
+    },
+    {
+      "name": "outcome_missing_engine",
+      "capture_index": 5,
+      "layer": "Engine actual upstream",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "status": "missing"
+        }
+      }
+    },
+    {
+      "name": "outcome_missing_gate",
+      "capture_index": 30,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "status": "missing"
+        }
+      }
+    },
+    {
+      "name": "outcome_after_retirement_gate",
+      "capture_index": 38,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 200,
+      "json": {
+        "ok": true,
+        "data": {
+          "status": "accepted",
+          "message_id": "253483973287120896",
+          "outcome": {
+            "conversation_id": "dm_736d2d92512824ac0774429d",
+            "message": {
+              "id": "253483973287120896",
+              "agent_id": "253483973186457600",
+              "agent_name": "composition-sender",
+              "agent_address": "composition-sender@direct",
+              "text": "approved composition test",
+              "injection_mode": "wait",
+              "attachments": [],
+              "metadata": {
+                "case": "source-only",
+                "relaygate": {
+                  "agent": "composition-sender",
+                  "groups": [
+                    "source-dev"
+                  ]
+                },
+                "injection_mode": "wait"
+              },
+              "reply_to_message_id": null
+            },
+            "created_at": "2026-12-01T11:34:48.000Z",
+            "id": "253483973287120896",
+            "from_agent_id": "253483973186457600",
+            "to": "composition-worker",
+            "text": "approved composition test",
+            "injection_mode": "wait",
+            "attachments": [],
+            "metadata": {
+              "case": "source-only",
+              "relaygate": {
+                "agent": "composition-sender",
+                "groups": [
+                  "source-dev"
+                ]
+              },
+              "injection_mode": "wait"
+            },
+            "delivery": {
+              "id": "del_253483973287120897",
+              "status": "queued",
+              "state": "queued",
+              "accepted_at": null,
+              "replied_at": null,
+              "reply_message_id": null,
+              "error": null,
+              "expires_at": "2026-12-01T12:34:48.000Z"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "outcome_deleted_engine",
+      "capture_index": 39,
+      "layer": "Engine actual upstream",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 410,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_original_unavailable",
+          "message": "Original accepted message is unavailable"
+        }
+      }
+    },
+    {
+      "name": "outcome_deleted_gate",
+      "capture_index": 40,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/agent/sender-incarnation/outcome",
+      "status": 410,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_original_unavailable"
+        }
+      }
+    },
+    {
+      "name": "invalid_translation_engine",
+      "capture_index": 17,
+      "layer": "Engine actual upstream",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 403,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_incarnation_invalid",
+          "message": "Sender possession proof was not accepted"
+        }
+      }
+    },
+    {
+      "name": "invalid_translation_gate",
+      "capture_index": 18,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 403,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_incarnation_invalid"
+        }
+      }
+    },
+    {
+      "name": "invalid_local_proof_gate",
+      "capture_index": 20,
+      "layer": "Gate public",
+      "method": "POST",
+      "path": "/v1/dm",
+      "status": 403,
+      "json": {
+        "ok": false,
+        "error": {
+          "code": "sender_incarnation_invalid",
+          "message": "sender_incarnation_invalid"
+        }
+      }
+    }
+  ],
+  "control_resolver_dto_samples": [
+    {
+      "kind": "FAKE canonical Control resolver DTO, not actual Control HTTP server capture",
+      "method": "POST",
+      "path": "/internal/v1/op-runtime-enrollments/resolve",
+      "request": {
+        "purpose": "op-runtime-enrollment:resolve",
+        "operation": "enroll",
+        "approved_enrollment_ref": "approved-composition-test",
+        "workspace_id": "253483973064822784",
+        "agent_id": "253483973186457600",
+        "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        "sender_incarnation_id": null
+      },
+      "response_status": 200,
+      "response_json": {
+        "active": true,
+        "enrollment_ref": "approved-composition-test",
+        "revision": "control-source-test-1",
+        "workspace_id": "253483973064822784",
+        "agent_id": "253483973186457600",
+        "logical_runtime_id": "operator-approved-logical-runtime-test",
+        "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        "allowed_translator_id": "gate-test",
+        "observed_at": "2026-12-01T11:34:48.720Z",
+        "valid_until": "2026-12-01T11:35:33.720Z"
+      },
+      "envelope": "RAW strict Control resolver DTO, not Engine {ok,data}"
+    },
+    {
+      "kind": "FAKE canonical Control resolver DTO, not actual Control HTTP server capture",
+      "method": "POST",
+      "path": "/internal/v1/op-runtime-enrollments/resolve",
+      "request": {
+        "purpose": "op-runtime-enrollment:resolve",
+        "operation": "renew",
+        "approved_enrollment_ref": "approved-composition-test",
+        "workspace_id": "253483973064822784",
+        "agent_id": "253483973186457600",
+        "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        "sender_incarnation_id": "si_253483973240983552"
+      },
+      "response_status": 200,
+      "response_json": {
+        "active": true,
+        "enrollment_ref": "approved-composition-test",
+        "revision": "control-source-test-1",
+        "workspace_id": "253483973064822784",
+        "agent_id": "253483973186457600",
+        "logical_runtime_id": "operator-approved-logical-runtime-test",
+        "runtime_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+        "allowed_translator_id": "gate-test",
+        "observed_at": "2026-12-01T11:34:48.767Z",
+        "valid_until": "2026-12-01T11:35:33.767Z"
+      },
+      "envelope": "RAW strict Control resolver DTO, not Engine {ok,data}"
+    }
+  ],
+  "critical_distinction": "All listed Engine/Gate public HTTP operations use {ok:true,data} success. Protected Control /internal/v1/op-runtime-enrollments/resolve returns a RAW strict {active:true,...} DTO; Gate/Engine opControlHttp clients do NOT unwrap an Engine envelope there. Samples here prove fake resolver contract only.",
+  "consumer_rules": [
+    "Use exact route-specific success status and check ok:true before accessing data. All enrollment operations are200; fresh qualifiedDM/reply201; Gate recovered-original receipt200; accepted/missing outcome200; deleted410.",
+    "Retirement MUST require data.retired===true, not mere HTTP success or sender_incarnation presence.",
+    "Accepted outcome.data.outcome is raw public receipt data; its id equals data.message_id. It is not another success envelope.",
+    "Error objects may omit message after Gate upstream sanitization. Never surface arbitrary raw upstream errors.",
+    "Actual numeric default workspace and numeric public message IDs above came from this ISOLATED in-memory run. They are expired/nonexistent outside it and carry NO authority.",
+    "Fresh nonce/challenge/time/signature/Control resolution and stable persisted request IDs must be injected for each authorized consumer test. Do not reuse sample validity timestamps as live approval.",
+    "No authorization headers, bearer/workspace/service tokens, private signing keys or HMAC secrets are stored. Runtime public key/challenges are PUBLIC TEST material.",
+    "Source-derived prior fallback archived separately; this file supersedes it for captured response shapes, especially stored public DM delivery."
+  ],
+  "limits": [
+    "Fake Control resolver only; real canonical SQL/provider/server ordering, actual Core client and broker OP retrieval not run.",
+    "In-memory SQLite, not real PostgreSQL migration/concurrency/roles.",
+    "No live API/server/network/credentials/config/migration/deploy/activation/merge.",
+    "Only named response cases captured; no fresh Gate201 DM or real Control HTTP response capture is claimed.",
+    "Final CI/migration reservation/runtime canaries remain separate from this exact-pin source-composition PASS."
+  ],
+  "source_manifest": [
+    {
+      "repo": "relaygate",
+      "commit": "51a41b02ab11e9151b12645c9c84e09a71873020",
+      "path": "src/op-sender.ts",
+      "gitBlob": "b66c2de53f103cc03827f75c433b0ed3a4619555",
+      "sha256": "8cbfedb56b130837da023a9cb6e4d049266743d9f8a67aec4faabd1b91f92107"
+    },
+    {
+      "repo": "relaygate",
+      "commit": "51a41b02ab11e9151b12645c9c84e09a71873020",
+      "path": "src/relaycast.ts",
+      "gitBlob": "6e3b743e8990b237562aee5c4a2e1ee2ee7e7d7f",
+      "sha256": "98087d24e52d5b0715be2633fa6db46314a65c13218729834f34cbfb598f24ed"
+    },
+    {
+      "repo": "relaygate",
+      "commit": "51a41b02ab11e9151b12645c9c84e09a71873020",
+      "path": "test/op-sender.test.ts",
+      "gitBlob": "9fe5764d7dfbcf7fdc8cd5a4c11ed60ab9ba13a9",
+      "sha256": "d79098b3168c06ab422f56b5c8bee20f661fe2b1283a937416e414bc16d8245c"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "path": "packages/engine/src/routes/senderIncarnation.ts",
+      "gitBlob": "d08c9ab0aacd591151e93b3d695659dcdd07a661",
+      "sha256": "610e8a65daaff623a20a091413c8c53860f10e12089e32046b414d0a512d1a51"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "path": "packages/engine/src/engine/senderIncarnation.ts",
+      "gitBlob": "77e3da6a690ac2c0c84e403f9a992a51115dd60c",
+      "sha256": "be469feee0c857e7a6093d05ad5f1a33ec9dc95aa95999ce551d7c8276309c08"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "path": "packages/engine/src/engine/senderProtocol.ts",
+      "gitBlob": "7104f137bb107f984630f301952558bde812e30d",
+      "sha256": "d39725e4faf1e4006ad8ee3c537597e6452f05da4e5f7f08505e1ab6816fe47a"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "path": "packages/engine/src/lib/httpResponse.ts",
+      "gitBlob": "39a16f62942c34f2d9e62f58643c1e6851a3b729",
+      "sha256": "c877d9b6e76346852fa03211797a069ddb38fb53a1fa00c2df3d41ebb5988944"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "path": "packages/engine/src/lib/httpError.ts",
+      "gitBlob": "c89f09e16dedbca3a9262763f84b5d1a9aeec322",
+      "sha256": "d9786ed14c9afaea81187b89a7cb2d05b8af8fdca7a29211b62cb600f36ca723"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "path": "packages/engine/src/middleware/idempotency.ts",
+      "gitBlob": "6fa05e8ab811e95bf3cadf391eb043e784463fc3",
+      "sha256": "a2c14e4dcf8eb338852343799aee37d0d856a3172cedefe8201e730c0408bd1d"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "path": "packages/engine/src/routes/dm.ts",
+      "gitBlob": "41e0a1b1eaeb2360b8ae1a35359f43c27d977dfc",
+      "sha256": "e5ba2f55e4746167c5f432b224281fc4bf52e2b6a32667e003b7d7725f36ca85"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "path": "packages/engine/src/routes/thread.ts",
+      "gitBlob": "9b5b192e364d4efd66f4f787c06d90e093b4c60f",
+      "sha256": "23ad42d97363f70f35f3198a2ae0a74b0e9837abac222110cc10fc9e43988ec8"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "path": "packages/engine/src/engine/dm.ts",
+      "gitBlob": "5593d9dc243f31945d1fee7c273257f68847c21b",
+      "sha256": "7ff7015586d508c0224cb5bc483b6e8da79b4ff64e010042ae8b61b324053c59"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "path": "packages/engine/src/engine/thread.ts",
+      "gitBlob": "9590fe426042095f4d6f38cce4eadb1906743112",
+      "sha256": "3cec05a84d9f905c21bf4735a8d416942b46b4b0f2e6ba9185ea662655b16964"
+    },
+    {
+      "repo": "relaycast",
+      "commit": "f021046763f51f5587f7a0030591237e428add01",
+      "path": "packages/engine/src/__tests__/conformance/senderIncarnation.test.ts",
+      "gitBlob": "f0a8d8486f647d02820094b6344fd3d7a7d42a51",
+      "sha256": "3ea07aee4aef725a4811bb23cf0bb2538e4b373a178d2573048c3a2cac492c0b"
+    }
+  ],
+  "source_manifest_sha256": "2038595cb09e4cf162beac4662c9c9286c50a568b4c5027a67eff163123d8b94",
+  "archived_source_derived_fallback": "op-sender-v3-http-envelope-fixtures-source-derived-20261201.json"
+}

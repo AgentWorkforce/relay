@@ -71,9 +71,12 @@ export interface CommonProperties {
   cli_version?: string;
   /** `@agent-relay/sdk` version, if resolvable. */
   sdk_version?: string;
-  /** `agent-relay-broker` Rust binary version, if known. */
+  /**
+   * `agent-relay-broker` Rust binary version, if known. Only events from
+   * releases that still shipped the (now retired) broker carry it.
+   */
   broker_version?: string;
-  /** Operating system (e.g., darwin, linux, win32) */
+  /** Bounded operating system (macos, windows, linux, ios, android, unknown). */
   os: string;
   /**
    * OS release version (e.g. `uname -r` output on unix).
@@ -273,16 +276,14 @@ export interface CliUpdateEvent {
   to_version: string;
   /** True when the update install command completed successfully. */
   success: boolean;
+  /** How the running CLI was installed ('standalone', 'npm' or 'unknown'). */
+  install_method?: 'standalone' | 'npm' | 'unknown';
   /** Error constructor/category when success=false. */
   error_class?: string;
 }
 
 export type AgentRelayToolCallType =
-  | 'agent.create'
-  | 'agent.release'
-  | 'agent.attach'
-  | 'agent.status'
-  | (string & {});
+  'agent.create' | 'agent.release' | 'agent.attach' | 'agent.status' | (string & {});
 
 export type AgentRelayToolCallCategory =
   | 'spawn'
@@ -310,6 +311,8 @@ export interface AgentRelayToolCallEvent {
   tool_category: AgentRelayToolCallCategory;
   /** Transport surface that served the `agent-relay mcp` call. */
   transport: 'stdio' | 'http' | 'unknown' | (string & {});
+  /** Added centrally from cached harness context; not verified vendor identity. */
+  client?: 'cursor' | 'chatgpt' | 'claude' | 'muse' | 'codex' | 'grok' | 'unknown';
   /** True when the tool returned a non-error result. */
   success: boolean;
   /** Wall-clock duration in milliseconds. */
@@ -322,7 +325,7 @@ export interface AgentRelayToolCallEvent {
 // Tier 3: Domain Events (high-signal product flows)
 // =============================================================================
 
-export type WorkflowFileType = 'yaml' | 'ts' | 'py' | 'unknown';
+export type WorkflowFileType = 'yaml' | 'ts' | 'unknown';
 
 /**
  * workflow_run - Emitted when `agent-relay run <file>` finishes (success or failure).
@@ -337,7 +340,7 @@ export interface WorkflowRunEvent {
   is_resume: boolean;
   /** True if --start-from was passed */
   is_start_from: boolean;
-  /** True for .ts/.tsx/.py scripts (as opposed to YAML) */
+  /** True for .ts/.tsx scripts (as opposed to YAML) */
   is_script: boolean;
   /** True if the command completed successfully */
   success: boolean;

@@ -20,17 +20,39 @@ export type WorkflowPathDefinition = {
   pushPrBody?: string;
 };
 
+// YAML single quotes escape an apostrophe by doubling it. Backslashes can
+// escape both kinds of quote in TypeScript, but only " in double-quoted YAML.
+function readQuotedValue(value: string, syntax: 'yaml' | 'ts', start = 0): string | null {
+  const quote = value[start];
+  const doubled = syntax === 'yaml' && quote === "'";
+  let result = '';
+  for (let i = start + 1; i < value.length; i++) {
+    const ch = value[i];
+    const next = value[i + 1];
+    const escapedQuote = next === '"' || (syntax === 'ts' && next === "'");
+    if (doubled && ch === "'" && next === "'") {
+      result += "'";
+      i++;
+    } else if (!doubled && ch === '\\' && (escapedQuote || next === '\\')) {
+      result += next;
+      i++;
+    } else if (ch === quote) {
+      return result;
+    } else {
+      result += ch;
+    }
+  }
+  return null;
+}
+
 function stripYamlScalar(raw: string): string {
   const value = raw.trim();
   // Quoted scalars: locate the matching closing quote and strip a trailing
   // comment only after the close. Avoids corrupting values like
   // `"Fix issue #123"` where `#` is part of the string, not a YAML comment.
   if (value.startsWith('"') || value.startsWith("'")) {
-    const quote = value[0];
-    const close = value.indexOf(quote, 1);
-    if (close !== -1) {
-      return value.slice(1, close);
-    }
+    const decoded = readQuotedValue(value, 'yaml');
+    if (decoded !== null) return decoded;
     // Unterminated quote — fall through and treat as a plain scalar.
   }
   // Unquoted scalar: a `#` preceded by whitespace starts a YAML comment.
@@ -218,156 +240,117 @@ function parseYamlWorkflowPaths(content: string): WorkflowPathDefinition[] {
   return paths;
 }
 
+function isTsQuote(ch: string): boolean {
+  return ch === '"' || ch === "'" || ch === '`';
+}
+
+function findTsLiteralEnd(source: string, start: number): number {
+  const quote = source[start];
+  for (let i = start + 1; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === quote) return i;
+    if (ch === '\\') {
+      i += source[i + 1] === '\r' && source[i + 2] === '\n' ? 2 : 1;
+    } else if (quote !== '`' && (ch === '\n' || ch === '\r')) {
+      // A stray quote (e.g. in a regex) cannot open a multiline string.
+      return i;
+    }
+  }
+  return source.length;
+}
+
 /**
- * Strip `//` line comments and `/* ... *\/` block comments from TypeScript
- * source while leaving string and template literals intact. The literal scanner
- * below works on raw text, so without this a commented-out `paths` declaration
- * (e.g. `// paths: [{ name, path }]`) would be extracted as an active path and
- * synced. Block comments collapse to a single space to avoid joining adjacent
- * tokens.
+ * Hide comments and literal contents from structural searches. Keep the quote
+ * delimiters and offsets so we can read each value from the original source.
+ * A PR description can itself contain examples of `path:` or `.paths([...])`.
  */
-function stripTsComments(source: string): string {
+function maskTsSource(source: string): string {
   let out = '';
-  let quote: '"' | "'" | '`' | null = null;
-  let escaped = false;
   let i = 0;
   while (i < source.length) {
     const ch = source[i];
-    if (quote) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === quote) {
-        quote = null;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      quote = ch;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === '/' && source[i + 1] === '/') {
+    const start = i;
+    if (isTsQuote(ch)) {
+      i = findTsLiteralEnd(source, start);
+      out += ch + ' '.repeat(i - start - 1);
+      if (i < source.length) out += source[i++];
+    } else if (ch === '/' && source[i + 1] === '/') {
       i += 2;
-      while (i < source.length && source[i] !== '\n') i += 1;
-      continue; // leave the terminating newline for the next iteration
+      while (i < source.length && source[i] !== '\n') i++;
+      out += ' '.repeat(i - start);
+    } else if (ch === '/' && source[i + 1] === '*') {
+      const close = source.indexOf('*/', i + 2);
+      i = close === -1 ? source.length : close + 2;
+      out += ' '.repeat(i - start);
+    } else {
+      out += ch;
+      i++;
     }
-    if (ch === '/' && source[i + 1] === '*') {
-      i += 2;
-      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
-      i += 2; // skip the closing */
-      out += ' ';
-      continue;
-    }
-    out += ch;
-    i += 1;
   }
   return out;
 }
 
-function findMatchingBracket(source: string, startIndex: number, open: string, close: string): number {
+function findMatchingBracket(
+  mask: string,
+  start: number,
+  open: string,
+  close: string,
+  limit = mask.length
+): number {
   let depth = 0;
-  let quote: '"' | "'" | '`' | null = null;
-  let escaped = false;
-
-  for (let i = startIndex; i < source.length; i += 1) {
-    const ch = source[i] as '"' | "'" | '`' | string;
-    if (quote) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      quote = ch;
-      continue;
-    }
-    if (ch === open) {
-      depth += 1;
-    } else if (ch === close) {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
+  for (let i = start; i < limit; i++) {
+    if (mask[i] === open) depth++;
+    else if (mask[i] === close && --depth === 0) return i;
   }
-
   return -1;
 }
 
-function extractPathArrayLiterals(source: string): string[] {
-  const literals: string[] = [];
+function* extractPathObjects(mask: string): Generator<{ start: number; end: number }> {
+  for (const pattern of [/\bpaths\s*:\s*/g, /\.paths\s*\(\s*/g]) {
+    while (pattern.exec(mask)) {
+      // A quoted value cannot declare a path array. Don't take a later array instead.
+      if (isTsQuote(mask[pattern.lastIndex])) continue;
+      const arrayStart = mask.indexOf('[', pattern.lastIndex);
+      if (arrayStart === -1) break;
+      const arrayEnd = findMatchingBracket(mask, arrayStart, '[', ']');
+      if (arrayEnd === -1) break;
+      pattern.lastIndex = arrayEnd + 1;
 
-  const propertyPattern = /\bpaths\s*:/g;
-  let propertyMatch: RegExpExecArray | null;
-  while ((propertyMatch = propertyPattern.exec(source)) !== null) {
-    const arrayStart = source.indexOf('[', propertyPattern.lastIndex);
-    if (arrayStart === -1) continue;
-    const arrayEnd = findMatchingBracket(source, arrayStart, '[', ']');
-    if (arrayEnd !== -1) {
-      literals.push(source.slice(arrayStart, arrayEnd + 1));
-      propertyPattern.lastIndex = arrayEnd + 1;
+      for (let start = arrayStart + 1; start < arrayEnd; start++) {
+        if (mask[start] !== '{') continue;
+        const end = findMatchingBracket(mask, start, '{', '}', arrayEnd);
+        if (end === -1) break;
+        yield { start, end };
+        start = end;
+      }
     }
   }
-
-  const methodPattern = /\.paths\s*\(/g;
-  let methodMatch: RegExpExecArray | null;
-  while ((methodMatch = methodPattern.exec(source)) !== null) {
-    const arrayStart = source.indexOf('[', methodPattern.lastIndex);
-    if (arrayStart === -1) continue;
-    const arrayEnd = findMatchingBracket(source, arrayStart, '[', ']');
-    if (arrayEnd !== -1) {
-      literals.push(source.slice(arrayStart, arrayEnd + 1));
-      methodPattern.lastIndex = arrayEnd + 1;
-    }
-  }
-
-  return literals;
-}
-
-function extractObjectLiterals(arrayLiteral: string): string[] {
-  const objects: string[] = [];
-  for (let i = 0; i < arrayLiteral.length; i += 1) {
-    if (arrayLiteral[i] !== '{') continue;
-    const end = findMatchingBracket(arrayLiteral, i, '{', '}');
-    if (end === -1) break;
-    objects.push(arrayLiteral.slice(i, end + 1));
-    i = end;
-  }
-  return objects;
-}
-
-function readStringProperty(objectLiteral: string, propertyName: string): string | null {
-  const pattern = new RegExp(`\\b${propertyName}\\s*:\\s*(['"])(.*?)\\1`, 's');
-  const match = objectLiteral.match(pattern);
-  return match?.[2] ?? null;
 }
 
 function parseTypeScriptWorkflowPaths(content: string): WorkflowPathDefinition[] {
   const paths: WorkflowPathDefinition[] = [];
-  const source = stripTsComments(content);
-  for (const literal of extractPathArrayLiterals(source)) {
-    for (const objectLiteral of extractObjectLiterals(literal)) {
-      const name = readStringProperty(objectLiteral, 'name');
-      const pathValue = readStringProperty(objectLiteral, 'path');
-      if (name && pathValue) {
-        const pushBranch = readStringProperty(objectLiteral, 'pushBranch');
-        const pushBase = readStringProperty(objectLiteral, 'pushBase');
-        const pushPrBody = readStringProperty(objectLiteral, 'pushPrBody');
-        paths.push({
-          name,
-          path: pathValue,
-          ...(pushBranch ? { pushBranch } : {}),
-          ...(pushBase ? { pushBase } : {}),
-          ...(pushPrBody ? { pushPrBody } : {}),
-        });
-      }
+  const mask = maskTsSource(content);
+  for (const { start, end } of extractPathObjects(mask)) {
+    const object = mask.slice(start, end + 1);
+    const fields: Partial<WorkflowPathDefinition> = {};
+    const properties = /\b(name|path|pushBranch|pushBase|pushPrBody)\s*:\s*['"]/g;
+    for (const match of object.matchAll(properties)) {
+      const key = match[1] as keyof WorkflowPathDefinition;
+      if (fields[key] !== undefined) continue;
+      const quote = start + match.index + match[0].length - 1;
+      const value = readQuotedValue(content, 'ts', quote);
+      if (value !== null) fields[key] = value;
+    }
+
+    const { name, path, pushBranch, pushBase, pushPrBody } = fields;
+    if (name && path) {
+      paths.push({
+        name,
+        path,
+        ...(pushBranch ? { pushBranch } : {}),
+        ...(pushBase ? { pushBase } : {}),
+        ...(pushPrBody ? { pushPrBody } : {}),
+      });
     }
   }
   return paths;
@@ -377,10 +360,7 @@ export function parseWorkflowPaths(content: string, fileType: WorkflowFileType):
   if (fileType === 'yaml') {
     return parseYamlWorkflowPaths(content);
   }
-  if (fileType === 'ts') {
-    return parseTypeScriptWorkflowPaths(content);
-  }
-  return [];
+  return parseTypeScriptWorkflowPaths(content);
 }
 
 export function inferWorkflowFileType(filePath: string): WorkflowFileType | null {
@@ -393,8 +373,6 @@ export function inferWorkflowFileType(filePath: string): WorkflowFileType | null
     case '.mts':
     case '.cts':
       return 'ts';
-    case '.py':
-      return 'py';
     default:
       return null;
   }

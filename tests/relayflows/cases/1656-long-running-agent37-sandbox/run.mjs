@@ -43,6 +43,7 @@
  * not know the replay flags, so it remains the negative arm.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync as legacyExists } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { appendFile, lstat, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -103,7 +104,8 @@ const configPath = path.join(workingDir, '.relayflow-1656-agent37.vitest.config.
 // the probe needs the same mapping, and it must be the same mapping, or
 // `./auth.js` inside fleet-sandbox.ts and the mock below would resolve to two
 // different modules and the network would not actually be stubbed.
-const probeConfigSource = `import path from 'node:path';
+const probeConfigSource = `import fs from 'node:fs';
+import path from 'node:path';
 
 const workspacePackages = [
   'cloud',
@@ -111,7 +113,6 @@ const workspacePackages = [
   'fleet',
   'harness-driver',
   'harnesses',
-  'policy',
   'sdk',
   'session',
   'utils',
@@ -119,7 +120,9 @@ const workspacePackages = [
 
 export default {
   resolve: {
-    alias: workspacePackages.flatMap((name) => {
+    alias: workspacePackages
+      .filter((name) => fs.existsSync(path.resolve(process.cwd(), 'packages', name)))
+      .flatMap((name) => {
       const sourceRoot = path.resolve(process.cwd(), 'packages', name, 'src');
       return [
         { find: new RegExp('^@agent-relay/' + name + '/(.+)$'), replacement: sourceRoot + '/$1' },
@@ -135,27 +138,10 @@ export default {
 };
 `;
 
-const probeSource = String.raw`import { expect, test, vi } from 'vitest';
-import { writeFile } from 'node:fs/promises';
-import { Command } from 'commander';
-
-const mocks = vi.hoisted(() => ({
-  ensureCloudSession: vi.fn(),
-  authorizedApiFetch: vi.fn(),
-  materializeCloudRelayfileRepository: vi.fn(),
-  persistWorkspaceRelaycastTarget: vi.fn(() => true),
-  resolveWorkspaceSelection: vi.fn(() => ({ workspaceId: 'rw_relayflow' })),
-}));
-
-// The Cloud network boundary -- the only thing this probe stubs. Everything
-// between the argv below and the request bodies read at the end is the target
-// checkout's own code.
-vi.mock('./auth.js', () => ({
-  ensureCloudSession: mocks.ensureCloudSession,
-  authorizedApiFetch: mocks.authorizedApiFetch,
-}));
-
-// 'fleet' commands read a local broker session at import/dispatch time. Neither
+// A pr-base checkout from before the broker was retired still imports the
+// broker client; mock it only where it exists so both arms load.
+const LEGACY_BROKER_MOCKS = legacyExists(path.join(targetDir, 'packages/cli/src/cli/lib/broker-lifecycle.ts'))
+  ? String.raw`// 'fleet' commands read a local broker session at import/dispatch time. Neither
 // is part of the claim under test and neither exists in a Cloud sandbox.
 vi.mock('../../cli/src/cli/lib/broker-lifecycle.js', () => ({
   readBrokerConnection: vi.fn(() => ({ url: 'http://127.0.0.1:1', api_key: 'k', pid: 1, port: 1 })),
@@ -185,7 +171,30 @@ vi.mock('@agent-relay/harness-driver', async (importOriginal) => ({
     disconnect() {}
   },
 }));
+`
+  : '';
 
+const probeSource = String.raw`import { expect, test, vi } from 'vitest';
+import { writeFile } from 'node:fs/promises';
+import { Command } from 'commander';
+
+const mocks = vi.hoisted(() => ({
+  ensureCloudSession: vi.fn(),
+  authorizedApiFetch: vi.fn(),
+  materializeCloudRelayfileRepository: vi.fn(),
+  persistWorkspaceRelaycastTarget: vi.fn(() => true),
+  resolveWorkspaceSelection: vi.fn(() => ({ workspaceId: 'rw_relayflow' })),
+}));
+
+// The Cloud network boundary -- the only thing this probe stubs. Everything
+// between the argv below and the request bodies read at the end is the target
+// checkout's own code.
+vi.mock('./auth.js', () => ({
+  ensureCloudSession: mocks.ensureCloudSession,
+  authorizedApiFetch: mocks.authorizedApiFetch,
+}));
+
+${LEGACY_BROKER_MOCKS}
 // The REAL Cloud client and the REAL CLI command registration, both from
 // RELAY_PR_PROOF_TARGET_DIR.
 import { deleteCloudFleetSandbox, ensureCloudFleetSandbox } from './fleet-sandbox.js';
@@ -239,12 +248,17 @@ test('fleet spawn --sandbox replays and retains an exact provider-attributed ide
     .mockResolvedValueOnce({ response: Response.json({ cloudWorkspaceId: CLOUD_WORKSPACE_ID }), auth })
     // 2. provisioning. Cloud selects agent37 on its own; the command line below
     //    never names a provider, which is the whole point of the feature.
-    .mockResolvedValueOnce({
-      response: Response.json(
-        provisionedResponse,
-        { status: 201 }
-      ),
-      auth,
+    //    Echo any requested repository revisions, as Cloud does for a
+    //    checkout-first sandbox.
+    .mockImplementationOnce(async (_auth: unknown, _path: string, request?: { body?: string }) => {
+      const body = request?.body ? JSON.parse(request.body) : {};
+      return {
+        response: Response.json(
+          { ...provisionedResponse, ...(body.repoRevisions ? { repoRevisions: body.repoRevisions } : {}) },
+          { status: 201 }
+        ),
+        auth,
+      };
     })
     // 3. cleanup, triggered by the deliberate output-sink failure below
     .mockResolvedValueOnce({

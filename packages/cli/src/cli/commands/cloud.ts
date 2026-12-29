@@ -36,12 +36,14 @@ import {
 } from '@agent-relay/cloud';
 
 import { linkEnrolledNodeToProjectPin, type EnrolledNodePinResult } from '../lib/enrollment-pin.js';
+import { describeError } from '../lib/describe-error.js';
 import { defaultExit } from '../lib/exit.js';
+import { explicitUrlOption } from '../lib/explicit-url-option.js';
+import { parseNonNegativeInteger, parsePositiveInteger } from '../lib/integer-options.js';
 import { sanitizeForTerminalLine } from '../lib/formatting.js';
 import { maskSecret } from '../lib/redact.js';
 import { errorClassName } from '../lib/telemetry-helpers.js';
 import { track } from '../telemetry/index.js';
-import { registerCloudRoomCommands } from './cloud-room.js';
 import { registerCloudIntegrationCommands } from './cloud-integration.js';
 import { registerCloudWorkerCommands } from './cloud-worker.js';
 
@@ -54,13 +56,49 @@ const CLOUD_SYNC_PATCH_EXCLUDES = [
   '.workflow-context/**',
 ] as const;
 
-export function buildCloudSyncPatchExcludeArgs(): string {
-  return CLOUD_SYNC_PATCH_EXCLUDES.map((pattern) => `--exclude=${JSON.stringify(pattern)}`).join(' ');
+/**
+ * Build Git arguments that exclude Relay-owned workflow files.
+ * @returns Arguments to pass directly to Git without shell quoting.
+ */
+export function buildCloudSyncPatchExcludeArgs(): string[] {
+  return CLOUD_SYNC_PATCH_EXCLUDES.map((pattern) => `--exclude=${pattern}`);
+}
+
+function assertSyncPatchData(patch: unknown): asserts patch is string {
+  if (typeof patch !== 'string' || !patch.trim()) {
+    throw new Error('Server reported changes but returned no patch data. The response may be malformed.');
+  }
+}
+
+// The client checks the response envelope only. Validate every entry before
+// letting a dry run print even the first patch.
+function collectChangedPatches(patches: unknown): { name: string; patch: string }[] {
+  if (!isObject(patches)) {
+    throw new Error('Malformed per-path patch response. Expected a map of paths.');
+  }
+  const changed: { name: string; patch: string }[] = [];
+  for (const [name, entry] of Object.entries(patches)) {
+    if (!isObject(entry) || typeof entry.hasChanges !== 'boolean') {
+      throw new Error('Malformed per-path patch entry. Expected a boolean hasChanges flag.');
+    }
+    if (!entry.hasChanges) continue;
+    assertSyncPatchData(entry.patch);
+    changed.push({ name: sanitizeForTerminalLine(name), patch: entry.patch });
+  }
+  return changed;
 }
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
 type ExitFn = (code: number) => never;
+
+function parseCloudApiUrl(value: string): string {
+  try {
+    return explicitUrlOption(value, '--api-url')!;
+  } catch (error) {
+    throw new InvalidArgumentError((error as Error).message);
+  }
+}
 
 export interface CloudDependencies {
   log: (...args: unknown[]) => void;
@@ -109,27 +147,11 @@ function withDefaults(overrides: Partial<CloudDependencies> = {}): CloudDependen
   };
 }
 
-function parsePositiveInteger(value: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new InvalidArgumentError('Expected a positive integer.');
-  }
-  return parsed;
-}
-
-function parseNonNegativeInteger(value: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed < 0) {
-    throw new InvalidArgumentError('Expected a non-negative integer.');
-  }
-  return parsed;
-}
-
 function parseWorkflowFileType(value: string): WorkflowFileType {
-  if (value === 'yaml' || value === 'ts' || value === 'py') {
+  if (value === 'yaml' || value === 'ts') {
     return value;
   }
-  throw new InvalidArgumentError('Expected workflow type to be one of: yaml, ts, py');
+  throw new InvalidArgumentError('Expected workflow type to be one of: yaml, ts');
 }
 
 function parseRelayflowVersion(value: string): RelayflowVersion {
@@ -485,16 +507,16 @@ function reconcileEnrollmentPin(
     if (result.status === 'conflict') {
       deps.warn(
         `This project's workspace pin (${result.pinPath}) is already linked to node ${result.pinnedNodeId}, ` +
-          `so it was left unchanged. 'relay node up' here will keep serving ${result.pinnedNodeId}, not the node ` +
-          `just enrolled (${result.nodeId}). Update or remove the pin to serve the new node.`
+          `so it was left unchanged rather than linked to the node just enrolled (${result.nodeId}). ` +
+          'Enrollment did not change the selected workspace or start a runtime.'
       );
     }
     return result;
   } catch (err) {
     deps.warn(
-      `Enrollment succeeded but this project's workspace pin could not be updated: ${
-        err instanceof Error ? err.message : String(err)
-      }. 'relay node up' in this project may ignore the new enrollment.`
+      `Enrollment succeeded but this project's workspace pin could not be updated: ${describeError(
+        err
+      )}. The project pin may still name a different node; no runtime was started.`
     );
     return undefined;
   }
@@ -603,12 +625,12 @@ function renderPatchPushResults(patches: unknown, log: (...args: unknown[]) => v
   }
 }
 
-// Match the bounded structural diagnostics accepted by scripts/pr-proof/run-cloud.mjs.
+// Bound structured failure fields before printing them to the terminal.
 const FAILURE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const FAILURE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const FAILURE_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
-const FAILURE_CREDENTIAL_PREFIX_RE =
-  /(?:rk_live_|rjt_live_|at_live_|nt_live_|ot_live_|sk_live_|cld_at_|rth_at_|ocl_node_enr_|br_|github_pat_|ghp_|gho_|ghu_|ghs_|ghr_)/;
+// Provider credentials outside the shared Cloud redactor.
+const PROVIDER_CREDENTIAL_RE = /(?:sk_live_|sk_test_|(?:^|[_.:-])sk-|github_pat_|gh[pousr]_)/i;
 
 function isValidFailureTimestamp(value: string): boolean {
   const parsed = Date.parse(value);
@@ -623,7 +645,8 @@ function renderRunFailure(failure: unknown, log: (...args: unknown[]) => void): 
     if (
       typeof value === 'string' &&
       pattern.test(value) &&
-      !FAILURE_CREDENTIAL_PREFIX_RE.test(value) &&
+      !looksLikeCredential(value) &&
+      !PROVIDER_CREDENTIAL_RE.test(value) &&
       (!timestamp || isValidFailureTimestamp(value))
     ) {
       lines.push(`  ${label}: ${value}`);
@@ -688,7 +711,6 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .description('Cloud account, provider auth, and workflow commands');
 
   registerCloudWorkerCommands(cloudCommand, deps);
-  registerCloudRoomCommands(cloudCommand, deps);
   registerCloudIntegrationCommands(cloudCommand, deps);
 
   // ── login ──────────────────────────────────────────────────────────────────
@@ -696,7 +718,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
   cloudCommand
     .command('login')
     .description('Authenticate with Agent Relay Cloud (alias of `relay login`)')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--force', 'Force re-authentication even if already logged in')
     .option(
       '--device',
@@ -796,7 +818,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
   cloudCommand
     .command('session')
     .description('Show the canonical Agent Relay Cloud session')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--json', 'Output the session as JSON (access token masked unless --reveal-token)')
     .option('--reveal-token', 'Include the raw access token in --json output')
     .option(
@@ -850,7 +872,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
   cloudCommand
     .command('whoami')
     .description('Show current authentication status')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .action(async (options: { apiUrl?: string }) => {
       const started = Date.now();
       let success = false;
@@ -863,8 +885,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
         });
 
         const payload = (await response.json().catch(() => null)) as
-          | (WhoAmIResponse & { error?: string })
-          | null;
+          (WhoAmIResponse & { error?: string }) | null;
 
         if (!response.ok || !payload?.authenticated) {
           throw new Error(payload?.error || 'Failed to resolve auth status');
@@ -910,7 +931,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
   cloudCommand
     .command('workspaces')
     .description('List the Cloud workspaces this login can use, with their IDs')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--json', 'Print raw JSON response', false)
     .action(async (options: { apiUrl?: string; json?: boolean }) => {
       const started = Date.now();
@@ -934,9 +955,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
         deps.error(
           isCloudLoginError(err)
             ? 'Cloud login required. Run `agent-relay cloud login` and retry.'
-            : err instanceof Error
-              ? err.message
-              : String(err)
+            : describeError(err)
         );
         deps.exit(1);
       } finally {
@@ -955,7 +974,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('connect')
     .description('Connect a provider via interactive SSH session')
     .argument('<provider>', `Provider to connect (${getProviderHelpText()})`)
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--language <language>', 'Sandbox language/image', 'typescript')
     .option('--timeout <seconds>', 'Connection timeout in seconds', parsePositiveInteger, 300)
     .action(async (providerArg: string, options: { apiUrl?: string; language: string; timeout: number }) => {
@@ -990,7 +1009,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
 
   cloudCommand
     .command('enroll')
-    .description('Enroll this machine as a Cloud-managed fleet node')
+    .description('Save a Cloud fleet enrollment for this machine (does not start a runtime)')
     .addOption(
       new Option('--token <token>', 'One-time Cloud enrollment token (ocl_node_enr_...)').conflicts(
         'workspace'
@@ -1033,9 +1052,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
             deps.upsertFleetNodeEnrollment(record);
           } catch (persistErr) {
             deps.error(
-              `Enrollment succeeded but persisting credentials failed: ${
-                persistErr instanceof Error ? persistErr.message : String(persistErr)
-              }`
+              `Enrollment succeeded but persisting credentials failed: ${describeError(persistErr)}`
             );
             // The one-time token is already consumed, so the credentials must
             // survive somewhere. Prefer a 0600 recovery file (never print the
@@ -1047,7 +1064,8 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
                 `The one-time enrollment token has been consumed. Credentials were saved to ${recoveryPath} (owner-only permissions).`
               );
               deps.error(
-                "Fix the store problem and re-add them from that file, or export RELAY_NODE_TOKEN/RELAY_NODE_ID/RELAY_BASE_URL from it before 'relay node up'. Delete the file afterwards."
+                'Fix the store problem and recover the enrollment from that private file, then delete it. ' +
+                  'For headless server setup, see https://agentrelay.com/docs/headless-server.'
               );
             } catch {
               deps.error(
@@ -1055,16 +1073,16 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
               );
               deps.error(JSON.stringify(record, null, 2));
               deps.error(
-                "Export RELAY_NODE_TOKEN/RELAY_NODE_ID/RELAY_BASE_URL from them before 'relay node up'."
+                'No runtime was started. For headless server setup, see https://agentrelay.com/docs/headless-server.'
               );
             }
             deps.exit(1);
             return;
           }
 
-          // A repo pinned to a workspace ignores the enrollment store entirely
-          // on `node up`, so link the two now while we know the node id. Never
-          // let this fail the command: the one-time token is already redeemed.
+          // Keep the enrolled node metadata on the existing project pin. This
+          // does not start a runtime or verify the workspace key. Never fail
+          // the command here: the one-time token is already redeemed.
           const pin = reconcileEnrollmentPin(record.nodeId, deps);
 
           if (options.json) {
@@ -1078,18 +1096,20 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
           const nodeIdSuffix = record.nodeId ? ` (${record.nodeId})` : '';
           deps.log(
             `Enrolled node "${record.nodeName}"${nodeIdSuffix} in workspace ${record.relayWorkspaceId}. ` +
-              "Run 'relay node up' to serve it."
+              'Enrollment saved; no runtime was started. To join an existing Desktop workspace ' +
+              'as a live spawn target, use the Linux account-aware service: ' +
+              'https://agentrelay.com/docs/headless-server.'
           );
           if (pin?.status === 'linked') {
             deps.log(
-              `Linked this project's workspace pin (${pin.pinPath}) to node ${pin.nodeId}, so ` +
-                `'relay node up' here serves this enrollment in workspace ${record.relayWorkspaceId}. ` +
+              `Linked this project's workspace pin (${pin.pinPath}) to node ${pin.nodeId} ` +
+                `as enrollment metadata for workspace ${record.relayWorkspaceId}. ` +
                 'The pinned workspace key was not verified against that workspace — if they differ, ' +
                 'agent commands in this project keep using the pinned one.'
             );
           }
         } catch (err) {
-          deps.error(err instanceof Error ? err.message : String(err));
+          deps.error(describeError(err));
           deps.exit(1);
         }
       }
@@ -1101,8 +1121,8 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('run')
     .description('Submit a workflow run')
     .argument('<workflow>', 'Workflow file path or inline workflow content')
-    .option('--api-url <url>', 'Cloud API base URL')
-    .option('--file-type <type>', 'Workflow type: yaml, ts, or py', parseWorkflowFileType)
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
+    .option('--file-type <type>', 'Workflow type: yaml or ts', parseWorkflowFileType)
     .option('--relayflow-version <version>', 'Relayflow engine generation: v1 or v2', parseRelayflowVersion)
     .option('--sync-code', 'Upload the current working directory before running')
     .option('--no-sync-code', 'Skip uploading the current working directory')
@@ -1167,8 +1187,8 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('schedule')
     .description('Schedule a repeatable workflow run')
     .argument('<workflow>', 'Workflow file path or inline workflow content')
-    .option('--api-url <url>', 'Cloud API base URL')
-    .option('--file-type <type>', 'Workflow type: yaml, ts, or py', parseWorkflowFileType)
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
+    .option('--file-type <type>', 'Workflow type: yaml or ts', parseWorkflowFileType)
     .option(
       '--relayflow-version <version>',
       'Relayflow engine generation for scheduled runs: v1 (v2 is not supported)',
@@ -1237,7 +1257,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
   cloudCommand
     .command('schedules')
     .description('List scheduled workflow runs')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--json', 'Print raw JSON response', false)
     .action(async (options: { apiUrl?: string; json?: boolean }) => {
       const schedules = await listWorkflowSchedules(options);
@@ -1254,7 +1274,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('status')
     .description('Fetch workflow run status')
     .argument('<runId>', 'Workflow run id')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--json', 'Print raw JSON response', false)
     .action(async (runId: string, options: { apiUrl?: string; json?: boolean }) => {
       const result = await getRunStatus(runId, options);
@@ -1281,7 +1301,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('logs')
     .description('Read workflow run logs')
     .argument('<runId>', 'Workflow run id')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--follow', 'Poll until the run is done', false)
     .option('--poll-interval <seconds>', 'Polling interval while following', parsePositiveInteger, 2)
     .option('--offset <bytes>', 'Start reading logs from a byte offset', parseNonNegativeInteger, 0)
@@ -1333,7 +1353,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('sync')
     .description('Download and apply code changes from a completed workflow run')
     .argument('<runId>', 'Workflow run id')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--dir <path>', 'Local directory to apply the patch to', '.')
     .option('--dry-run', 'Download and display the patch without applying', false)
     .action(async (runId: string, options: { apiUrl?: string; dir?: string; dryRun?: boolean }) => {
@@ -1345,38 +1365,38 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
       // Multi-path responses target different repos and can't be applied to a
       // single --dir. Surface them in dry-run, otherwise direct the user to
       // apply manually. Single-patch runs continue to apply automatically.
-      if (result.patches) {
-        const entries = Object.entries(result.patches);
-        const withChanges = entries.filter(([, p]) => p.hasChanges);
+      if (result.patches !== undefined) {
+        const withChanges = collectChangedPatches(result.patches);
         if (withChanges.length === 0) {
+          if (result.hasChanges === true) {
+            throw new Error('Server reported changes but returned no patch data for any path.');
+          }
           deps.log('No changes to sync — the workflow did not modify any files.');
           return;
         }
         if (options.dryRun) {
-          for (const [name, p] of withChanges) {
+          for (const { name, patch } of withChanges) {
             deps.log(`\n--- Patch for "${name}" (dry run) ---`);
-            process.stdout.write(p.patch);
+            process.stdout.write(patch);
             deps.log(`\n--- End patch for "${name}" ---`);
           }
           return;
         }
         deps.error(
           `This run produced ${withChanges.length} per-path patch${withChanges.length === 1 ? '' : 'es'} ` +
-            `(${withChanges.map(([n]) => n).join(', ')}). "cloud sync" only applies single-patch runs. ` +
+            `(${withChanges.map(({ name }) => name).join(', ')}). "cloud sync" only applies single-patch runs. ` +
             `Use --dry-run to inspect each patch, then apply manually in the correct repo.`
         );
         deps.exit(1);
         return;
       }
 
-      if (!result.hasChanges || !result.patch) {
+      if (!result.hasChanges) {
         deps.log('No changes to sync — the workflow did not modify any files.');
         return;
       }
 
-      if (typeof result.patch !== 'string' || !result.patch) {
-        throw new Error('Server reported changes but returned no patch data. The response may be malformed.');
-      }
+      assertSyncPatchData(result.patch);
 
       if (options.dryRun) {
         deps.log('\n--- Patch (dry run) ---');
@@ -1385,31 +1405,24 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
         return;
       }
 
-      const { execSync } = await import('node:child_process');
+      const { execFileSync } = await import('node:child_process');
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-sync-'));
       const tmpPatch = path.join(tmpDir, 'changes.patch');
       fs.writeFileSync(tmpPatch, result.patch, { mode: 0o600 });
 
       try {
-        const excludeArgs = buildCloudSyncPatchExcludeArgs();
-        const stat = execSync(`git apply ${excludeArgs} --stat "${tmpPatch}"`, {
-          cwd: targetDir,
-          encoding: 'utf-8',
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        const args = ['apply', ...buildCloudSyncPatchExcludeArgs()];
+        const gitOptions = { cwd: targetDir, encoding: 'utf-8', stdio: 'pipe' } as const;
+        const stat = execFileSync('git', [...args, '--stat', '--', tmpPatch], gitOptions);
         if (stat.trim()) {
           deps.log('\nFiles changed by agent:');
           deps.log(stat);
         }
 
-        execSync(`git apply ${excludeArgs} "${tmpPatch}"`, {
-          cwd: targetDir,
-          encoding: 'utf-8',
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        execFileSync('git', [...args, '--', tmpPatch], gitOptions);
         deps.log('Patch applied successfully.');
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = describeError(err);
         deps.error(`Failed to apply patch: ${message}`);
         deps.error(`Patch saved to: ${tmpPatch}`);
         deps.exit(1);
@@ -1422,7 +1435,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('cancel')
     .description('Cancel a running workflow')
     .argument('<runId>', 'Workflow run id')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--json', 'Print raw JSON response', false)
     .action(async (runId: string, options: { apiUrl?: string; json?: boolean }) => {
       const result = await cancelWorkflow(runId, options);

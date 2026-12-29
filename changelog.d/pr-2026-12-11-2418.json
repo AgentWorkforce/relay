@@ -1,0 +1,10 @@
+{
+  "number": 2418,
+  "title": "fix(core): deliver owner DMs to person-opened Antigravity chats through their hooks",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-11T22:23:30Z",
+  "mergeCommit": "540954bf0c45fe51f082f8bbac78fecfb48d06c4",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

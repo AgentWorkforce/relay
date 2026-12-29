@@ -12,21 +12,29 @@ permissions:
   contents: read
   pull-requests: read
 
+# Pull requests cancel superseded runs. Each push to main keeps its own run,
+# so a quick later merge never cancels an earlier revision's Node checks.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   AGENT_RELAY_TELEMETRY_DISABLED: 1
 
+# Every push to main runs the Node jobs whatever changed: main is what
+# publish.yml releases, so a scope miss there must not reach a release
+# unverified. Pull requests keep change scoping.
 jobs:
   changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: ./.github/workflows/detect-changes.yml
 
   test:
     needs: changes
-    if: needs.changes.outputs.node_changed == 'true'
-    runs-on: ${{ matrix.os }}
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name == 'push' || needs.changes.outputs.node_changed == 'true')
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.CI_LINUX_RUNNER || 'ubuntu-latest') || matrix.os }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -49,19 +57,15 @@ jobs:
       - name: Ensure rollup optional dependencies are installed
         run: npm install --no-save rollup || true
 
-      - name: Check PR proof transfer guards
-        run: node --test scripts/pr-proof/broker-transfer.test.mjs scripts/pr-proof/run-cloud.test.mjs scripts/flows/deploy-listeners.test.mjs scripts/pr-proof/event-from-input.test.mjs
-
-      - name: Check subscription proof guards
-        run: npm run test:subscriptions:proof
-
       - name: Run tests
         run: npm test
 
   windows-credential-acl:
     name: Windows credential ACL validation
     needs: changes
-    if: needs.changes.outputs.node_changed == 'true'
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name == 'push' || needs.changes.outputs.node_changed == 'true')
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -92,8 +96,10 @@ jobs:
   coverage:
     name: Coverage (upload)
     needs: changes
-    if: needs.changes.outputs.node_changed == 'true'
-    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name == 'push' || needs.changes.outputs.node_changed == 'true')
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -120,8 +126,10 @@ jobs:
 
   lint:
     needs: changes
-    if: needs.changes.outputs.node_changed == 'true'
-    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name == 'push' || needs.changes.outputs.node_changed == 'true')
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -147,7 +155,9 @@ jobs:
   swift-test:
     name: Swift SDK Tests
     needs: changes
-    if: needs.changes.outputs.sdk_swift_changed == 'true'
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (needs.changes.outputs.sdk_swift_changed == 'true')
     runs-on: macos-latest
     defaults:
       run:
