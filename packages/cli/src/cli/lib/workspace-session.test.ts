@@ -199,6 +199,46 @@ describe('workspace session persistence', () => {
       expect(resolveWorkspaceSessionKey({ projectDataDir, env })).toBe('rk_live_local');
     });
 
+    it.each(['project', 'home'])(
+      'keeps a workspace activated while the %s save waited for the lock',
+      (location) => {
+        const root = tempRoot();
+        const env = isolatedEnv(root);
+        const projectDataDir =
+          location === 'home'
+            ? env.AGENT_RELAY_HOME!
+            : path.join(root, 'project', '.agentworkforce', 'relay');
+        const file = workspaceStorePath(env);
+        const lock = `${file}.lock`;
+        fs.mkdirSync(lock, { recursive: true, mode: 0o700 });
+        const wait = vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+          fs.writeFileSync(
+            file,
+            JSON.stringify({ active: 'team', workspaces: { team: { key: 'rk_live_team' } } })
+          );
+          fs.rmdirSync(lock);
+          return 'ok';
+        });
+        try {
+          const result = persistWorkspaceSession({
+            workspaceKey: 'rk_live_local',
+            name: 'local',
+            activate: 'if-none',
+            projectDataDir,
+            env,
+          });
+          expect(wait).toHaveBeenCalledOnce();
+          expect(result.keptActiveWorkspace).toBe('team');
+          expect(readWorkspaceStore(env)).toEqual({
+            active: 'team',
+            workspaces: { team: { key: 'rk_live_team' }, local: { key: 'rk_live_local' } },
+          });
+        } finally {
+          wait.mockRestore();
+        }
+      }
+    );
+
     it('re-selects the workspace that is already active', () => {
       const root = tempRoot();
       const projectDataDir = path.join(root, 'project', '.agentworkforce', 'relay');

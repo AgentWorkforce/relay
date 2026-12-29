@@ -330,7 +330,7 @@ function writeCredentialStoreAtomically(
   let descriptor: number | undefined;
   try {
     descriptor = fs.openSync(temporary, 'wx', 0o600);
-    fs.writeSync(descriptor, `${JSON.stringify(store, null, 2)}\n`);
+    fs.writeFileSync(descriptor, `${JSON.stringify(store, null, 2)}\n`);
     fs.fsyncSync(descriptor);
     fs.closeSync(descriptor);
     descriptor = undefined;
@@ -427,7 +427,7 @@ export function setWorkspaceKey(
   name: string,
   key: string,
   env: NodeJS.ProcessEnv = process.env,
-  options: { activate?: 'if-none' | 'never'; overwrite?: boolean } = {}
+  options: { activate?: 'always' | 'if-none' | 'never'; overwrite?: boolean } = {}
 ): WorkspaceStore {
   const workspaceName = validateWorkspaceName(name);
   return updateWorkspaceStore(env, (store) => {
@@ -437,7 +437,12 @@ export function setWorkspaceKey(
       );
     }
     store.workspaces[workspaceName] = { key };
-    if (options.activate !== 'never') store.active ??= workspaceName;
+    if (options.activate === 'always') {
+      activateWorkspace(store, workspaceName);
+    } else if (options.activate !== 'never') {
+      // An active alias with no saved entry cannot supply a credential.
+      if (!store.active || !Object.hasOwn(store.workspaces, store.active)) store.active = workspaceName;
+    }
   });
 }
 
@@ -449,11 +454,13 @@ export function setActiveWorkspace(name: string, env: NodeJS.ProcessEnv = proces
         `Unknown workspace "${workspaceName}". Add it with \`relay workspace set_key ${workspaceName} <key>\`.`
       );
     }
-    if (store.active && store.active !== workspaceName) {
-      store.previous = store.active;
-    }
-    store.active = workspaceName;
+    activateWorkspace(store, workspaceName);
   });
+}
+
+function activateWorkspace(store: WorkspaceStore, name: string): void {
+  if (store.active && store.active !== name) store.previous = store.active;
+  store.active = name;
 }
 
 export const switchWorkspace = setActiveWorkspace;

@@ -1360,7 +1360,9 @@ export function registerFleetCommands(
                   }
                 : {}),
               createClient: () => {
-                const workspace = deps.sdk.createWorkspaceRelay(relaycastClientOptions);
+                // A workspace switch during dispatch must not change whose
+                // roster we consult. Token-only dispatch has no launcher client.
+                const workspace = workspaceRelay ?? deps.sdk.createWorkspaceRelay(relaycastClientOptions);
                 return { nodes: workspace.nodes, agents: workspace.agents };
               },
             });

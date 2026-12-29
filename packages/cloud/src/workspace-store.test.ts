@@ -52,6 +52,26 @@ describe('workspace store', () => {
     expect(readWorkspaceStore().previous).toBe('ops');
   });
 
+  it('keeps the previous store if a partial write fails before replacement', () => {
+    setWorkspaceKey('ops', 'rk_live_original');
+    const original = readWorkspaceStore();
+    const write = fs.writeFileSync.bind(fs);
+    const fault = vi.spyOn(fs, 'writeFileSync').mockImplementation((file, data, options) => {
+      if (typeof file === 'number') {
+        fs.writeSync(file, '{"active":');
+        throw Object.assign(new Error('file size limit'), { code: 'EFBIG' });
+      }
+      return write(file, data, options);
+    });
+    try {
+      expect(() => setWorkspaceKey('next', 'rk_live_next')).toThrow('file size limit');
+      expect(readWorkspaceStore()).toEqual(original);
+      expect(fs.readdirSync(dir)).toEqual(['workspaces.json']);
+    } finally {
+      fault.mockRestore();
+    }
+  });
+
   it('records only genuine active-workspace changes', () => {
     setWorkspaceKey('ops', 'rk_ops');
     setActiveWorkspace('ops');

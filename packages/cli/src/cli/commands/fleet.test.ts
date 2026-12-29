@@ -1005,7 +1005,9 @@ describe('fleet command support', () => {
       const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-fleet-home-'));
       onTestFinished(() => fs.rmSync(home, { recursive: true, force: true }));
       vi.stubEnv('AGENT_RELAY_HOME', home);
-      vi.stubEnv('AGENT_RELAY_PROJECT', undefined);
+      const unpinned = path.join(home, 'unpinned');
+      fs.mkdirSync(unpinned);
+      vi.stubEnv('AGENT_RELAY_PROJECT', unpinned);
       for (const name of [
         'RELAY_WORKSPACE_KEY',
         'AGENT_RELAY_WORKSPACE_KEY',
@@ -1023,7 +1025,10 @@ describe('fleet command support', () => {
         .mockRejectedValue(Object.assign(new Error('Invalid agent token'), { status: 401 }));
       const register = vi.fn().mockResolvedValue({ token: 'at_temp_launcher' });
       const info = vi.fn().mockRejectedValue(Object.assign(new Error('Invalid API key'), { status: 401 }));
+      const getNode = vi.fn().mockResolvedValue(null);
       const createWorkspaceRelay = vi.fn((_options?: SdkClientOptions) => ({
+        nodes: { get: getNode, list: vi.fn().mockResolvedValue([]) },
+        agents: { get: vi.fn().mockResolvedValue({ name: 'w1' }) },
         workspace: { register, info, release: vi.fn().mockResolvedValue({}) },
       }));
       const program = new Command();
@@ -1042,15 +1047,16 @@ describe('fleet command support', () => {
         warn: (...args) => warnings.push(args.join(' ')),
         ...overrides,
       });
-      const run = async (...args: string[]) => {
+      const runWithExit = async (code: number, ...args: string[]) => {
         await expect(
           program.parseAsync(['fleet', 'spawn', 'claude', '--name', 'w1', '--task', 'hi', ...args], {
             from: 'user',
           })
-        ).rejects.toMatchObject({ code: 1 });
+        ).rejects.toMatchObject({ code });
         return { errors: errors.join('\n'), warnings: warnings.join('\n') };
       };
-      return { run, spawn, register, createWorkspaceRelay, home };
+      const run = (...args: string[]) => runWithExit(1, ...args);
+      return { run, runWithExit, spawn, register, createWorkspaceRelay, getNode, home };
     }
 
     it('preserves placement errors for a node named build-401', async () => {
@@ -1092,6 +1098,32 @@ describe('fleet command support', () => {
       expect(errors).toContain('Key for active workspace "ops" was rejected');
     });
 
+    it('checks liveness on the launcher workspace after a concurrent switch', async () => {
+      const { setWorkspaceKey, switchWorkspace, readWorkspaceStore } = await import('@agent-relay/cloud');
+      const { runWithExit, spawn, createWorkspaceRelay, getNode } = await createHarness({
+        warn: () => {
+          switchWorkspace('other');
+        },
+      });
+      setWorkspaceKey('other', 'rk_live_other');
+      spawn.mockRejectedValueOnce(
+        new RelayPlacementError('spawn_unconfirmed', 'timeout', {
+          node: 'build',
+          state: 'unconfirmed_may_be_running',
+          dispatchState: 'dispatched',
+        })
+      );
+
+      const { errors } = await runWithExit(8, '--node', 'build');
+      expect(readWorkspaceStore().active).toBe('other');
+      expect(createWorkspaceRelay).toHaveBeenCalledOnce();
+      expect(createWorkspaceRelay).toHaveBeenCalledWith(
+        expect.objectContaining({ workspaceKey: 'rk_live_global' })
+      );
+      expect(getNode).toHaveBeenCalledWith('build');
+      expect(errors).toContain('"evidence":"registered"');
+    });
+
     it('names the workspace for automatic placement even with an ambient agent token', async () => {
       let usedKey: string | undefined;
       const { run } = await createHarness({
@@ -1120,6 +1152,8 @@ describe('fleet command support', () => {
         }),
         findProjectRoot: (cwd = process.cwd()) => cwd,
       });
+      // Let --cwd select this fixture instead of the harness's default project.
+      vi.stubEnv('AGENT_RELAY_PROJECT', undefined);
       const project = path.join(home, 'team');
       writeProjectWorkspaceKey(path.join(project, '.agentworkforce/relay'), 'rk_live_team');
       const { errors, warnings } = await run('--sandbox', '--checkout', '--cwd', project);

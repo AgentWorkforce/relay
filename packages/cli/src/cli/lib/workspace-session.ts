@@ -8,12 +8,7 @@ import {
   writeProjectWorkspaceKey,
   writeProjectWorkspaceKeyPreservingSession,
 } from './project-workspace-key.js';
-import {
-  readWorkspaceStore,
-  setWorkspaceKey,
-  switchWorkspace,
-  validateWorkspaceName,
-} from './workspace-store.js';
+import { setWorkspaceKey, validateWorkspaceName } from './workspace-store.js';
 
 export interface WorkspaceSessionOptions {
   env?: NodeJS.ProcessEnv;
@@ -129,9 +124,7 @@ export function persistWorkspaceSession(
   // a bare key, which only ever pins a project, is refused.
   if (isRelayHomeDir(projectDataDir, options.env ?? process.env)) {
     if (!name) throw new RelayHomeProjectError(projectDataDir);
-    const otherActive = keepsOtherActive(options) ? otherActiveWorkspace(name, options.env) : undefined;
-    saveNamedWorkspace(name, workspaceKey, options);
-    if (!otherActive && options.activate !== 'never') switchWorkspace(name, options.env);
+    const otherActive = saveNamedWorkspace(name, workspaceKey, options);
     return { projectPinSkipped: true, ...(otherActive ? { keptActiveWorkspace: otherActive } : {}) };
   }
   const existing = readProjectWorkspaceSession(projectDataDir, undefined, options.env);
@@ -171,16 +164,7 @@ export function persistWorkspaceSession(
     });
   }
 
-  let keptActiveWorkspace: string | undefined;
-  if (name) {
-    const otherActive = keepsOtherActive(options) ? otherActiveWorkspace(name, options.env) : undefined;
-    saveNamedWorkspace(name, workspaceKey, options);
-    if (otherActive) {
-      keptActiveWorkspace = otherActive;
-    } else if (options.activate !== 'never') {
-      switchWorkspace(name, options.env);
-    }
-  }
+  const keptActiveWorkspace = name ? saveNamedWorkspace(name, workspaceKey, options) : undefined;
 
   return {
     ...(existing?.enrolledNodeId && !enrolledNodeId
@@ -214,23 +198,16 @@ export function saveWorkspaceKey(
   setWorkspaceKey(name, trimmedKey, options.env, { activate: 'never', overwrite: false });
 }
 
-function saveNamedWorkspace(name: string, key: string, options: PersistWorkspaceSessionOptions): void {
-  setWorkspaceKey(name, key, options.env, { activate: options.activate === 'never' ? 'never' : 'if-none' });
-}
-
-/** Whether another active workspace outranks this selection. */
-function keepsOtherActive(options: PersistWorkspaceSessionOptions): boolean {
-  return options.activate === 'if-none' || options.activate === 'never';
-}
-
-/**
- * The saved workspace active machine-wide, when it is one other than `name`.
- * An active name with no saved entry resolves to nothing, so it is not kept.
- */
-function otherActiveWorkspace(name: string, env: NodeJS.ProcessEnv | undefined): string | undefined {
-  const store = readWorkspaceStore(env);
-  const active = store.active;
-  return active && active !== name && store.workspaces[active] ? active : undefined;
+/** Report the saved selection from the same locked update that decided activation. */
+function saveNamedWorkspace(
+  name: string,
+  key: string,
+  options: PersistWorkspaceSessionOptions
+): string | undefined {
+  const { active, workspaces } = setWorkspaceKey(name, key, options.env, {
+    activate: options.activate ?? 'always',
+  });
+  return active && active !== name && Object.hasOwn(workspaces, active) ? active : undefined;
 }
 
 /**
