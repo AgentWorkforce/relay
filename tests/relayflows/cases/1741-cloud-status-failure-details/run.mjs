@@ -99,8 +99,13 @@ try {
   await create(configPath, configSource);
   await assertAbsent(observationPath);
   generated.push(observationPath);
-  run('npm', ['exec', '--', 'vitest', 'run', '--config', path.relative(targetDir, configPath)], targetDir,
-    'Cloud status probe', { RELAY_PR1741_OBSERVATION_PATH: observationPath });
+  run(
+    'npm',
+    ['exec', '--', 'vitest', 'run', '--config', path.relative(targetDir, configPath)],
+    targetDir,
+    'Cloud status probe',
+    { RELAY_PR1741_OBSERVATION_PATH: observationPath }
+  );
 
   const observation = JSON.parse(await readFile(observationPath, 'utf8'));
   const { lines, statusCalls, sentinels } = observation;
@@ -113,14 +118,15 @@ try {
     '  Occurred: 2026-09-23T12:00:01Z',
     '  Sandbox: sbx_123',
   ];
-  const invokedStatus = Array.isArray(statusCalls) &&
-    JSON.stringify(statusCalls) === JSON.stringify(['run-proof-1741']);
-  const safe = Array.isArray(lines) && Array.isArray(sentinels) &&
+  const invokedStatus =
+    Array.isArray(statusCalls) && JSON.stringify(statusCalls) === JSON.stringify(['run-proof-1741']);
+  const safe =
+    Array.isArray(lines) &&
+    Array.isArray(sentinels) &&
     sentinels.every((sentinel) => !lines.join('\n').includes(sentinel));
-  const baseObserved = invokedStatus && safe &&
-    JSON.stringify(lines) === JSON.stringify(normalLines);
-  const headObserved = invokedStatus && safe &&
-    JSON.stringify(lines) === JSON.stringify([...normalLines, ...failureLines]);
+  const baseObserved = invokedStatus && safe && JSON.stringify(lines) === JSON.stringify(normalLines);
+  const headObserved =
+    invokedStatus && safe && JSON.stringify(lines) === JSON.stringify([...normalLines, ...failureLines]);
 
   let outcome;
   let signature;
@@ -128,17 +134,22 @@ try {
   if (arm === 'base' && baseObserved) {
     outcome = 'bug';
     signature = 'cloud_status_failure_details_missing';
-    details = 'The exact base checkout command handler prints Run and Status but omits all structured Failure lines.';
+    details =
+      'The exact base checkout command handler prints Run and Status but omits all structured Failure lines.';
   } else if (arm === 'head' && headObserved) {
     outcome = 'fixed';
     signature = 'cloud_status_safe_failure_details_visible';
-    details = 'The exact head checkout command handler prints Run, Status, and all five structural failure fields without unsafe sentinel content.';
+    details =
+      'The exact head checkout command handler prints Run, Status, and all five structural failure fields without unsafe sentinel content.';
   } else {
     throw new Error(`Unexpected ${arm} Cloud status observation: ${JSON.stringify(observation)}`);
   }
 
   await mkdir(path.dirname(resultPath), { recursive: true });
-  await writeFile(resultPath, `${JSON.stringify({ version: 1, caseId: CASE_ID, arm, outcome, signature, details }, null, 2)}\n`);
+  await writeFile(
+    resultPath,
+    `${JSON.stringify({ version: 1, caseId: CASE_ID, arm, outcome, signature, details }, null, 2)}\n`
+  );
 } finally {
   for (const file of generated.reverse()) await rm(file, { force: true });
 }
@@ -151,7 +162,10 @@ function required(name) {
 
 function isWithin(directory, candidate) {
   const relative = path.relative(directory, candidate);
-  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+  return (
+    relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
 }
 
 async function create(file, source) {
@@ -178,6 +192,8 @@ function run(command, args, cwd, label, extraEnv = {}) {
   });
   if (result.error) throw new Error(`${label} failed to start: ${result.error.message}`);
   if (result.status !== 0) {
-    throw new Error(`${label} exited ${result.status ?? 'null'}:\n${(result.stdout ?? '').slice(-2000)}\n${(result.stderr ?? '').slice(-2000)}`);
+    throw new Error(
+      `${label} exited ${result.status ?? 'null'}:\n${(result.stdout ?? '').slice(-2000)}\n${(result.stderr ?? '').slice(-2000)}`
+    );
   }
 }
