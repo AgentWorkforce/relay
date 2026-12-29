@@ -12,10 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - docs(readme): make session capabilities scannable (#2586, willwashburn, 2026-12-28)
 - chore(relay-node): reqwest 0.13, tokio-tungstenite 0.30 and the SDK&#39;s aws-lc-rs TLS (#2406, willwashburn, 2026-12-28)
 
-### Fixed
-
-- fix(relay-node): on Windows, process environments and folders, and the parents and start times of processes the core may not open, come from one whole-computer read per second instead of one per process, so session discovery no longer costs seconds of CPU per pass on computers with many processes (#2143, tcaselli, 2026-12-28)
-
 ## [18.26.0] - 2026-12-28
 
 ### Added
