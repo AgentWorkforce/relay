@@ -1659,6 +1659,27 @@ describe('registerCloudCommands', () => {
     }
   );
 
+  it('cloud status omits worker and enrollment credentials from every failure field', async () => {
+    const { program, deps } = createHarness();
+    cloudMocks.getRunStatus.mockResolvedValueOnce({
+      runId: 'run-worker',
+      status: 'failed',
+      failure: {
+        phase: 'ocl_wrk_secret',
+        code: 'ocl_wrk_enr_secret',
+        dispatchType: 'agent.ocl_wrk_secret',
+        sandboxId: 'ocl_wrk_enr_secret',
+      },
+    });
+
+    await program.parseAsync(['node', 'agent-relay', 'cloud', 'status', 'run-worker']);
+
+    expect(vi.mocked(deps.log).mock.calls.map(([line]) => line)).toEqual([
+      'Run: run-worker',
+      'Status: failed',
+    ]);
+  });
+
   it('cloud status omits malformed structure and never prints free-form failure content', async () => {
     const { program, deps } = createHarness();
     const sentinels = [

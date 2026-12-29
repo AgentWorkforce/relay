@@ -629,8 +629,8 @@ function renderPatchPushResults(patches: unknown, log: (...args: unknown[]) => v
 const FAILURE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const FAILURE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const FAILURE_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
-// Provider credentials outside the shared Cloud redactor.
-const PROVIDER_CREDENTIAL_RE = /(?:sk_live_|sk_test_|(?:^|[_.:-])sk-|github_pat_|gh[pousr]_)/i;
+// Worker tokens (including enrollment) and provider credentials outside the shared Cloud redactor.
+const EXTRA_CREDENTIAL_RE = /(?:ocl_wrk_|sk_live_|sk_test_|(?:^|[_.:-])sk-|github_pat_|gh[pousr]_)/i;
 
 function isValidFailureTimestamp(value: string): boolean {
   const parsed = Date.parse(value);
@@ -646,7 +646,7 @@ function renderRunFailure(failure: unknown, log: (...args: unknown[]) => void): 
       typeof value === 'string' &&
       pattern.test(value) &&
       !looksLikeCredential(value) &&
-      !PROVIDER_CREDENTIAL_RE.test(value) &&
+      !EXTRA_CREDENTIAL_RE.test(value) &&
       (!timestamp || isValidFailureTimestamp(value))
     ) {
       lines.push(`  ${label}: ${value}`);
