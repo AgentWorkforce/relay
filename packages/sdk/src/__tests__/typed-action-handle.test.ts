@@ -188,7 +188,7 @@ describe('TypedActionHandle', () => {
             agent: { name: 'scorer', type: 'agent' },
             error: result.error?.message,
           });
-          expect(event.input).toEqual(sent);
+          expect(event.input).toBeUndefined();
           expect(typeof event.at).toBe('string');
         }
       });

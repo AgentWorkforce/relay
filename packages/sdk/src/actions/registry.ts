@@ -99,11 +99,11 @@ export class InMemoryAgentRelayActions implements AgentRelayActions {
         at: new Date().toISOString(),
         error: message,
       });
+      // `input` is typed as the parsed input, so rejected input is left out.
       this.emitListenerEvent({
         type: 'action.failed',
         action: name,
         caller: context.caller,
-        input: input.input,
         error: message,
         at: new Date().toISOString(),
       });
