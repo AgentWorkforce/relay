@@ -491,6 +491,14 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
     )
 }
 
+// Keep the admission permit alive for the whole operation, including awaits.
+type AuthorizedSession = (
+    DiscoveredSession,
+    Registration,
+    Secret,
+    Option<std::fs::File>,
+);
+
 impl Outbound {
     pub fn new(core: Arc<Core>, direct_delivery: Arc<dyn DirectDelivery>) -> Outbound {
         Outbound::with_clock(core, direct_delivery, Arc::new(Instant::now))
@@ -581,7 +589,7 @@ impl Outbound {
             ("POST", "/end") => {
                 // Keep the session proved by the kernel lookup. A second
                 // caller lookup could lose attribution and serve as person.
-                let (session, _, _) = self.authorize(pid, uid).await?;
+                let (session, _, _, _permit) = self.authorize(pid, uid).await?;
                 self.admit(&session.target.key())?;
                 let fields = payload(request, Purpose::Json)?;
                 let raw = Value::Object(fields);
@@ -1923,11 +1931,7 @@ impl Outbound {
     }
 
     /// The caller's session, its registration and the token it acts with.
-    async fn authorize(
-        &self,
-        pid: i32,
-        uid: u32,
-    ) -> Result<(DiscoveredSession, Registration, Secret), OutboundError> {
+    async fn authorize(&self, pid: i32, uid: u32) -> Result<AuthorizedSession, OutboundError> {
         let session = self.identify(pid, uid).await?;
         let registration = self
             .core
@@ -1944,7 +1948,14 @@ impl Outbound {
                         format!("@{} has no token in this app.", registration.name),
                     )
                 })?;
-        Ok((session, registration, token))
+        let permit = self.core.incumbent_admission(&registration).map_err(|_| {
+            OutboundError::new(
+                409,
+                "registration_held",
+                "This registration is held for handoff.",
+            )
+        })?;
+        Ok((session, registration, token, permit))
     }
 
     fn admit(&self, session_key: &str) -> Result<(), OutboundError> {
@@ -2058,7 +2069,7 @@ impl Outbound {
                 "An owner approval goes on a direct message or channel post, not a reply.",
             ));
         }
-        let (session, registration, token) = self.authorize_sender(pid, uid).await?;
+        let (session, registration, token, _permit) = self.authorize_sender(pid, uid).await?;
         if channel.is_some() && request.contains_key("reply_to") {
             return Err(OutboundError::new(
                 400,
@@ -2665,7 +2676,7 @@ impl Outbound {
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.as_str())
         };
-        let (session, registration, _) = self.authorize(pid, uid).await?;
+        let (session, registration, _, _permit) = self.authorize(pid, uid).await?;
         self.admit(&session.target.key())?;
         // A gate agent has no workspace key: relaygate answers the roster
         // to its own token, filtered to the agents it may reach.

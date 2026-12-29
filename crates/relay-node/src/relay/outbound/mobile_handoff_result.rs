@@ -64,9 +64,9 @@ impl Outbound {
         fields: &Map<String, Value>,
     ) -> Result<Value, OutboundError> {
         let (turn, text, control_token) = result_fields(fields)?;
-        let (_, initial, _) = self.authorize(pid, uid).await?;
+        let (_, initial, _, _permit) = self.authorize(pid, uid).await?;
         let _delivery = self.core.agent_locks.get(&initial.name).lock_owned().await;
-        let (session, registration, token) = self.authorize(pid, uid).await?;
+        let (session, registration, token, _permit) = self.authorize(pid, uid).await?;
         if registration.agent_id != initial.agent_id || registration.target != initial.target {
             return Err(OutboundError::new(
                 409,

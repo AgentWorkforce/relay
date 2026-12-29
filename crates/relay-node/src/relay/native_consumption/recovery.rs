@@ -491,7 +491,11 @@ impl Core {
         let core = self.arc();
         let original = registration.clone();
         let account = entry.binding.account();
+        let Ok(permit) = self.incumbent_admission(registration) else {
+            return entry.clone();
+        };
         let proof = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             // Recheck on the blocking thread that may finish an untaken
             // offer, immediately before the original route is called. An
             // owner delegate line in the recorded text needs its verdict
@@ -605,6 +609,9 @@ impl Core {
                 .store
                 .read(|store| store.credential_for_agent_id(&entry.attempt.recipient_id))
             else {
+                continue;
+            };
+            let Ok(_permit) = self.incumbent_admission(&registration) else {
                 continue;
             };
             let entry = self

@@ -76,6 +76,8 @@ contract), `call`, the harness hooks and `connect`. The account methods
 answer `method_not_found`, and the core uses the workspace the `agent-relay`
 CLI selects (`src/relay/workspace/cli.rs`), with no sign-in needed.
 
+For controlled handoffs on a Linux host, see [pausing paired registrations](docs/incumbent-interlock.md).
+
 ## Register the calling session
 
 After the person authorizes joining, a native chat can use the exact probe and

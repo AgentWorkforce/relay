@@ -9768,3 +9768,53 @@ async fn shared_codex_witness_refusals_keep_legacy_wire_errors_and_distinct_reas
     assert!(h.fake.calls("POST", "/v1/agents").is_empty());
     h.stop().await;
 }
+
+#[tokio::test]
+async fn incumbent_pause_survives_restart_and_blocks_socket_send() {
+    use sha2::{Digest, Sha256};
+    let mut h = Harness::start().await;
+    h.register(IN_CLAUDE, json!({"name":"claude-test","mcp":"none"}))
+        .await;
+    let r = h.core.store.read(|s| {
+        s.registrations
+            .iter()
+            .find(|r| r.name == "claude-test")
+            .unwrap()
+            .clone()
+    });
+    let binding = serde_json::to_vec(&json!({
+        "name":r.name,"target":r.target,
+        "routes":[
+            {"agent_id":r.agent_id,"base_url":r.base_url,"registered_at":r.registered_at},
+            {"agent_id":"other","base_url":"https://second.invalid","registered_at":"2026-10-26T00:00:00Z"}
+        ]
+    })).unwrap();
+    let path = h.home.join("binding.json");
+    let digest = format!("{:x}", Sha256::digest(&binding));
+    std::fs::write(&path, binding).unwrap();
+    h.config.env.insert(
+        "AGENT_RELAY_INCUMBENT_FENCE".to_owned(),
+        format!("{}:{}", digest, path.display()),
+    );
+    let gate = h.home.join("gate.json");
+    std::fs::write(
+        gate,
+        json!({"generation":1,"paused":true,"binding_sha256":digest}).to_string(),
+    )
+    .unwrap();
+    h.restart_after(|_| {}).await;
+    assert_eq!(
+        code(
+            h.call(
+                IN_CLAUDE,
+                "POST",
+                "/send",
+                json!({"to":"receiver","text":"pending"})
+            )
+            .await
+        ),
+        (409, "registration_held".into())
+    );
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}

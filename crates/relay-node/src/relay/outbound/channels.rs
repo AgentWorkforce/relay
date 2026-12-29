@@ -21,7 +21,6 @@ use super::{
 use crate::relay::client;
 use crate::relay::hosted_mcp::valid_declaration;
 use crate::relay::session_cli::{Recipient, SessionCommand};
-use crate::relay::sessions::DiscoveredSession;
 use crate::relay::store::Registration;
 use crate::relay::store::SessionKind;
 use crate::relay::workspace::Secret;
@@ -229,7 +228,7 @@ impl Outbound {
     ) -> Result<Value, OutboundError> {
         let (channel, thread, text) = thread_reply_fields(fields)?;
         super::send_trace::recipient(&format!("#{channel}"));
-        let (session, registration, token) = self.authorize_sender(pid, uid).await?;
+        let (session, registration, token, _permit) = self.authorize_sender(pid, uid).await?;
         let route = thread_route(&channel, &thread);
         if !self.core.reply_parents(&registration.name).contains(&route) {
             return Err(OutboundError::new(
@@ -277,7 +276,7 @@ impl Outbound {
                     "Name the channel: {\"channel\":\"name\"}.",
                 )
             })?;
-        let (session, registration, token) = self.authorize_sender(pid, uid).await?;
+        let (session, registration, token, _permit) = self.authorize_sender(pid, uid).await?;
         self.admit(&session.target.key())?;
         let base = &registration.base_url;
         let subscribe = request.method != "DELETE";
@@ -335,7 +334,7 @@ impl Outbound {
                 create_fields(fields.get("channel"), fields.get("topic"))?
             }
         };
-        let (session, registration, token) = self.authorize_sender(pid, uid).await?;
+        let (session, registration, token, _permit) = self.authorize_sender(pid, uid).await?;
         self.admit(&session.target.key())?;
         let created =
             client::create_channel(&registration.base_url, &token, &channel, topic.as_deref())
@@ -376,11 +375,11 @@ impl Outbound {
         &self,
         pid: i32,
         uid: u32,
-    ) -> Result<(DiscoveredSession, Registration, Secret), OutboundError> {
-        let (session, registration, token) = self.authorize(pid, uid).await?;
+    ) -> Result<super::AuthorizedSession, OutboundError> {
+        let (session, registration, token, _permit) = self.authorize(pid, uid).await?;
         Ok(match registration.alias_credential() {
-            Some((current, alias_token)) => (session, current, alias_token),
-            None => (session, registration, token),
+            Some((current, alias_token)) => (session, current, alias_token, _permit),
+            None => (session, registration, token, _permit),
         })
     }
 

@@ -75,6 +75,9 @@ impl Core {
             let Some((registration, token)) = credential else {
                 continue;
             };
+            let Ok(_permit) = self.incumbent_admission(&registration) else {
+                continue;
+            };
             if registration.base_url != attempt.base_url
                 || registration.target.id != attempt.session_id
             {

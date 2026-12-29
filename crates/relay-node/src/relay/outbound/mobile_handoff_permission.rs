@@ -101,7 +101,7 @@ impl Outbound {
         values: &Map<String, Value>,
     ) -> Result<Value, OutboundError> {
         let (tool, input, control_token, request_id) = fields(values)?;
-        let (session, registration, _) = self.authorize(pid, uid).await?;
+        let (session, registration, _, _permit) = self.authorize(pid, uid).await?;
         let runtime = self.mobile_runtime(&registration.target, pid).await?;
         let Some(binding) = self.core.mobile_handoff_binding(&registration).await else {
             return Ok(json!({"handled":false}));

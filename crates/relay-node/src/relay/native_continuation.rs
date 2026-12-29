@@ -206,6 +206,9 @@ impl Core {
             if let Err(outcome) = crate::relay::inject::NativeAdmission::check(&admit) {
                 return outcome;
             }
+            let Ok(_permit) = core.incumbent_admission(&registration) else {
+                return InjectOutcome::Waiting("Registration held for handoff.".into());
+            };
             if let Some(held) = core.hand_over_held(&registration, &delivery) {
                 return held;
             }
@@ -371,6 +374,9 @@ impl Core {
                 );
             }
             // The organization's hand-over gate, right before submission.
+            let Ok(_permit) = core.incumbent_admission(&canonical) else {
+                return InjectOutcome::Waiting("Registration held for handoff.".into());
+            };
             if let Some(waiting) = core.hand_over_held(&canonical, &delivery) {
                 return waiting;
             }

@@ -45,7 +45,7 @@ impl Outbound {
                     "Name the file: ?file_id=<id> from the message's attachment.",
                 )
             })?;
-        let (session, registration, token) = self.authorize(pid, uid).await?;
+        let (session, registration, token, _permit) = self.authorize(pid, uid).await?;
         self.admit(&session.target.key())?;
         let source = files::RelaycastFiles::new(&registration.base_url, &token);
         let root = self.core.config.app_data_dir.join(files::ATTACHMENTS_DIR);
@@ -79,7 +79,7 @@ impl Outbound {
         uid: u32,
         query: &[(String, String)],
     ) -> Result<Value, OutboundError> {
-        let (session, registration, token) = self.authorize(pid, uid).await?;
+        let (session, registration, token, _permit) = self.authorize(pid, uid).await?;
         if let Some((_, message_id)) = query.iter().find(|(key, _)| key == "sent_message_id") {
             if !crate::relay::delivery::policy::is_plain_id(message_id) {
                 return Err(OutboundError::new(
@@ -182,7 +182,7 @@ impl Outbound {
         {
             return Err(denied());
         }
-        let (session, registration, _) = self.authorize(pid, uid).await?;
+        let (session, registration, _, _permit) = self.authorize(pid, uid).await?;
         let turn = self
             .native_read_turn(pid, &session.target, message_ref)
             .await

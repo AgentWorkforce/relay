@@ -1368,6 +1368,9 @@ impl Core {
     /// read returned, `None` when nothing was read.
     async fn drain(self: &Arc<Core>, name: &str) -> Option<QueueRead> {
         let (registration, token) = self.agent_credential(name)?;
+        let Ok(_permit) = self.incumbent_admission(&registration) else {
+            return None;
+        };
         // An absent registration's queue is never read, not even by a retry
         // scheduled before its session ended: a read with its token would
         // show the agent active again. Its messages wait on Relaycast.
@@ -1530,6 +1533,9 @@ impl Core {
             return;
         };
         // A pushed delivery for a session that has since ended waits too.
+        let Ok(_permit) = self.incumbent_admission(&registration) else {
+            return;
+        };
         if registration.missing_since.is_some() {
             return;
         }
@@ -2377,6 +2383,9 @@ impl Core {
                     .update(|s| s.settle_refusal(&pending.delivery_id));
                 continue;
             };
+            let Ok(_permit) = self.incumbent_admission(&registration) else {
+                continue;
+            };
             let lock = self.agent_locks.get(&registration.name);
             #[cfg(test)]
             self.reached_retry_checkpoint(&pending.delivery_id, RetryCheckpoint::RefusalAgent);
@@ -2680,6 +2689,9 @@ impl Core {
             Some((registration, token))
         });
         let Some((registration, token)) = owner else {
+            return;
+        };
+        let Ok(_permit) = self.incumbent_admission(&registration) else {
             return;
         };
         if reply.targets_integration(&registration) {
