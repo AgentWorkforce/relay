@@ -304,6 +304,14 @@ impl std::fmt::Debug for Permit {
     }
 }
 
+impl std::fmt::Display for Permit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("plugin permit type mismatch")
+    }
+}
+
+impl std::error::Error for Permit {}
+
 /// What the bridge knows about the client a method call came from. The
 /// core's own calls (`server::call`) carry the default: no peer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -92,6 +92,8 @@ impl std::fmt::Display for IpcError {
     }
 }
 
+impl std::error::Error for IpcError {}
+
 /// Frames a payload, refusing one the Codex app would reject.
 pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, IpcError> {
     if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {

@@ -46,6 +46,8 @@ impl std::fmt::Display for LoginError {
     }
 }
 
+impl std::error::Error for LoginError {}
+
 /// The name Cloud shows for this computer's device sign-in.
 pub fn client_name() -> &'static str {
     if cfg!(target_os = "macos") {

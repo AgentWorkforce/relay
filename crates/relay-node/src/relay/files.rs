@@ -457,6 +457,14 @@ impl LocalFileError {
     }
 }
 
+impl std::fmt::Display for LocalFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for LocalFileError {}
+
 /// Reads `path` for sending: an absolute path to a regular, readable file of
 /// at most 25 MB, from anywhere. An agent's send reads through
 /// [`read_agent_file`] instead.
@@ -519,6 +527,14 @@ pub struct UploadError {
     pub status: u16,
     pub reason: String,
 }
+
+impl std::fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for UploadError {}
 
 /// Uploads `file` as the agent holding `token`; its Relaycast file id.
 pub async fn upload(

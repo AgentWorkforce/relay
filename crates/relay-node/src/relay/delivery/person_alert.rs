@@ -88,6 +88,14 @@ impl Malformed {
     }
 }
 
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for Malformed {}
+
 /// The marker in a message's metadata: `None` when there is none, else
 /// whether it is valid.
 pub fn parse_marker(metadata: &Value) -> Option<Result<Alert, Malformed>> {

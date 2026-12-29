@@ -253,6 +253,18 @@ pub struct OutboundError {
     pub retry_after_secs: Option<u64>,
 }
 
+impl std::fmt::Display for OutboundError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() {
+            write!(f, "{} ({})", self.code, self.status)
+        } else {
+            f.write_str(&self.message)
+        }
+    }
+}
+
+impl std::error::Error for OutboundError {}
+
 impl OutboundError {
     #[track_caller]
     pub fn new(status: u16, code: &str, message: impl Into<String>) -> OutboundError {

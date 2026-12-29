@@ -476,6 +476,8 @@ impl std::fmt::Display for Ambiguous {
     }
 }
 
+impl std::error::Error for Ambiguous {}
+
 /// Where `use_leader` is set in a `config.toml`: the line index and the
 /// spelling (`use_leader` under `[cli]`, or a top-level `cli.use_leader`).
 #[derive(Clone, Debug, PartialEq, Eq)]

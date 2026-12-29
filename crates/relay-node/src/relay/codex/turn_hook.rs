@@ -111,6 +111,17 @@ pub enum Taken {
     Unrecorded,
 }
 
+impl std::fmt::Display for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Taken::Hook { at_ms } => write!(f, "message already taken by hook at {at_ms}"),
+            Taken::Unrecorded => f.write_str("message claim could not be recorded"),
+        }
+    }
+}
+
+impl std::error::Error for Taken {}
+
 /// One persisted external probe. Only a newly acquired claim can be
 /// released after a definitive no-handoff answer, and any later claimant
 /// invalidates this token.

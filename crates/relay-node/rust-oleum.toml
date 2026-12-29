@@ -976,27 +976,3 @@ rust_roots = ["src"]
 "src/relay/trusted.rs::TrustedSettings::bind_cloud" = 1
 "src/relay/trusted.rs::keep_members_current" = 1
 "src/relay/websocket_tls.rs::client_config" = 1
-
-[baseline.missing_error_impl]
-"src/platform/pipe.rs::Shortfall" = 1
-"src/relay/cloud_http.rs::RawError" = 1
-"src/relay/cloud_login.rs::LoginError" = 1
-"src/relay/codex/app_server.rs::TurnError" = 1
-"src/relay/codex/app_server/websocket.rs::Malformed" = 1
-"src/relay/codex/follower.rs::Error" = 1
-"src/relay/codex/ipc.rs::IpcError" = 1
-"src/relay/codex/turn_hook.rs::Taken" = 1
-"src/relay/daemon/plugins.rs::Permit" = 1
-"src/relay/delivery/person_alert.rs::Malformed" = 1
-"src/relay/existing_session/paseo_muse.rs::Taken" = 1
-"src/relay/files.rs::LocalFileError" = 1
-"src/relay/files.rs::UploadError" = 1
-"src/relay/grok.rs::Ambiguous" = 1
-"src/relay/hermes/api.rs::Unavailable" = 1
-"src/relay/openclaw.rs::Unavailable" = 1
-"src/relay/openclaw/gateway.rs::GatewayError" = 1
-"src/relay/openclaw/relay_tools/cli.rs::RunError" = 1
-"src/relay/opencode_serve.rs::NotServed" = 1
-"src/relay/outbound.rs::OutboundError" = 1
-"src/relay/protocol.rs::RpcError" = 1
-"src/relay/spawn/lifecycle.rs::CapacityRefusal" = 1

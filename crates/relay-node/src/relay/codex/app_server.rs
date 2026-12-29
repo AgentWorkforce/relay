@@ -327,6 +327,8 @@ impl std::fmt::Display for TurnError {
     }
 }
 
+impl std::error::Error for TurnError {}
+
 /// The turn's visible input, and whether the thread's history already holds
 /// the whole message. A hidden relay message (`compact::enabled`, with an
 /// attribution line) goes into that history first (`compact::hidden_items`)

@@ -34,6 +34,18 @@ pub struct Shortfall {
     pub error: io::Error,
 }
 
+impl std::fmt::Display for Shortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "write failed after {} bytes: {}", self.written, self.error)
+    }
+}
+
+impl std::error::Error for Shortfall {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 #[derive(Debug)]
 pub enum CheckedWriteError<E> {
     Write(Shortfall),
