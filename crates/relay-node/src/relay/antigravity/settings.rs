@@ -367,15 +367,28 @@ fn installed_entry(config: &AntigravityConfig) -> io::Result<Option<Value>> {
     let Some(entry) = root.remove(HOOK_KEY) else {
         return Ok(None);
     };
-    if entry == managed_for(config) {
+    if is_entry(&entry, managed_for(config)) {
         return Ok(Some(entry));
     }
     let Some(helper) = managed_helper(&entry).filter(|p| helper_usable(PLATFORM, p)) else {
         return Ok(None);
     };
     let installed = same_helper_file(&helper, &config.helper())
-        && entry == managed_entry_for(&helper, &config.build());
+        && is_entry(&entry, managed_entry_for(&helper, &config.build()));
     Ok(installed.then_some(entry))
+}
+
+/// Whether `entry` is the `managed` one, or that as builds before the call hook
+/// wrote it. Its other hooks work the same, so an update must not turn them
+/// off until the entry is written again.
+fn is_entry(entry: &Value, mut managed: Value) -> bool {
+    if *entry == managed {
+        return true;
+    }
+    if let Some(groups) = managed[QUESTION_EVENT].as_array_mut() {
+        groups.truncate(1);
+    }
+    *entry == managed
 }
 
 fn managed_helper(entry: &Value) -> Option<PathBuf> {

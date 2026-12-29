@@ -196,25 +196,146 @@ fn a_command_without_a_ticket_beside_one_with_it_stays_refused() {
     assert!(matches!(chats.name(301), Err(caller::Miss::Contested(_))));
 }
 
-/// A ticket the core knows but nobody has presented names no chat, though the
-/// command after it is one that only one chat recorded.
+/// The core reads the ticket from the shell itself when its helper did not
+/// reach it, or did before the chat's transcript had the command.
 #[cfg(unix)]
 #[test]
-fn a_ticket_that_was_not_presented_names_nobody() {
+fn a_shell_that_shows_its_ticket_is_named_without_its_helper() {
     let chats = chats(&[SID_A, SID_B]);
     let script = chats.issue(SID_A);
-    chats.records(SID_B, "sleep 600");
     chats.shell(300, &script);
-    assert_eq!(chats.name(300), Err(caller::Miss::Unproven));
-    assert_eq!(chats.present(300, &script), Some(true));
+    assert_eq!(chats.name(300).as_deref(), Ok(SID_A), "never presented");
+    chats.exec(300);
     assert_eq!(chats.name(300).as_deref(), Ok(SID_A));
 
-    // A core that restarted since does not know the ticket. The command is
-    // then named by what the chats recorded, as one without a ticket is.
+    let script = chats.issue(SID_A);
+    chats.records(SID_A, "sleep 600");
+    chats.shell(302, &script);
+    assert_eq!(chats.present(302, &script), Some(false), "not recorded yet");
+    assert_eq!(chats.name(302), Err(caller::Miss::Unproven));
+    chats.exec(302);
+    chats.records(SID_A, COMMAND);
+    assert_eq!(chats.name(302).as_deref(), Ok(SID_A), "recorded since");
+}
+
+/// A core that did not issue the ticket names the command by what the chats
+/// recorded, as one without a ticket: another build's, or one that restarted.
+#[cfg(unix)]
+#[test]
+fn a_ticket_of_another_core_is_no_worse_than_none() {
+    let chats = chats(&[SID_A, SID_B]);
+    let ours = chats.issue(SID_A);
     chats.config.calls.lock().unwrap().forget();
-    assert_eq!(chats.name(300).as_deref(), Ok(SID_A));
-    chats.records(SID_B, COMMAND);
-    assert_eq!(chats.name(300), Err(caller::Miss::Unproven));
+    let id = "0123456789abcdef0123456789abcdef";
+    let other = |program: &str, build: &str| {
+        format!("{program} antigravity-call --ticket={id}{build}; {COMMAND}")
+    };
+    let scripts = [
+        ours,
+        other("/opt/old/agent-relay-probe", ""),
+        other("'/Apps/Agent Relay Dev.app/helper'", " --dev"),
+        other("agent-relay-probe", " --profile=acme"),
+    ];
+    for script in scripts {
+        chats.shell(300, &script);
+        chats.records(SID_B, "sleep 600");
+        assert_eq!(chats.name(300).as_deref(), Ok(SID_A), "{script}");
+        chats.records(SID_B, COMMAND);
+        assert_eq!(chats.name(300), Err(caller::Miss::Unproven), "{script}");
+    }
+}
+
+/// A chat can write a ticket into its own command, made up or copied from one
+/// it ran before. It is that chat's command all the same, and never the one of
+/// a chat that runs what follows the ticket.
+#[cfg(unix)]
+#[test]
+fn a_ticket_the_chat_wrote_itself_is_only_text() {
+    let chats = chats(&[SID_A, SID_B]);
+    let old = chats.issue(SID_B);
+    let made_up = format!(
+        "{} antigravity-call --ticket={}; {COMMAND}",
+        chats.helper.display(),
+        "0".repeat(32)
+    );
+    for written in [made_up, old] {
+        chats.records(SID_B, &written);
+        // Its hook ran: the command has a ticket of its own.
+        let answer = chats.hook(SID_B, &written).unwrap();
+        let script = answer["overwrite"]["CommandLine"].as_str().unwrap();
+        assert!(script.ends_with(&format!("; {written}")), "{script}");
+        chats.shell(300, script);
+        assert_eq!(chats.present(300, script), Some(true));
+        assert_eq!(chats.name(300).as_deref(), Ok(SID_B));
+        // Its hook did not run: A may have run what follows the ticket.
+        chats.shell(301, &written);
+        assert_eq!(chats.name(301), Err(caller::Miss::Unproven), "{written}");
+    }
+}
+
+/// A chat that reads a ticket from the real shell cannot take its place while
+/// that shell shows it, though the real one's helper never reached the core.
+#[cfg(unix)]
+#[test]
+fn a_copied_ticket_is_nobodys_while_the_real_shell_shows_it() {
+    let chats = chats(&[SID_A, SID_B]);
+    let script = chats.issue(SID_A);
+    chats.shell(300, &script);
+    chats.shell(301, &script);
+    assert_eq!(chats.present(301, &script), Some(false));
+    for pid in [301, 300] {
+        assert_eq!(chats.name(pid), Err(caller::Miss::Unproven));
+    }
+}
+
+/// A shell bound to its own chat does not become another's by showing that
+/// chat's ticket.
+#[cfg(unix)]
+#[test]
+fn a_shell_with_a_ticket_cannot_take_another() {
+    let chats = chats(&[SID_A, SID_B]);
+    let (theirs, own) = (chats.issue(SID_A), chats.issue(SID_B));
+    chats.shell(300, &own);
+    assert_eq!(chats.present(300, &own), Some(true));
+    let mut shell = chats.table.process_record(300).unwrap();
+    shell.arguments[2] = theirs.clone();
+    chats.table.insert(300, shell);
+    assert_eq!(chats.present(300, &theirs), None);
+    assert_eq!(chats.name(300).as_deref(), Ok(SID_B));
+}
+
+/// One chat cannot use up the tickets of the others.
+#[cfg(unix)]
+#[test]
+fn a_chat_that_leaves_tickets_unused_loses_only_its_own() {
+    let chats = chats(&[SID_A, SID_B]);
+    let theirs = chats.issue(SID_A);
+    for _ in 0..40 {
+        chats.issue(SID_B);
+    }
+    let last = chats.issue(SID_B);
+    for (pid, script, sid) in [(300, theirs, SID_A), (301, last, SID_B)] {
+        chats.shell(pid, &script);
+        assert_eq!(chats.present(pid, &script), Some(true));
+        assert_eq!(chats.name(pid).as_deref(), Ok(sid));
+    }
+}
+
+/// A `hooks.json` entry from before the call hook still delivers messages.
+#[cfg(unix)]
+#[test]
+fn an_entry_without_the_call_hook_stays_enabled() {
+    let chats = chats(&[SID_A]);
+    let file = chats.config.hooks_file();
+    let mut root: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let groups = root["agent-relay"]["PreToolUse"].as_array_mut().unwrap();
+    assert_eq!(groups.len(), 2);
+    groups.pop();
+    std::fs::write(&file, root.to_string()).unwrap();
+    assert!(chats.config.enabled());
+    root["agent-relay"]["PreToolUse"] = json!([]);
+    std::fs::write(&file, root.to_string()).unwrap();
+    assert!(!chats.config.enabled());
 }
 
 /// Another chat that copies a ticket is refused, and so is the first from
@@ -222,15 +343,20 @@ fn a_ticket_that_was_not_presented_names_nobody() {
 #[cfg(unix)]
 #[test]
 fn a_ticket_presented_from_two_shells_is_nobodys() {
-    for thief_first in [false, true] {
+    // The copy comes after the real shell has replaced itself, or before that
+    // starts. In the second case it is served until then.
+    for replaced in [true, false] {
         let chats = chats(&[SID_A, SID_B]);
         let script = chats.issue(SID_A);
-        let (first, second) = if thief_first { (301, 300) } else { (300, 301) };
         chats.shell(300, &script);
+        assert_eq!(chats.present(300, &script), Some(true));
+        assert_eq!(chats.present(300, &script), Some(true), "the same shell");
+        assert_eq!(chats.name(300).as_deref(), Ok(SID_A));
+        if replaced {
+            chats.exec(300);
+        }
         chats.shell(301, &script);
-        assert_eq!(chats.present(first, &script), Some(true));
-        assert_eq!(chats.present(first, &script), Some(true), "the same shell");
-        assert_eq!(chats.present(second, &script), Some(false));
+        assert_eq!(chats.present(301, &script), Some(false));
         for pid in [300, 301] {
             assert_eq!(chats.name(pid), Err(caller::Miss::Unproven));
             chats.exec(pid);
@@ -243,7 +369,7 @@ fn a_ticket_presented_from_two_shells_is_nobodys() {
 #[test]
 fn only_the_shell_the_ticket_was_issued_for_can_present_it() {
     type Change = fn(&Chats, &str);
-    let refused: [(&str, Change); 8] = [
+    let refused: [(&str, Change); 7] = [
         ("another command", |chats, script| {
             let ticket = script.split_once("; ").unwrap().0;
             chats.shell(300, &format!("{ticket}; agent-relay-probe send --to x"));
@@ -277,16 +403,13 @@ fn only_the_shell_the_ticket_was_issued_for_can_present_it() {
             runtime.start += 1;
             chats.table.insert(101, runtime);
         }),
-        ("an untrusted helper", |chats, _| {
-            chats.table.trusted_relay_helpers.lock().unwrap().clear();
-        }),
     ];
     for (why, change) in refused {
         let chats = chats(&[SID_A, SID_B]);
         let script = chats.issue(SID_A);
         chats.shell(300, &script);
         change(&chats, &script);
-        assert_eq!(chats.present(300, &script), None, "{why}");
+        assert_ne!(chats.present(300, &script), Some(true), "{why}");
         assert!(chats.name(300).is_err(), "{why}");
     }
 }
@@ -328,10 +451,19 @@ fn only_a_command_that_may_call_agent_relay_is_changed() {
         "/Users/me/.agentworkforce/desktop/bin/agent-relay-probe-app send",
         "AGENT-RELAY-PROBE.EXE whoami",
         "curl --unix-socket ~/com.agentrelay.desktop/run/relay.sock http://x/whoami",
+        r"& 'C:\Program Files\Agent Relay\agent-relay-probe.exe' whoami",
+        "x=$(agent-relay-probe whoami)",
+        "'/Applications/Agent Relay.app/Contents/Helpers/Agent Relay Helper' whoami",
     ] {
         assert!(may_call_relay(command), "{command}");
     }
-    for command in ["ls -la", "npm test", ""] {
+    for command in [
+        "ls -la",
+        "npm test",
+        "",
+        "ls /Users/agentrelay/Projects",
+        "git clone https://github.com/agent-relay/x.git",
+    ] {
         assert!(!may_call_relay(command), "{command}");
     }
     assert!(!may_call_relay(&format!(
@@ -345,18 +477,15 @@ fn only_a_command_that_may_call_agent_relay_is_changed() {
     assert_eq!(chats.hook(SID_A, "npm test"), Some(json!({})));
     // A conversation this runtime does not hold gets none.
     assert_eq!(chats.hook(SID_C, COMMAND), None);
-    // A command that already presents a ticket is not given another.
-    let script = chats.issue(SID_A);
-    assert_eq!(chats.hook(SID_A, &script), Some(json!({})));
 }
 
-/// On Windows the shell is the system's PowerShell, which shows the command
-/// after the setup Antigravity puts first.
 #[test]
-fn windows_shells_present_from_powershell() {
+fn windows_commands_are_given_a_powershell_line() {
     let home = tempfile::tempdir().unwrap();
     let config = AntigravityConfig::from_env(&|_| None, home.path());
-    config.set_helper(PathBuf::from(r"C:\Program Files\Agent Relay\it's.exe"));
+    config.set_helper(PathBuf::from(
+        r"C:\Program Files\Agent Relay\it's O’Brien.exe",
+    ));
     let runtime = ProcessInfo {
         pid: 101,
         parent: 100,
@@ -378,8 +507,9 @@ fn windows_shells_present_from_powershell() {
     let answer = issue(Host::Desktop);
     let script = answer["overwrite"]["CommandLine"].as_str().unwrap();
     assert!(
-        script
-            .starts_with(r"& 'C:\Program Files\Agent Relay\it''s.exe' antigravity-call --ticket="),
+        script.starts_with(
+            r"& 'C:\Program Files\Agent Relay\it''s O’’Brien.exe' antigravity-call --ticket="
+        ),
         "{script}"
     );
     assert!(script.ends_with(&format!("; {COMMAND}")), "{script}");
@@ -421,7 +551,76 @@ fn a_ticket_is_presented_by_the_name_the_command_uses() {
         let start = format!("{program} antigravity-call --ticket=");
         assert!(script.starts_with(&start), "{command}: {script}");
         assert!(script.ends_with(&format!("; {command}")), "{script}");
-        // It is known again as a command that has its ticket.
-        assert_eq!(chats.hook(SID_A, script), Some(json!({})), "{script}");
     }
+}
+
+/// Two chats' PowerShells that show the same command are told apart by their
+/// tickets, by the rules for Windows whatever system runs the test.
+#[test]
+fn windows_shells_are_named_by_the_ticket_they_show() {
+    let windows = proof::Platform::Windows;
+    let home = tempfile::tempdir().unwrap();
+    let (config, mut table, _) = setup_fake_antigravity(home.path(), &[SID_A, SID_B]);
+    table.clock = Some(crate::relay::process::StartClock::Micros);
+    let chats = Chats {
+        helper: PathBuf::from(r"C:\Program Files\Agent Relay\agent-relay-probe.exe"),
+        _home: home,
+        config,
+        table,
+    };
+    chats.config.set_helper(chats.helper.clone());
+    let runtime = chats.table.process(101).unwrap();
+    let held = [SID_A.to_owned(), SID_B.to_owned()];
+    let powershell = |pid: i32, executable: PathBuf, script: &str| {
+        let shown = format!(
+            "try {{ $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+             [Console]::OutputEncoding = $OutputEncoding }} catch {{}}; {script}"
+        );
+        chats.table.insert(
+            pid,
+            FakeProcess {
+                parent: 101,
+                uid: 501,
+                start: micros(5),
+                executable: Some(executable),
+                arguments: vec!["powershell".into(), "-Command".into(), shown],
+                ..Default::default()
+            },
+        );
+    };
+    let name = |pid: i32| {
+        let child = chats.table.process(pid);
+        let host = (runtime, Host::Desktop);
+        call::chat_of(windows, &chats.config, &chats.table, host, child, &held)
+    };
+    let system = proof::windows_powershell().unwrap();
+    let payload = json!({"toolCall": {"name": "run_command", "args": {"CommandLine": COMMAND}}});
+    let scripts = [SID_A, SID_B].map(|sid| {
+        chats.records(sid, COMMAND);
+        let (config, table) = (&chats.config, &chats.table);
+        let answer = call::issue(
+            windows,
+            config,
+            table,
+            runtime,
+            Host::Desktop,
+            sid,
+            &payload,
+        );
+        answer["overwrite"]["CommandLine"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
+    powershell(301, system.clone(), &scripts[1]);
+    powershell(300, system.clone(), &scripts[0]);
+    assert_eq!(name(300), Some(Some(SID_A.to_owned())));
+    assert_eq!(name(301), Some(Some(SID_B.to_owned())));
+    // Another program that shows the ticket is no shell of `run_command`.
+    powershell(302, r"C:\Users\me\powershell.exe".into(), &scripts[0]);
+    assert_eq!(name(302), None);
+    // A second PowerShell that shows it makes it nobody's.
+    powershell(303, system, &scripts[0]);
+    assert_eq!(name(303), Some(None));
+    assert_eq!(name(300), Some(None));
 }

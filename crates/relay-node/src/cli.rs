@@ -1,6 +1,7 @@
 //! `agent-relay-node`'s command line: the node's own commands (`serve`,
 //! `call`, the session-socket commands and the hooks) and Relay Connect rooms
 //! (`connect …`).
+mod antigravity_commands;
 mod auth;
 mod connect;
 #[cfg(target_os = "linux")]

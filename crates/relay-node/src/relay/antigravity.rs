@@ -17,6 +17,7 @@ use std::time::Duration;
 pub mod call;
 pub mod caller;
 mod delivery;
+mod hook_proof;
 #[cfg(all(test, target_os = "macos"))]
 mod live_tests;
 pub mod proof;
@@ -24,6 +25,7 @@ mod receipts;
 mod sessions;
 pub(crate) use sessions::{activity, hook_with_advisory, owners};
 mod settings;
+mod shell;
 mod sidecar_settings;
 #[cfg(test)]
 mod tests;

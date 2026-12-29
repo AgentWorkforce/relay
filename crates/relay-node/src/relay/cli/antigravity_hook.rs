@@ -69,43 +69,17 @@ pub fn antigravity_hook(development: bool, profile: Option<&str>, event: &str) -
                 .as_millis()
                 + QUESTION_WAIT.as_millis()
         );
-        let answer = serde_json::to_vec(&value)
-            .ok()
-            .and_then(|body| {
-                socket_response(&socket, "POST", "/antigravity/hook", &body, QUESTION_WAIT).ok()
-            })
-            .filter(|(status, _)| *status == 200)
-            .and_then(|(_, bytes)| parse_answer(&bytes))
-            .filter(|answer| answer["decision"] == "deny")
-            .unwrap_or_else(|| json!({}));
-        let mut stdout = std::io::stdout();
-        stdout.write_all(serde_json::to_string(&answer)?.as_bytes())?;
-        stdout.write_all(b"\n")?;
-        return Ok(());
+        return ask_once(&socket, &value, QUESTION_WAIT, |answer| {
+            answer["decision"] == "deny"
+        });
     }
     if event == crate::relay::antigravity::call::CALL_FLAG {
-        let body = serde_json::to_vec(&value)?;
-        let answer = socket_response(&socket, "POST", "/antigravity/hook", &body, CALL_WAIT)
-            .ok()
-            .filter(|(status, _)| *status == 200)
-            .and_then(|(_, bytes)| parse_answer(&bytes))
-            .filter(|answer| answer["overwrite"]["CommandLine"].is_string())
-            .unwrap_or_else(|| json!({}));
-        let mut stdout = std::io::stdout();
-        stdout.write_all(serde_json::to_string(&answer)?.as_bytes())?;
-        stdout.write_all(b"\n")?;
-        return Ok(());
+        return ask_once(&socket, &value, CALL_WAIT, |answer| {
+            answer["overwrite"]["CommandLine"].is_string()
+        });
     }
     let wait = event == "stop" && value["terminationReason"].as_str() == Some("NO_TOOL_CALL");
-    let transcript = if wait {
-        value["transcriptPath"]
-            .as_str()
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute() && p.is_file())
-            .and_then(|p| std::fs::metadata(&p).ok().map(|m| (p, m.len())))
-    } else {
-        None
-    };
+    let transcript = wait.then(|| transcript_size(&value)).flatten();
     // Stop hooks are synchronous in Antigravity: a long poll leaves the chat
     // showing "Working" after it has already answered. Keep a short idle
     // window, while giving an in-flight poll enough time to return any
@@ -176,6 +150,37 @@ pub fn antigravity_hook(development: bool, profile: Option<&str>, event: &str) -
     }
     std::io::stdout().write_all(b"{}\n")?;
     Ok(())
+}
+
+/// Asks the core once and prints its answer when it is `usable`, and `{}`,
+/// which leaves the tool call as it was, when it is not or none came.
+fn ask_once(
+    socket: &std::path::Path,
+    value: &Value,
+    wait: Duration,
+    usable: impl Fn(&Value) -> bool,
+) -> Result<()> {
+    let body = serde_json::to_vec(value)?;
+    let answer = socket_response(socket, "POST", "/antigravity/hook", &body, wait)
+        .ok()
+        .filter(|(status, _)| *status == 200)
+        .and_then(|(_, bytes)| parse_answer(&bytes))
+        .filter(usable)
+        .unwrap_or_else(|| json!({}));
+    let mut line = serde_json::to_vec(&answer)?;
+    line.push(b'\n');
+    std::io::stdout().write_all(&line)?;
+    Ok(())
+}
+
+/// The conversation's transcript and its size, which grows with a new turn.
+fn transcript_size(value: &Value) -> Option<(std::path::PathBuf, u64)> {
+    let path = std::path::PathBuf::from(value["transcriptPath"].as_str()?);
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    let size = std::fs::metadata(&path).ok()?.len();
+    Some((path, size))
 }
 
 fn stop_poll_timeout(remaining: Duration) -> Duration {
