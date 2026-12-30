@@ -70,9 +70,12 @@ pub(crate) mod fetch;
 mod hints;
 mod hooks;
 mod http;
+mod input;
 mod mobile_handoff;
 mod mobile_handoff_permission;
 mod mobile_handoff_result;
+mod native_dispatch;
+pub use native_dispatch::VerifiedNativeSend;
 pub(crate) mod owner_question;
 mod question;
 mod send_files;
@@ -1922,22 +1925,7 @@ impl Outbound {
         uid: u32,
     ) -> Result<(DiscoveredSession, Registration, Secret), OutboundError> {
         let session = self.identify(pid, uid).await?;
-        let registration = self
-            .core
-            .once_spawns_save(|store| store.registration_for(&session.target).cloned())
-            .await
-            .ok_or_else(|| OutboundError::not_registered())?;
-        let (registration, token) =
-            self.core
-                .agent_credential(&registration.name)
-                .ok_or_else(|| {
-                    OutboundError::new(
-                        403,
-                        "not_a_relay_session",
-                        format!("@{} has no token in this app.", registration.name),
-                    )
-                })?;
-        Ok((session, registration, token))
+        self.authorize_registered_session(session).await
     }
 
     fn admit(&self, session_key: &str) -> Result<(), OutboundError> {
@@ -1970,73 +1958,26 @@ impl Outbound {
         request: &Map<String, Value>,
         idempotency_key: Option<String>,
     ) -> Result<Value, OutboundError> {
-        if request.contains_key("from") {
-            return Err(OutboundError::new(
-                400,
-                "sender_not_allowed",
-                "The sender is the calling session; do not name one.",
-            ));
-        }
-        let recipient_error = || {
-            OutboundError::new(
-                400,
-                "invalid_recipient",
-                "Name exactly one destination: \"to\" (agent name), \"address\" (agent@machine), or \"channel\".",
-            )
-        };
-        let by_address = request.contains_key("address");
-        let by_name = request.contains_key("to");
-        let by_channel = request.contains_key("channel");
-        if usize::from(by_address) + usize::from(by_name) + usize::from(by_channel) != 1 {
-            return Err(recipient_error());
-        }
-        let channel = if by_channel {
-            let raw = request["channel"]
-                .as_str()
-                .map(str::trim)
-                .map(|value| value.strip_prefix('#').unwrap_or(value))
-                .filter(|value| {
-                    !value.is_empty()
-                        && !value.starts_with('#')
-                        && value.chars().count() <= 200
-                        && !value
-                            .chars()
-                            .any(|character| character.is_whitespace() || character.is_control())
-                })
-                .ok_or_else(recipient_error)?;
-            Some(raw.to_string())
-        } else {
-            None
-        };
-        let endpoint = if by_channel {
-            None
-        } else {
-            let raw = request[if by_address { "address" } else { "to" }]
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(recipient_error)?;
-            let endpoint = Endpoint::parse(raw).map_err(|error| {
-                let code = if by_address {
-                    "invalid_address"
-                } else {
-                    "invalid_recipient"
-                };
-                OutboundError::new(400, code, error.to_string())
-            })?;
-            if by_address && !endpoint.is_address() {
-                return Err(OutboundError::new(
-                    400,
-                    "invalid_address",
-                    "An address must be of the form \"agent@machine\".",
-                ));
-            }
-            Some(endpoint)
-        };
-        let text = request
-            .get("text")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| OutboundError::new(400, "invalid_text", "The message has no text."))?;
+        self.send_with_caller(
+            native_dispatch::Caller::Process { pid, uid },
+            request,
+            idempotency_key,
+        )
+        .await
+    }
+
+    async fn send_with_caller(
+        &self,
+        caller: native_dispatch::Caller,
+        request: &Map<String, Value>,
+        idempotency_key: Option<String>,
+    ) -> Result<Value, OutboundError> {
+        caller.validate_request(request, idempotency_key.as_deref())?;
+        let input::SendInput {
+            channel,
+            endpoint,
+            text,
+        } = input::SendInput::parse(request)?;
         match (&channel, &endpoint) {
             (Some(channel), _) => send_trace::recipient(&format!("#{channel}")),
             (None, Some(endpoint)) => send_trace::recipient(endpoint.value()),
@@ -2051,7 +1992,9 @@ impl Outbound {
                 "An owner approval goes on a direct message or channel post, not a reply.",
             ));
         }
-        let (session, registration, token) = self.authorize_sender(pid, uid).await?;
+        let (session, registration, token) = caller
+            .authorize(self, request, idempotency_key.as_deref())
+            .await?;
         if channel.is_some() && request.contains_key("reply_to") {
             return Err(OutboundError::new(
                 400,
@@ -2243,6 +2186,9 @@ impl Outbound {
                                 if index == 0 {
                                     // This session's sender, under the lock
                                     // already held.
+                                    caller.recheck(
+                                        self, request, idempotency_key.as_deref(), &session, &registration,
+                                    )?;
                                     if registration.gate.is_some()
                                         && self
                                             .core
@@ -2269,6 +2215,9 @@ impl Outbound {
                                 else {
                                     continue;
                                 };
+                                caller.recheck(
+                                    self, request, idempotency_key.as_deref(), &session, &registration,
+                                )?;
                                 if self.core.renew_gate_locked(&other.name, Some(&stale)).await
                                     != crate::relay::agents::Renewal::Renewed
                                 {
@@ -2325,10 +2274,24 @@ impl Outbound {
         // Every file is uploaded before anything is claimed or sent: a file
         // that cannot be sent leaves no half-sent message and no lost
         // automatic answer behind.
+        caller.recheck(
+            self,
+            request,
+            idempotency_key.as_deref(),
+            &session,
+            &registration,
+        )?;
         let confine = (session.directory.clone(), &self.core.config);
         send_trace::mark(send_trace::Stage::Uploading);
         let attached = upload_files(&registration.base_url, &token, paths, confine).await?;
         let attachments: Vec<String> = attached.iter().map(|a| a.file_id.clone()).collect();
+        caller.recheck(
+            self,
+            request,
+            idempotency_key.as_deref(),
+            &session,
+            &registration,
+        )?;
         if let Some(endpoint) = &endpoint {
             self.core
                 .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
@@ -2399,6 +2362,13 @@ impl Outbound {
             }
         };
         send_trace::mark(send_trace::Stage::Writing);
+        caller.recheck(
+            self,
+            request,
+            idempotency_key.as_deref(),
+            &session,
+            registration,
+        )?;
         let mut first = send(idempotency_key.clone(), token.clone()).await;
         // relaygate refused the gate agent's token (it expired): nothing was
         // sent, so it registers again, once, under the lock held above, and
@@ -2407,14 +2377,30 @@ impl Outbound {
             && first
                 .as_ref()
                 .is_err_and(crate::relay::sdk_gaps::is_gate_unauthenticated)
-            && self
+        {
+            caller.recheck(
+                self,
+                request,
+                idempotency_key.as_deref(),
+                &session,
+                registration,
+            )?;
+            if self
                 .core
                 .renew_gate_locked(&registration.name, Some(&token))
                 .await
                 == crate::relay::agents::Renewal::Renewed
-        {
-            token = gate_token()?;
-            first = send(idempotency_key.clone(), token.clone()).await;
+            {
+                token = gate_token()?;
+                caller.recheck(
+                    self,
+                    request,
+                    idempotency_key.as_deref(),
+                    &session,
+                    registration,
+                )?;
+                first = send(idempotency_key.clone(), token.clone()).await;
+            }
         }
         let sent = match first {
             // An unkeyed first attempt stays on Relaycast's fast path. A
@@ -2426,6 +2412,13 @@ impl Outbound {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let key = format!("probe-send-v1-{}", crate::relay::store::random_uuid());
                 send_trace::retry_key(&key);
+                caller.recheck(
+                    self,
+                    request,
+                    idempotency_key.as_deref(),
+                    &session,
+                    registration,
+                )?;
                 send(Some(key), token.clone()).await
             }
             result => result,
