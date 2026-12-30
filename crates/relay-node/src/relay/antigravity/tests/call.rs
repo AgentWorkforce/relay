@@ -51,7 +51,11 @@ fn chats(sids: &[&str]) -> Chats {
 
 impl Chats {
     fn records(&self, sid: &str, command: &str) {
-        let at = (now() - chrono::Duration::seconds(1)).to_rfc3339();
+        self.recorded_before(sid, command, 1_000);
+    }
+
+    fn recorded_before(&self, sid: &str, command: &str, ms: i64) {
+        let at = (now() - chrono::Duration::milliseconds(ms)).to_rfc3339();
         write_rows(
             &self.config,
             sid,
@@ -440,6 +444,25 @@ fn only_the_shell_the_ticket_was_issued_for_can_present_it() {
         assert_ne!(chats.present(300, &script), Some(true), "{why}");
         assert!(chats.name(300).is_err(), "{why}");
     }
+}
+
+/// A shell that was there before the ticket is not the one it was issued for,
+/// though the rules without tickets would name it.
+#[cfg(unix)]
+#[test]
+fn a_ticket_this_core_issued_is_not_guessed_past() {
+    let chats = chats(&[SID_A, SID_B]);
+    chats.records(SID_B, "sleep 600");
+    chats.recorded_before(SID_A, COMMAND, 4_000);
+    let script = chats.issue(SID_A);
+    chats.shell(300, &script);
+    let mut shell = chats.table.process_record(300).unwrap();
+    shell.start = micros(-3_000);
+    chats.table.insert(300, shell);
+    assert_eq!(chats.present(300, &script), None);
+    assert_eq!(chats.name(300), Err(caller::Miss::Unproven));
+    chats.config.calls.lock().unwrap().forget();
+    assert_eq!(chats.name(300).as_deref(), Ok(SID_A), "without the ticket");
 }
 
 /// A shell that ends gives its pid, never its chat, to the next process.

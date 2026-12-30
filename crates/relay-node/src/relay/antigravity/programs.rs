@@ -62,6 +62,12 @@ enum Next {
     },
 }
 
+struct Heredoc {
+    end: String,
+    /// The shell runs no substitutions in its text.
+    quoted: bool,
+}
+
 #[derive(Default)]
 struct Scan {
     word: String,
@@ -71,8 +77,10 @@ struct Scan {
     outer: Vec<Outer>,
     /// The next word is a file, not part of the command.
     redirected: bool,
-    /// The words that end the heredocs whose text starts on the next line.
-    heredocs: Vec<String>,
+    /// The heredocs whose text starts on the next line.
+    heredocs: Vec<Heredoc>,
+    /// This is a heredoc's text, in which a double quote is only a character.
+    in_text: bool,
     found: bool,
 }
 
@@ -84,6 +92,7 @@ impl Scan {
             '\'' if !self.in_double => self.in_single = !self.in_single,
             _ if self.in_single => self.word.push(c),
             '\\' => self.escape(rest),
+            '"' if self.in_text && self.outer.is_empty() => self.word.push(c),
             '"' => self.in_double = !self.in_double,
             '$' if rest.next_if_eq(&'(').is_some() => self.enter(false),
             '`' => self.backtick(),
@@ -99,6 +108,8 @@ impl Scan {
             '<' | '>' => self.redirect(c, rest),
             '&' if rest.next_if_eq(&'>').is_some() => self.redirect('>', rest),
             ')' => self.close(),
+            // `name()`, whose body is a command.
+            '(' if rest.next_if_eq(&')').is_some() => self.end_command(),
             '(' => {
                 self.end_word();
                 self.next = Next::Argument;
@@ -122,8 +133,16 @@ impl Scan {
     /// Ends a line, and passes over the heredocs that follow it.
     fn end_line(&mut self, rest: &mut Chars) {
         self.end_command();
-        for end in std::mem::take(&mut self.heredocs) {
-            while next_line(rest).is_some_and(|line| line.trim_start_matches('\t') != end) {}
+        for heredoc in std::mem::take(&mut self.heredocs) {
+            let mut text = String::new();
+            while let Some(line) = next_line(rest) {
+                if line.trim_start_matches('\t') == heredoc.end {
+                    break;
+                }
+                text += &line;
+                text.push('\n');
+            }
+            self.found |= !heredoc.quoted && text_calls_relay(&text);
         }
     }
 
@@ -138,13 +157,9 @@ impl Scan {
             self.redirected = true;
             return;
         }
-        while rest.next_if(|next| matches!(next, ' ' | '-')).is_some() {}
-        let mut end = String::new();
-        while let Some(next) = rest.next_if(|next| !next.is_whitespace() && !";|&)".contains(*next))
-        {
-            end.push(next);
-        }
-        self.heredocs.push(end.replace(['\'', '"', '\\'], ""));
+        rest.next_if_eq(&'-');
+        while rest.next_if(|next| matches!(next, ' ' | '\t')).is_some() {}
+        self.heredocs.push(heredoc(rest));
     }
 
     fn enter(&mut self, in_backticks: bool) {
@@ -227,6 +242,39 @@ impl Scan {
     }
 }
 
+/// Whether a substitution in a heredoc's `text` runs an Agent Relay program.
+fn text_calls_relay(text: &str) -> bool {
+    let mut scan = Scan {
+        in_double: true,
+        in_text: true,
+        ..Scan::default()
+    };
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        scan.char(c, &mut chars);
+    }
+    scan.found
+}
+
+/// The word after `<<`.
+fn heredoc(rest: &mut Chars) -> Heredoc {
+    let (mut end, mut quoted, mut quote) = (String::new(), false, None);
+    while let Some(c) =
+        rest.next_if(|c| *c != '\n' && (quote.is_some() || !" \t;|&<>()".contains(*c)))
+    {
+        match c {
+            _ if quote == Some(c) => quote = None,
+            '\'' | '"' if quote.is_none() => (quoted, quote) = (true, Some(c)),
+            '\\' if quote.is_none() => {
+                quoted = true;
+                end.extend(rest.next_if(|next| *next != '\n'));
+            }
+            _ => end.push(c),
+        }
+    }
+    Heredoc { end, quoted }
+}
+
 /// The rest of the line. None at the end of the command.
 fn next_line(rest: &mut Chars) -> Option<String> {
     rest.peek()?;
@@ -307,6 +355,12 @@ mod tests {
             "env -u HOME agent-relay-probe whoami",
             "timeout --signal TERM 5 agent-relay-probe whoami",
             "bash -cl 'agent-relay-probe whoami'",
+            "cat <<EOF\nI am \"$(agent-relay-probe whoami)\"\nEOF",
+            "cat <<-EOF\n\tdon't `agent-relay-probe whoami`\n\tEOF",
+            "cat <<'END OF INPUT'\nhello\nEND OF INPUT\nagent-relay-probe whoami",
+            "cat <<\t\\EOF\nhello\nEOF\nagent-relay-probe whoami",
+            "f() { agent-relay-probe whoami; }; f",
+            "f ()\n{\n  agent-relay-probe whoami\n}\nf",
             "curl --unix-socket ~/com.agentrelay.desktop/run/relay.sock http://x/whoami",
             "curl --unix-socket=\"$HOME/run/relay.sock\" http://x/whoami",
         ] {
@@ -334,6 +388,11 @@ mod tests {
             "npm test &> agent-relay-test",
             "git commit -F - <<'EOF'\nfix\n\nagent-relay-probe: it's fixed\nEOF",
             "cat > README.md <<-EOF\n\tagent-relay-probe whoami\n\tEOF\necho done",
+            "cat <<'EOF'\n$(agent-relay-probe whoami)\nEOF",
+            "cat <<\\EOF\n`agent-relay-probe whoami`\nEOF",
+            "cat <<EOF\n\\$(agent-relay-probe whoami)\nEOF",
+            "cat <<EOF\n$(date) agent-relay-probe\n/run/relay.sock\nEOF",
+            "f() { ls agent-relay-probe; }; f",
             "ls # agent-relay-probe; agent-relay-probe",
             "git clone https://github.com/agent-relay/x.git",
         ] {
@@ -352,6 +411,7 @@ mod tests {
             "bash -c",
             "cat <<",
             "cat <<EOF\nagent-relay-probe",
+            "cat <<'EOF\nagent-relay-probe",
         ] {
             assert!(!calls_relay(command), "{command}");
         }

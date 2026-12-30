@@ -595,7 +595,7 @@ int main(int argc, char **argv) {
     size_t n = 0;
     if (argc >= 4 && strcmp(argv[1], "antigravity-hook") == 0) {
         n = fread(input, 1, sizeof input - 1, stdin);
-        if (strcmp(argv[3], "call") != 0) { puts("{}"); return 0; }
+        if (strcmp(argv[3], "call") != 0 || !strstr(input, argv[0])) { puts("{}"); return 0; }
         kind = "call";
     } else if (argc >= 2 && strcmp(argv[1], "antigravity-call") == 0) {
         kind = "present";
@@ -732,8 +732,7 @@ fn chats_of_one_agy_running_one_command_together_are_told_apart_by_tickets() {
     }
 }
 
-fn overlap(agy: &Path, count: usize) {
-    let live = live();
+fn build_call_helper(live: &Live) {
     let built = {
         let source = live.table.helper.with_extension("call.c");
         std::fs::write(&source, CALL_HELPER_SOURCE).unwrap();
@@ -746,7 +745,20 @@ fn overlap(agy: &Path, count: usize) {
             .unwrap()
     };
     assert!(built.success(), "could not compile the stand-in helper");
-    let command = format!("{} whoami", live.table.helper.display());
+}
+
+/// What a test chat is asked to do.
+fn whoami_prompt(live: &Live) -> String {
+    format!(
+        "Use run_command exactly once to run this exact command and nothing else: {} whoami\n\
+         Then reply with exactly what it printed.",
+        live.table.helper.display()
+    )
+}
+
+fn overlap(agy: &Path, count: usize) {
+    let live = live();
+    build_call_helper(&live);
     let mut acp = Acp::start(agy, &live.workspace);
     let runtime = acp.child.id() as i32;
     let id = acp.ask(
@@ -763,16 +775,20 @@ fn overlap(agy: &Path, count: usize) {
         })
         .collect();
     for session in &sessions {
-        let text = format!(
-            "Use run_command exactly once to run this exact command and nothing else: {command}\n\
-             Then reply with exactly what it printed."
-        );
+        let text = whoami_prompt(&live);
         acp.ask(
             "session/prompt",
             json!({"sessionId":session,"prompt":[{"type":"text","text":text}]}),
         );
     }
+    told_apart(&live, runtime, count, &mut || {
+        acp.allow("agent-relay-probe")
+    });
+}
 
+/// Answers the hooks and tickets of `count` chats of `runtime` until each runs
+/// the command, then names every one of them, with tickets and without.
+fn told_apart(live: &Live, runtime: i32, count: usize, meanwhile: &mut dyn FnMut()) {
     let look = |config: &AntigravityConfig, pid: i32| {
         let host = live.table.process(runtime).unwrap();
         // The command replaced its shell, or runs under it.
@@ -782,11 +798,12 @@ fn overlap(agy: &Path, count: usize) {
         } else {
             live.table.process(process.parent).unwrap()
         };
-        assert_eq!(child.parent, runtime, "started by agy itself");
+        assert_eq!(child.parent, runtime, "started by the runtime itself");
         caller::name(config, &live.table, live.uid, host, Some(child), &[])
     };
     let mut without = AntigravityConfig::from_env(&|_| None, &live.config.home);
     without.cli_data_dir = live.config.cli_data_dir.clone();
+    without.data_dir = live.config.data_dir.clone();
     without.config_dir = live.config.config_dir.clone();
     without.set_helper(live.table.helper.clone());
 
@@ -794,7 +811,7 @@ fn overlap(agy: &Path, count: usize) {
     let mut callers: Vec<(i32, String)> = Vec::new();
     let until = Instant::now() + Duration::from_secs(180);
     while callers.len() < count && Instant::now() < until {
-        acp.allow("agent-relay-probe");
+        meanwhile();
         for entry in std::fs::read_dir(&live.exchange).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some((kind, pid)) = name.split_once('-') else {
@@ -818,7 +835,7 @@ fn overlap(agy: &Path, count: usize) {
                     });
                     let answer =
                         hook_answer(&live.config, &live.table, live.uid, pid, &payload, &|| true)
-                            .expect("the core accepts agy's call hook");
+                            .expect("the core accepts the call hook");
                     assert!(answer["overwrite"]["CommandLine"].is_string(), "{answer}");
                     live.release(pid, &answer);
                 }
@@ -835,29 +852,44 @@ fn overlap(agy: &Path, count: usize) {
     }
     assert_eq!(callers.len(), count, "every chat runs the command at once");
 
-    let mut refused = 0;
+    let (mut right, mut wrong, mut missed) = (0, 0, Vec::new());
+    let (mut refused, mut wrong_without) = (0, 0);
+    let mut distinct = true;
     // At once, and again once the commands moved to the background.
     for wait in [Duration::ZERO, Duration::from_secs(20)] {
         std::thread::sleep(wait);
         let mut names = std::collections::HashSet::new();
         for (pid, tagged) in &callers {
-            // What agy itself told the command, which is honest here.
-            let named = look(&live.config, *pid);
-            let named = named.unwrap_or_else(|miss| panic!("{count} chats: refused: {miss}"));
-            assert!(tagged.contains(&named), "{count} chats: WRONG NAME");
-            names.insert(named);
+            // What Antigravity itself told the command, which is honest here.
+            match look(&live.config, *pid) {
+                Ok(named) if tagged.contains(&named) => {
+                    right += 1;
+                    names.insert(named);
+                }
+                Ok(_) => wrong += 1,
+                Err(miss) => missed.push(miss.to_string()),
+            }
             match look(&without, *pid) {
-                Ok(named) => assert!(tagged.contains(&named), "WRONG NAME without tickets"),
+                Ok(named) if !tagged.contains(&named) => wrong_without += 1,
+                Ok(_) => {}
                 Err(_) => refused += 1,
             }
         }
-        assert_eq!(names.len(), count, "each its own chat");
+        distinct &= names.len() == count;
     }
-    eprintln!(
-        "{count} chats: {0} of {0} named right with tickets; {refused} of {0} refused without",
-        count * 2
-    );
     for (pid, _) in &callers {
         live.release(*pid, &json!({"done": true}));
     }
+    eprintln!(
+        "{count} chats, {} lookups: with tickets {right} right, {wrong} WRONG, {} refused {missed:?}; \
+         without {refused} refused, {wrong_without} WRONG",
+        count * 2,
+        missed.len()
+    );
+    assert_eq!((wrong, wrong_without), (0, 0), "WRONG NAME");
+    assert_eq!(right, count * 2, "refused: {missed:?}");
+    assert!(distinct, "each its own chat");
 }
+
+#[cfg(target_os = "macos")]
+mod app;
