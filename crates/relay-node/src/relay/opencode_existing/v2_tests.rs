@@ -570,6 +570,42 @@ fn the_last_failed_attempt_is_reported_only_for_its_own_turn() {
 }
 
 #[test]
+fn an_interrupted_turn_ends_with_its_aborted_attempt() {
+    // OpenCode 2 settles the open assistant as aborted, in its own
+    // `{type, message}` error shape, and then writes the idle marker.
+    let interrupted = json!({"data": [
+        {"id": "msg_idle", "type": "idle", "outcome": "interrupted", "time": {"created": 4}},
+        {"id": "msg_cut", "type": "assistant", "time": {"created": 3, "completed": 4},
+         "finish": "error", "error": {"type": "aborted", "message": "Step interrupted"},
+         "content": [{"type": "text", "text": "partial"}]},
+        {"id": "msg_failed", "type": "assistant", "time": {"created": 2, "completed": 2},
+         "finish": "error", "error": {"type": "provider", "message": "stream reset"},
+         "content": []},
+        {"id": "msg_u", "type": "user", "text": "hello", "time": {"created": 1}},
+    ]});
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/ses_exact/message?order=desc&limit=200",
+        200,
+        interrupted,
+    )]);
+    let body = ask(&server, "GET", "/session/ses_exact/message", None).body;
+    let messages: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        super::super::completion(&body, "ses_exact", "msg_u"),
+        Some(Err(super::super::Failure::ProviderRefused))
+    );
+    let assistants: Vec<_> = messages
+        .iter()
+        .filter(|message| message["info"]["role"] == "assistant")
+        .collect();
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(assistants[0]["info"]["id"], "msg_cut");
+    assert_eq!(assistants[0]["info"]["error"]["type"], "aborted");
+    assert_eq!(assistants[0]["parts"][0]["text"], "partial");
+}
+
+#[test]
 fn one_message_reads_back_for_acceptance() {
     let server = Server::with(vec![(
         "GET",
