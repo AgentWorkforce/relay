@@ -40,6 +40,7 @@
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 mod homes;
 mod inbox;
@@ -193,6 +194,8 @@ pub struct CodexStopHookSettings {
     /// Whether the start-up refresh (or a change) has run, so a hook not
     /// yet trusted again is still reported as on until it has.
     checked: AtomicBool,
+    /// Serializes hook files, trust, readiness and the saved choice within this core.
+    mutation: Mutex<()>,
     /// Whether taking the hook out lets the probe's link go: only the
     /// default home's settings do, as another home's rules name the same
     /// link while the default home's hook is on (`homes`).
@@ -237,6 +240,7 @@ impl CodexStopHookSettings {
             state_dir: None,
             alias: None,
             checked: AtomicBool::new(false),
+            mutation: Mutex::new(()),
             owns_alias: true,
             others: None,
         }
@@ -776,6 +780,7 @@ impl CodexStopHookSettings {
     /// is installed and trusted again in each, and taken out of one it was
     /// put in that is no longer shared.
     pub fn refresh(&self) {
+        let _mutation = self.mutation.lock().unwrap_or_else(|err| err.into_inner());
         self.refresh_here();
         self.reconcile_other_homes(true);
     }
@@ -804,7 +809,10 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
             // No default home, but another shared one: the choice, while
             // the hook works in one of them.
             let working = self.other_homes_ready() || !self.checked.load(Ordering::SeqCst);
-            values.insert(SETTING.into(), Value::Bool(self.wanted() && working));
+            // Reading settings must not persist a legacy choice while a
+            // refresh or an explicit setting change is writing it.
+            let wanted = self.desired().load().unwrap_or_else(|| self.hook_enabled());
+            values.insert(SETTING.into(), Value::Bool(wanted && working));
         }
         values
     }
@@ -816,6 +824,7 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
         let Some(enabled) = value.as_bool() else {
             return Some(Err(format!("{SETTING} must be true or false.")));
         };
+        let _mutation = self.mutation.lock().unwrap_or_else(|err| err.into_inner());
         // With no default home, only the other shared homes take the hook.
         let here = self.applies() || !self.other_homes_apply();
         let outcome = if !here {
@@ -843,6 +852,7 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
     /// Writes and trusts nothing while it is current or off, so it is cheap
     /// enough for every rediscovery tick.
     fn reclaim(&self) {
+        let _mutation = self.mutation.lock().unwrap_or_else(|err| err.into_inner());
         if self.applies() && self.wanted() && !self.current() {
             self.refresh_here();
         }
@@ -1142,6 +1152,50 @@ mod tests {
         }
         files.sort();
         files
+    }
+
+    #[test]
+    fn a_refresh_overlapping_off_leaves_the_hook_off() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join(".codex");
+        std::fs::create_dir(&codex_home).unwrap();
+        let deadline = std::time::Duration::from_secs(5);
+        let (entered, removing) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        let (settings, trusted, inbox) = settings(home.path());
+        let settings = settings
+            .with_state_dir(home.path().join("app-data"))
+            .with_untrust(move |_, _, edit| {
+                entered.send(()).unwrap();
+                blocked.lock().unwrap().recv_timeout(deadline).unwrap();
+                edit()
+            });
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+
+        std::thread::scope(|scope| {
+            let off = scope.spawn(|| settings.set(SETTING, &json!(false)));
+            removing.recv_timeout(deadline).unwrap();
+            let (starting, started) = std::sync::mpsc::channel();
+            let settings_ref = &settings;
+            let refresh = scope.spawn(move || {
+                starting.send(()).unwrap();
+                settings_ref.refresh();
+            });
+            let start = started.recv_timeout(deadline);
+            let off_holds_lock = settings.mutation.try_lock().is_err();
+            release.send(()).unwrap();
+            start.unwrap();
+            assert!(off_holds_lock);
+            assert_eq!(off.join().unwrap(), Some(Ok(())));
+            refresh.join().unwrap();
+        });
+
+        assert_eq!(settings.desired().load(), Some(false));
+        assert_eq!(settings.get()[SETTING], json!(false));
+        assert!(!settings.hooks_file().exists());
+        assert!(!inbox.is_ready());
+        assert_eq!(trusted.lock().unwrap().len(), 1);
     }
 
     // The relay init end-to-end run on 2026-10-29: --uninstall left an empty

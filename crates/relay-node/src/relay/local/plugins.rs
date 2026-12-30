@@ -74,6 +74,24 @@ pub fn plugins_with_options(
     install_unasked: bool,
     sources: crate::relay::session_sources::SessionSources,
 ) -> Plugins {
+    assemble_plugins(
+        config,
+        agent_environment,
+        profile,
+        install_unasked,
+        sources,
+        local_config,
+    )
+}
+
+fn assemble_plugins(
+    config: &Config,
+    agent_environment: Option<claude::AgentEnvironment>,
+    profile: Option<ClientProfile>,
+    install_unasked: bool,
+    sources: crate::relay::session_sources::SessionSources,
+    load_local: impl FnOnce(&Config, &Path, &dyn Fn(&str) -> Option<String>) -> LocalConfig,
+) -> Plugins {
     let build = outbound::Build::of(&config.app_data_dir);
     let development = build.is_development();
     // Agent Relay itself: the one build that owns the integrations whose
@@ -95,7 +113,7 @@ pub fn plugins_with_options(
         .map(|clients| clients.agent_environment.clone())
         .or(agent_environment);
     let env = |key: &str| client_env.get(key).cloned();
-    let mut local = local_config(config, client_home, &env);
+    let mut local = load_local(config, client_home, &env);
     if clients.as_ref().is_some_and(|clients| !clients.safe) {
         return Plugins::default();
     }
@@ -330,6 +348,8 @@ pub fn plugins_with_options(
             .spawn(move || {
                 let pending = discovery.filter(|probe| probe.get().is_none());
                 stop_hook_settings.refresh();
+                // Wait outside hook settings serialization. Refresh reads
+                // the current choice again after the probe publishes.
                 if pending.is_some_and(|probe| probe.wait().is_some()) {
                     stop_hook_settings.refresh();
                 }
@@ -694,6 +714,83 @@ mod tests {
             push_timing: Default::default(),
             delivery_timing: Default::default(),
         }
+    }
+
+    #[test]
+    fn production_plugins_refresh_the_hook_when_codex_discovery_finishes_late() {
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::OnceLock;
+        use std::time::Instant;
+
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        let codex_home = home.path().join(".codex");
+        std::fs::create_dir(&codex_home).unwrap();
+
+        let probe = std::env::current_exe().unwrap();
+        let hook_command = codex::stop_hook::CodexStopHookSettings::command_for_build(
+            &probe,
+            &outbound::Build::Production,
+            Path::new(""),
+        );
+        let hooks = json!({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": hook_command}
+        ]}]}});
+        std::fs::write(codex_home.join("hooks.json"), hooks.to_string()).unwrap();
+        // Force the initial pass to finish without invoking any host Codex.
+        // The hook remains wanted but won't report ready until a retry.
+        let rules = codex_home.join("rules");
+        std::fs::write(&rules, "blocks rules directory creation").unwrap();
+
+        let cli = home.path().join("late-codex");
+        let listed = json!({"id": 2, "result": {"data": [{"hooks": [
+            {"eventName": "stop", "command": hook_command, "trustStatus": "trusted"},
+            {"eventName": "postToolUse", "command": hook_command, "trustStatus": "trusted"}
+        ]}]}});
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\nread -r init\ncat <<'JSON'\n{{\"id\":1,\"result\":{{}}}}\nJSON\nread -r initialized\nread -r list\ncat <<'JSON'\n{listed}\nJSON\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let discovery = Arc::new(OnceLock::new());
+        let plugins = assemble_plugins(
+            &config,
+            None,
+            None,
+            false,
+            Default::default(),
+            |config, home, env| {
+                let mut local = local_config(config, home, env);
+                local.codex.executable = None;
+                local.codex.startup_executable = Some(discovery.clone());
+                local
+            },
+        );
+        let key = codex::stop_hook::SETTING;
+        let hook = plugins
+            .settings
+            .iter()
+            .find(|s| s.get().contains_key(key))
+            .unwrap();
+        let wait_for = |enabled| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while hook.get()[key] != json!(enabled) {
+                assert!(
+                    Instant::now() < deadline,
+                    "Codex hook did not become {enabled}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(false);
+        std::fs::remove_file(rules).unwrap();
+        discovery.set(Some(cli)).unwrap();
+        wait_for(true);
     }
 
     #[test]
