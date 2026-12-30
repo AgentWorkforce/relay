@@ -51,6 +51,7 @@ const ALIAS_PREFIX: &str = "agent-relay-probe-";
 pub(crate) struct ProviderHookTarget {
     pub home: PathBuf,
     pub socket: Option<PathBuf>,
+    pub build: Build,
     private: bool,
 }
 
@@ -69,15 +70,23 @@ pub(crate) fn provider_hook_target(legacy_dev: bool) -> Option<ProviderHookTarge
         &crate::relay::paths::home().ok()?,
         run_as().as_deref(),
         legacy_dev,
+        &|key| std::env::var(key).ok(),
     )
 }
 
 /// A managed Dev probe needs its private profile record. If that record
 /// disappears or Dev is down, its hooks must never fall back to production.
+///
+/// Every other hook asks the build that installed its helper: that build's
+/// pointer, else its own default socket when it exists (a running core
+/// whose pointer was not written, or was removed and not yet put back).
+/// Another build's pointer or socket is never tried in its place. `env`
+/// only places that default socket; `AGENT_RELAY_SOCKET` is not read.
 fn provider_hook_target_at(
     home: &Path,
     probe: Option<&Path>,
     legacy_dev: bool,
+    env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<ProviderHookTarget> {
     let private = !legacy_dev
         && probe.and_then(Path::file_stem) == Some(std::ffi::OsStr::new(DEVELOPMENT_PROBE_STEM));
@@ -86,24 +95,31 @@ fn provider_hook_target_at(
     } else {
         home.to_path_buf()
     };
-    let build = if private || legacy_dev {
-        Build::Development
+    let (build, socket) = if private || legacy_dev {
+        let build = Build::Development;
+        let socket = pointed_socket(home, &build).ok();
+        (build, socket)
     } else {
         // Managed hooks do not carry a socket argument. Bind the hook to the
         // build that installed its helper, just as session commands do.
-        Lookup {
+        let lookup = Lookup {
             home,
-            env: &|_| None,
+            env,
             executable: probe.map(Path::to_path_buf),
             uid: crate::relay::peer::current_uid(),
-        }
-        .installed()
-        .map(|installed| installed.build)
-        .unwrap_or(Build::Production)
+        };
+        let (build, known) = match lookup.installed() {
+            Some(installed) => (installed.build, installed.app_data_dir),
+            None => (Build::Production, None),
+        };
+        let data = known.or_else(|| lookup.data_dir_of(&build));
+        let socket = lookup.socket_of(&build, data.as_deref()).ok();
+        (build, socket)
     };
     Some(ProviderHookTarget {
         home: client_home,
-        socket: pointed_socket(home, &build).ok(),
+        socket,
+        build,
         private,
     })
 }
@@ -303,6 +319,20 @@ impl Lookup<'_> {
         Err(looked)
     }
 
+    /// Where `build` keeps its data when nothing says: Agent Relay's own
+    /// default directory, or a profile build's beside it
+    /// (`com.agentrelay.desktop.<id>`). A hashed profile id does not give
+    /// its directory's name back, and Agent Relay Dev is told its own.
+    fn data_dir_of(&self, build: &Build) -> Option<PathBuf> {
+        let stock = app_store::default_data_dir(self.env, self.home);
+        let directory = match build {
+            Build::Production => stock,
+            Build::Profile(id) => stock.parent()?.join(format!("{}.{id}", app_store::APP_ID)),
+            Build::Development => return None,
+        };
+        (Build::of(&directory) == *build).then_some(directory)
+    }
+
     /// Step 4: the build that installed this probe, if its place tells.
     pub fn installed(&self) -> Option<Installed> {
         let run_as = self.executable.as_deref()?;
@@ -467,6 +497,22 @@ mod tests {
             default_socket(&env, &self.data_base().join(name), 501)
         }
 
+        /// The hook target of `probe`, in the fixture's environment.
+        fn hook(&self, probe: Option<&Path>, legacy_dev: bool) -> Option<ProviderHookTarget> {
+            let env = |key: &str| self.env.get(key).cloned();
+            provider_hook_target_at(&self.home(), probe, legacy_dev, &env)
+        }
+
+        /// `default_socket` as a hook finds it: for this process's user.
+        fn hook_default_socket(&self, name: &str) -> PathBuf {
+            let env = |key: &str| self.env.get(key).cloned();
+            default_socket(
+                &env,
+                &self.data_base().join(name),
+                crate::relay::peer::current_uid(),
+            )
+        }
+
         fn pointer(&self, name: &str, socket: &Path) {
             let directory = pointer_directory(&self.home());
             std::fs::create_dir_all(&directory).unwrap();
@@ -517,7 +563,7 @@ mod tests {
             &install_record(&probe).unwrap(),
             &serde_json::json!({"app_data_dir": data, "provider_home": clients}).to_string(),
         );
-        let target = provider_hook_target_at(&home, Some(&probe), false).unwrap();
+        let target = fixture.hook(Some(&probe), false).unwrap();
         assert_eq!(target.home, clients);
         assert_eq!(target.socket.as_deref(), Some(dev.as_path()));
         #[cfg(unix)]
@@ -525,15 +571,14 @@ mod tests {
             let alias = fixture.root.path().join("alias");
             std::os::unix::fs::symlink(&data, &alias).unwrap();
             let invoked = alias.join(probe.strip_prefix(&data).unwrap());
-            let target = provider_hook_target_at(&home, Some(&invoked), false).unwrap();
+            let target = fixture.hook(Some(&invoked), false).unwrap();
             assert_eq!(target.home, clients);
             assert_eq!(target.socket.as_deref(), Some(dev.as_path()));
         }
-        let production =
-            provider_hook_target_at(&home, Some(&fixture.loose_probe()), false).unwrap();
+        let production = fixture.hook(Some(&fixture.loose_probe()), false).unwrap();
         assert_eq!(production.home, home);
         assert_eq!(production.socket.as_deref(), Some(stock.as_path()));
-        let legacy = provider_hook_target_at(&home, None, true).unwrap();
+        let legacy = fixture.hook(None, true).unwrap();
         assert_eq!(legacy.home, home);
         assert_eq!(legacy.socket.as_deref(), Some(dev.as_path()));
     }
@@ -547,17 +592,61 @@ mod tests {
         fixture.pointer("relay-socket", &stock);
         let probe = fixture.bundled_probe("com.agentrelay.desktop.aae2e");
 
-        let missing = provider_hook_target_at(&home, Some(&probe), false).unwrap();
+        let missing = fixture.hook(Some(&probe), false).unwrap();
         assert!(missing.socket.is_none(), "profile must not use production");
 
         fixture.pointer("relay-socket.aae2e", &profile);
-        let target = provider_hook_target_at(&home, Some(&probe), false).unwrap();
+        let target = fixture.hook(Some(&probe), false).unwrap();
         assert_eq!(target.home, home);
         assert_eq!(target.socket.as_deref(), Some(profile.as_path()));
 
         let production = fixture.bundled_probe("com.agentrelay.desktop");
-        let target = provider_hook_target_at(&home, Some(&production), false).unwrap();
+        let target = fixture.hook(Some(&production), false).unwrap();
         assert_eq!(target.socket.as_deref(), Some(stock.as_path()));
+    }
+
+    #[test]
+    fn a_hook_without_a_pointer_asks_only_its_own_builds_default_socket() {
+        let fixture = Fixture::new();
+        // Agent Relay is running, pointer and socket both.
+        let stock = fixture.hook_default_socket("com.agentrelay.desktop");
+        fixture.file(&stock, "");
+        fixture.pointer("relay-socket", &stock);
+        let socket_of = |probe: &Path| fixture.hook(Some(probe), false).unwrap().socket;
+
+        // A bundled profile build with neither: nothing, never Agent Relay's.
+        let bundled = fixture.bundled_probe("com.agentrelay.desktop.aae2e");
+        assert_eq!(socket_of(&bundled), None);
+        // Its own default socket answers when its pointer is missing.
+        let own = fixture.hook_default_socket("com.agentrelay.desktop.aae2e");
+        fixture.file(&own, "");
+        assert_eq!(socket_of(&bundled), Some(own));
+        // Its pointer still comes first.
+        fixture.pointer("relay-socket.aae2e", Path::new("/aae2e/relay.sock"));
+        assert_eq!(
+            socket_of(&bundled).as_deref(),
+            Some(Path::new("/aae2e/relay.sock"))
+        );
+
+        // A profile named only by its alias keeps its data beside Agent
+        // Relay's.
+        let bin = fixture.root.path().join("bin");
+        let alias = fixture.file(&bin.join("agent-relay-probe-acme"), "");
+        assert_eq!(socket_of(&alias), None);
+        let acme = fixture.hook_default_socket("com.agentrelay.desktop.acme");
+        fixture.file(&acme, "");
+        assert_eq!(socket_of(&alias), Some(acme));
+        // A hashed id does not name its directory: its pointer only.
+        let hashed = fixture.file(&bin.join("agent-relay-probe-_0123456789ab"), "");
+        assert_eq!(
+            fixture.hook(Some(&hashed), false).unwrap().build,
+            Build::Profile("_0123456789ab".into())
+        );
+        assert_eq!(socket_of(&hashed), None);
+
+        // Agent Relay's own hook does the same with its own socket.
+        std::fs::remove_file(pointer_directory(&fixture.home()).join("relay-socket")).unwrap();
+        assert_eq!(socket_of(&fixture.loose_probe()), Some(stock));
     }
 
     #[test]
@@ -568,19 +657,19 @@ mod tests {
         let data = fixture.root.path().join("com.agentrelay.desktop.dev");
         let probe = fixture.file(&data.join("mcp/bin").join(DEVELOPMENT_PROBE_STEM), "");
         let record = install_record(&probe).unwrap();
-        assert!(provider_hook_target_at(&home, Some(&probe), false).is_none());
+        assert!(fixture.hook(Some(&probe), false).is_none());
         fixture.file(
             &record,
             &serde_json::json!({"app_data_dir": data, "provider_home": home}).to_string(),
         );
-        assert!(provider_hook_target_at(&home, Some(&probe), false).is_none());
+        assert!(fixture.hook(Some(&probe), false).is_none());
         let clients = data.join("mcp/clients");
         std::fs::create_dir_all(&clients).unwrap();
         fixture.file(
             &record,
             &serde_json::json!({"app_data_dir": data, "provider_home": clients}).to_string(),
         );
-        let target = provider_hook_target_at(&home, Some(&probe), false).unwrap();
+        let target = fixture.hook(Some(&probe), false).unwrap();
         assert_eq!(target.home, clients);
         assert!(target.socket.is_none());
     }

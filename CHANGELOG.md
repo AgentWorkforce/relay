@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): ask a hook&#39;s own default socket when its pointer is missing (#2581, wilson-swe, 2026-12-30)
 - fix(deps): upgrade tar to 8 and patch css-what and parse5 (#2545, willwashburn, 2026-12-29)
 - fix(connect): poll for approval without waiting for the browser (#2426, DivyamTalwar, 2026-12-29)
 - fix(cli): show safe cloud failure details (#1848, OmkarBansod02, 2026-12-29)
