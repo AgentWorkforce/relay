@@ -1,6 +1,6 @@
 //! Keep optional macOS CLI discovery off the daemon's startup thread.
 
-use super::{resolve_executable, CodexConfig};
+use super::config::{resolve_executable, CodexConfig};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
