@@ -47,6 +47,7 @@ mod native_settlement;
 mod person_alert;
 pub mod policy;
 mod recheck;
+mod reply_routes;
 pub(crate) mod session_text;
 mod stuck;
 mod timing;
@@ -1741,11 +1742,8 @@ impl Core {
         // The command, when present, is already in `text`. A Muse courier
         // can sit inside this call for the whole receipt window after the prompt is visible.
         let manual = hint.is_some();
-        if registration.target.kind == SessionKind::Aside {
-            self.authorize_bridge_reply(registration, delivery);
-        } else if manual || source == session_text::InputSource::Owner {
-            self.authorize_dm_reply(registration, delivery);
-        }
+        let commanded = manual || source == session_text::InputSource::Owner;
+        self.authorize_replies(registration, delivery, commanded);
         // Whether this injection's outcome is journalled is decided before it
         // starts, so a hold lifted meanwhile cannot drop the marker of a
         // message injected under it.

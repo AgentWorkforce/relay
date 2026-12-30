@@ -38,7 +38,6 @@ use crate::relay::connect_presence::RosterEntry;
 use crate::relay::daemon::Core;
 use crate::relay::links::Endpoint;
 use crate::relay::peer::current_uid;
-use crate::relay::process::ProcessInfo;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::sdk_gaps;
 use crate::relay::sessions::{CallerMiss, DiscoveredSession, UnreadableSessionFile};
@@ -59,6 +58,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod aside;
 mod caller;
 pub(crate) use caller::WAIT as CALLER_CONTEST_WAIT;
 pub mod channels;
@@ -76,10 +76,12 @@ mod mobile_handoff_result;
 pub(crate) mod owner_question;
 mod question;
 mod send_files;
+mod send_token;
 pub(crate) mod send_trace;
 mod session_routes;
 mod settings;
 mod socket_path;
+pub use aside::ASIDE_SESSION_HEADER;
 pub(crate) use caller::caller_session;
 use connect_send::ConnectSendKey;
 pub use hints::shell_quote;
@@ -91,6 +93,7 @@ pub use hints::{fetch_hint, reply_hint, reply_hint_with_token};
 use http::connection;
 pub use http::payload;
 use send_files::{requested_files, upload_files};
+pub(crate) use send_token::with_send_token;
 pub use session_routes::SESSION_ROUTES;
 pub(crate) use socket_path::is_development;
 #[cfg(test)]
@@ -534,16 +537,7 @@ impl Outbound {
             )
         })?;
         if let Some(claimed) = request.header(ASIDE_SESSION_HEADER) {
-            if !ASIDE_ROUTES.contains(&(request.method.as_str(), request.path.as_str())) {
-                return Err(OutboundError::new(
-                    403,
-                    "aside_route_not_allowed",
-                    "An Aside chat's bridge can use only GET /whoami, GET /agents and POST /send.",
-                ));
-            }
-            return ASIDE_CLAIM
-                .scope(claimed.to_string(), Box::pin(self.route(pid, uid, request)))
-                .await;
+            return self.aside_route(pid, uid, request, claimed).await;
         }
         // Boxed: every route's state lives on the heap, so a caller (a
         // connection task, a test driving many requests) holds only a
@@ -685,13 +679,11 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
-        if let Ok(claimed) = ASIDE_CLAIM.try_with(Clone::clone) {
+        if let Some(claimed) = aside::claimed() {
             return self.aside_caller(pid, claimed).await;
         }
         let give_up = tokio::time::Instant::now() + caller::WAIT;
-        let has_token = SEND_TOKEN
-            .try_with(|token| token.is_some())
-            .unwrap_or(false);
+        let has_token = send_token::carried().is_some();
         let original = if has_token {
             let directory = self.core.plugins.sessions.clone();
             tokio::task::spawn_blocking(move || directory.caller_process(pid))
@@ -750,75 +742,6 @@ impl Outbound {
                 Err(OutboundError::not_a_session())
             }
         }
-    }
-
-    /// The registered Aside chat the bridge `pid` says it acts for. A request
-    /// that makes a claim is that chat's or nobody's: a claim that does not
-    /// check out never falls back to who the caller is otherwise.
-    async fn aside_caller(
-        &self,
-        pid: i32,
-        claimed: String,
-    ) -> Result<DiscoveredSession, OutboundError> {
-        let directory = self.core.plugins.sessions.clone();
-        if let Some(reason) = directory.aside_bridge_unsupported() {
-            return Err(OutboundError::new(403, "aside_not_supported", reason));
-        }
-        let session =
-            tokio::task::spawn_blocking(move || directory.aside_bridge_caller(pid, &claimed))
-                .await
-                .ok()
-                .flatten()
-                .ok_or_else(|| {
-                    OutboundError::new(
-                        403,
-                        "aside_session_not_verified",
-                        "Agent Relay could not verify that this comes from an Aside chat with a \
-                         turn running now.",
-                    )
-                })?;
-        let registered = self
-            .core
-            .store
-            .read(|store| store.registration_for(&session.target).is_some());
-        if !registered {
-            return Err(OutboundError::new(
-                403,
-                "not_a_relay_session",
-                "This Aside chat is not on the relay. The person can turn it on in the Agent \
-                 Relay app.",
-            ));
-        }
-        Ok(session)
-    }
-
-    /// The session a send token names (`relay::session_tokens`), for a
-    /// caller the kernel leaves unattributed: only on a send route that
-    /// carried one (`SEND_TOKEN`), only while `session_send_tokens` is on,
-    /// only for the registration the token was minted for, and only when
-    /// that session is one the caller's own host process holds
-    /// (`SessionDirectory::caller_among_held`). Anything else names nobody.
-    async fn token_caller(&self, original: Option<ProcessInfo>) -> Option<DiscoveredSession> {
-        let original = original?;
-        let token = SEND_TOKEN.try_with(Clone::clone).ok().flatten()?;
-        if !crate::relay::session_tokens::well_formed(&token)
-            || !self.core.store.read(|store| store.session_send_tokens_on())
-        {
-            return None;
-        }
-        let (target, agent_id) = self.core.session_tokens.target_of(&token)?;
-        let current = self
-            .core
-            .store
-            .read(|store| store.registration_for(&target).map(|r| r.agent_id.clone()));
-        if current.as_deref() != Some(agent_id.as_str()) {
-            return None;
-        }
-        let directory = self.core.plugins.sessions.clone();
-        tokio::task::spawn_blocking(move || directory.caller_among_held(original, &target))
-            .await
-            .ok()
-            .flatten()
     }
 
     async fn connect_join(
@@ -2994,32 +2917,6 @@ impl Outbound {
         self.admit(&session.target.key())?;
         self.setup.handle(&session, route, request).await
     }
-}
-
-/// Names the Aside chat a request comes from, sent by the bridge Aside's
-/// daemon starts. Its value is only a claim (`Outbound::aside_caller`).
-pub const ASIDE_SESSION_HEADER: &str = "x-relay-aside-session";
-
-/// Everything a claimed Aside chat may do here. It cannot register itself:
-/// only the person puts an Aside chat on the relay.
-const ASIDE_ROUTES: [(&str, &str); 3] = [("GET", "/whoami"), ("GET", "/agents"), ("POST", "/send")];
-
-tokio::task_local! {
-    /// The Aside chat the request claims to come from, for `identify`.
-    static ASIDE_CLAIM: String;
-}
-
-tokio::task_local! {
-    /// The send token a send route's request carried, for `identify`.
-    static SEND_TOKEN: Option<String>;
-}
-
-/// Runs `body` with `token` as the send token `identify` may use.
-pub(crate) async fn with_send_token<T>(
-    token: Option<String>,
-    body: impl std::future::Future<Output = T>,
-) -> T {
-    SEND_TOKEN.scope(token, body).await
 }
 
 /// Reads one HTTP/1.1 request; `None` when the peer closed without one (a

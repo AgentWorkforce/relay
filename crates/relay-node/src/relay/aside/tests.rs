@@ -227,10 +227,8 @@ fn only_chats_the_person_started_are_listed_and_only_while_aside_runs() {
     assert!(row.live);
     assert_eq!(row.title, "Plan a trip");
     assert!(row.target.is_valid());
-    assert_eq!(
-        archived_ids(&world.config, &[CHAT, "archived-chat"]),
-        HashSet::from(["archived-chat".to_string()])
-    );
+    assert!(archived(&world.config, "archived-chat"));
+    assert!(!archived(&world.config, CHAT));
 
     let on_relay = |id: &str| present(&world.config, &world.table, UID, id);
     assert!(on_relay(CHAT));
@@ -852,5 +850,8 @@ fn work_is_the_newest_turn_and_unknown_while_aside_cannot_say() {
     let world = bridged();
     world.table.trusted_aside.lock().unwrap().clear();
     assert_eq!(work(&world), None);
-    assert_eq!(in_turn(&world.config, &world.table, UID, "another-chat"), None);
+    assert_eq!(
+        in_turn(&world.config, &world.table, UID, "another-chat"),
+        None
+    );
 }

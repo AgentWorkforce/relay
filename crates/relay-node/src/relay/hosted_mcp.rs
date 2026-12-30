@@ -237,7 +237,7 @@ pub fn valid_declaration(value: &str) -> bool {
 }
 
 /// A value placed inside a quoted tool argument: one line, no quotes.
-fn argument(value: &str) -> String {
+pub(crate) fn argument(value: &str) -> String {
     one_line(value).replace('"', "'")
 }
 
@@ -417,19 +417,6 @@ pub fn copilot_reply_hint(
         }
     };
     Some(format!("{hint}\n{route}"))
-}
-
-/// The lines telling an Aside chat how to answer a channel post. It cannot
-/// reach the session socket and runs no hosted MCP; the one thing it may
-/// have is Agent Relay's bridge in Aside, whose server has this same name
-/// (docs/harnesses/aside.md) and which can post but not leave a channel.
-pub fn aside_channel_lines(channel: &str, thread_id: &str) -> String {
-    let (channel, thread) = (argument(channel), argument(thread_id));
-    format!(
-        "[reply: in #{channel} with post_relay_channel channel=\"{channel}\" thread_id=\"{thread}\" \
-         ({MCP} MCP), if this chat has that tool; DM the author with send_relay_message only if it \
-         is private. Without that tool this post cannot be answered from here.]\n{ROUTE_LINE}"
-    )
 }
 
 /// How a session answers channel posts, by what it can use.

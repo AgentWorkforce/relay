@@ -48,7 +48,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod answer;
 mod bridge;
+mod channel;
 mod journal;
 mod opener;
 mod platform;
@@ -57,7 +59,9 @@ mod program_tests;
 #[cfg(all(test, unix))]
 mod tests;
 
+pub use answer::final_answer;
 pub use bridge::bridge_session;
+pub use channel::channel_lines;
 pub use opener::{MayOpen, Opener};
 pub use platform::Platform;
 
@@ -392,14 +396,9 @@ pub fn in_turn(config: &AsideConfig, table: &dyn ProcessTable, uid: u32, id: &st
     running(config, table, uid).then_some(open)
 }
 
-/// The ones of `ids` the person archived in Aside.
-pub fn archived_ids(config: &AsideConfig, ids: &[&str]) -> HashSet<String> {
-    ids.iter()
-        .filter(|id| {
-            find(config, id).is_ok_and(|found| found.is_some_and(|(_, _, chat)| chat.archived))
-        })
-        .map(|id| id.to_string())
-        .collect()
+/// Whether the person archived the chat `id` in Aside.
+pub fn archived(config: &AsideConfig, id: &str) -> bool {
+    find(config, id).is_ok_and(|found| found.is_some_and(|(_, _, chat)| chat.archived))
 }
 
 /// Where a message Aside took is now.
@@ -648,83 +647,4 @@ fn observe(
         // Taken out of the queue by hand, or never seen at all.
         Ok(Place::Nowhere) | Err(_) => doubt(),
     }
-}
-
-/// The chat's answer to the message `reference`: the final text of the one
-/// turn that message started, once that turn finished by itself. `None` for
-/// a turn that carries anything else the person or another agent said, was
-/// stopped, or is recorded in a way this does not know.
-pub fn final_answer(config: &AsideConfig, id: &str, reference: &str) -> Option<String> {
-    if !is_session_id(id) || reference.is_empty() {
-        return None;
-    }
-    let (_, connection, chat) = find(config, id).ok()??;
-    if !chat.personal {
-        return None;
-    }
-    let mut statement = connection
-        .prepare(
-            "SELECT user_message, final_assistant_message, steering_messages, trailing_messages, \
-             finished_at IS NOT NULL AND aborted_at IS NULL FROM session_turns \
-             WHERE session_id = ?1 AND user_message LIKE ?2 LIMIT 2",
-        )
-        .ok()?;
-    type Turn = (String, Option<String>, String, String, bool);
-    let turns = statement
-        .query_map([id, &format!("%ref {reference}]%")], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        })
-        .ok()?
-        .collect::<rusqlite::Result<Vec<Turn>>>()
-        .ok()?;
-    let [(user, Some(assistant), steering, trailing, true)] = turns.as_slice() else {
-        return None;
-    };
-    let array = |text: &str| serde_json::from_str::<Vec<Value>>(text).ok();
-    if !array(steering)?.is_empty() || !array(trailing)?.is_empty() {
-        return None;
-    }
-    let mut said = Vec::new();
-    for message in array(user)? {
-        match message["role"].as_str()? {
-            "user" => said.push(text_of(&message["content"])?),
-            "system-message" => {}
-            _ => return None,
-        }
-    }
-    let [said] = said.as_slice() else {
-        return None;
-    };
-    if MessageRef::in_text(said).as_deref() != Some(reference) {
-        return None;
-    }
-    let assistant = array(assistant)?;
-    let last = assistant.last()?;
-    if last["role"] != "assistant" || last["stopReason"] != "stop" {
-        return None;
-    }
-    crate::relay::delivery::final_answer::capped(&text_of(&last["content"])?)
-}
-
-/// A message's text: a string, or text blocks and nothing else (thinking is
-/// left out).
-fn text_of(content: &Value) -> Option<String> {
-    if let Some(text) = content.as_str() {
-        return Some(text.to_string());
-    }
-    let mut texts = Vec::new();
-    for block in content.as_array()? {
-        match block["type"].as_str()? {
-            "text" => texts.push(block["text"].as_str()?),
-            "thinking" => {}
-            _ => return None,
-        }
-    }
-    Some(texts.join("\n"))
 }

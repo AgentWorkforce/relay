@@ -49,8 +49,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_SUCCESS, FILETIME, HANDLE, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileTime, GetFileType, GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, FILE_TYPE_DISK,
@@ -67,6 +66,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+mod listeners;
 
 /// How long a caller can wait for a slot and a walk of a process's handles.
 const OPEN_FILES_TIMEOUT: Duration = Duration::from_secs(5);
@@ -766,33 +767,6 @@ fn listener_table(family: u16) -> Option<Vec<u64>> {
     None
 }
 
-/// The processes listening on 127.0.0.1:`port`, from one read of the table
-/// `owns_tcp_listener` describes.
-fn ipv4_loopback_listeners(port: u16) -> Vec<u32> {
-    let Some(buffer) = listener_table(2) else {
-        return Vec::new();
-    };
-    let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
-    // SAFETY: a table GetExtendedTcpTable wrote; the row count is bounded by
-    // the buffer.
-    let rows = unsafe {
-        let table = buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
-        let room = (buffer.len() * 8).saturating_sub(std::mem::size_of::<u32>())
-            / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
-        let count = ((*table).dwNumEntries as usize).min(room);
-        std::slice::from_raw_parts(
-            std::ptr::addr_of!((*table).table).cast::<MIB_TCPROW_OWNER_PID>(),
-            count,
-        )
-    };
-    rows.iter()
-        .filter(|row| {
-            row.dwLocalAddr == loopback && u16::from_be((row.dwLocalPort & 0xffff) as u16) == port
-        })
-        .map(|row| row.dwOwningPid)
-        .collect()
-}
-
 /// What sysinfo read of one process, stamped `read_at`; `None` for a
 /// process without a start time (sysinfo lists it but read nothing).
 fn facts_of(process: &sysinfo::Process, read_at: u64) -> Option<Facts> {
@@ -1198,54 +1172,13 @@ impl ProcessTable for SystemProcesses {
 
     /// One read of the listener table, not one for each process.
     fn tcp_listener(&self, host: &str, port: u16) -> Option<i32> {
-        if host != "127.0.0.1" {
-            return self
-                .all_pids()
-                .into_iter()
-                .find(|pid| self.owns_tcp_listener(*pid, host, port));
-        }
-        ipv4_loopback_listeners(port)
+        listeners::owners(host, port)
             .into_iter()
             .find_map(|pid| i32::try_from(pid).ok())
     }
 
     fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {
-        let Ok(pid) = u32::try_from(pid) else {
-            return false;
-        };
-        // GetExtendedTcpTable is queried with OWNER_PID_LISTENER, so every
-        // returned row is a listener. Do not re-filter dwState: Windows 11
-        // can return zero or unrelated states even in this listener-only
-        // table. Ownership and the exact loopback endpoint still must match.
-        // The table keeps ports in network byte order in the low 16 bits.
-        let port_of = |raw: u32| u16::from_be((raw & 0xffff) as u16);
-        match host {
-            "127.0.0.1" => ipv4_loopback_listeners(port).contains(&pid),
-            "::1" => {
-                let Some(buffer) = listener_table(23) else {
-                    return false;
-                };
-                let mut loopback = [0u8; 16];
-                loopback[15] = 1;
-                // SAFETY: as above, for the IPv6 table.
-                let rows = unsafe {
-                    let table = buffer.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID;
-                    let room = (buffer.len() * 8).saturating_sub(std::mem::size_of::<u32>())
-                        / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
-                    let count = ((*table).dwNumEntries as usize).min(room);
-                    std::slice::from_raw_parts(
-                        std::ptr::addr_of!((*table).table).cast::<MIB_TCP6ROW_OWNER_PID>(),
-                        count,
-                    )
-                };
-                rows.iter().any(|row| {
-                    row.dwOwningPid == pid
-                        && row.ucLocalAddr == loopback
-                        && port_of(row.dwLocalPort) == port
-                })
-            }
-            _ => false,
-        }
+        u32::try_from(pid).is_ok_and(|pid| listeners::owners(host, port).contains(&pid))
     }
 
     /// Any running process. Windows cannot tell from outside whether another

@@ -780,17 +780,7 @@ impl LocalSessions {
             if let Some(file) = claude.unreadable.iter().find(|f| own && f.pid == current) {
                 return Err(CallerMiss::Unreadable(file.clone()));
             }
-            // Aside's daemon runs every chat of the person's, so nothing in
-            // the kernel says which one a process under it serves: it is no
-            // one chat, and never the person.
-            if own && crate::relay::aside::is_daemon(table, current) {
-                return Err(CallerMiss::Unattributed);
-            }
-            if own && lock_held::unattributed_runtime(table, current, stop_at_grok_leaders) {
-                crate::relay::diagnostics::attribution_refused(
-                    pid,
-                    "caller_walk_unattributed_runtime",
-                );
+            if own && lock_held::shared_runtime(table, pid, current, stop_at_grok_leaders) {
                 return Err(CallerMiss::Unattributed);
             }
             // The nearest OpenCode process must vouch for the shell's
@@ -2547,9 +2537,7 @@ impl Injector for LocalInjector {
             SessionKind::Copilot => {
                 crate::relay::copilot::final_answer(&self.config.copilot, &target.id, message_ref)
             }
-            SessionKind::Aside => {
-                crate::relay::aside::final_answer(&self.config.aside, &target.id, message_ref)
-            }
+            SessionKind::Aside => self.aside_answer(target, message_ref),
             SessionKind::Antigravity => crate::relay::antigravity::final_answer(
                 &self.config.antigravity,
                 &target.id,
@@ -2562,36 +2550,8 @@ impl Injector for LocalInjector {
             SessionKind::ClaudeTerminal => {
                 claude::final_answer(&self.config.claude, &*self.table, &target.id, message_ref)
             }
-            // Muse answers the courier that delivered the message; its reply,
-            // or its final text, is read from its session log. A Paseo serve
-            // keeps that log in its own store. Remember the store while the
-            // process is open. After it exits, a remembered log is the only
-            // one read, including when its turn has not ended yet.
             SessionKind::MuseOpen if self.config.muse_open => {
-                let open = crate::relay::muse::open_session(
-                    &self.config.muse,
-                    &*self.table,
-                    self.config.uid,
-                    &target.id,
-                );
-                if let (Some(journal), Some(open)) = (&self.config.existing_muse_journal, &open) {
-                    crate::relay::muse::remember_store(journal, &target.id, &open.store);
-                }
-                let store = match open {
-                    Some(open) => open.store,
-                    None => self
-                        .config
-                        .existing_muse_journal
-                        .as_deref()
-                        .and_then(|journal| {
-                            crate::relay::muse::remembered_store(journal, &target.id)
-                        })
-                        .filter(|store| {
-                            crate::relay::muse::session_log(store, &target.id).is_some()
-                        })
-                        .unwrap_or_else(|| self.config.muse.clone()),
-                };
-                crate::relay::muse::final_answer(&store, &target.id, message_ref)
+                self.muse_answer(target, message_ref)
             }
             _ => None,
         }
@@ -2666,11 +2626,13 @@ impl Injector for LocalInjector {
     }
 }
 
+mod aside;
 mod connect_codex;
 mod gateways;
 mod grok_caller;
 mod held_sessions;
 mod lock_held;
+mod muse_answer;
 mod nearest;
 mod notice_observe;
 #[cfg(test)]

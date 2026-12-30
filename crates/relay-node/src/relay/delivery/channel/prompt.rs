@@ -121,7 +121,7 @@ impl Core {
         });
         let access = self.relay_mcp_access(&registration.target);
         if kind == SessionKind::Aside && access != hosted_mcp::McpAccess::Declared {
-            return hosted_mcp::aside_channel_lines(channel, thread);
+            return crate::relay::aside::channel_lines(channel, thread);
         }
         let server = self.hosted_mcp_server(kind);
         let lines = ChannelReply {

@@ -27,6 +27,7 @@ macro_rules! put_back {
     }};
 }
 
+mod flags;
 pub mod harnesses;
 pub use harnesses::HarnessSettings;
 
@@ -722,50 +723,16 @@ impl Core {
             return Ok(());
         };
         let changed = |key: &str| changes.get(key).and_then(Value::as_bool).is_some();
-        let [allow, auto, show, general, mobile_handoff, native_continuation, teammate_input, connect, pi_auto, opencode_auto, send_tokens, open_aside] =
-            crate::relay::store_settings::STORE_SETTINGS.map(changed);
+        let changed = crate::relay::store_settings::STORE_SETTINGS.map(changed);
         let (handoff, continuation, spawning) = self
             .store
             .update(|store| {
-                if allow {
-                    put_back!(store, write, allow_self_registration);
-                }
-                if auto {
-                    put_back!(store, write, auto_activate);
-                }
-                if show {
-                    put_back!(store, write, show_relay_messages);
-                }
-                if general {
-                    put_back!(store, write, extras.auto_join_general);
-                }
-                if teammate_input {
-                    put_back!(store, write, extras.teammate_native_input);
-                }
-                if connect {
-                    put_back!(store, write, extras.connect_detected_tools);
-                }
-                if pi_auto {
-                    put_back!(store, write, extras.pi_auto_activate);
-                }
-                if opencode_auto {
-                    put_back!(store, write, extras.opencode_auto_activate);
-                }
-                if send_tokens {
-                    put_back!(store, write, extras.session_send_tokens);
-                }
-                if open_aside {
-                    put_back!(store, write, extras.aside_open_to_deliver);
-                }
+                let (handoff, continuation) = flags::put_back(store, write, changed);
                 let spawning = spawn.restore(store, write);
                 if spawning && (spawn.share_usage.is_some() || spawn.accept.is_some()) {
                     self.clear_subscription_usage();
                 }
-                (
-                    mobile_handoff && put_back!(store, write, mobile_claude_handoff),
-                    native_continuation && put_back!(store, write, mobile_native_continuation),
-                    spawning,
-                )
+                (handoff, continuation, spawning)
             })
             .map_err(|e| RpcError::store(&e))?;
         if handoff {

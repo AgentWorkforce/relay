@@ -85,58 +85,6 @@ fn owner_delegate_lapsed_outcome(already_held: bool) -> crate::relay::inject::In
 }
 
 impl Core {
-    /// Allows `message_id` as a reply parent before the prompt is handed
-    /// over. Injection can return only after the session has already read
-    /// the command, and `/send` rejects a parent that is not recorded yet.
-    /// Allows a DM's reply before its prompt is handed over, and for a DM
-    /// from the agent that spawned the session also queues the automatic
-    /// answer now: a socket DM the session sends while injection is still
-    /// running must find it to claim it, or the requester gets two answers.
-    pub(super) fn authorize_dm_reply(&self, registration: &Registration, delivery: &Delivery) {
-        let prefix = self.machine_prefix.clone();
-        let _ = self.store.remember(|store| {
-            let owner = store.reply_owner(registration).clone();
-            if crate::relay::spawn::from_requester(&owner, delivery) {
-                store.record_reply_opportunity(delivery, &owner, true, &prefix);
-            } else {
-                store.record_reply_route_for(&owner.agent_id, delivery);
-            }
-        });
-    }
-
-    /// An Aside chat is shown no reply command, but its bridge may answer
-    /// while its turn runs. Its automatic answer is queued now too, so that
-    /// a bridge reply claims it and the sender gets one answer.
-    pub(super) fn authorize_bridge_reply(&self, registration: &Registration, delivery: &Delivery) {
-        let prefix = self.machine_prefix.clone();
-        let _ = self.store.remember(|store| {
-            let owner = store.reply_owner(registration).clone();
-            store.record_reply_route_for(&owner.agent_id, delivery);
-            store.record_reply_opportunity(delivery, &owner, false, &prefix);
-        });
-    }
-
-    pub(super) fn authorize_reply_parent(&self, registration: &Registration, message_id: &str) {
-        let _ = self.store.remember(|store| {
-            let owner = store.reply_owner(registration).agent_id.clone();
-            store.record_channel_reply_route(&owner, message_id);
-        });
-    }
-
-    /// A prompt that certainly never arrived must not stay replyable.
-    pub(super) fn revoke_reply_parent(&self, registration: &Registration, message_id: &str) {
-        let _ = self.store.remember(|store| {
-            let owner = store.reply_owner(registration).agent_id.clone();
-            store.forget_reply_route(&owner, message_id);
-            // Nor may an automatic answer queued for it before injection.
-            if let Some(replies) = store.replies.as_mut() {
-                replies.retain(|r| {
-                    r.agent_id != owner || r.message_id != message_id || r.claimed.is_some()
-                });
-            }
-        });
-    }
-
     /// The hand-over gate: `Waiting` when an organization hold that began
     /// after this delivery was admitted now holds it, so it stays queued and
     /// the next pass holds it for the person's approval like any held
