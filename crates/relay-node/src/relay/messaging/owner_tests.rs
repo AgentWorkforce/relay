@@ -274,7 +274,7 @@ async fn a_call_meant_for_the_last_account_never_reaches_relaycast() {
     core.send_as_person_for(Some(&owner("bob")), &skip(), "as bob", None)
         .await
         .unwrap();
-    core.send_as_person(&skip(), "unpinned", None)
+    core.send_as_person(&skip(), "unpinned", None, &[])
         .await
         .unwrap();
     let sent: Vec<String> = case

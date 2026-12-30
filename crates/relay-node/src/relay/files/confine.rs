@@ -3,7 +3,8 @@
 //! folder, and nothing hidden in them, nor anything under the places that
 //! hold credentials or Agent Relay's own data. It keeps a prompt-injected
 //! agent from mailing out what its harness would not otherwise show anyone.
-//! A file the person sends is not confined.
+//! A file the person sends is not confined to a project: [`PersonFiles`]
+//! refuses only Agent Relay's own data.
 
 use super::{read_opened_file, LocalFile, LocalFileError};
 use std::path::{Component, Path, PathBuf};
@@ -185,26 +186,243 @@ impl AgentFiles {
 /// Reads `path` for an agent's send: [`super::read_local_file`], from where
 /// `confine` allows only.
 pub fn read_agent_file(path: &str, confine: &AgentFiles) -> Result<LocalFile, LocalFileError> {
+    read_checked(path, |given| confine.check(given))
+}
+
+/// Where the person's own sends (`messages.send`) may read from: anywhere
+/// but Agent Relay's own data, which holds the sign-in and agent tokens the
+/// bridge sends with. The person picked each file in a file chooser, so
+/// neither the project rule nor hidden files apply. Files received on
+/// messages (`<app data>/attachments`) may be sent on.
+#[derive(Clone, Debug)]
+pub struct PersonFiles {
+    refused: Vec<PathBuf>,
+    /// A relay home at the home folder or above it: refusing everything
+    /// beneath it would refuse every file the person has, so only Agent
+    /// Relay's own state in it is refused, by name ([`relay_state`]).
+    named_in: Vec<PathBuf>,
+    received: PathBuf,
+}
+
+/// Agent Relay's own state, by file name, wherever it sits under a relay
+/// home that is the home folder or above it: sign-ins, workspace keys and
+/// agent tokens (`packages/cloud`, `packages/cli`, `relay::fleet`).
+const RELAY_STATE_FILES: &[&str] = &[
+    "cloud-auth.json",
+    "cloud-identity.json",
+    "workspaces.json",
+    "workspace-key.json",
+    "relaycast-credentials.json",
+    "relaycast-origins.json",
+    "agent-tokens.json",
+    "fleet-enrollments.json",
+    "cloud-workers.json",
+];
+
+/// Folders of Agent Relay's own state, refused with everything beneath them
+/// wherever they sit under such a relay home: Cloud worker state and the
+/// live CLI logins of worker runs (`cloud-workers/…/cli-logins/<run>`), and
+/// the fleet's node claims.
+const RELAY_STATE_FOLDERS: &[&str] = &["cloud-workers", "cli-logins", "node-claims"];
+
+/// Names too common to refuse at any depth, refused only directly in the
+/// relay home (a folder, with everything beneath it, or a file): its key
+/// folder and the fleet connection files, which carry an API key.
+const RELAY_HOME_ENTRIES: &[&str] = &["keys", "connection.json", "runtime.json"];
+
+/// Whether `relative`, a path under a relay home at or above the home
+/// folder, is Agent Relay's own state there.
+fn relay_state(relative: &Path) -> bool {
+    let names: Vec<_> = relative
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    let Some((file, folders)) = names.split_last() else {
+        return false;
+    };
+    // Its temporary copies and locks (`.cloud-auth.json.<pid>….tmp`,
+    // `cloud-auth.json.lock`) hold the same secrets.
+    let named = |name: &str| {
+        RELAY_STATE_FILES.iter().any(|state| {
+            let bare = name.strip_prefix('.').unwrap_or(name);
+            bare == *state || bare.starts_with(&format!("{state}."))
+        })
+    };
+    named(file)
+        || folders
+            .iter()
+            .any(|folder| RELAY_STATE_FOLDERS.contains(folder))
+        || names
+            .first()
+            .is_some_and(|first| RELAY_HOME_ENTRIES.contains(first))
+}
+
+impl PersonFiles {
+    /// On a computer whose home folder is `home`, whose app data is
+    /// `app_data_dir` and whose relay home (`$AGENT_RELAY_HOME`, else
+    /// `~/.agentworkforce/relay`, [`crate::relay::workspace::relay_home`])
+    /// is `relay_home`: it holds the CLI's Cloud sign-in and workspace keys.
+    pub fn new(home: &Path, app_data_dir: &Path, relay_home: &Path) -> PersonFiles {
+        let mut refused = vec![real(&home.join(".agentworkforce")), real(app_data_dir)];
+        let mut named_in = Vec::new();
+        let relay_home = real(relay_home);
+        if real(home).starts_with(&relay_home) {
+            named_in.push(relay_home);
+        } else {
+            refused.push(relay_home);
+        }
+        refused.sort();
+        refused.dedup();
+        PersonFiles {
+            refused,
+            named_in,
+            // The folder's own name, not where it may lead: a link there to
+            // a refused folder must not make that folder allowed.
+            received: real(app_data_dir).join(super::ATTACHMENTS_DIR),
+        }
+    }
+
+    /// The real file `given` names (links resolved), if the person may
+    /// attach it; else a sentence saying why not.
+    pub fn check(&self, given: &Path) -> Result<PathBuf, LocalFileError> {
+        let path = std::fs::canonicalize(given).map_err(|_| {
+            LocalFileError::Invalid(format!(
+                "{} is not a readable regular file.",
+                given.display()
+            ))
+        })?;
+        let refused = (self.refused.iter().any(|dir| path.starts_with(dir))
+            || self.named_in.iter().any(|home| {
+                path.strip_prefix(home)
+                    .is_ok_and(|relative| relay_state(relative))
+            }))
+            && !path.starts_with(&self.received);
+        if refused {
+            return Err(LocalFileError::NotAllowed(format!(
+                "{} is in Agent Relay's own data folder, which holds its sign-in; it cannot be attached.",
+                given.display()
+            )));
+        }
+        Ok(path)
+    }
+}
+
+/// Reads `path` for the person's send: [`super::read_local_file`], with
+/// links resolved and judged by where they lead ([`PersonFiles`]).
+pub fn read_person_file(path: &str, files: &PersonFiles) -> Result<LocalFile, LocalFileError> {
+    read_checked(path, |given| files.check(given))
+}
+
+/// Reads the absolute `path` once `check` has resolved it to the real file
+/// it may send. Once the file is open, `check` judges the open file itself,
+/// by the path the system holds for it, so the bytes read are from a file
+/// the policy allowed, however the path was swapped meanwhile.
+fn read_checked(
+    path: &str,
+    check: impl Fn(&Path) -> Result<PathBuf, LocalFileError>,
+) -> Result<LocalFile, LocalFileError> {
     let given = Path::new(path);
     if !given.is_absolute() {
         return Err(LocalFileError::Invalid(format!(
             "{path} is not an absolute path."
         )));
     }
-    let real = confine.check(given)?;
-    // Checked again once open: a file or folder swapped for a link since
-    // leads elsewhere now, or no longer to the file that was opened.
+    let real = check(given)?;
+    let changed = || {
+        LocalFileError::Invalid(format!(
+            "{} changed while Agent Relay was reading it; send it again.",
+            given.display()
+        ))
+    };
     read_opened_file(&real.to_string_lossy(), |file| {
-        let opened = file.try_clone().and_then(same_file::Handle::from_file);
-        let checked = same_file::Handle::from_path(&real);
-        match (confine.check(given)?, opened, checked) {
-            (again, Ok(opened), Ok(checked)) if again == real && opened == checked => Ok(()),
-            _ => Err(LocalFileError::Invalid(format!(
-                "{} changed while Agent Relay was reading it; send it again.",
-                given.display()
-            ))),
+        match opened_path(file) {
+            // The open file's own path is judged: allowed, and already
+            // real (no link along it now).
+            Some(Ok(held)) => match check(&held)? {
+                again if again == held => Ok(()),
+                _ => Err(changed()),
+            },
+            Some(Err(())) => Err(changed()),
+            // Where the system cannot name an open file, checked again by
+            // path: a file or folder swapped for a link since leads
+            // elsewhere now, or no longer to the file that was opened.
+            None => {
+                let opened = file.try_clone().and_then(same_file::Handle::from_file);
+                let checked = same_file::Handle::from_path(&real);
+                match (check(given)?, opened, checked) {
+                    (again, Ok(opened), Ok(checked)) if again == real && opened == checked => {
+                        Ok(())
+                    }
+                    _ => Err(changed()),
+                }
+            }
         }
     })
+}
+
+/// The path the system holds for an open file, spelled as
+/// [`std::fs::canonicalize`] spells it; `None` where it cannot say.
+#[cfg(target_os = "linux")]
+fn opened_path(file: &std::fs::File) -> Option<Result<PathBuf, ()>> {
+    use std::os::fd::AsRawFd;
+    Some(std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(|_| ()))
+}
+
+#[cfg(target_os = "macos")]
+fn opened_path(file: &std::fs::File) -> Option<Result<PathBuf, ()>> {
+    use std::ffi::CStr;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buffer = vec![0 as libc::c_char; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL-terminated, into
+    // the buffer, which is that long.
+    let answer = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) };
+    if answer == -1 {
+        return Some(Err(()));
+    }
+    // SAFETY: on success the buffer holds a NUL-terminated path.
+    let path = unsafe { CStr::from_ptr(buffer.as_ptr()) };
+    Some(Ok(PathBuf::from(std::ffi::OsStr::from_bytes(
+        path.to_bytes(),
+    ))))
+}
+
+#[cfg(windows)]
+fn opened_path(file: &std::fs::File) -> Option<Result<PathBuf, ()>> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS (both 0): the `\\?\C:\…` form
+    // std::fs::canonicalize also returns.
+    let handle = file.as_raw_handle() as _;
+    let mut buffer = vec![0u16; 1024];
+    loop {
+        // SAFETY: the buffer is `buffer.len()` UTF-16 units long, as passed.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0)
+        } as usize;
+        if written == 0 {
+            return Some(Err(()));
+        }
+        if written < buffer.len() {
+            return Some(Ok(PathBuf::from(std::ffi::OsString::from_wide(
+                &buffer[..written],
+            ))));
+        }
+        // Too small: `written` is the length needed, with its NUL.
+        if written > 32 * 1024 {
+            return Some(Err(()));
+        }
+        buffer.resize(written + 1, 0);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn opened_path(_file: &std::fs::File) -> Option<Result<PathBuf, ()>> {
+    None
 }
 
 /// The nearest folder from `dir` up holding a `.git` (a repository or a
@@ -348,6 +566,154 @@ mod tests {
         std::fs::write(config.join("hosts.yml"), b"token").unwrap();
         let files = c.files(config.to_str());
         assert!(not_allowed(files.check(&config.join("hosts.yml"))).contains("credentials"));
+    }
+
+    #[test]
+    fn the_person_sends_from_anywhere_but_agent_relays_own_data() {
+        let c = computer();
+        let person = PersonFiles::new(&c.home, &c.app_data, &c.home.join(".agentworkforce/relay"));
+        // What an agent may not send, the person picked and may.
+        for file in [
+            c.home.join("notes.txt"),
+            c.repo.join("src/.env"),
+            c.home.join(".ssh/id_ed25519"),
+        ] {
+            assert!(person.check(&file).is_ok(), "{}", file.display());
+        }
+        std::fs::write(c.app_data.join("state.json"), b"{}").unwrap();
+        let message = not_allowed(person.check(&c.app_data.join("state.json")));
+        assert!(message.contains("Agent Relay's own data"), "{message}");
+        let desktop = c.home.join(".agentworkforce/desktop");
+        std::fs::create_dir_all(&desktop).unwrap();
+        std::fs::write(desktop.join("token"), b"x").unwrap();
+        not_allowed(person.check(&desktop.join("token")));
+        // A file received on a message may be sent on.
+        let received = c
+            .app_data
+            .join(super::super::ATTACHMENTS_DIR)
+            .join("file-1");
+        std::fs::create_dir_all(&received).unwrap();
+        std::fs::write(received.join("shot.png"), b"png").unwrap();
+        let person = PersonFiles::new(&c.home, &c.app_data, &c.home.join(".agentworkforce/relay"));
+        assert!(person.check(&received.join("shot.png")).is_ok());
+    }
+
+    #[test]
+    fn a_custom_relay_home_is_agent_relays_own_data() {
+        let c = computer();
+        // `AGENT_RELAY_HOME` outside ~/.agentworkforce holds the CLI's Cloud
+        // sign-in and workspace keys.
+        let relay_home = c.repo.join("relay-home");
+        std::fs::create_dir_all(relay_home.join("keys")).unwrap();
+        std::fs::write(relay_home.join("cloud-auth.json"), b"{}").unwrap();
+        std::fs::write(relay_home.join("keys/workspace-key.json"), b"{}").unwrap();
+        let person = PersonFiles::new(&c.home, &c.app_data, &relay_home);
+        for file in ["cloud-auth.json", "keys/workspace-key.json"] {
+            let message = not_allowed(person.check(&relay_home.join(file)));
+            assert!(message.contains("Agent Relay's own data"), "{message}");
+        }
+        assert!(person.check(&c.repo.join("src/main.rs")).is_ok());
+        #[cfg(unix)]
+        {
+            let link = c.home.join("auth-link.json");
+            std::os::unix::fs::symlink(relay_home.join("cloud-auth.json"), &link).unwrap();
+            not_allowed(person.check(&link));
+        }
+    }
+
+    #[test]
+    fn a_relay_home_at_the_home_folder_refuses_its_own_state_at_any_depth_only() {
+        let c = computer();
+        // `AGENT_RELAY_HOME=$HOME`: Relay's state sits among the person's own
+        // files.
+        let state = [
+            "cloud-auth.json",
+            ".cloud-auth.json.123.456.tmp",
+            "workspaces.json",
+            "agent-tokens.json",
+            "connection.json",
+            "keys/workspace-key.json",
+            "keys/nested/deeper/key.pem",
+            "cloud-workers/node-1/cli-logins/run-7/.codex/auth.json",
+            "node-claims/node.1.json",
+            "code/app/.agentworkforce-state/cli-logins/run-2/token",
+            "code/app/cloud-auth.json",
+        ];
+        for file in state {
+            let path = c.home.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"{}").unwrap();
+        }
+        // Ordinary files, including ones named like Relay's top-level entries
+        // deeper down.
+        let ordinary = [
+            "notes.txt",
+            "Documents/report.pdf",
+            "code/app/src/main.rs",
+            "code/app/keys/README.md",
+            "code/app/connection.json",
+        ];
+        for file in ordinary {
+            let path = c.home.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+        }
+        for relay_home in [c.home.clone(), c.home.parent().unwrap().to_path_buf()] {
+            let person = PersonFiles::new(&c.home, &c.app_data, &relay_home);
+            let home = c.home.strip_prefix(&relay_home).unwrap();
+            for file in state {
+                let path = c.home.join(file);
+                // Above the home folder, names directly in the relay home
+                // are not the home folder's own.
+                if relay_home != c.home && RELAY_HOME_ENTRIES.iter().any(|e| file.starts_with(e)) {
+                    continue;
+                }
+                let message = not_allowed(person.check(&path));
+                assert!(
+                    message.contains("Agent Relay's own data"),
+                    "{}: {message}",
+                    home.join(file).display()
+                );
+            }
+            for file in ordinary {
+                let path = c.home.join(file);
+                assert!(person.check(&path).is_ok(), "{}", path.display());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_received_folder_that_links_elsewhere_allows_nothing_there() {
+        let c = computer();
+        let desktop = c.home.join(".agentworkforce/desktop");
+        std::fs::create_dir_all(&desktop).unwrap();
+        std::fs::write(desktop.join("token"), b"x").unwrap();
+        std::os::unix::fs::symlink(
+            c.home.join(".agentworkforce"),
+            c.app_data.join(super::super::ATTACHMENTS_DIR),
+        )
+        .unwrap();
+        let person = PersonFiles::new(&c.home, &c.app_data, &c.home.join(".agentworkforce/relay"));
+        not_allowed(person.check(&desktop.join("token")));
+        let through = c
+            .app_data
+            .join(super::super::ATTACHMENTS_DIR)
+            .join("desktop/token");
+        not_allowed(person.check(&through));
+    }
+
+    #[test]
+    fn the_open_file_is_judged_by_the_path_the_system_holds_for_it() {
+        let c = computer();
+        let file = c.home.join("notes.txt");
+        let opened = std::fs::File::open(&file).unwrap();
+        if let Some(held) = opened_path(&opened) {
+            assert_eq!(held.unwrap(), real(&file));
+        }
+        let person = PersonFiles::new(&c.home, &c.app_data, &c.home.join(".agentworkforce/relay"));
+        let read = read_person_file(file.to_str().unwrap(), &person).unwrap();
+        assert_eq!(read.bytes, b"x");
     }
 
     #[test]
