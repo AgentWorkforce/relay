@@ -76,6 +76,9 @@ import { describeError } from '../lib/describe-error.js';
 const FLEET_NODES_ALWAYS_ON_MESSAGE =
   'Fleet nodes need no per-workspace enablement; this command is a no-op.';
 
+const RELEASE_SANDBOX_WARNING =
+  'Release was dispatched. If this worker is sandbox-backed, its Cloud/provider sandbox may keep running and incurring cost. `fleet release` does not tear it down.';
+
 const LOCAL_SPAWN_REMOVED_MESSAGE =
   'Spawning on this machine without a target was removed together with the local broker. ' +
   "Run 'relay init' and spawn through the Agent Relay core (the Agent Relay MCP spawn tools or the " +
@@ -1452,11 +1455,7 @@ export function registerFleetCommands(
         reason,
         deleteAgent: false,
       });
-      if (released.status === 'dispatched') {
-        deps.warn(
-          'Release was dispatched. If this worker is sandbox-backed, its Cloud/provider sandbox may keep running and incurring cost; `fleet release` does not tear it down.'
-        );
-      }
+      if (released.status === 'dispatched') deps.warn(RELEASE_SANDBOX_WARNING);
       if (options.unsubscribeBindings === true || deleteAgent) {
         try {
           // Helper progress (`Retired ...`, `Unsubscribed ...`) must not land
@@ -1481,6 +1480,9 @@ export function registerFleetCommands(
           reason,
           deleteAgent: true,
         });
+        if (released.status !== 'dispatched' && deleted.status === 'dispatched') {
+          deps.warn(RELEASE_SANDBOX_WARNING);
+        }
         if (waitTimeoutMs !== undefined) {
           // Construct/read on the same selected transport; unavailable credentials are uncertainty.
           const removal = await waitForAgentRemoval({

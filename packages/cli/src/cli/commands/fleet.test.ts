@@ -5223,6 +5223,29 @@ describe('fleet command support', () => {
       }
     );
 
+    it.each([
+      { first: 'pending', second: 'dispatched', wait: false },
+      { first: 'pending', second: 'dispatched', wait: true },
+      { first: 'dispatched', second: 'completed', wait: false },
+    ])(
+      'warns once for --delete-agent when receipts differ ($first then $second, wait=$wait)',
+      async ({ first, second, wait }) => {
+        const { program, stdout, stderr, receipt, release, deleteSandbox } = fixture(first);
+        const deleted = { ...receipt, invocationId: 'inv_delete', status: second };
+        release.mockResolvedValueOnce(receipt).mockResolvedValueOnce(deleted);
+        const options = wait ? ['--delete-agent', '--wait'] : ['--delete-agent'];
+        await program.parseAsync(['fleet', 'release', 'worker', '--workspace-key', 'rk_test', ...options], {
+          from: 'user',
+        });
+
+        expect(stdout).toHaveLength(1);
+        expect(JSON.parse(stdout[0]!)).toMatchObject(deleted);
+        expect(stderr).toHaveLength(1);
+        expect(stderr[0]).toContain('Cloud/provider sandbox may keep running and incurring cost');
+        expect(deleteSandbox).not.toHaveBeenCalled();
+      }
+    );
+
     it.each(['pending', 'completed', 'failed'])(
       'does not claim dispatch for a %s release acknowledgement',
       async (status) => {
