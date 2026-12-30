@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - test(relay-node): fix flaky idle Connect inbox test (#2605, khaliqgant, 2026-12-30)
 - test(relay-node): run the Antigravity live checks on Linux (#2607, khaliqgant, 2026-12-30)
 
+### Fixed
+
+- fix: dispatch verified native text through existing session authority (#2610, khaliqgant, 2026-12-30)
+
 ## [18.27.0] - 2026-12-30
 
 ### Added
