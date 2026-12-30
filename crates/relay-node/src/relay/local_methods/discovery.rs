@@ -281,7 +281,7 @@ async fn maintain(core: Arc<Core>) {
         }
         let config = core.config();
         let env = |key: &str| config.env.get(key).cloned();
-        let codex = crate::relay::codex::CodexConfig::from_env(&env, &config.home);
+        let codex = crate::relay::codex::CodexConfig::for_state(&env, &config.home);
         // Every shared Codex home's queue, as relay messages are handed to
         // other homes' threads too (`local::codex_homes`).
         let homes = crate::relay::codex_dirs::CodexHomes::from_env(

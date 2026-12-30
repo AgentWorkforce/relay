@@ -28,6 +28,8 @@ pub mod rollout;
 pub mod router;
 pub mod runner;
 pub mod stall;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod startup;
 pub mod stop_hook;
 mod t3;
 pub mod threads;
@@ -135,19 +137,15 @@ fn newest_first(
     paths
 }
 
-/// `<root>/<version>/bin/codex` for every version directory under `root`.
-#[cfg(not(windows))]
-fn versions(root: &Path) -> Vec<PathBuf> {
-    versions_with(root, &["bin/codex"])
-}
-
 /// Each of `files` in every version directory under `root`: newest version
 /// first, and within a version in the order given.
 #[cfg(not(windows))]
-fn versions_with(root: &Path, files: &[&str]) -> Vec<PathBuf> {
-    let found = std::fs::read_dir(root)
-        .map(|entries| entries.flatten().map(|e| e.path()).collect::<Vec<_>>())
-        .unwrap_or_default();
+fn versions_with(
+    root: &Path,
+    files: &[&str],
+    read_dirs: &dyn Fn(&Path) -> std::io::Result<Vec<PathBuf>>,
+) -> Vec<PathBuf> {
+    let found = read_dirs(root).unwrap_or_default();
     newest_first(found, |dir| {
         Some(dir.file_name()?.to_string_lossy().into_owned())
     })
@@ -201,7 +199,12 @@ pub fn executable_candidates(env: &dyn Fn(&str) -> Option<String>, home: &Path) 
     }
     #[cfg(not(windows))]
     {
-        unix_executable_candidates(env, home)
+        unix_executable_candidates(env, home, &|root| {
+            Ok(std::fs::read_dir(root)?
+                .flatten()
+                .map(|entry| entry.path())
+                .collect())
+        })
     }
 }
 
@@ -316,7 +319,12 @@ pub(crate) fn mise_data_dir(env: &dyn Fn(&str) -> Option<String>, home: &Path) -
 }
 
 #[cfg(not(windows))]
-fn unix_executable_candidates(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Vec<PathBuf> {
+fn unix_executable_candidates(
+    env: &dyn Fn(&str) -> Option<String>,
+    home: &Path,
+    read_dirs: &dyn Fn(&Path) -> std::io::Result<Vec<PathBuf>>,
+) -> Vec<PathBuf> {
+    let versions = |root: &Path| versions_with(root, &["bin/codex"], read_dirs);
     let mut candidates = Vec::new();
     if cfg!(target_os = "macos") {
         candidates.push(PathBuf::from(
@@ -351,6 +359,7 @@ fn unix_executable_candidates(env: &dyn Fn(&str) -> Option<String>, home: &Path)
                 "node_modules/@openai/codex/bin/codex.js",
                 "node_modules/.bin/codex",
             ],
+            read_dirs,
         ));
     }
     candidates.extend(versions(&home.join(".nvm/versions/node")));
@@ -384,29 +393,61 @@ impl CodexConfig {
     /// file, or none) else the first installed candidate of
     /// `executable_candidates`; never a version-manager shim.
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> CodexConfig {
-        let set = |key: &str| {
-            env(key)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
+        Self::with_executable(env, home, || {
+            resolve_executable(env, home, executable_candidates)
+        })
+    }
+
+    /// The macOS daemon must serve its socket even when a volume blocks a
+    /// filesystem probe for the optional CLI.
+    pub(crate) fn for_startup(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Self {
+        #[cfg(target_os = "macos")]
+        return startup::discover(env, home);
+        #[cfg(not(target_os = "macos"))]
+        Self::from_env(env, home)
+    }
+
+    /// Configuration for operations that only use Codex's on-disk state.
+    pub(crate) fn for_state(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Self {
+        Self::with_executable(env, home, || None)
+    }
+
+    fn with_executable(
+        env: &dyn Fn(&str) -> Option<String>,
+        home: &Path,
+        executable: impl FnOnce() -> Option<PathBuf>,
+    ) -> Self {
         let codex_home = default_home(env, home);
-        let sqlite_home = set("CODEX_SQLITE_HOME")
+        let sqlite_home = nonempty_env(env, "CODEX_SQLITE_HOME")
             .map(|value| expand(&value, home))
             .unwrap_or_else(|| codex_home.clone());
-        let executable = match set("RELAY_DESKTOP_CODEX") {
-            Some(value) => {
-                Some(expand(&value, home)).filter(|path| is_executable_file(path) && !is_shim(path))
-            }
-            None => executable_candidates(env, home)
-                .into_iter()
-                .find(|path| is_executable_file(path)),
-        };
         CodexConfig {
             ipc_socket: codex_home.join("ipc/ipc.sock"),
             home: codex_home,
             sqlite_home,
-            executable,
+            executable: executable(),
         }
+    }
+}
+
+fn nonempty_env(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    env(key)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn resolve_executable(
+    env: &dyn Fn(&str) -> Option<String>,
+    home: &Path,
+    candidates: impl FnOnce(&dyn Fn(&str) -> Option<String>, &Path) -> Vec<PathBuf>,
+) -> Option<PathBuf> {
+    match nonempty_env(env, "RELAY_DESKTOP_CODEX") {
+        Some(value) => {
+            Some(expand(&value, home)).filter(|path| is_executable_file(path) && !is_shim(path))
+        }
+        None => candidates(env, home)
+            .into_iter()
+            .find(|path| is_executable_file(path)),
     }
 }
 

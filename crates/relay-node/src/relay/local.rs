@@ -140,6 +140,10 @@ pub struct LocalConfig {
 
 impl LocalConfig {
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> LocalConfig {
+        Self::with_codex(env, home, CodexConfig::from_env(env, home))
+    }
+
+    fn with_codex(env: &dyn Fn(&str) -> Option<String>, home: &Path, codex: CodexConfig) -> Self {
         let auto_activate_excluded_dirs = env("AGENT_RELAY_AUTO_ACTIVATE_EXCLUDED_DIRS")
             .map(|value| {
                 value
@@ -161,7 +165,7 @@ impl LocalConfig {
             pi: crate::relay::pi::PiConfig::from_env(env, home),
             omp: crate::relay::pi::PiConfig::omp_from_env(env, home),
             spawned_grok: None,
-            codex: CodexConfig::from_env(env, home),
+            codex,
             codex_homes: crate::relay::codex_dirs::CodexHomes::from_env(
                 env,
                 home,

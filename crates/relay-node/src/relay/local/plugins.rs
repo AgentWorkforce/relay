@@ -44,7 +44,8 @@ pub fn local_config(
     client_home: &Path,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> LocalConfig {
-    let mut local = LocalConfig::from_env(env, client_home);
+    let codex = CodexConfig::for_startup(env, client_home);
+    let mut local = LocalConfig::with_codex(env, client_home, codex);
     if is_development(config) {
         local.development_build = true;
         local.claude.dirs =

@@ -185,7 +185,7 @@ pub struct CodexAdapter {
 impl CodexAdapter {
     pub fn new(cx: &HarnessContext) -> CodexAdapter {
         let env = |key: &str| cx.var(key);
-        let codex = CodexConfig::from_env(&env, &cx.home);
+        let codex = CodexConfig::for_startup(&env, &cx.home);
         let relay_home = crate::relay::workspace::relay_home(&env, &cx.home);
         let index = CodexHomeIndex::default();
         index.attach(
