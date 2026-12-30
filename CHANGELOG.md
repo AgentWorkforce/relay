@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): preserve OpenCode 2 successful retries (#2606, N-NeelPatel, 2026-12-30)
 - fix: dispatch verified native text through existing session authority (#2610, khaliqgant, 2026-12-30)
 
 ## [18.27.0] - 2026-12-30
