@@ -43,7 +43,6 @@
 //! written back once in this format.
 
 use crate::relay::delivery::policy::{Delivery, MessageRef};
-use crate::relay::links::Endpoint;
 pub use crate::relay::owner_input::Intent as OwnerInputIntent;
 use crate::relay::workspace::{Secret, DEFAULT_BASE_URL};
 use fs2::FileExt;
@@ -1295,6 +1294,9 @@ pub struct Store {
     /// never saved.
     #[serde(skip)]
     pub launch_gates: LaunchGates,
+    /// The automatic answers sends in flight claimed, kept in memory alone.
+    #[serde(skip)]
+    pub held_socket_claims: HeldSocketClaims,
 }
 
 /// A launched agent's relaygate registration ([`Store::launch_gates`]):
@@ -2053,99 +2055,14 @@ impl Store {
         if !manual_reply_allowed || registration.answers_finally_to(delivery) {
             if let Some(reply) = Reply::for_delivery(delivery, registration, prefix) {
                 let replies = self.replies.get_or_insert_with(Vec::new);
-                if !replies
-                    .iter()
-                    .any(|r| r.agent_id == reply.agent_id && r.message_id == reply.message_id)
+                match replies
+                    .iter_mut()
+                    .find(|r| r.agent_id == reply.agent_id && r.message_id == reply.message_id)
                 {
-                    replies.push(reply);
+                    Some(existing) => self.held_socket_claims.adopt_written(existing, reply),
+                    None => replies.push(reply),
                 }
             }
-        }
-    }
-
-    /// Claims the automatic answer a socket send replaces, before the send.
-    /// `reply_to` names the exact turn; a plain DM answers the latest
-    /// injection from that endpoint, so repeated sends never consume an
-    /// older opportunity. True when something was claimed.
-    ///
-    /// A session can answer while injection is still running, before the
-    /// automatic answer is written. When that answer will be written, the
-    /// claim records it now, already claimed, so the later write does not
-    /// queue a second one.
-    pub fn claim_socket_reply(
-        &mut self,
-        agent_id: &str,
-        endpoint: &Endpoint,
-        reply_to: Option<&str>,
-    ) -> bool {
-        if self.claim_queued_socket_reply(agent_id, endpoint, reply_to) {
-            return true;
-        }
-        let Some(parent) = reply_to else {
-            return false;
-        };
-        if self
-            .replies
-            .iter()
-            .flatten()
-            .any(|reply| reply.agent_id == agent_id && reply.message_id == parent)
-        {
-            return false;
-        }
-        let automatic = self.registrations.iter().any(|registration| {
-            registration.agent_id == agent_id && registration.answers_requester_finally()
-        });
-        if !automatic {
-            return false;
-        }
-        let (sender_name, sender_address) = match endpoint {
-            Endpoint::Name(name) => (Some(name.clone()), None),
-            Endpoint::Address(address) => (None, Some(address.clone())),
-        };
-        self.replies.get_or_insert_with(Vec::new).push(Reply {
-            agent_id: agent_id.into(),
-            message_id: parent.into(),
-            destination: Destination::thread(parent),
-            claimed: Some(true),
-            sender_name,
-            sender_address,
-            channel_id: None,
-            routing_version: Some(1),
-        });
-        true
-    }
-
-    /// Marks an automatic answer that is already queued. False when there
-    /// is nothing queued for this send.
-    fn claim_queued_socket_reply(
-        &mut self,
-        agent_id: &str,
-        endpoint: &Endpoint,
-        reply_to: Option<&str>,
-    ) -> bool {
-        let Some(replies) = self.replies.as_mut() else {
-            return false;
-        };
-        let index = match reply_to {
-            Some(parent) => replies
-                .iter()
-                .rposition(|r| r.agent_id == agent_id && r.message_id == parent),
-            None => replies.iter().rposition(|r| {
-                r.agent_id == agent_id
-                    && match endpoint {
-                        Endpoint::Name(name) => r.sender_name.as_deref() == Some(name.as_str()),
-                        Endpoint::Address(address) => {
-                            r.sender_address.as_deref() == Some(address.as_str())
-                        }
-                    }
-            }),
-        };
-        match index {
-            Some(index) if replies[index].claimed != Some(true) => {
-                replies[index].claimed = Some(true);
-                true
-            }
-            _ => false,
         }
     }
 
@@ -2841,10 +2758,13 @@ impl HandleState {
         // A save adopts what other processes wrote, this setting included.
         crate::relay::codex::compact::adopt(saved.hides_relay_messages());
         crate::relay::session_tokens::set_enabled(saved.session_send_tokens_on());
-        // The launch registrations are never saved: they stay as they are.
+        // The launch registrations and held send claims are never saved:
+        // they stay as they are.
         let launch_gates = std::mem::take(&mut self.store.launch_gates);
+        let held = std::mem::take(&mut self.store.held_socket_claims);
         self.store = saved;
         self.store.launch_gates = launch_gates;
+        self.store.held_socket_claims = held;
         self.save_error = None;
         // A migration that could not be written back is written now.
         if matches!(self.load_error, Some(StoreError::Write { .. })) {
@@ -2984,6 +2904,8 @@ fn blocking<T>(save: impl FnOnce() -> T) -> T {
 
 mod aliases;
 pub use aliases::{AgentAlias, RetiredAlias};
+mod socket_claims;
+pub use socket_claims::{HeldSocketClaims, OwnSocketClaim};
 pub mod session_refresh;
 
 #[cfg(test)]

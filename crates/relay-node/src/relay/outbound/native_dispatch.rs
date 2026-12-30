@@ -2,12 +2,16 @@
 //! This is deliberately not an HTTP route, serialized proof, PID override or
 //! sender field. A socket client cannot construct one by naming a session.
 use super::*;
+use crate::relay::store::OwnSocketClaim;
 
 /// An application extension must independently establish this exact native
 /// call and bind it to the original request, idempotency key, account and
-/// registration. Rechecks are synchronous and must not fetch credentials or
-/// perform network I/O. They must refuse expiry, teardown, revocation, account
-/// changes and a different operation. The proof is moved into one send.
+/// registration. Rechecks are synchronous: they must perform no network I/O,
+/// never mint, renew or refresh a credential, and never disclose one. A
+/// private provider adapter may compare a local credential's fingerprint
+/// (with no network I/O) to notice a sign-out or account change. They must
+/// refuse expiry, teardown, revocation, account changes and a different
+/// operation. The proof is moved into one send.
 ///
 /// Implementations are trusted compiled Core plugins, not session input.
 /// This interface establishes no native provenance on their behalf.
@@ -85,6 +89,31 @@ impl Caller {
         }
     }
 
+    /// A verified native call sends direct text only, each HTTP attempt
+    /// after its own authority recheck (never an SDK repeat).
+    pub(super) fn direct_only(&self) -> bool {
+        matches!(self, Self::Verified(_))
+    }
+
+    /// [`Caller::recheck`] after this send claimed its automatic answer and
+    /// before anything may have reached Relaycast: a refusal undoes this
+    /// send's own claim, so the automatic answer stays the fallback.
+    pub(super) fn recheck_before_send(
+        &self,
+        outbound: &Outbound,
+        request: &Map<String, Value>,
+        key: Option<&str>,
+        (session, sender): (&DiscoveredSession, &Registration),
+        claim: &mut Option<OwnSocketClaim<'_>>,
+    ) -> Result<(), OutboundError> {
+        self.recheck(outbound, request, key, session, sender)
+            .inspect_err(|_| {
+                if let Some(claim) = claim.take() {
+                    claim.release();
+                }
+            })
+    }
+
     pub(super) fn recheck(
         &self,
         outbound: &Outbound,
@@ -120,6 +149,24 @@ impl Caller {
 }
 
 impl Outbound {
+    /// Claims the automatic answer a direct message replaces, before it is
+    /// sent; a channel post replaces none. When the claim cannot be saved
+    /// nothing may be sent.
+    pub(super) fn claim_for_send(
+        &self,
+        sender: &Registration,
+        endpoint: Option<&Endpoint>,
+        reply_to: Option<&str>,
+    ) -> Result<Option<OwnSocketClaim<'_>>, OutboundError> {
+        endpoint
+            .map(|endpoint| {
+                self.core
+                    .claim_own_socket_reply(&sender.name, endpoint, reply_to)
+                    .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))
+            })
+            .transpose()
+    }
+
     pub(super) async fn authorize_registered_session(
         &self,
         session: DiscoveredSession,

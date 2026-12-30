@@ -6,6 +6,8 @@ mod support {
 }
 include!("support/outbound_harness.rs");
 
+use agent_relay_node::relay::links::Endpoint;
+use agent_relay_node::relay::store::{Destination, Reply};
 use agent_relay_node::relay::{outbound::VerifiedNativeSend, sessions::DiscoveredSession};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,11 +17,13 @@ struct Proof {
     key: String,
     checks: Arc<AtomicUsize>,
     refuse_at: usize,
+    /// Runs as authority is refused: what happened meanwhile.
+    at_refusal: Option<Box<dyn Fn(&Core) + Send + Sync>>,
 }
 impl VerifiedNativeSend for Proof {
     fn current_session(
         &self,
-        _: &Core,
+        core: &Core,
         request: &Map<String, Value>,
         key: &str,
     ) -> Result<DiscoveredSession, OutboundError> {
@@ -27,6 +31,9 @@ impl VerifiedNativeSend for Proof {
             || request != &self.request
             || key != self.key
         {
+            if let Some(meanwhile) = &self.at_refusal {
+                meanwhile(core);
+            }
             return Err(OutboundError::new(
                 409,
                 "fixture_authority_changed",
@@ -50,6 +57,7 @@ fn proof(
             key: key.into(),
             checks: checks.clone(),
             refuse_at,
+            at_refusal: None,
         },
         checks,
     )
@@ -82,7 +90,8 @@ async fn native_verified_threads_send_with_separate_existing_credentials() {
             .await
             .unwrap();
         assert_eq!(result["from"], name);
-        assert!(checks.load(Ordering::SeqCst) >= 4);
+        // Authorize (2), before and after upload, and before the send.
+        assert!(checks.load(Ordering::SeqCst) >= 5);
         let sent = h.fake.calls("POST", "/v1/dm").pop().unwrap();
         assert_eq!(
             sent.authorization,
@@ -96,7 +105,8 @@ async fn native_verified_threads_send_with_separate_existing_credentials() {
 
 #[tokio::test]
 async fn native_proof_failure_initially_or_before_dispatch_sends_nothing() {
-    for refuse_at in [0, 1, 2, 3] {
+    // Index 4 is the last check, after the claim and before the send.
+    for refuse_at in [0, 1, 2, 3, 4] {
         let h = Harness::start().await;
         h.fake.seed_agent("peer", "agent", json!({}));
         let chat = native(&h, "cse_01ABCDEFGHJKMNPQRSTVWXYZ01", "native-a").await;
@@ -211,5 +221,184 @@ async fn a_socket_request_cannot_supply_native_authority() {
     let result=h.call(OUTSIDE,"POST","/send",json!({"to":"peer","text":"x","native_session":{"kind":"claude-cloud","id":"cse_01ABCDEFGHJKMNPQRSTVWXYZ01"}})).await;
     assert_eq!(code(result).0, 403);
     assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+const CHAT: &str = "cse_01ABCDEFGHJKMNPQRSTVWXYZ01";
+
+/// Queues the automatic answer a send to `peer` replaces; every answer.
+fn queue_answer(h: &Harness, name: &str, peer: &str, claimed: Option<bool>) -> Vec<Reply> {
+    h.core
+        .store
+        .update(|store| {
+            let agent_id = store
+                .registrations
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap()
+                .agent_id
+                .clone();
+            store.replies.get_or_insert_with(Vec::new).push(Reply {
+                agent_id,
+                message_id: "turn-1".into(),
+                destination: Destination::thread("turn-1"),
+                claimed,
+                sender_name: Some(peer.into()),
+                sender_address: None,
+                channel_id: None,
+                routing_version: Some(1),
+            });
+            store.replies.clone().unwrap()
+        })
+        .unwrap()
+}
+
+fn answers(core: &Core) -> Vec<Reply> {
+    core.store.read(|s| s.replies.clone().unwrap_or_default())
+}
+
+#[tokio::test]
+async fn native_authority_lost_after_the_claim_restores_only_this_sends_claim() {
+    // (prior claim, a later send reaches the same answer, claimed after)
+    for (prior, successor, claimed_after) in [
+        (None, false, None),
+        (None, true, Some(true)),
+        (Some(true), false, Some(true)),
+    ] {
+        let h = Harness::start().await;
+        h.fake.seed_agent("peer", "agent", json!({}));
+        let chat = native(&h, CHAT, "native-a").await;
+        let before = queue_answer(&h, "native-a", "peer", prior);
+        let request = json!({"to":"peer","text":"synthetic"});
+        // The fifth check is the first after the claim, before the send.
+        let (mut proof, checks) = proof(&chat, &request, "key", 4);
+        proof.at_refusal = Some(Box::new(move |core| {
+            assert_eq!(answers(core)[0].claimed, Some(true), "claimed first");
+            if successor {
+                core.claim_socket_reply("native-a", &Endpoint::Name("peer".into()), None)
+                    .unwrap();
+            }
+        }));
+        let error = h
+            .outbound
+            .send_verified_native(proof, request.as_object().unwrap(), "key".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "fixture_authority_changed");
+        assert_eq!(checks.load(Ordering::SeqCst), 5);
+        assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+        let after = answers(&h.core);
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after[0].claimed, claimed_after, "{prior:?} {successor}");
+        if claimed_after.is_none() {
+            assert_eq!(after, before, "the automatic answer is the fallback again");
+        }
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn native_reply_into_a_channel_thread_is_refused_before_any_claim_or_send() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_channel("swarm", &["codex-api", "alice"]);
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.queue(
+        "codex-api",
+        "mention",
+        Some("ch_swarm"),
+        "alice",
+        "@codex-api look",
+    );
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    let chat = native(&h, CHAT, "native-a").await;
+    // The native chat was shown the same channel-thread parent.
+    h.core
+        .store
+        .update(|store| {
+            let id_of = |name: &str| {
+                store
+                    .registrations
+                    .iter()
+                    .find(|r| r.name == name)
+                    .unwrap()
+                    .agent_id
+                    .clone()
+            };
+            let (codex, native) = (id_of("codex-api"), id_of("native-a"));
+            let mut route = store
+                .reply_routes
+                .iter()
+                .flatten()
+                .find(|r| r.agent_id == codex && r.message_id == parent)
+                .expect("the delivered mention's route")
+                .clone();
+            route.agent_id = native;
+            store.reply_routes.get_or_insert_with(Vec::new).push(route);
+        })
+        .unwrap();
+    queue_answer(&h, "native-a", "alice", None);
+    let before = answers(&h.core);
+    let request = json!({"to":"alice","text":"synthetic","reply_to":parent});
+    let (proof, _) = proof(&chat, &request, "key", usize::MAX);
+    let error = h
+        .outbound
+        .send_verified_native(proof, request.as_object().unwrap(), "key".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "reply_target_not_direct");
+    let replies = format!("/v1/messages/{parent}/replies");
+    assert!(h.fake.calls("POST", &replies).is_empty());
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    assert_eq!(answers(&h.core), before, "nothing claimed");
+
+    // A process session still answers in that thread.
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/send",
+        json!({"to":"alice","text":"in the thread","reply_to":parent}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.fake.calls("POST", &replies).len(), 1);
+    h.stop().await;
+}
+
+/// Relaycast's SDK repeats a keyed POST after a 5xx, with no authority check
+/// between attempts. A verified native send makes exactly one attempt, and
+/// its outcome is unknown, so the automatic answer stays claimed.
+#[tokio::test]
+async fn a_native_send_is_never_repeated_by_the_sdk_after_a_server_error() {
+    let h = Harness::start().await;
+    h.fake.seed_agent("peer", "agent", json!({}));
+    let chat = native(&h, CHAT, "native-a").await;
+    queue_answer(&h, "native-a", "peer", None);
+    h.fake.set_failing(&["POST /v1/dm"]);
+    let request = json!({"to":"peer","text":"synthetic"});
+    // Every check after the one before the send refuses: authority is
+    // revoked while the first attempt is in flight.
+    let (proof, checks) = proof(&chat, &request, "key", 5);
+    let error = h
+        .outbound
+        .send_verified_native(proof, request.as_object().unwrap(), "key".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 503, "{}", error.code);
+    let sent = h.fake.calls("POST", "/v1/dm");
+    assert_eq!(sent.len(), 1, "one attempt, never an SDK repeat");
+    assert_eq!(sent[0].idempotency_key.as_deref(), Some("key"));
+    assert_eq!(sent[0].body["to"], "peer");
+    assert_eq!(sent[0].body["text"], "synthetic");
+    assert_eq!(checks.load(Ordering::SeqCst), 5, "no check after the send");
+    assert_eq!(
+        answers(&h.core)[0].claimed,
+        Some(true),
+        "may have been sent"
+    );
     h.stop().await;
 }

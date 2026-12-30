@@ -2110,6 +2110,14 @@ impl Outbound {
                             "That reply parent is in a channel thread others read, so the reply would not go only to that address. Answer in the thread with \"channel\" and \"thread_id\" or the sender's name, or send a new message without \"reply_to\".",
                         )
                     }
+                    // A verified native call is direct text only: never a
+                    // reply into a channel thread others read.
+                    ReplyBinding::Thread if caller.direct_only() => {
+                        return refuse(
+                            "reply_target_not_direct",
+                            "That reply parent is in a channel thread, and this native transport sends only direct messages. Send a new message without \"reply_to\".",
+                        )
+                    }
                     ReplyBinding::Thread => false,
                     ReplyBinding::DirectCandidate { peer_id, channel } => {
                         use crate::relay::spawn::drive::PairConversation;
@@ -2292,15 +2300,12 @@ impl Outbound {
             &session,
             &registration,
         )?;
-        if let Some(endpoint) = &endpoint {
-            self.core
-                .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
-                .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))?;
-        }
+        let mut claim =
+            self.claim_for_send(&registration, endpoint.as_ref(), reply_to.as_deref())?;
         let base = &registration.base_url;
         let (channel, endpoint, reply_to, attachments, registration) =
             (&channel, &endpoint, &reply_to, &attachments, &registration);
-        let owner_approval = &owner_approval;
+        let (owner_approval, single_attempt) = (&owner_approval, caller.direct_only());
         let send = |key: Option<String>, token: Secret| async move {
             // A delegate's owner approval goes to Relaycast beside the text,
             // exactly as the session gave it (`relay::delegation`).
@@ -2344,30 +2349,24 @@ impl Outbound {
                     .await
             } else {
                 let endpoint = endpoint.as_ref().expect("a direct-message endpoint");
-                match (reply_to, attachments.is_empty()) {
-                    (Some(parent), _) => client::reply(base, &token, parent, text, key).await,
-                    (None, true) => client::send_dm(base, &token, endpoint, text, key).await,
-                    (None, false) => {
-                        client::send_dm_with_attachments(
-                            base,
-                            &token,
-                            endpoint,
-                            text,
-                            attachments,
-                            key,
-                        )
-                        .await
-                    }
+                let reply_to = reply_to.as_deref();
+                let token = &token;
+                // Authority is rechecked before every attempt, so the SDK
+                // may not repeat a verified native send by itself.
+                if single_attempt {
+                    return client::send_direct_once(base, token, endpoint, reply_to, text, key)
+                        .await;
                 }
+                client::send_direct(base, token, endpoint, reply_to, text, attachments, key).await
             }
         };
         send_trace::mark(send_trace::Stage::Writing);
-        caller.recheck(
+        caller.recheck_before_send(
             self,
             request,
             idempotency_key.as_deref(),
-            &session,
-            registration,
+            (&session, registration),
+            &mut claim,
         )?;
         let mut first = send(idempotency_key.clone(), token.clone()).await;
         // relaygate refused the gate agent's token (it expired): nothing was
@@ -2378,12 +2377,12 @@ impl Outbound {
                 .as_ref()
                 .is_err_and(crate::relay::sdk_gaps::is_gate_unauthenticated)
         {
-            caller.recheck(
+            caller.recheck_before_send(
                 self,
                 request,
                 idempotency_key.as_deref(),
-                &session,
-                registration,
+                (&session, registration),
+                &mut claim,
             )?;
             if self
                 .core
@@ -2392,12 +2391,12 @@ impl Outbound {
                 == crate::relay::agents::Renewal::Renewed
             {
                 token = gate_token()?;
-                caller.recheck(
+                caller.recheck_before_send(
                     self,
                     request,
                     idempotency_key.as_deref(),
-                    &session,
-                    registration,
+                    (&session, registration),
+                    &mut claim,
                 )?;
                 first = send(idempotency_key.clone(), token.clone()).await;
             }
@@ -2412,12 +2411,12 @@ impl Outbound {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let key = format!("probe-send-v1-{}", crate::relay::store::random_uuid());
                 send_trace::retry_key(&key);
-                caller.recheck(
+                caller.recheck_before_send(
                     self,
                     request,
                     idempotency_key.as_deref(),
-                    &session,
-                    registration,
+                    (&session, registration),
+                    &mut claim,
                 )?;
                 send(Some(key), token.clone()).await
             }
