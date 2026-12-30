@@ -3,8 +3,8 @@
 # jobs so neither waits on the other's compile:
 #
 #   ci-test.sh unit [cargo feature flags]   the library's unit tests
-#   ci-test.sh rest [cargo feature flags]   binaries, integration tests,
-#                                           examples and doc tests
+#   ci-test.sh rest [cargo feature flags]   binaries, integration tests and
+#                                           doc tests, and the examples built
 #
 # Together they cover exactly what `cargo test` runs.
 set -euo pipefail
@@ -92,7 +92,9 @@ case "$mode" in
       echo "::error::Found no integration tests to run."
       exit 1
     fi
-    cargo test --locked ${features[@]+"${features[@]}"} --bins --examples "${tests[@]}" -- --test-threads=4
+    # `cargo test` builds the examples as `cargo run --example` would.
+    cargo build --locked ${features[@]+"${features[@]}"} --examples
+    cargo test --locked ${features[@]+"${features[@]}"} --bins "${tests[@]}" -- --test-threads=4
     cargo test --locked ${features[@]+"${features[@]}"} --doc
     ;;
   *)

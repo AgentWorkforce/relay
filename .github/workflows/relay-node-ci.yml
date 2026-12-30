@@ -89,9 +89,67 @@ jobs:
   # Each platform's tests run as two jobs, so neither waits on the other's
   # compile: the library's unit tests, and everything else `cargo test` runs
   # (binaries, integration tests, examples, doc tests). scripts/ci-test.sh
-  # holds what both share: the empty HOME and the trust-override check.
+  # holds what both share: the empty HOME and the trust-override check. The
+  # check each platform had before stays, and passes only when both pass.
   linux:
     name: Linux x64 build + test
+    needs: [linux-unit, linux-rest]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Both halves passed
+        working-directory: .
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "::error::A half of this platform's tests ended as: $result"
+              exit 1
+            fi
+          done
+
+  library:
+    name: Linux x64 library build + test
+    needs: [library-unit, library-rest]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Both halves passed
+        working-directory: .
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "::error::A half of this platform's tests ended as: $result"
+              exit 1
+            fi
+          done
+
+  macos:
+    name: macOS arm64 build + test
+    needs: [macos-unit, macos-rest]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Both halves passed
+        working-directory: .
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "::error::A half of this platform's tests ended as: $result"
+              exit 1
+            fi
+          done
+
+  linux-rest:
+    name: Linux x64 integration tests
     # GitHub-hosted: the suite spawns many processes and starved the smaller
     # self-hosted runner until it dropped off.
     runs-on: ubuntu-latest
@@ -128,8 +186,8 @@ jobs:
       - name: Test
         run: scripts/ci-test.sh unit
 
-  library:
-    name: Linux x64 library build + test
+  library-rest:
+    name: Linux x64 library integration tests
     # The library relay-desktop links: no production binaries and none of
     # the CLI's workspace selection, armadillo keys, CLI sign-in or fleet
     # brokers, and nothing from relayhistory.
@@ -179,8 +237,8 @@ jobs:
       - name: Test
         run: scripts/ci-test.sh unit --no-default-features
 
-  macos:
-    name: macOS arm64 build + test
+  macos-rest:
+    name: macOS arm64 integration tests
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
