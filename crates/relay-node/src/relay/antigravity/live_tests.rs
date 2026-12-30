@@ -1,4 +1,4 @@
-//! Live checks against a real `agy` turn on this Mac. They spend a little of
+//! Live checks against a real `agy` turn on this Mac or Linux machine. They spend a little of
 //! the signed-in Antigravity account's quota, so they are ignored unless run
 //! on purpose:
 //!
