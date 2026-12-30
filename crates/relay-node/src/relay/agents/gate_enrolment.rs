@@ -32,6 +32,7 @@ use crate::relay::sdk_gaps::{
 use crate::relay::store::{AgentAlias, GateEnrolment};
 use std::time::{Duration, Instant};
 
+mod cleanup;
 mod launched;
 
 /// How long a failed renewal waits when the gate named no `Retry-After`.
@@ -274,50 +275,21 @@ impl Core {
             .store
             .read(|s| s.gate_recovery(base_url, &alias.name))
             .or_else(|| alias.gate.as_ref().and_then(|gate| gate.recovery.clone()));
-        self.run_gate_cleanup(GateCleanup {
-            base_url: base_url.to_owned(),
-            token: alias.token.clone(),
-            name: alias.name.clone(),
-            agent_id: alias.agent_id.clone(),
-            recovery,
-            refused: false,
-            not_before: Instant::now(),
-        })
+        self.run_gate_cleanups(
+            [GateCleanup {
+                base_url: base_url.to_owned(),
+                token: alias.token.clone(),
+                name: alias.name.clone(),
+                agent_id: alias.agent_id.clone(),
+                recovery,
+                refused: false,
+                not_before: Instant::now(),
+            }]
+            .into(),
+        )
         .await;
         if !self.gate_name_held(base_url, &alias.name, &alias.agent_id) {
             self.forget_gate_renewal(&alias.name);
-        }
-    }
-
-    /// Deletes `cleanup`'s agent at relaygate, or queues it again on an
-    /// outage with what it still needs (a new token first, when the gate
-    /// refused its own).
-    ///
-    /// The name is claimed for the whole removal, as every enrolment here
-    /// claims it until its registration is saved: one in flight is waited
-    /// out (the cleanup is queued), and none starts meanwhile. A name
-    /// enrolled here again reaches the same agent (same recovery proof),
-    /// so a registration that holds it keeps it and nothing is deleted.
-    async fn run_gate_cleanup(&self, mut cleanup: GateCleanup) {
-        let name = cleanup.name.clone();
-        if self.claim_name(&name).is_err() {
-            cleanup.not_before = Instant::now() + RENEW_RETRY;
-            self.gate_cleanups.lock().unwrap().push(cleanup);
-            return;
-        }
-        let failed = {
-            let lock = self.gate_locks.get(&name);
-            let _removing = lock.lock().await;
-            self.gate_cleanup_step(&mut cleanup).await
-        };
-        self.release_name(&name);
-        if let Some(error) = failed {
-            cleanup.wait_after(&error);
-            self.gate_cleanups.lock().unwrap().push(cleanup);
-            self.hub.activity(
-                Level::Warning,
-                format!("@{name} could not be removed from relaygate yet: {error}."),
-            );
         }
     }
 
@@ -397,27 +369,6 @@ impl Core {
                 .iter()
                 .any(|r| r.agent_id == agent_id || (r.base_url == base_url && r.answers_to(name)))
         })
-    }
-
-    /// Tries again each gate agent a removal could not delete yet, once its
-    /// wait is over, from where it stopped. Nothing is kept for an install
-    /// without a gate, so this does nothing there.
-    pub(crate) async fn retry_gate_cleanups(&self) {
-        let due: Vec<GateCleanup> = {
-            let mut cleanups = self.gate_cleanups.lock().unwrap();
-            if cleanups.is_empty() {
-                return;
-            }
-            let now = Instant::now();
-            let (due, waiting) = std::mem::take(&mut *cleanups)
-                .into_iter()
-                .partition(|c| c.not_before <= now);
-            *cleanups = waiting;
-            due
-        };
-        for cleanup in due {
-            self.run_gate_cleanup(cleanup).await;
-        }
     }
 
     /// Deletes gate agent `name` at relaygate with its own token, before
@@ -1030,3 +981,6 @@ mod wait_tests {
         assert!(wait_until(Duration::ZERO) >= before + RENEW_SPACING);
     }
 }
+
+#[cfg(test)]
+mod cleanup_tests;
