@@ -19,6 +19,8 @@ use super::{bounded, local_id, sync_dir, EnrollmentProof, KeyStore, ProofError, 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+mod steps;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Operation {
@@ -395,7 +397,7 @@ pub fn run_locked(
         pending.terminal = false;
         states.save(agent, &state, owner)?;
     }
-    let result = run_steps(states, keys, agent, operation, transport, owner);
+    let result = steps::run_steps(states, keys, agent, operation, transport, owner);
     if result.as_ref().is_err_and(definitive) {
         // Best effort: an unmarked failure only means no abandonment.
         if let Ok(mut state) = states.load(agent) {
@@ -426,174 +428,6 @@ fn definitive(error: &EnrollError) -> bool {
         ),
         _ => false,
     }
-}
-
-fn run_steps(
-    states: &SenderStates,
-    keys: &KeyStore,
-    agent: &str,
-    operation: Operation,
-    transport: &dyn EnrollmentTransport,
-    owner: &ActorLock,
-) -> Result<Option<Incarnation>, EnrollError> {
-    // Before anything read here can lead to a network call: an earlier save
-    // whose directory sync failed may be visible but not yet durable.
-    states.settle()?;
-    keys.settle()?;
-    let mut state = states.load(agent)?;
-    let mut pending = match state.pending.clone() {
-        Some(pending) if pending.operation == operation => pending,
-        Some(pending) => return Err(EnrollError::OtherOperationPending(pending.operation)),
-        None => {
-            let reference = state
-                .approved_enrollment_ref
-                .clone()
-                .ok_or(EnrollError::Unconfigured)?;
-            let current = state.incarnation.as_ref().map(|i| i.id.clone());
-            let key = match (operation, &current) {
-                (Operation::Enroll, None) => match keys.load(agent)? {
-                    Some(key) => key,
-                    None => keys.create(agent)?,
-                },
-                (Operation::Renew | Operation::Retire, Some(_)) => keys
-                    .load(agent)?
-                    .ok_or(EnrollError::State("runtime key is missing"))?,
-                _ => return Err(EnrollError::NotApplicable),
-            };
-            let pending = Pending {
-                operation,
-                enrollment_request_id: crate::relay::store::random_uuid(),
-                approved_enrollment_ref: reference,
-                runtime_public_key: key.public_key(),
-                expected_current_id: current,
-                challenge: None,
-                signature: None,
-                retired: false,
-                terminal: false,
-            };
-            state.pending = Some(pending.clone());
-            states.save(agent, &state, owner)?;
-            pending
-        }
-    };
-    if pending.retired {
-        // Retirement already confirmed: finish local cleanup, nothing remote.
-        return finish_retirement(states, keys, agent, state, owner);
-    }
-    let request = ChallengeRequest {
-        operation,
-        enrollment_request_id: pending.enrollment_request_id.clone(),
-        approved_enrollment_ref: pending.approved_enrollment_ref.clone(),
-        runtime_public_key: pending.runtime_public_key.clone(),
-        expected_current_id: pending.expected_current_id.clone(),
-    };
-    let challenge = match pending.challenge.clone() {
-        Some(challenge) => challenge,
-        None => {
-            let challenge = transport
-                .challenge(&request)
-                .map_err(EnrollError::Transport)?;
-            for (value, field) in [
-                (&challenge.challenge_id, "challenge_id"),
-                (&challenge.challenge, "challenge"),
-                (&challenge.workspace_id, "workspace_id"),
-                (&challenge.agent_id, "agent_id"),
-            ] {
-                bounded(value, field)?;
-            }
-            pending.challenge = Some(challenge.clone());
-            state.pending = Some(pending.clone());
-            states.save(agent, &state, owner)?;
-            challenge
-        }
-    };
-    let signature = match pending.signature.clone() {
-        Some(signature) => signature,
-        None => {
-            let key = keys
-                .load(agent)?
-                .ok_or(EnrollError::State("runtime key is missing"))?;
-            if key.public_key() != pending.runtime_public_key {
-                return Err(EnrollError::State(
-                    "runtime key changed under a pending operation",
-                ));
-            }
-            let signature = key.sign_enrollment(&EnrollmentProof {
-                operation: operation.as_str(),
-                workspace_id: &challenge.workspace_id,
-                agent_id: &challenge.agent_id,
-                enrollment_request_id: &pending.enrollment_request_id,
-                approved_enrollment_ref: &pending.approved_enrollment_ref,
-                expected_current_id: pending.expected_current_id.as_deref(),
-                challenge_id: &challenge.challenge_id,
-                challenge: &challenge.challenge,
-            })?;
-            pending.signature = Some(signature.clone());
-            state.pending = Some(pending.clone());
-            states.save(agent, &state, owner)?;
-            signature
-        }
-    };
-    let issued = transport
-        .enroll(&EnrollRequest {
-            request,
-            challenge_id: challenge.challenge_id.clone(),
-            signature,
-        })
-        .map_err(EnrollError::Transport)?;
-    if issued.workspace_id != challenge.workspace_id || issued.agent_id != challenge.agent_id {
-        return Err(EnrollError::Mismatch("workspace or actor"));
-    }
-    if issued.runtime_public_key != pending.runtime_public_key
-        || issued.approved_enrollment_ref != pending.approved_enrollment_ref
-    {
-        return Err(EnrollError::Mismatch("key or approved enrollment"));
-    }
-    bounded(&issued.id, "incarnation_id")?;
-    if operation == Operation::Renew && Some(&issued.id) != pending.expected_current_id.as_ref() {
-        // Renewal preserves the incarnation; a different one is not adopted.
-        return Err(EnrollError::Mismatch("renewal changed the incarnation"));
-    }
-    if operation == Operation::Retire
-        && (!issued.retired || Some(&issued.id) != pending.expected_current_id.as_ref())
-    {
-        // Only an explicit retirement of exactly this incarnation is confirmed.
-        return Err(EnrollError::Mismatch("retirement not confirmed"));
-    }
-    if operation != Operation::Retire && issued.retired {
-        return Err(EnrollError::Mismatch(
-            "an issued incarnation is already retired",
-        ));
-    }
-    if operation == Operation::Retire {
-        // Record the confirmed retirement before touching the key, so neither
-        // a failed unlink nor a crash forgets it.
-        pending.retired = true;
-        state.pending = Some(pending);
-        states.save(agent, &state, owner)?;
-        return finish_retirement(states, keys, agent, state, owner);
-    }
-    state.pending = None;
-    state.incarnation = Some(issued.clone());
-    states.save(agent, &state, owner)?;
-    Ok(Some(issued))
-}
-
-/// Removes the retired runtime key durably, then commits the cleared state.
-/// Safe to repeat: a key already gone is still synced, and the confirmed
-/// pending retirement stays until the final save succeeds.
-fn finish_retirement(
-    states: &SenderStates,
-    keys: &KeyStore,
-    agent: &str,
-    mut state: SenderState,
-    owner: &ActorLock,
-) -> Result<Option<Incarnation>, EnrollError> {
-    keys.remove(agent)?;
-    state.pending = None;
-    state.incarnation = None;
-    states.save(agent, &state, owner)?;
-    Ok(None)
 }
 
 #[cfg(test)]

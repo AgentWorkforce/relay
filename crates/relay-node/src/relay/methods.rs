@@ -62,16 +62,14 @@ async fn unsubscribe(
         .await
 }
 
-/// Answers `method` for the client `context` describes, or `None` when this
-/// module has no such method.
-pub async fn call(
+async fn call_agents(
     core: &Arc<Core>,
     context: &CallContext,
     method: &str,
     raw: Value,
     approved_end_id: Option<&str>,
-) -> Option<Result<Value, RpcError>> {
-    Some(match method {
+) -> Result<Result<Value, RpcError>, Value> {
+    Ok(match method {
         method::AgentsList::NAME => {
             answer::<method::AgentsList, _>(raw, |_| async { Ok(core.agents_list()) }).await
         }
@@ -150,29 +148,16 @@ pub async fn call(
             answer::<method::AgentsIntegrationsCleanUp, _>(raw, |r| unsubscribe(core, r, true))
                 .await
         }
-        method::SettingsGet::NAME => {
-            answer::<method::SettingsGet, _>(raw, |_| async { settings_values(core.settings()) })
-                .await
-        }
-        method::SettingsSet::NAME => {
-            answer::<method::SettingsSet, _>(raw, |changes| async move {
-                let _writing = crate::relay::settings_registry::writing();
-                let changes = match serde_json::to_value(changes) {
-                    Ok(Value::Object(changes)) => changes,
-                    _ => Map::new(),
-                };
-                settings_values(app_set_settings(core, &changes)?)
-            })
-            .await
-        }
-        method::ActivityList::NAME => {
-            answer::<method::ActivityList, _>(raw, |request| async move {
-                Ok(ActivityLog {
-                    activity: core.activity_list(request.limit),
-                })
-            })
-            .await
-        }
+        _ => return Err(raw),
+    })
+}
+
+async fn call_claude_delivery(
+    core: &Arc<Core>,
+    method: &str,
+    raw: Value,
+) -> Result<Result<Value, RpcError>, Value> {
+    Ok(match method {
         method::ClaudeDeliveryStatus::NAME => {
             answer::<method::ClaudeDeliveryStatus, _>(raw, |_| async {
                 Ok(core.claude_delivery_status())
@@ -216,6 +201,17 @@ pub async fn call(
             })
             .await
         }
+        _ => return Err(raw),
+    })
+}
+
+async fn call_messaging(
+    core: &Arc<Core>,
+    context: &CallContext,
+    method: &str,
+    raw: Value,
+) -> Result<Result<Value, RpcError>, Value> {
+    Ok(match method {
         method::RosterList::NAME => {
             answer::<method::RosterList, _>(raw, |request| async move {
                 core.roster_list(&RosterQuery {
@@ -261,6 +257,39 @@ pub async fn call(
             })
             .await
         }
+        _ => return Err(raw),
+    })
+}
+
+async fn call_misc(
+    core: &Arc<Core>,
+    method: &str,
+    raw: Value,
+) -> Option<Result<Value, RpcError>> {
+    Some(match method {
+        method::SettingsGet::NAME => {
+            answer::<method::SettingsGet, _>(raw, |_| async { settings_values(core.settings()) })
+                .await
+        }
+        method::SettingsSet::NAME => {
+            answer::<method::SettingsSet, _>(raw, |changes| async move {
+                let _writing = crate::relay::settings_registry::writing();
+                let changes = match serde_json::to_value(changes) {
+                    Ok(Value::Object(changes)) => changes,
+                    _ => Map::new(),
+                };
+                settings_values(app_set_settings(core, &changes)?)
+            })
+            .await
+        }
+        method::ActivityList::NAME => {
+            answer::<method::ActivityList, _>(raw, |request| async move {
+                Ok(ActivityLog {
+                    activity: core.activity_list(request.limit),
+                })
+            })
+            .await
+        }
         method::PeopleList::NAME => {
             answer::<method::PeopleList, _>(raw, |_| async {
                 core.people().await.map(|people| People { people })
@@ -276,4 +305,28 @@ pub async fn call(
         }
         _ => return None,
     })
+}
+
+/// Answers `method` for the client `context` describes, or `None` when this
+/// module has no such method.
+pub async fn call(
+    core: &Arc<Core>,
+    context: &CallContext,
+    method: &str,
+    raw: Value,
+    approved_end_id: Option<&str>,
+) -> Option<Result<Value, RpcError>> {
+    let raw = match call_agents(core, context, method, raw, approved_end_id).await {
+        Ok(answer) => return Some(answer),
+        Err(raw) => raw,
+    };
+    let raw = match call_claude_delivery(core, method, raw).await {
+        Ok(answer) => return Some(answer),
+        Err(raw) => raw,
+    };
+    let raw = match call_messaging(core, context, method, raw).await {
+        Ok(answer) => return Some(answer),
+        Err(raw) => raw,
+    };
+    call_misc(core, method, raw).await
 }

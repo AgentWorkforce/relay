@@ -108,6 +108,93 @@ pub struct SendRequest<'a> {
     pub client: &'a Client,
 }
 
+enum ExistingEntry {
+    Done(Receipt),
+    Pending(Entry),
+}
+
+fn validate_existing_entry(
+    entry: Entry,
+    request: &SendRequest<'_>,
+    body_bytes: &[u8],
+) -> Result<ExistingEntry, SendError> {
+    // A corrupted entry is a storage failure, never mistaken
+    // for another request under the same key.
+    if !entry.consistent() {
+        return Err(SendError::Storage);
+    }
+    // Same key, different request: never sent under that key.
+    if entry.path != request.path
+        || STANDARD.decode(&entry.body).ok().as_deref() != Some(body_bytes)
+    {
+        return Err(SendError::Refused(Refusal::IdempotencyReused));
+    }
+    if entry.origin != request.client.origin() || entry.agent != request.agent {
+        // Frozen for another origin or actor: never sent here,
+        // nor asked about here.
+        return Err(SendError::Unconfigured);
+    }
+    // The actor's current (settled) Engine workspace and actor
+    // must be the ones this was frozen with. A known difference
+    // means another actor: no cached receipt, no network.
+    let current = request
+        .states
+        .load(request.agent)
+        .map_err(|_| SendError::Storage)?;
+    if let Some(incarnation) = &current.incarnation {
+        if incarnation.workspace_id != entry.intent.workspace_id
+            || incarnation.agent_id != entry.intent.agent_id
+        {
+            return Err(SendError::Unconfigured);
+        }
+    }
+    match &entry.status {
+        Status::Accepted { receipt } => Ok(ExistingEntry::Done(receipt.clone())),
+        Status::Refused { refusal } => {
+            // The same error as when it was first learned.
+            Err(match refusal_from(refusal) {
+                Refusal::OriginalUnavailable => SendError::OriginalUnavailable,
+                other => SendError::Refused(other),
+            })
+        }
+        Status::Pending => Ok(ExistingEntry::Pending(entry)),
+    }
+}
+
+fn dispatch_entry(entry: &Entry, request: &SendRequest<'_>) -> Result<Receipt, SendError> {
+    let frozen = ProtectedSend {
+        path: entry.path.clone(),
+        body: STANDARD
+            .decode(&entry.body)
+            .map_err(|_| SendError::Storage)?,
+        intent: entry.intent.clone(),
+        incarnation_header: entry.incarnation_header.clone(),
+        proof_header: entry.proof_header.clone(),
+    };
+    // The actor's approved enrollment or incarnation changed since this
+    // was signed: never resend it; only learn what became of it.
+    let state = request
+        .states
+        .load(request.agent)
+        .map_err(|_| SendError::Storage)?;
+    let still_bound = state.pending.is_none()
+        && state.approved_enrollment_ref.as_deref()
+            == Some(entry.approved_enrollment_ref.as_str())
+        && state.incarnation.as_ref().is_some_and(|i| {
+            i.id == entry.incarnation_id
+                && i.workspace_id == entry.intent.workspace_id
+                && i.agent_id == entry.intent.agent_id
+        });
+    if still_bound {
+        return frozen.send(request.client);
+    }
+    match frozen.outcome(request.client) {
+        Ok(receipt) => Ok(receipt),
+        Err(SendError::NotAccepted) => Err(SendError::Unconfigured),
+        Err(other) => Err(other),
+    }
+}
+
 impl Outbox {
     pub fn new(private_dir: &Path) -> Outbox {
         Outbox::with_sync(private_dir, sync_dir)
@@ -155,128 +242,54 @@ impl Outbox {
         (self.sync)(&self.dir).map_err(|_| SendError::Storage)
     }
 
-    /// Sends (or resolves) the protected request identified by `request.agent`
-    /// and `request.request_key`, journaling it first.
-    pub fn send(&self, request: SendRequest<'_>) -> Result<Receipt, SendError> {
-        let SendRequest {
-            states,
-            keys,
-            agent,
-            path,
-            body,
-            request_key,
-            client,
-        } = request;
-        let owner = lock_actor(states, agent)?;
-        // Everything read below must be durable, not merely visible: the
-        // journal, the actor's state and its keys.
-        settle_dir(&self.dir, self.sync).map_err(|_| SendError::Storage)?;
-        states.settle().map_err(|_| SendError::Storage)?;
-        keys.settle().map_err(|_| SendError::Storage)?;
-        let file = self.path(agent, request_key)?;
-        let body_bytes = body.to_string().into_bytes();
-        let mut entry = match self.load(&file)? {
-            Some(entry) => {
-                // A corrupted entry is a storage failure, never mistaken
-                // for another request under the same key.
-                if !entry.consistent() {
-                    return Err(SendError::Storage);
-                }
-                // Same key, different request: never sent under that key.
-                if entry.path != path || STANDARD.decode(&entry.body).ok() != Some(body_bytes) {
-                    return Err(SendError::Refused(Refusal::IdempotencyReused));
-                }
-                if entry.origin != client.origin() || entry.agent != agent {
-                    // Frozen for another origin or actor: never sent here,
-                    // nor asked about here.
-                    return Err(SendError::Unconfigured);
-                }
-                // The actor's current (settled) Engine workspace and actor
-                // must be the ones this was frozen with. A known difference
-                // means another actor: no cached receipt, no network.
-                let current = states.load(agent).map_err(|_| SendError::Storage)?;
-                if let Some(incarnation) = &current.incarnation {
-                    if incarnation.workspace_id != entry.intent.workspace_id
-                        || incarnation.agent_id != entry.intent.agent_id
-                    {
-                        return Err(SendError::Unconfigured);
-                    }
-                }
-                match &entry.status {
-                    Status::Accepted { receipt } => return Ok(receipt.clone()),
-                    Status::Refused { refusal } => {
-                        // The same error as when it was first learned.
-                        return Err(match refusal_from(refusal) {
-                            Refusal::OriginalUnavailable => SendError::OriginalUnavailable,
-                            other => SendError::Refused(other),
-                        });
-                    }
-                    Status::Pending => entry,
-                }
-            }
-            None => {
-                let state = states.load(agent).map_err(|_| SendError::Storage)?;
-                let frozen = ProtectedSend::build_locked(
-                    states,
-                    keys,
-                    agent,
-                    path,
-                    body,
-                    request_key,
-                    &owner,
-                )?;
-                let entry = Entry {
-                    agent: agent.to_string(),
-                    origin: client.origin().to_string(),
-                    approved_enrollment_ref: state.approved_enrollment_ref.unwrap_or_default(),
-                    incarnation_id: frozen.intent.incarnation_id.clone(),
-                    path: frozen.path.clone(),
-                    body: STANDARD.encode(&frozen.body),
-                    intent: frozen.intent.clone(),
-                    incarnation_header: frozen.incarnation_header.clone(),
-                    proof_header: frozen.proof_header.clone(),
-                    status: Status::Pending,
-                };
-                // Durable before the first network call.
-                self.save(&file, &entry)?;
-                entry
-            }
+    fn create_pending(
+        &self,
+        file: &Path,
+        request: &SendRequest<'_>,
+        owner: &super::enrollment::ActorLock,
+    ) -> Result<Entry, SendError> {
+        let state = request
+            .states
+            .load(request.agent)
+            .map_err(|_| SendError::Storage)?;
+        let frozen = ProtectedSend::build_locked(
+            request.states,
+            request.keys,
+            request.agent,
+            request.path,
+            request.body,
+            request.request_key,
+            owner,
+        )?;
+        let entry = Entry {
+            agent: request.agent.to_string(),
+            origin: request.client.origin().to_string(),
+            approved_enrollment_ref: state.approved_enrollment_ref.unwrap_or_default(),
+            incarnation_id: frozen.intent.incarnation_id.clone(),
+            path: frozen.path.clone(),
+            body: STANDARD.encode(&frozen.body),
+            intent: frozen.intent.clone(),
+            incarnation_header: frozen.incarnation_header.clone(),
+            proof_header: frozen.proof_header.clone(),
+            status: Status::Pending,
         };
-        let frozen = ProtectedSend {
-            path: entry.path.clone(),
-            body: STANDARD
-                .decode(&entry.body)
-                .map_err(|_| SendError::Storage)?,
-            intent: entry.intent.clone(),
-            incarnation_header: entry.incarnation_header.clone(),
-            proof_header: entry.proof_header.clone(),
-        };
-        // The actor's approved enrollment or incarnation changed since this
-        // was signed: never resend it; only learn what became of it.
-        let state = states.load(agent).map_err(|_| SendError::Storage)?;
-        let still_bound = state.pending.is_none()
-            && state.approved_enrollment_ref.as_deref()
-                == Some(entry.approved_enrollment_ref.as_str())
-            && state.incarnation.as_ref().is_some_and(|i| {
-                i.id == entry.incarnation_id
-                    && i.workspace_id == entry.intent.workspace_id
-                    && i.agent_id == entry.intent.agent_id
-            });
-        let result = if still_bound {
-            frozen.send(client)
-        } else {
-            match frozen.outcome(client) {
-                Ok(receipt) => Ok(receipt),
-                Err(SendError::NotAccepted) => Err(SendError::Unconfigured),
-                Err(other) => Err(other),
-            }
-        };
+        // Durable before the first network call.
+        self.save(file, &entry)?;
+        Ok(entry)
+    }
+
+    fn record_outcome(
+        &self,
+        file: &Path,
+        entry: &mut Entry,
+        result: Result<Receipt, SendError>,
+    ) -> Result<Receipt, SendError> {
         match result {
             Ok(receipt) => {
                 entry.status = Status::Accepted {
                     receipt: receipt.clone(),
                 };
-                self.save(&file, &entry)?;
+                self.save(file, entry)?;
                 Ok(receipt)
             }
             // Rate limited: nothing was accepted; stay pending for an exact retry.
@@ -287,19 +300,41 @@ impl Outbox {
                 entry.status = Status::Refused {
                     refusal: refusal_name(refusal).into(),
                 };
-                self.save(&file, &entry)?;
+                self.save(file, entry)?;
                 Err(SendError::Refused(refusal))
             }
             Err(SendError::OriginalUnavailable) => {
                 entry.status = Status::Refused {
                     refusal: refusal_name(Refusal::OriginalUnavailable).into(),
                 };
-                self.save(&file, &entry)?;
+                self.save(file, entry)?;
                 Err(SendError::OriginalUnavailable)
             }
             // No definite answer: the entry stays pending for an exact retry.
             Err(other) => Err(other),
         }
+    }
+
+    /// Sends (or resolves) the protected request identified by `request.agent`
+    /// and `request.request_key`, journaling it first.
+    pub fn send(&self, request: SendRequest<'_>) -> Result<Receipt, SendError> {
+        let owner = lock_actor(request.states, request.agent)?;
+        // Everything read below must be durable, not merely visible: the
+        // journal, the actor's state and its keys.
+        settle_dir(&self.dir, self.sync).map_err(|_| SendError::Storage)?;
+        request.states.settle().map_err(|_| SendError::Storage)?;
+        request.keys.settle().map_err(|_| SendError::Storage)?;
+        let file = self.path(request.agent, request.request_key)?;
+        let body_bytes = request.body.to_string().into_bytes();
+        let mut entry = match self.load(&file)? {
+            Some(entry) => match validate_existing_entry(entry, &request, &body_bytes)? {
+                ExistingEntry::Done(receipt) => return Ok(receipt),
+                ExistingEntry::Pending(entry) => entry,
+            },
+            None => self.create_pending(&file, &request, &owner)?,
+        };
+        let result = dispatch_entry(&entry, &request);
+        self.record_outcome(&file, &mut entry, result)
     }
 }
 

@@ -109,36 +109,50 @@ fn provider_hook_target_at(
 }
 
 fn private_hook_home(probe: &Path) -> Option<PathBuf> {
-    use crate::platform::fs::{owned_by_current_user, private_to_owner};
     let path = install_record(probe)?;
-    let metadata = std::fs::symlink_metadata(&path).ok()?;
-    if !metadata.is_file()
-        || !owned_by_current_user(&metadata)
-        || !private_to_owner(&metadata, 0o022)
-    {
+    if !is_private_regular_file(&path) {
         return None;
     }
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let data = Path::new(value["app_data_dir"].as_str()?);
     let home = PathBuf::from(value["provider_home"].as_str()?);
-    let relative = home.strip_prefix(data).ok()?;
+    valid_private_home(probe, data, &home).then_some(home)
+}
+
+fn is_private_regular_file(path: &Path) -> bool {
+    use crate::platform::fs::{owned_by_current_user, private_to_owner};
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_file()
+            && owned_by_current_user(&metadata)
+            && private_to_owner(&metadata, 0o022)
+    })
+}
+
+fn valid_private_home(probe: &Path, data: &Path, home: &Path) -> bool {
+    let Ok(relative) = home.strip_prefix(data) else {
+        return false;
+    };
+    let normal_relative = !relative.as_os_str().is_empty()
+        && relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
     if !data.is_absolute()
         || Build::of(data) != Build::Development
-        || relative.as_os_str().is_empty()
-        || !relative
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        || !normal_relative
         || !home.is_dir()
     {
-        return None;
+        return false;
     }
-    let resolved_data = std::fs::canonicalize(data).ok()?;
-    let resolved_probe_directory = std::fs::canonicalize(probe.parent()?).ok()?;
-    if !resolved_probe_directory.starts_with(&resolved_data) {
-        return None;
-    }
-    let resolved_home = std::fs::canonicalize(&home).ok()?;
-    (resolved_home != resolved_data && resolved_home.starts_with(resolved_data)).then_some(home)
+    let (Ok(resolved_data), Some(probe_dir), Ok(resolved_home)) = (
+        std::fs::canonicalize(data),
+        probe.parent().and_then(|dir| std::fs::canonicalize(dir).ok()),
+        std::fs::canonicalize(home),
+    ) else {
+        return false;
+    };
+    probe_dir.starts_with(&resolved_data)
+        && resolved_home != resolved_data
+        && resolved_home.starts_with(&resolved_data)
 }
 
 fn install_record(probe: &Path) -> Option<PathBuf> {
@@ -402,7 +416,8 @@ fn or_list(paths: &[PathBuf]) -> String {
         .join(" or ")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
