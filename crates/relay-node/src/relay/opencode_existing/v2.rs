@@ -204,9 +204,36 @@ pub fn v1_message(message: &Value, session_id: &str, parent: Option<&str>) -> Op
 pub fn v1_messages(messages: &[Value], session_id: &str) -> Vec<Value> {
     let mut parent: Option<String> = None;
     let mut out = Vec::new();
+    // OpenCode 2 opens a new assistant message for each model retry. An
+    // errored attempt is not a terminal provider refusal until idle says
+    // this turn failed; otherwise old errors would mask a later reply.
+    let mut failed_attempt = None;
     for message in messages {
-        if message["type"] == "user" {
-            parent = message["id"].as_str().map(str::to_owned);
+        match message["type"].as_str() {
+            Some("user") => {
+                parent = message["id"].as_str().map(str::to_owned);
+                failed_attempt = None;
+            }
+            Some("assistant") => {
+                failed_attempt = None;
+                if let Some(converted) = v1_message(message, session_id, parent.as_deref()) {
+                    if !converted["info"]["error"].is_null() {
+                        failed_attempt = Some(converted);
+                    } else {
+                        out.push(converted);
+                    }
+                }
+                continue;
+            }
+            Some("idle") => {
+                if message["outcome"] == "failed" {
+                    if let Some(failed) = failed_attempt.take() {
+                        out.push(failed);
+                    }
+                }
+                failed_attempt = None;
+            }
+            _ => {}
         }
         if let Some(converted) = v1_message(message, session_id, parent.as_deref()) {
             out.push(converted);
