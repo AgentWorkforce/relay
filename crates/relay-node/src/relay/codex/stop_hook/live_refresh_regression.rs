@@ -1,6 +1,7 @@
 //! Disk approval must not report a stale, loaded daemon ready.
 
 use super::*;
+use serde_json::Map;
 use crate::relay::codex::{
     app_server::tests::{server_frame, FakeAppServer},
     runner::{CodexRunner, ProxyStream, RunOutcome},

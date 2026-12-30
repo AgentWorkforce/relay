@@ -54,6 +54,8 @@ pub(crate) use codex_homes::{
 };
 use codex_homes::{CodexRoute, HomeCodexRouter, HomeRoutes};
 mod codex_router;
+pub(crate) use codex_router::fleet_worker_home;
+use codex_router::fleet_worker_name;
 mod directory_trait;
 pub(crate) mod messaging;
 mod native_continuation;
@@ -1191,25 +1193,6 @@ fn descends_from(table: &dyn ProcessTable, mut pid: i32, root: i32, uid: u32) ->
         pid = process.parent;
     }
     false
-}
-
-/// The fleet worker name encoded by the broker's isolated SQLite home.
-fn fleet_worker_name(table: &dyn ProcessTable, pid: i32) -> Option<String> {
-    fleet_worker_home(table, pid).map(|(name, _)| name)
-}
-
-pub(crate) fn fleet_worker_home(table: &dyn ProcessTable, pid: i32) -> Option<(String, PathBuf)> {
-    let raw = table.environment_var(pid, "CODEX_SQLITE_HOME")?;
-    let path = PathBuf::from(raw.trim());
-    if !path.is_absolute() || path.parent()?.file_name()? != "relay-agents" {
-        return None;
-    }
-    let name = path
-        .file_name()?
-        .to_str()
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)?;
-    Some((name, path))
 }
 
 fn local_fleet_codex_names(

@@ -5,6 +5,9 @@
 use super::*;
 use std::collections::BTreeMap;
 
+mod desktop_hooks;
+mod legacy_inbox;
+
 /// The daemon's plugins for this computer: discovery, injection, Claude
 /// Code's direct-delivery setting and the relay-send socket.
 pub fn plugins(config: &Config) -> Plugins {
@@ -119,25 +122,7 @@ fn assemble_plugins(
     if clients.as_ref().is_some_and(|clients| !clients.safe) {
         return Plugins::default();
     }
-    if development {
-        let isolated_profile = clients.is_some();
-        migrate_legacy_dev_inbox(
-            &local.devin.data_dir.join("relay").join("inbox-dev.d"),
-            &local.devin.inbox(),
-            isolated_profile,
-        );
-        migrate_legacy_dev_inbox(
-            &local
-                .cursor
-                .home
-                .join(".agentworkforce")
-                .join("desktop")
-                .join("cursor")
-                .join("inbox-dev.d"),
-            &local.cursor.inbox(),
-            isolated_profile,
-        );
-    }
+    legacy_inbox::migrate(&local, development, clients.is_some());
     // Pi's and OMP's extension is one file every build would share, so a
     // profile build never writes it, not even at start.
     let install_pi_at_start = install_unasked && !matches!(build, outbound::Build::Profile(_));
@@ -188,29 +173,7 @@ fn assemble_plugins(
     let grok_settings = Arc::new(GrokSettings::new(&local.grok));
     let opencode_settings = Arc::new(OpenCodeSettings::new(&local.opencode));
     local.sources = sources;
-    // The person's OpenClaw Gateway, reached on loopback; on unless
-    // `AGENT_RELAY_ENABLE_OPENCLAW=0`, and listed only while it answers.
-    local.openclaw = (production && env("AGENT_RELAY_ENABLE_OPENCLAW").as_deref() != Some("0"))
-        .then(|| {
-            crate::relay::openclaw::OpenClawConfig::new(
-                client_env,
-                client_home,
-                &config.app_data_dir,
-            )
-        });
-    // The person's Hermes, through its loopback API; on unless
-    // `AGENT_RELAY_ENABLE_HERMES=0`, and listed only while the API answers.
-    local.hermes =
-        (production && env("AGENT_RELAY_ENABLE_HERMES").as_deref() != Some("0")).then(|| {
-            crate::relay::hermes::HermesConfig::new(client_env, client_home, &config.app_data_dir)
-        });
-    let trusted_senders = crate::relay::trusted::TrustedSenders::new(&config.app_data_dir);
-    if let Some(openclaw) = &mut local.openclaw {
-        openclaw.trusted = trusted_senders.clone();
-    }
-    if let Some(hermes) = &mut local.hermes {
-        hermes.trusted = trusted_senders.clone();
-    }
+    let trusted_senders = configure_gateways(&mut local, config, client_env, client_home, production);
     // Devin's lifecycle hooks in ~/.config/devin/config.json drain the
     // inbox deliveries stage into the conversation — the managed route in.
     let devin_settings = Arc::new(
@@ -285,114 +248,12 @@ fn assemble_plugins(
         &env,
         agent_environment.clone(),
     ));
-    // Agent Relay's Codex hook, which hands relayed messages into a running
-    // turn (`codex::turn_hook`, its route claims kept beside the store) and
-    // shows them in Conductor's Codex chats (`codex::stop_hook`). An
-    // installed copy is brought up to date and trusted again off the start
-    // path, as that asks Codex's own app-server.
-    let stop_hook_inbox = Arc::new(codex::stop_hook::StopHookInbox::with_turns(
-        codex::turn_hook::TurnInbox::open(config.app_data_dir.join(codex::turn_hook::RECORD)),
-    ));
-    // With the hook, Codex rules that let the probe's own client reach this
-    // core's session socket from Codex's sandbox (`stop_hook::SandboxRules`).
-    let probe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node"));
-    // Codex matches its rules only against an unquoted program, so while
-    // either hook's rules are in place a probe whose path needs quoting is
-    // named by a space-free link to it, in the rules and the hints alike.
-    let probe_alias = crate::relay::probe_alias::ProbeAlias::system(
-        probe.clone(),
-        &config.home,
-        &config.app_data_dir,
-        &build,
-    );
-    // Codex trusts the hook by its command, so on Windows, where each release
-    // installs in a folder of its own, the hook runs a copy kept at one path
-    // (`hook_program`) and an update does not ask for its review again.
-    let hook_program = if development {
-        probe.clone()
-    } else {
-        crate::relay::hook_program::stable(&probe, &config.app_data_dir)
-    };
-    // Each other shared Codex home's own hook inbox, its running-turn claims
-    // kept apart from the default home's (`stop_hook::HomeHooks`).
-    let home_hooks = Arc::new(codex::stop_hook::HomeHooks::new(
-        local.codex.home.clone(),
-        stop_hook_inbox.clone(),
-        Some(config.app_data_dir.clone()),
-    ));
-    let hook_codex = local.codex.clone();
-    let stop_hook_settings = Arc::new(
-        codex::stop_hook::CodexStopHookSettings::with_cli_lookup(
-            local.codex.home.clone(),
-            codex::stop_hook::CodexStopHookSettings::command_for_build(
-                &hook_program,
-                &build,
-                &relay_send_socket,
-            ),
-            move || hook_codex.executable().map(Path::to_path_buf),
-            stop_hook_inbox.clone(),
-            hook_runtime,
-        )
-        .with_mcp_server(crate::relay::hosted_mcp::server_for(config))
-        .with_sandbox_rules(codex::stop_hook::SandboxRules {
-            probe: probe.clone(),
-            socket: relay_send_socket.clone(),
-        })
-        .with_state_dir(config.app_data_dir.clone())
-        .with_probe_alias(probe_alias.clone())
-        // And in every other shared Codex home, removed from one unshared.
-        .with_other_homes(local.codex_homes.clone(), home_hooks.clone()),
-    );
-    if !development {
-        let stop_hook_settings = stop_hook_settings.clone();
-        let discovery = local.codex.startup_executable.clone();
-        let _ = std::thread::Builder::new()
-            .name("codex-stop-hook".into())
-            .spawn(move || {
-                let pending = discovery.filter(|probe| probe.get().is_none());
-                stop_hook_settings.refresh();
-                // Wait outside hook settings serialization. Refresh reads
-                // the current choice again after the probe publishes.
-                if pending.is_some_and(|probe| probe.wait().is_some()) {
-                    stop_hook_settings.refresh();
-                }
-            });
-    } else {
-        stop_hook_settings.reconcile_probe_alias();
-    }
-    // Claude Code SessionStart hook (`claude::session_hook`), on by default
-    // after sign-in unless the person chose Off. Its join prompt is shown only
-    // for selected-session sharing; an installed copy is brought up to date
-    // and copied to a login added since. With the hook, Claude Code rules
-    // that let the session run this probe's read and reply commands on this
-    // core's session socket without a prompt (`session_hook::PermissionRules`).
-    let session_hook_settings = Arc::new(
-        claude::session_hook::ClaudeSessionHookSettings::new(
-            &local.claude,
-            claude::session_hook::ClaudeSessionHookSettings::command_for_build(
-                &probe,
-                &build,
-                &relay_send_socket,
-            ),
-        )
-        .with_permission_rules(
-            claude::session_hook::PermissionRules {
-                probe: probe.clone(),
-                socket: relay_send_socket.clone(),
-            },
-            config.app_data_dir.clone(),
-        )
-        .with_state_dir(config.app_data_dir.clone())
-        .with_probe_alias(probe_alias),
-    );
-    if !development {
-        let session_hook_settings = session_hook_settings.clone();
-        let _ = std::thread::Builder::new()
-            .name("claude-session-hook".into())
-            .spawn(move || session_hook_settings.refresh());
-    } else {
-        session_hook_settings.reconcile_probe_alias();
-    }
+    let desktop_hooks::DesktopHooks {
+        stop_hook_inbox,
+        home_hooks,
+        stop_hook_settings,
+        session_hook_settings,
+    } = desktop_hooks::setup(config, &local, &build, &relay_send_socket, hook_runtime);
     // Each harness's adapter, on this computer.
     let harnesses = crate::relay::harness::HarnessContext {
         environment: agent_environment.clone(),
@@ -521,6 +382,40 @@ fn assemble_plugins(
     }
 }
 
+fn configure_gateways(
+    local: &mut LocalConfig,
+    config: &Config,
+    env: &BTreeMap<String, String>,
+    home: &Path,
+    production: bool,
+) -> crate::relay::trusted::TrustedSenders {
+    let lookup = |key: &str| env.get(key).cloned();
+    // The person's OpenClaw Gateway, reached on loopback; on unless
+    // `AGENT_RELAY_ENABLE_OPENCLAW=0`, and listed only while it answers.
+    local.openclaw = (production && lookup("AGENT_RELAY_ENABLE_OPENCLAW").as_deref() != Some("0"))
+        .then(|| {
+            crate::relay::openclaw::OpenClawConfig::new(
+                env,
+                home,
+                &config.app_data_dir,
+            )
+        });
+    // The person's Hermes, through its loopback API; on unless
+    // `AGENT_RELAY_ENABLE_HERMES=0`, and listed only while the API answers.
+    local.hermes =
+        (production && lookup("AGENT_RELAY_ENABLE_HERMES").as_deref() != Some("0")).then(|| {
+            crate::relay::hermes::HermesConfig::new(env, home, &config.app_data_dir)
+        });
+    let trusted_senders = crate::relay::trusted::TrustedSenders::new(&config.app_data_dir);
+    if let Some(openclaw) = &mut local.openclaw {
+        openclaw.trusted = trusted_senders.clone();
+    }
+    if let Some(hermes) = &mut local.hermes {
+        hermes.trusted = trusted_senders.clone();
+    }
+    trusted_senders
+}
+
 /// Only what finds sessions on this computer, for `serve --observer`: it
 /// reads what the agents keep, and constructs nothing that installs,
 /// refreshes or delivers.
@@ -556,140 +451,6 @@ pub fn discovery_plugins(config: &Config, profile: Option<ClientProfile>) -> Plu
         sessions: Arc::new(LocalSessions::new(local, table).with_scans(scans.clone())),
         processes: scans,
         ..Plugins::default()
-    }
-}
-
-/// One-time Dev-only upgrade migration: moves pending messages and consumed-message
-/// records (`drained/`, `claimed/`) from a pre-upgrade `inbox-dev.d` queue into
-/// `inbox.d`. Production never calls this. When running outside an isolated
-/// `ClientProfile` (`!isolated_profile`), an existing `inbox.d` belongs to
-/// Production and is never merged into.
-fn migrate_legacy_dev_inbox(legacy: &Path, current: &Path, isolated_profile: bool) {
-    let Ok(meta) = std::fs::symlink_metadata(legacy) else {
-        return;
-    };
-    if !meta.file_type().is_dir() || !crate::platform::fs::owned_by_current_user(&meta) {
-        return;
-    }
-    if !isolated_profile && std::fs::symlink_metadata(current).is_ok() {
-        return;
-    }
-    let Some(parent) = current.parent() else {
-        return;
-    };
-    let Ok(_lock) = crate::platform::fs::lock_exclusive(&parent.join(".inbox-migrate.lock")) else {
-        return;
-    };
-    let Ok(meta) = std::fs::symlink_metadata(legacy) else {
-        return;
-    };
-    if !meta.file_type().is_dir() || !crate::platform::fs::owned_by_current_user(&meta) {
-        return;
-    }
-    if std::fs::symlink_metadata(current).is_err() {
-        if std::fs::rename(legacy, current).is_ok() {
-            let _ = crate::platform::fs::sync_dir(parent);
-        }
-        return;
-    }
-    if !isolated_profile {
-        return;
-    }
-    merge_inbox_dir(legacy, current, true);
-    let _ = std::fs::remove_dir(legacy);
-}
-
-fn merge_inbox_dir(from: &Path, into: &Path, allow_subdirs: bool) {
-    let Ok(entries) = std::fs::read_dir(from) else {
-        return;
-    };
-    let _ = crate::platform::fs::create_private_dir_all(into);
-    for entry in entries.flatten() {
-        let src = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&src) else {
-            continue;
-        };
-        if !crate::platform::fs::owned_by_current_user(&meta) {
-            continue;
-        }
-        let dst = into.join(entry.file_name());
-        if meta.file_type().is_file() {
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(".oversized-"))
-            {
-                // Retained bytes are not delivery candidates. Move collisions
-                // to another excluded name, never overwrite either original.
-                let _ = move_recovery_marker(&src, into, &dst);
-            } else if std::fs::symlink_metadata(&dst).is_err() {
-                let _ = std::fs::rename(&src, &dst);
-            } else {
-                let _ = std::fs::remove_file(&src);
-            }
-        } else if allow_subdirs
-            && meta.file_type().is_dir()
-            && matches!(
-                entry.file_name().to_str(),
-                Some("drained" | "claimed" | "waiting")
-            )
-        {
-            merge_inbox_dir(&src, &dst, false);
-            let _ = std::fs::remove_dir(&src);
-        }
-    }
-    let _ = crate::platform::fs::sync_dir(into);
-}
-
-fn move_recovery_marker(source: &Path, into: &Path, target: &Path) -> std::io::Result<()> {
-    let target = match std::fs::hard_link(source, target) {
-        Ok(()) => target.to_path_buf(),
-        Err(e)
-            if e.kind() == std::io::ErrorKind::AlreadyExists
-                && same_regular_file_no_follow(source, target) =>
-        {
-            target.to_path_buf()
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let collision = into.join(format!(
-                ".oversized-collision-{}.msg",
-                crate::relay::store::random_uuid()
-            ));
-            std::fs::hard_link(source, &collision)?;
-            collision
-        }
-        Err(e) => return Err(e),
-    };
-    crate::platform::fs::sync_dir(into)?;
-    std::fs::remove_file(source)?;
-    if let Some(parent) = source.parent() {
-        crate::platform::fs::sync_dir(parent)?;
-    }
-    crate::relay::diagnostics::write(format_args!(
-        "[devin] retained legacy recovery bytes moved to {}",
-        target.display()
-    ));
-    Ok(())
-}
-
-fn same_regular_file_no_follow(first: &Path, second: &Path) -> bool {
-    let open = |path: &Path| -> std::io::Result<same_file::Handle> {
-        let meta = std::fs::symlink_metadata(path)?;
-        if !meta.is_file() || !crate::platform::fs::owned_by_current_user(&meta) {
-            return Err(std::io::Error::other("Invalid retained recovery file"));
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        let file = crate::platform::fs::no_follow(&mut options).open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || !crate::platform::fs::owned_by_current_user(&meta) {
-            return Err(std::io::Error::other("Invalid retained recovery file"));
-        }
-        same_file::Handle::from_file(file)
-    };
-    match (open(first), open(second)) {
-        (Ok(first), Ok(second)) => first == second,
-        _ => false,
     }
 }
 
@@ -882,131 +643,5 @@ mod tests {
             ["^(request_user_input(_async)?|mcp__agent[-_]relay[-_]alpha__join_relay)$"],
             "{hooks}"
         );
-    }
-
-    #[test]
-    fn dev_upgrade_migrates_legacy_inbox_dev_preserving_messages_and_tombstones() {
-        let home = tempfile::tempdir().unwrap();
-        let client_home = home.path().join("dev-profile");
-        let devin_legacy = client_home.join(".local/share/devin/relay/inbox-dev.d");
-        let devin_current = client_home.join(".local/share/devin/relay/inbox.d");
-        let cursor_legacy = client_home.join(".agentworkforce/desktop/cursor/inbox-dev.d");
-        let cursor_current = client_home.join(".agentworkforce/desktop/cursor/inbox.d");
-
-        // 1) Fast path: inbox.d does not exist yet — whole directory moves atomically.
-        std::fs::create_dir_all(devin_legacy.join("drained")).unwrap();
-        std::fs::write(devin_legacy.join("s1.m1.msg"), "pending devin").unwrap();
-        std::fs::write(devin_legacy.join("drained/s1.m0.msg"), "consumed").unwrap();
-        migrate_legacy_dev_inbox(&devin_legacy, &devin_current, true);
-        assert!(!devin_legacy.exists());
-        assert_eq!(
-            std::fs::read_to_string(devin_current.join("s1.m1.msg")).unwrap(),
-            "pending devin"
-        );
-        assert!(devin_current.join("drained/s1.m0.msg").is_file());
-
-        // 2) Merge path in isolated profile: inbox.d already exists — merge without clobbering.
-        std::fs::create_dir_all(cursor_legacy.join("drained")).unwrap();
-        std::fs::create_dir_all(cursor_legacy.join("claimed")).unwrap();
-        std::fs::create_dir_all(cursor_current.join("drained")).unwrap();
-        std::fs::write(cursor_legacy.join("c1.m1.msg"), "legacy pending").unwrap();
-        std::fs::write(cursor_legacy.join("c1.m1.msg.lease"), "").unwrap();
-        std::fs::write(cursor_legacy.join("c1.m2.msg"), "older duplicate").unwrap();
-        std::fs::write(cursor_current.join("c1.m2.msg"), "newer current").unwrap();
-        std::fs::write(cursor_legacy.join("drained/c1.m0.msg"), "").unwrap();
-        std::fs::write(cursor_legacy.join("claimed/c1.m3.msg"), "in-flight").unwrap();
-        migrate_legacy_dev_inbox(&cursor_legacy, &cursor_current, true);
-        assert!(!cursor_legacy.exists());
-        assert_eq!(
-            std::fs::read_to_string(cursor_current.join("c1.m1.msg")).unwrap(),
-            "legacy pending"
-        );
-        assert!(cursor_current.join("c1.m1.msg.lease").is_file());
-        assert_eq!(
-            std::fs::read_to_string(cursor_current.join("c1.m2.msg")).unwrap(),
-            "newer current"
-        );
-        assert!(cursor_current.join("drained/c1.m0.msg").is_file());
-        assert!(cursor_current.join("claimed/c1.m3.msg").is_file());
-
-        // 3) Shared home (!isolated_profile) with existing Production inbox.d is never merged.
-        let shared_legacy = home.path().join("shared/inbox-dev.d");
-        let shared_prod = home.path().join("shared/inbox.d");
-        std::fs::create_dir_all(&shared_legacy).unwrap();
-        std::fs::create_dir_all(&shared_prod).unwrap();
-        std::fs::write(shared_legacy.join("s1.dev.msg"), "dev only").unwrap();
-        std::fs::write(shared_prod.join("s1.prod.msg"), "prod only").unwrap();
-        migrate_legacy_dev_inbox(&shared_legacy, &shared_prod, false);
-        assert!(shared_legacy.join("s1.dev.msg").is_file());
-        assert!(!shared_prod.join("s1.dev.msg").exists());
-    }
-    #[test]
-    fn isolated_merge_preserves_recovery_markers_without_delivering_or_overwriting() {
-        let home = tempfile::tempdir().unwrap();
-        let legacy = home.path().join("inbox-dev.d");
-        let current = home.path().join("inbox.d");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::create_dir_all(&current).unwrap();
-        std::fs::write(legacy.join(".oversized-one.msg"), "legacy bytes").unwrap();
-        std::fs::write(legacy.join(".oversized-collision.msg"), "old bytes").unwrap();
-        std::fs::write(current.join(".oversized-collision.msg"), "current bytes").unwrap();
-        migrate_legacy_dev_inbox(&legacy, &current, true);
-        assert_eq!(
-            std::fs::read_to_string(current.join(".oversized-one.msg")).unwrap(),
-            "legacy bytes"
-        );
-        assert_eq!(
-            std::fs::read_to_string(current.join(".oversized-collision.msg")).unwrap(),
-            "current bytes"
-        );
-        let collisions: Vec<_> = std::fs::read_dir(&current)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(".oversized-collision-")
-            })
-            .collect();
-        assert_eq!(collisions.len(), 1);
-        assert_eq!(
-            std::fs::read_to_string(collisions[0].path()).unwrap(),
-            "old bytes"
-        );
-        assert!(!legacy.exists());
-        assert!(!current.join("drained").exists());
-        assert!(!current.join("claimed").exists());
-    }
-
-    #[test]
-    fn recovery_destination_symlink_never_masquerades_as_a_completed_move() {
-        let home = tempfile::tempdir().unwrap();
-        let legacy = home.path().join("inbox-dev.d");
-        let current = home.path().join("inbox.d");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::create_dir_all(&current).unwrap();
-        let source = legacy.join(".oversized-collision.msg");
-        let target = current.join(".oversized-collision.msg");
-        std::fs::write(&source, "retained original").unwrap();
-        std::os::unix::fs::symlink(&source, &target).unwrap();
-        assert!(!same_regular_file_no_follow(&source, &target));
-        migrate_legacy_dev_inbox(&legacy, &current, true);
-        assert!(std::fs::symlink_metadata(&target).unwrap().is_symlink());
-        let retained: Vec<_> = std::fs::read_dir(&current)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".oversized-collision-")
-            })
-            .collect();
-        assert_eq!(retained.len(), 1);
-        assert_eq!(
-            std::fs::read_to_string(retained[0].path()).unwrap(),
-            "retained original"
-        );
-        assert!(!legacy.exists());
     }
 }

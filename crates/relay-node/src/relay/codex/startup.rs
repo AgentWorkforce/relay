@@ -55,7 +55,7 @@ fn discover_with(
     if std::thread::Builder::new()
         .name("codex-cli-discovery".into())
         .spawn(move || {
-            let env = |key| env.get(key).cloned();
+            let env = |key: &str| env.get(key).cloned();
             let executable = resolve_executable(&env, &home, || {
                 super::unix_executable_candidates(&env, &home, &read_dirs)
                     .find(|path| is_executable(path))
