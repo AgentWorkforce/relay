@@ -8149,6 +8149,17 @@ async fn an_aside_bridge_reply_is_allowed_mid_turn_and_replaces_the_automatic_an
         request.headers.insert(name.into(), value.into());
     }
     let uid = agent_relay_node::relay::peer::current_uid();
+    // In the chat's queue still: the turn running now knows nothing of it.
+    let refused = h.outbound.handle(4900, uid, &request).await.unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (403, "reply_target_not_started")
+    );
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{message}/replies"))
+        .is_empty());
+    h.sessions.21.lock().unwrap().insert(message.clone());
     let sent = h.outbound.handle(4900, uid, &request).await.unwrap();
     assert_eq!(sent["from"], "trip");
     // The turn ends only now: a final answer never exists while it runs, and
@@ -10051,5 +10062,110 @@ async fn shared_codex_witness_refusals_keep_legacy_wire_errors_and_distinct_reas
         }
     }
     assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    h.stop().await;
+}
+
+// A bridge posts only where the chat already is, and answers a thread only once
+// the chat has been shown it: a join would bring later posts to the chat long
+// after the turn that made the claim.
+#[tokio::test]
+async fn an_aside_bridge_posts_only_in_the_chats_channels_and_threads_it_was_shown() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    h.sessions.call_from_host(4900, vec![aside_chat(CHAT)]);
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_channel("swarm", &["trip", "alice"]);
+    h.fake.seed_channel("elsewhere", &["alice"]);
+    let post = |body: Value| {
+        let mut request = Request {
+            method: "POST".into(),
+            path: "/send".into(),
+            body: body.to_string().into_bytes(),
+            ..Request::default()
+        };
+        for (name, value) in [
+            ("content-type", "application/json"),
+            ("x-relay-aside-session", CHAT),
+        ] {
+            request.headers.insert(name.into(), value.into());
+        }
+        let outbound = &h.outbound;
+        let uid = agent_relay_node::relay::peer::current_uid();
+        async move { outbound.handle(4900, uid, &request).await }
+    };
+    let refused = post(json!({"channel": "elsewhere", "text": "hello"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (403, "aside_channel_not_joined")
+    );
+    assert!(h
+        .fake
+        .calls("POST", "/v1/channels/elsewhere/join")
+        .is_empty());
+    let sent = post(json!({"channel": "swarm", "text": "hello"}))
+        .await
+        .unwrap();
+    assert_eq!(sent["channel"], "swarm");
+
+    let queued = queue_in_one_pass(
+        &h,
+        "trip",
+        &[("message", "alice", Some("ch_swarm"), "Schema is merged.")],
+    )
+    .await;
+    eventually("the post handed over", || {
+        !channel_injections(&h).is_empty()
+    })
+    .await;
+    let thread = queued[0].1.clone();
+    let answer = json!({"channel": "swarm", "thread_id": &thread, "text": "Good."});
+    let refused = post(answer.clone()).await.unwrap_err();
+    assert_eq!(refused.code, "reply_target_not_started");
+    h.sessions.21.lock().unwrap().insert(thread);
+    assert_eq!(post(answer).await.unwrap()["from"], "trip");
+    h.stop().await;
+}
+
+// Sixteen posts of 2,000 characters pass the shared budget and not a Windows
+// command line: they go in as many prompts as it takes, each post once.
+#[tokio::test]
+async fn channel_posts_too_long_for_one_prompt_are_split_not_refused() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    const LONGEST: usize = 30_000;
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    *h.injector.longest_prompt.lock().unwrap() = Some(LONGEST);
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_channel("swarm", &["trip", "alice"]);
+    let bodies: Vec<String> = (0..16)
+        .map(|n| format!("post-{n:02}-{}", "x".repeat(1_992)))
+        .collect();
+    let items: Vec<_> = bodies
+        .iter()
+        .map(|body| ("message", "alice", Some("ch_swarm"), body.as_str()))
+        .collect();
+    let queued = queue_in_one_pass(&h, "trip", &items).await;
+    eventually_for("every post settled", Duration::from_secs(30), || {
+        queued.iter().all(|(delivery, _)| acked(&h, delivery))
+    })
+    .await;
+    let prompts = channel_injections(&h);
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts.iter().all(|prompt| prompt.len() <= LONGEST));
+    for body in &bodies {
+        let holding = prompts.iter().filter(|p| p.contains(body.as_str()));
+        assert_eq!(holding.count(), 1, "{}", &body[..7]);
+    }
     h.stop().await;
 }

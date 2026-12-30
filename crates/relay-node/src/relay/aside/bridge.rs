@@ -16,7 +16,8 @@ use super::*;
 /// server the person installed, or a chat's command) could claim a different
 /// registered chat, while that chat runs. It gains that chat's name on the
 /// relay for those moments, never a chat that is idle or off the relay, and
-/// never the person.
+/// never the person. On Windows a process can choose its child's parent, so
+/// there that other program can be any this user runs.
 pub fn bridge_session(
     config: &AsideConfig,
     table: &dyn ProcessTable,

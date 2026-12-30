@@ -1980,31 +1980,7 @@ impl Outbound {
                 "A channel post cannot carry \"reply_to\"; reply in its thread with \"thread_id\".",
             ));
         }
-        let reply_to = match request.get("reply_to") {
-            None => None,
-            Some(value) => {
-                let parent = value
-                    .as_str()
-                    .filter(|p| !p.is_empty() && p.chars().count() <= 200)
-                    .ok_or_else(|| {
-                        OutboundError::new(
-                            400,
-                            "invalid_reply_target",
-                            "The reply parent is invalid.",
-                        )
-                    })?;
-                // One read authorizes the parent and yields its route, so a
-                // parent pruned meanwhile cannot pass unchecked (relay#2331).
-                let Some(route) = self.core.reply_route(&registration.name, parent) else {
-                    return Err(OutboundError::new(
-                        403,
-                        "reply_target_not_allowed",
-                        "This message was not delivered to the calling session.",
-                    ));
-                };
-                Some((parent.to_string(), route))
-            }
-        };
+        let reply_to = self.reply_parent(&session, &registration, request).await?;
         // relay#2331: a reply goes beneath its parent, wherever that is, and
         // Relaycast's reply call carries no recipient. The requested
         // recipient is checked against the recorded parent below, before
@@ -2305,7 +2281,7 @@ impl Outbound {
                 )
                 .await;
                 return match (sent, channel) {
-                    (Err(error), Some(channel)) if channels::not_a_member(&error) => {
+                    (Err(error), Some(channel)) if channels::may_join(&error) => {
                         client::join_channel(base, &token, channel).await?;
                         self.leave_as_forwarder(registration, channel).await;
                         client::send_with_owner_approval(

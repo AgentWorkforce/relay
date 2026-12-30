@@ -3,7 +3,8 @@
 
 use super::{Outbound, OutboundError, Request};
 use crate::relay::sessions::DiscoveredSession;
-use serde_json::Value;
+use crate::relay::store::{Registration, ReplyRoute, SessionKind};
+use serde_json::{Map, Value};
 
 /// Names the Aside chat a request comes from, sent by the bridge Aside's
 /// daemon starts. Its value is only a claim (`Outbound::aside_caller`).
@@ -42,6 +43,72 @@ impl Outbound {
         ASIDE_CLAIM
             .scope(claimed.to_string(), Box::pin(self.route(pid, uid, request)))
             .await
+            .map_err(|error| match error.code.as_str() {
+                // The bridge never joins one (`channels::may_join`).
+                "not_channel_member" => OutboundError::new(
+                    403,
+                    "aside_channel_not_joined",
+                    "This Aside chat is not in that channel, and its bridge cannot join one. \
+                     Nothing was sent.",
+                ),
+                _ => error,
+            })
+    }
+
+    /// The message `request` answers and its route, when `session` may answer
+    /// it: it was delivered there, and an Aside chat has it in a turn.
+    pub(super) async fn reply_parent(
+        &self,
+        session: &DiscoveredSession,
+        sender: &Registration,
+        request: &Map<String, Value>,
+    ) -> Result<Option<(String, ReplyRoute)>, OutboundError> {
+        let Some(parent) = request.get("reply_to") else {
+            return Ok(None);
+        };
+        let parent = parent
+            .as_str()
+            .filter(|parent| !parent.is_empty() && parent.chars().count() <= 200)
+            .ok_or_else(|| {
+                OutboundError::new(400, "invalid_reply_target", "The reply parent is invalid.")
+            })?;
+        // One read authorizes the parent and yields its route, so a parent
+        // pruned meanwhile cannot pass unchecked (relay#2331).
+        let route = self.core.reply_route(&sender.name, parent).ok_or_else(|| {
+            OutboundError::new(
+                403,
+                "reply_target_not_allowed",
+                "This message was not delivered to the calling session.",
+            )
+        })?;
+        self.aside_was_shown(session, parent).await?;
+        Ok(Some((parent.to_string(), route)))
+    }
+
+    /// Refuses an Aside chat's answer to a message or thread it has not been
+    /// shown. The reply is allowed before Aside takes the message, so that the
+    /// chat can answer as soon as its turn starts; until then the message is
+    /// in Aside's queue, behind a turn that knows nothing of it.
+    pub(super) async fn aside_was_shown(
+        &self,
+        session: &DiscoveredSession,
+        parent: &str,
+    ) -> Result<(), OutboundError> {
+        if session.target.kind != SessionKind::Aside {
+            return Ok(());
+        }
+        let directory = self.core.plugins.sessions.clone();
+        let (id, parent) = (session.target.id.clone(), parent.to_string());
+        let shown = tokio::task::spawn_blocking(move || directory.aside_was_shown(&id, &parent));
+        match shown.await {
+            Ok(true) => Ok(()),
+            _ => Err(OutboundError::new(
+                403,
+                "reply_target_not_started",
+                "This message is still waiting for its turn in the Aside chat, so it cannot be \
+                 answered yet.",
+            )),
+        }
     }
 
     /// The registered Aside chat the bridge `pid` says it acts for. A request

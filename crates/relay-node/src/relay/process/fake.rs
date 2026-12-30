@@ -26,6 +26,9 @@ pub struct FakeProcess {
     pub zombie: bool,
 }
 
+/// A change a test makes to the fake computer at a chosen moment.
+pub type AfterCheck = Box<dyn FnOnce(&FakeProcesses) + Send>;
+
 /// A process table the tests write, so no test starts a real session.
 /// Executables in `trusted_codex` count as trusted Codex, those in
 /// `trusted_cursor` as Cursor's own; processes outside `untrusted_claude` as
@@ -56,6 +59,11 @@ pub struct FakeProcesses {
     pub trusted_antigravity_cli: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     /// Executables that count as Aside's daemon.
     pub trusted_aside: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    /// How often a process was checked to be Aside's daemon.
+    pub aside_checks: std::sync::atomic::AtomicUsize,
+    /// Runs once, right after the next such check: what happens on the
+    /// computer between two looks at the daemon.
+    pub after_aside_check: std::sync::Mutex<Option<AfterCheck>>,
     pub trusted_cursor: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     /// Executables that count as a trusted Grok CLI whatever their name.
     pub trusted_grok: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -185,10 +193,22 @@ impl ProcessTable for FakeProcesses {
             .contains(executable)
     }
     fn is_trusted_aside_daemon(&self, _pid: i32, executable: &Path) -> bool {
-        self.trusted_aside
+        self.aside_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let trusted = self
+            .trusted_aside
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(executable)
+            .contains(executable);
+        let after = self
+            .after_aside_check
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(after) = after {
+            after(self);
+        }
+        trusted
     }
     fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
         self.antigravity_bundle_checks

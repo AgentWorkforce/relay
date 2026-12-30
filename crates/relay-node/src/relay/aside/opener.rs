@@ -13,6 +13,7 @@
 //! restarts may try once more.
 
 use super::*;
+use crate::relay::openclaw::relay_tools::cli::run_unread;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -32,7 +33,9 @@ const PAUSES: [Duration; 3] = [
 /// Whether a message for the chat with this id may open Aside.
 pub type MayOpen = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-fn start(cli: &Cli, timeout: Duration) -> Result<Ran, RunError> {
+/// Runs the command that opens Aside. Its output is not read: the browser it
+/// starts may hold that open for as long as it runs.
+fn start(cli: &Cli, timeout: Duration) -> Result<(), RunError> {
     const OPEN: [&str; 3] = ["account", "list", "--json"];
     // A browser started inside the core's job would close with the core. A
     // job that lets nothing leave refuses the start; then it runs inside.
@@ -40,12 +43,12 @@ fn start(cli: &Cli, timeout: Duration) -> Result<Ran, RunError> {
     {
         let mut outside = cli.command(&OPEN);
         crate::platform::process::leave_job(&mut outside);
-        match run(outside, timeout) {
+        match run_unread(outside, timeout) {
             Err(RunError::Missing) => {}
             ran => return ran,
         }
     }
-    run(command(cli, &OPEN), timeout)
+    run_unread(command(cli, &OPEN), timeout)
 }
 
 #[derive(Default)]

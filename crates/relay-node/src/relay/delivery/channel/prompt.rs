@@ -3,7 +3,7 @@
 //! reply lines of a direct message.
 
 use crate::relay::daemon::Core;
-use crate::relay::delivery::channel_text::thread_target;
+use crate::relay::delivery::channel_text::{coalesced_text, thread_target};
 use crate::relay::delivery::policy::Delivery;
 use crate::relay::hosted_mcp::{self, ChannelReply};
 use crate::relay::outbound::channels::{
@@ -75,6 +75,31 @@ impl Core {
             hosted_mcp::server_for(&self.config)
         } else {
             hosted_mcp::MCP.into()
+        }
+    }
+
+    /// The prompt for `posts`, with as many of them, from the first, as the
+    /// session can be handed in one ([`Injector::prompt_fits`]). A post too
+    /// long on its own is still tried, and refused, by itself.
+    ///
+    /// [`Injector::prompt_fits`]: crate::relay::inject::Injector::prompt_fits
+    pub(super) async fn fitted_prompt(
+        &self,
+        registration: &Registration,
+        channel: &str,
+        mut posts: Vec<Delivery>,
+    ) -> (Vec<Delivery>, String) {
+        loop {
+            // They name the last post's thread.
+            let lines = self
+                .channel_prompt_lines(registration, channel, &posts)
+                .await;
+            let text = coalesced_text(&posts, &registration.name, channel, &lines);
+            let injector = &self.plugins.injector;
+            if posts.len() <= 1 || injector.prompt_fits(&registration.target, &text) {
+                return (posts, text);
+            }
+            posts.pop();
         }
     }
 

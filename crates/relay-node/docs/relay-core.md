@@ -1089,7 +1089,7 @@ agents into its session (through the `Injector`) and settles it:
   the store before it is sent, with a stable idempotency key, and a socket
   send claims it first; either way there is never a second answer. Provider
   events and webhook posts never get one.
-- Aside chats (`relay::aside`, kind `aside`, macOS): messages go through
+- Aside chats (`relay::aside`, kind `aside`, macOS and Windows): messages go through
   `aside session queue` with a receipt written first, and are settled by
   their reference in Aside's own state. A message acts with the chat's
   signed-in browser profile, so an Aside chat never joins by itself,

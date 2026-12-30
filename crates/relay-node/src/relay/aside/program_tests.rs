@@ -14,7 +14,7 @@ const TEXT: &str =
     "say \"hi\" to C:\\dir\\\\\"x\" %PATH% ^& | $HOME\r\nzweite Zeile: \u{fc} \u{1f44b}\n\\";
 
 /// The tables this module reads, as Aside makes them.
-pub(super) const SCHEMA: &str = "PRAGMA journal_mode = WAL;
+pub(in crate::relay) const SCHEMA: &str = "PRAGMA journal_mode = WAL;
     CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT NOT NULL,
       trigger TEXT, status TEXT NOT NULL DEFAULT 'idle', browser_binding TEXT,
       queued_messages TEXT NOT NULL DEFAULT '[]', steering_messages TEXT NOT NULL DEFAULT '[]',

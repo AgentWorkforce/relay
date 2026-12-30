@@ -36,7 +36,7 @@
 
 use crate::relay::delivery::policy::MessageRef;
 use crate::relay::inject::InjectOutcome;
-use crate::relay::openclaw::relay_tools::cli::{run, Cli, Ran, RunError};
+use crate::relay::openclaw::relay_tools::cli::{run, Cli, RunError};
 use crate::relay::process::ProcessTable;
 use crate::relay::sessions::DiscoveredSession;
 use crate::relay::store::{SessionKind, Target};
@@ -51,17 +51,20 @@ use std::time::Duration;
 mod answer;
 mod bridge;
 mod channel;
+mod chats;
 mod journal;
 mod opener;
 mod platform;
 #[cfg(test)]
-mod program_tests;
+pub(in crate::relay) mod program_tests;
 #[cfg(all(test, unix))]
 mod tests;
 
 pub use answer::final_answer;
 pub use bridge::bridge_session;
 pub use channel::channel_lines;
+pub use chats::{archived, in_turn, present, was_shown};
+use chats::{find, open, turn_open};
 pub use opener::{MayOpen, Opener};
 pub use platform::Platform;
 
@@ -213,6 +216,13 @@ struct Chat {
     personal: bool,
 }
 
+impl Chat {
+    /// Whether a person can have this chat on the relay.
+    fn on_offer(&self) -> bool {
+        self.personal && !self.archived
+    }
+}
+
 const COLUMNS: &str = "id, title, updated_at, archived_at IS NOT NULL, trigger, \
      parent_id IS NULL AND incognito = 0 AND ephemeral = 0, browser_binding";
 
@@ -244,43 +254,6 @@ fn started_by_person(trigger: &str) -> bool {
                 Some("new-tab" | "sidepanel" | "mini-popup" | "tasks-page")
             )
     })
-}
-
-fn open(state: &Path) -> rusqlite::Result<Connection> {
-    let connection = Connection::open_with_flags(
-        state,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    connection.busy_timeout(Duration::from_millis(200))?;
-    Ok(connection)
-}
-
-/// The account holding the chat `id`, its open database and its row. `Err`
-/// when an account cannot be read, so "no such chat" is never said of one
-/// that could not be looked for.
-fn find(config: &AsideConfig, id: &str) -> rusqlite::Result<Option<(u32, Connection, Chat)>> {
-    let accounts = config
-        .accounts()
-        .map_err(|_| rusqlite::Error::InvalidPath(config.state.clone()))?;
-    let mut unread = None;
-    for (account, state) in accounts {
-        let read = open(&state).and_then(|connection| {
-            let found = connection
-                .query_row(
-                    &format!("SELECT {COLUMNS} FROM sessions WHERE id = ?1"),
-                    [id],
-                    chat,
-                )
-                .optional()?;
-            Ok(found.map(|chat| (account, connection, chat)))
-        });
-        match read {
-            Ok(Some(found)) => return Ok(Some(found)),
-            Ok(None) => {}
-            Err(error) => unread = Some(error),
-        }
-    }
-    unread.map_or(Ok(None), Err)
 }
 
 fn listed(chat: Chat) -> DiscoveredSession {
@@ -347,58 +320,7 @@ pub fn session(
         return None;
     }
     let (_, _, chat) = find(config, id).ok()??;
-    (chat.personal && !chat.archived).then(|| listed(chat))
-}
-
-/// Whether the chat `id`, already on the relay, is still there: Aside runs,
-/// or a message may open it, and its record does not say the chat is gone,
-/// archived or not the person's. One that cannot be read now is not gone;
-/// its messages wait. An absent chat's messages stay on the relay unread, so
-/// one that could open Aside must count as present for that to happen.
-pub fn present(config: &AsideConfig, table: &dyn ProcessTable, uid: u32, id: &str) -> bool {
-    is_session_id(id)
-        && config.platform.unsupported().is_none()
-        && (running(config, table, uid) || config.opener.may_open(id))
-        && find(config, id).map_or(true, |found| {
-            found.is_some_and(|(_, _, chat)| chat.personal && !chat.archived)
-        })
-}
-
-/// Whether the chat's newest turn is still open: `None` for a chat that has
-/// had no turn. The status alone could be left over from a turn that ended
-/// badly.
-fn turn_open(connection: &Connection, id: &str) -> rusqlite::Result<Option<bool>> {
-    connection
-        .query_row(
-            "SELECT s.status = 'running' AND t.finished_at IS NULL AND t.aborted_at IS NULL \
-             FROM session_turns t JOIN sessions s ON s.id = t.session_id \
-             WHERE t.session_id = ?1 ORDER BY t.id DESC LIMIT 1",
-            [id],
-            |row| row.get(0),
-        )
-        .optional()
-}
-
-/// Whether a turn is running in the chat `id` now, for its work status.
-/// `None`, not idle, while Aside is closed, its state cannot be read, or the
-/// chat is not one a person can put on the relay. A chat that has had no turn
-/// is idle.
-pub fn in_turn(config: &AsideConfig, table: &dyn ProcessTable, uid: u32, id: &str) -> Option<bool> {
-    if !is_session_id(id) || !running(config, table, uid) {
-        return None;
-    }
-    let (_, connection, chat) = find(config, id).ok()??;
-    if !chat.personal || chat.archived {
-        return None;
-    }
-    let open = turn_open(&connection, id).ok()?.unwrap_or(false);
-    // A daemon that went away during the read leaves a stale row behind.
-    running(config, table, uid).then_some(open)
-}
-
-/// Whether the person archived the chat `id` in Aside.
-pub fn archived(config: &AsideConfig, id: &str) -> bool {
-    find(config, id).is_ok_and(|found| found.is_some_and(|(_, _, chat)| chat.archived))
+    chat.on_offer().then(|| listed(chat))
 }
 
 /// Where a message Aside took is now.
@@ -442,18 +364,40 @@ fn place(
 
 /// What a message for a closed Aside waits for, having opened it where the
 /// person allows that. A message its chat would refuse opens nothing.
-fn wait_for_aside(config: &AsideConfig, id: &str) -> &'static str {
+fn wait_for_aside(config: &AsideConfig, id: &str, message_id: &str) -> &'static str {
     const CLOSED: &str = "Waiting for Aside to be opened.";
-    if !config.opener.may_open(id) {
+    // An automated notice is nobody's message; it opens no browser.
+    if crate::relay::local_notices::is_notice(message_id) || !config.opener.may_open(id) {
         return CLOSED;
     }
-    let takes_messages = find(config, id)
-        .is_ok_and(|found| found.is_some_and(|(_, _, chat)| chat.personal && !chat.archived));
+    let takes_messages =
+        find(config, id).is_ok_and(|found| found.is_some_and(|(_, _, chat)| chat.on_offer()));
     match config.cli() {
         _ if !takes_messages => CLOSED,
         Some(cli) => config.opener.open(cli, config.timeout),
         None => NO_CLI,
     }
+}
+
+/// `outcome`, seen for a message with a receipt. One in the chat's queue when
+/// Aside is closed opens Aside, where the person allows that. The message
+/// itself is never handed over again.
+fn reopened(
+    config: &AsideConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    (id, message_id): (&str, &str),
+    outcome: InjectOutcome,
+) -> InjectOutcome {
+    if !matches!(outcome, InjectOutcome::WaitingForTurn(_)) {
+        return outcome;
+    }
+    if running(config, table, uid) {
+        config.opener.seen();
+        return outcome;
+    }
+    let closed = wait_for_aside(config, id, message_id);
+    InjectOutcome::WaitingForTurn(format!("Queued in Aside. {closed}"))
 }
 
 /// Hands `text` to the chat `id` as its next turn, once.
@@ -478,7 +422,10 @@ pub fn send(
     let receipt = journal::Receipt::new(journal, id, message_id);
     match receipt.read() {
         // Handed over before, or possibly: only ever looked for.
-        Ok(Some(entry)) => return observe(config, id, text, &receipt, entry),
+        Ok(Some(entry)) => {
+            let outcome = observe(config, id, text, &receipt, entry);
+            return reopened(config, table, uid, (id, message_id), outcome);
+        }
         Ok(None) => {}
         Err(_) => {
             return InDoubt(
@@ -494,11 +441,7 @@ pub fn send(
         return Refused("This message has a character Aside cannot take.".into());
     }
     let Some(daemon) = daemon(config, table, uid) else {
-        // An automated notice is nobody's message; it opens no browser.
-        return Waiting(match crate::relay::local_notices::is_notice(message_id) {
-            true => "Waiting for Aside to be opened.".into(),
-            false => wait_for_aside(config, id).into(),
-        });
+        return Waiting(wait_for_aside(config, id, message_id).into());
     };
     config.opener.seen();
     // The CLI would wait, or open Aside again, for a daemon not yet ready.

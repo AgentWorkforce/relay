@@ -18,16 +18,21 @@ impl Evidence {
 
 impl KindEvidence for Evidence {
     fn collect(local: &LocalSessions, targets: &[&Target]) -> HashMap<Target, (i64, Self)> {
-        let table = local.processes();
-        targets
+        let ids: Vec<&str> = targets
             .iter()
-            .copied()
             .filter(|t| t.kind == SessionKind::Aside)
-            .filter_map(|t| {
-                let at = now_ms();
-                let open = aside::in_turn(&local.config.aside, table, local.config.uid, &t.id)?;
-                Some((t.clone(), (at, Self(open))))
-            })
-            .collect()
+            .map(|t| t.id.as_str())
+            .collect();
+        // Read before the chats: the observation is never newer than its data.
+        let at = now_ms();
+        aside::in_turn(
+            &local.config.aside,
+            local.processes(),
+            local.config.uid,
+            &ids,
+        )
+        .into_iter()
+        .map(|(id, open)| (Target::new(SessionKind::Aside, id), (at, Self(open))))
+        .collect()
     }
 }

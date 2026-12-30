@@ -1,6 +1,7 @@
 //! Session discovery and kernel-authenticated caller operations.
 use super::*;
 mod antigravity;
+mod codex_present;
 mod fallback_title;
 mod mobile_claude_roots;
 use crate::relay::harness::sessions as facets;
@@ -381,33 +382,7 @@ impl SessionDirectory for LocalSessions {
     /// A fleet-owned thread is not, as in `present_targets`. An Aside chat is
     /// looked up by id, since the listing holds only the newest ones.
     fn registered_present(&self, targets: &[Target]) -> HashSet<Target> {
-        let codex: Vec<&Target> = {
-            let owned = self
-                .fleet_owned
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            targets
-                .iter()
-                .filter(|t| t.kind == SessionKind::Codex && !owned.contains(&fleet_key(t)))
-                .collect()
-        };
-        // Each thread is asked in the Codex home it is in.
-        let homes = super::codex_homes::HomeSet::read(&self.config);
-        let mut present = HashSet::new();
-        for (config, targets) in homes.group(&self.codex_home_index, codex) {
-            let live = codex::live_threads(
-                &config,
-                &*self.table,
-                self.config.uid,
-                targets.iter().map(|t| t.id.as_str()),
-            );
-            present.extend(
-                targets
-                    .into_iter()
-                    .filter(|t| live.contains(&t.id.to_lowercase()))
-                    .cloned(),
-            );
-        }
+        let mut present = self.codex_present(targets);
         present.extend(self.aside_present(targets));
         present
     }
@@ -475,6 +450,7 @@ impl SessionDirectory for LocalSessions {
         );
         let opencode = of_kind(&[SessionKind::OpenCode, SessionKind::OpenCodeOpen]);
         let opencode = crate::relay::opencode::archived_ids(&self.config.opencode, opencode);
+        let aside = self.aside_archived(targets);
         // A Claude app session's archive is learned from the send it
         // refuses; the other kinds have no archive.
         targets
@@ -482,7 +458,7 @@ impl SessionDirectory for LocalSessions {
             .filter(|target| match target.kind {
                 SessionKind::Codex => codex.contains(&target.id),
                 SessionKind::OpenCode | SessionKind::OpenCodeOpen => opencode.contains(&target.id),
-                SessionKind::Aside => self.aside_archived(&target.id),
+                SessionKind::Aside => aside.contains(target.id.as_str()),
                 _ => false,
             })
             .cloned()
@@ -567,6 +543,10 @@ impl SessionDirectory for LocalSessions {
 
     fn aside_bridge_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
         self.aside_bridge_session(pid, session_id)
+    }
+
+    fn aside_was_shown(&self, session_id: &str, parent: &str) -> bool {
+        crate::relay::aside::was_shown(&self.config.aside, session_id, parent)
     }
 
     fn aside_bridge_unsupported(&self) -> Option<&'static str> {

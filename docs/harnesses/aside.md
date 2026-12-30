@@ -106,6 +106,9 @@ the core's store on that computer, not synced. With it on:
   `aside account list`, which opens the browser and waits for it, and changes no
   chat. The message is handed over afterwards in the ordinary way, so a start
   that fails leaves it waiting, never in doubt, and writes no receipt.
+- A message Aside already queued, and had not started when it was closed, opens
+  Aside in the same way. It is not sent again: Aside still has it, and whether it
+  then starts it by itself has not been tried.
 - One start serves every waiting message. If Aside does not come up (signed out,
   an update prompt, a locked desktop), the next start is made 15 minutes later
   at the earliest, then after 1 hour, then every 4 hours. After Aside has run
@@ -128,7 +131,8 @@ own.
 
 The command takes the text only as an argument, so other programs of the same
 user can see it while the command runs. Messages over 120,000 bytes are refused,
-on Windows those over about 30,000 characters, the limit of a command line there.
+on Windows those over about 30,000 characters, the limit of a command line
+there. Channel posts read together are split into as many prompts as that takes.
 
 There is no idempotency key, so the core writes a receipt
 (`<app data>/existing-aside-sessions/journal`, no message text) before it runs
@@ -196,12 +200,24 @@ The claim is checked on every request, not trusted. All of these must hold:
 - the process and the daemon are still the same ones after those reads;
 - the chat is registered with this core.
 
+Two more limits hold for what a claimed chat sends:
+
+- **It joins no channel.** A post to a channel the chat is not in is refused, not
+  joined and sent as for other sessions, since later posts there would keep
+  reaching the chat after the turn that made the claim. A chat renamed after it
+  joined a channel counts as not in it under its new name.
+- **It answers only what the chat has been shown.** `reply_to` and `thread_id`
+  are refused while the message they name still waits in Aside's queue, until a
+  turn carries it.
+
 | Status and code                  | Meaning                                                                                                |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | 403 `aside_not_supported`        | Aside has no browser on this platform (Linux); the message says so                                     |
 | 403 `aside_session_not_verified` | The claim could not be verified. It never falls back to another identity                               |
 | 403 `not_a_relay_session`        | The claim is verified, but the person has not put this chat on the relay; or the request had no header |
 | 403 `aside_route_not_allowed`    | Any other route, `POST /register` included: a chat cannot put itself on the relay                      |
+| 403 `aside_channel_not_joined`   | The chat is not in that channel; nothing was sent and nothing joined                                   |
+| 403 `reply_target_not_started`   | The message being answered still waits in Aside's queue                                                |
 | 403 `not_this_user`              | The caller is another user's process                                                                   |
 | 429 `rate_limited`               | 30 requests a minute per chat, `/whoami` apart                                                         |
 
@@ -214,4 +230,6 @@ chat's turn is the one that called the bridge. Another program the daemon starts
 directly (another MCP server the person installed, or a chat's own command if
 its sandbox lets it reach the socket) could claim a different chat. It could do
 so only for a chat that is registered here and mid-turn at that moment; it could
-then send as that chat and read the agent list, and nothing more.
+then send as that chat and read the agent list, and nothing more. On Windows a
+program can choose the parent of a process it starts, so there this is any
+program running as this person, not only one the daemon starts.

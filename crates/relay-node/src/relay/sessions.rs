@@ -582,6 +582,13 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// Whether a turn of the Aside chat `session_id` carries the message or
+    /// channel thread `parent`: one still in its queue it has not seen, and
+    /// may not answer. May block.
+    fn aside_was_shown(&self, _session_id: &str, _parent: &str) -> bool {
+        false
+    }
+
     /// Why no Aside chat can call on this platform, where none can.
     fn aside_bridge_unsupported(&self) -> Option<&'static str> {
         None

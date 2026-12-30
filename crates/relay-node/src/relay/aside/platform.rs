@@ -57,7 +57,7 @@ impl Platform {
     /// The longest message handed over. The CLI takes it as an argument:
     /// macOS limits all of them together to 1 MiB with the environment,
     /// Windows a whole command line to 32,767 UTF-16 units.
-    pub(super) fn fits(self, text: &str) -> bool {
+    pub fn fits(self, text: &str) -> bool {
         match self {
             Platform::Windows => {
                 // Quoting can double each quote and backslash.
@@ -231,6 +231,10 @@ mod tests {
         // Quoted, it is twice as long.
         assert!(!Platform::Windows.fits(&"\"".repeat(16_000)));
         assert!(!Platform::Windows.fits(&"\\".repeat(16_000)));
+        // Sixteen channel posts within the shared budget are too long there.
+        let posts = "x".repeat(16 * 2_000);
+        assert!(posts.len() < 48 * 1024);
+        assert!(!Platform::Windows.fits(&posts) && Platform::MacOs.fits(&posts));
     }
 
     #[test]

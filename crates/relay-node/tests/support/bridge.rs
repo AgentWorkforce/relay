@@ -145,6 +145,8 @@ pub struct FakeSessions(
     pub Mutex<Option<&'static str>>,
     /// Verified predecessor and successor pairs from a Claude `/clear`.
     pub Mutex<Vec<(Target, Target, i64)>>,
+    /// The messages and threads the pretend Aside chats have in a turn.
+    pub Mutex<HashSet<String>>,
 );
 
 pub struct CallerGate {
@@ -169,6 +171,7 @@ impl FakeSessions {
             Mutex::new(sessions),
             Mutex::default(),
             Mutex::new(Ok(Vec::new())),
+            Mutex::default(),
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
@@ -421,6 +424,10 @@ impl SessionDirectory for FakeSessions {
         )
     }
 
+    fn aside_was_shown(&self, _session_id: &str, parent: &str) -> bool {
+        self.21.lock().unwrap().contains(parent)
+    }
+
     fn aside_bridge_unsupported(&self) -> Option<&'static str> {
         *self.19.lock().unwrap()
     }
@@ -504,6 +511,8 @@ pub struct FakeInjector {
     pub connect_observed: Mutex<Vec<String>>,
     pub hint: Mutex<Option<String>>,
     pub note: Mutex<Option<String>>,
+    /// The longest prompt a session takes, in bytes; `None` for any length.
+    pub longest_prompt: Mutex<Option<usize>>,
     pub answers: Mutex<HashMap<String, String>>,
     pub hold: AtomicBool,
     pub holding: AtomicBool,
@@ -592,6 +601,11 @@ impl Injector for FakeInjector {
             .lock()
             .unwrap()
             .push((target.clone(), message_id.into()));
+    }
+
+    fn prompt_fits(&self, _: &Target, text: &str) -> bool {
+        let longest = *self.longest_prompt.lock().unwrap();
+        longest.is_none_or(|longest| text.len() <= longest)
     }
 
     fn host_note(&self, _: &Target) -> Option<String> {

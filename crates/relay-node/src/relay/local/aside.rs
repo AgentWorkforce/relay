@@ -3,6 +3,15 @@
 use super::*;
 use crate::relay::aside;
 
+/// The ids of the Aside chats among `targets`.
+fn chats(targets: &[Target]) -> Vec<&str> {
+    targets
+        .iter()
+        .filter(|target| target.kind == SessionKind::Aside)
+        .map(|target| target.id.as_str())
+        .collect()
+}
+
 impl LocalSessions {
     /// The person's live Aside chat `id`.
     pub(super) fn aside_session(&self, id: &str) -> Option<DiscoveredSession> {
@@ -10,22 +19,17 @@ impl LocalSessions {
     }
 
     /// The ones of `targets` that are Aside chats still there.
-    pub(super) fn aside_present<'a>(
-        &'a self,
-        targets: &'a [Target],
-    ) -> impl Iterator<Item = Target> + 'a {
+    pub(super) fn aside_present(&self, targets: &[Target]) -> Vec<Target> {
         let (config, table, uid) = (&self.config.aside, &*self.table, self.config.uid);
-        targets
-            .iter()
-            .filter(move |target| {
-                target.kind == SessionKind::Aside && aside::present(config, table, uid, &target.id)
-            })
-            .cloned()
+        aside::present(config, table, uid, &chats(targets))
+            .into_iter()
+            .map(|id| Target::new(SessionKind::Aside, id))
+            .collect()
     }
 
-    /// Whether the person archived the chat `id` in Aside.
-    pub(super) fn aside_archived(&self, id: &str) -> bool {
-        aside::archived(&self.config.aside, id)
+    /// The ones of `targets` that are Aside chats the person archived there.
+    pub(super) fn aside_archived<'a>(&self, targets: &'a [Target]) -> HashSet<&'a str> {
+        aside::archived(&self.config.aside, &chats(targets))
     }
 
     /// The chat the bridge process `pid` claims to act for, when that holds.

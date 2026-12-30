@@ -170,6 +170,26 @@ impl World {
             .unwrap();
     }
 
+    fn present(&self, id: &str) -> bool {
+        present(&self.config, &self.table, UID, &[id]).contains(id)
+    }
+
+    fn in_turn(&self, id: &str) -> Option<bool> {
+        in_turn(&self.config, &self.table, UID, &[id])
+            .get(id)
+            .copied()
+    }
+
+    fn archived(&self, id: &str) -> bool {
+        archived(&self.config, &[id]).contains(id)
+    }
+
+    /// Makes `change` right after the next look at whether Aside's daemon
+    /// runs.
+    fn after_look(&self, change: impl FnOnce(&FakeProcesses) + Send + 'static) {
+        *self.table.after_aside_check.lock().unwrap() = Some(Box::new(change));
+    }
+
     fn answer(&self) -> Option<String> {
         final_answer(&self.config, CHAT, &MessageRef::of(MESSAGE))
     }
@@ -227,14 +247,14 @@ fn only_chats_the_person_started_are_listed_and_only_while_aside_runs() {
     assert!(row.live);
     assert_eq!(row.title, "Plan a trip");
     assert!(row.target.is_valid());
-    assert!(archived(&world.config, "archived-chat"));
-    assert!(!archived(&world.config, CHAT));
+    assert!(world.archived("archived-chat"));
+    assert!(!world.archived(CHAT));
 
-    let on_relay = |id: &str| present(&world.config, &world.table, UID, id);
+    let on_relay = |id: &str| world.present(id);
     assert!(on_relay(CHAT));
     assert!(!on_relay("archived-chat") && !on_relay("gone-chat"));
     world.table.remove(DAEMON);
-    assert!(!present(&world.config, &world.table, UID, CHAT));
+    assert!(!world.present(CHAT));
     assert_eq!(world.discovered(), Some(Vec::new()));
     assert_eq!(world.runs(), 0, "listing runs nothing");
 }
@@ -283,7 +303,7 @@ fn a_changed_schema_is_unknown_rather_than_empty() {
         .unwrap();
     assert_eq!(world.discovered(), None);
     assert!(
-        present(&world.config, &world.table, UID, CHAT),
+        world.present(CHAT),
         "a chat on the relay does not end because it cannot be read"
     );
     assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
@@ -505,7 +525,7 @@ fn linux_says_aside_has_no_browser_there_and_never_runs_it() {
     };
     assert!(reason.contains("no browser for Linux"), "{reason}");
     assert_eq!(world.discovered(), Some(Vec::new()));
-    assert!(!present(&world.config, &world.table, UID, CHAT));
+    assert!(!world.present(CHAT));
     assert_eq!(world.runs(), 0);
 }
 
@@ -553,14 +573,14 @@ fn a_message_never_opens_aside_unless_the_person_allows_it_for_that_chat() {
     let world = world();
     world.table.remove(DAEMON);
     assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
-    assert!(!present(&world.config, &world.table, UID, CHAT));
+    assert!(!world.present(CHAT));
     // Allowed, but not for this chat: it is not on the relay.
     world
         .config
         .opener
         .allow(Arc::new(|id| id == "another-chat"));
     assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
-    assert!(!present(&world.config, &world.table, UID, CHAT));
+    assert!(!world.present(CHAT));
     assert_eq!((world.opened(), world.runs()), (0, 0));
 }
 
@@ -570,7 +590,7 @@ fn an_allowed_message_opens_aside_once_and_is_then_handed_over() {
     world.table.remove(DAEMON);
     world.may_open();
     // Its messages are read while Aside is closed; looking opens nothing.
-    assert!(present(&world.config, &world.table, UID, CHAT));
+    assert!(world.present(CHAT));
     assert_eq!(world.discovered(), Some(Vec::new()));
     assert!(session(&world.config, &world.table, UID, CHAT).is_none());
     assert_eq!((world.opened(), world.runs()), (0, 0));
@@ -652,7 +672,7 @@ fn a_message_that_would_not_be_taken_opens_nothing() {
             .execute(&format!("UPDATE sessions SET {change}"), [])
             .unwrap();
         assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
-        assert!(!present(&world.config, &world.table, UID, CHAT), "{change}");
+        assert!(!world.present(CHAT), "{change}");
         assert_eq!((world.opened(), world.runs()), (0, 0), "{change}");
     }
     // Nor does an automated notice, which is nobody's message.
@@ -832,7 +852,7 @@ fn a_claim_on_a_chat_that_is_not_mid_turn_or_not_the_persons_is_refused() {
 
 #[test]
 fn work_is_the_newest_turn_and_unknown_while_aside_cannot_say() {
-    let work = |world: &World| in_turn(&world.config, &world.table, UID, CHAT);
+    let work = |world: &World| world.in_turn(CHAT);
     // No turn yet is idle; an open one is work.
     assert_eq!(work(&world()), Some(false));
     assert_eq!(work(&bridged()), Some(true));
@@ -852,8 +872,200 @@ fn work_is_the_newest_turn_and_unknown_while_aside_cannot_say() {
     let world = bridged();
     world.table.trusted_aside.lock().unwrap().clear();
     assert_eq!(work(&world), None);
+    world.open_aside();
+    assert_eq!(world.in_turn("another-chat"), None);
+}
+
+#[test]
+fn a_claim_is_refused_when_either_process_changes_while_it_is_checked() {
+    type Change = fn(&FakeProcesses);
+    let changes: [(&str, Change); 5] = [
+        ("the caller's id is another process's", |table| {
+            let caller = child_of(DAEMON);
+            table.insert(
+                BRIDGE,
+                FakeProcess {
+                    start: 10,
+                    ..caller
+                },
+            );
+        }),
+        ("the caller is gone", |table| table.remove(BRIDGE)),
+        ("the daemon was started again", |table| {
+            let daemon = table.process_record(DAEMON).unwrap();
+            table.insert(DAEMON, FakeProcess { start: 8, ..daemon });
+        }),
+        ("the daemon is gone", |table| table.remove(DAEMON)),
+        ("the daemon is no longer Aside's", |table| {
+            table.trusted_aside.lock().unwrap().clear();
+        }),
+    ];
+    for (name, change) in changes {
+        let world = bridged();
+        assert!(world.claims(BRIDGE, CHAT));
+        world.after_look(change);
+        assert!(!world.claims(BRIDGE, CHAT), "{name}");
+    }
+}
+
+#[test]
+fn work_read_while_the_daemon_goes_away_is_unknown() {
+    let world = bridged();
+    world.after_look(|table| table.remove(DAEMON));
+    assert_eq!(world.in_turn(CHAT), None);
+}
+
+#[test]
+fn a_message_another_delivery_began_meanwhile_is_not_sent_twice() {
+    let world = world();
+    let journal = world.config.journal.clone().unwrap();
+    let receipt = journal::Receipt::new(&journal, CHAT, MESSAGE);
+    world.after_look(move |_| {
+        assert!(receipt.begin().unwrap().is_some());
+        assert!(receipt.begin().unwrap().is_none(), "one hand-over has it");
+    });
+    let InjectOutcome::Waiting(why) = world.send() else {
+        panic!("the other delivery has the message");
+    };
+    assert_eq!(why, "This message is already being handed to Aside.");
+    assert_eq!(world.runs(), 0);
+}
+
+#[test]
+fn a_program_the_start_leaves_running_does_not_hold_messages_up() {
+    let world = world();
+    world.table.remove(DAEMON);
+    world.may_open();
+    // It keeps the command's output open, as a browser it started may.
+    world.cli("sleep 20 & exit 0");
+    let began = Instant::now();
+    assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
+    assert_eq!(world.opened(), 1);
+    assert!(began.elapsed() < Duration::from_secs(8));
+    world.open_aside();
+    world.cli("exit 0");
+    world.queued(&text());
+    assert!(matches!(world.send(), InjectOutcome::WaitingForTurn(_)));
+}
+
+#[test]
+fn nothing_is_handed_over_while_the_start_is_under_way() {
+    let world = world();
+    world.table.remove(DAEMON);
+    world.may_open();
+    let done = world.log.with_extension("done");
+    world.cli(&format!(
+        "while [ ! -e '{}' ]; do sleep 0.05; done",
+        done.display()
+    ));
+    assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
+    // Aside is up and answers, but the command has not ended.
+    world.open_aside();
+    let InjectOutcome::Waiting(why) = world.send() else {
+        panic!("Aside is still starting");
+    };
+    assert_eq!(why, "Waiting for Aside to finish starting.");
+    std::fs::write(done, "").unwrap();
+    assert_eq!(world.opened(), 1);
+    assert!(!std::fs::read_to_string(&world.log)
+        .unwrap()
+        .contains("queue"));
+    assert!(matches!(world.send(), InjectOutcome::Accepted(_)));
+}
+
+#[test]
+fn a_queued_message_opens_a_closed_aside_and_is_never_sent_again() {
+    let world = world();
+    world.queued(&text());
+    let sent = || {
+        std::fs::read_to_string(&world.log)
+            .unwrap_or_default()
+            .matches("session\nqueue\n")
+            .count()
+    };
+    assert!(matches!(world.send(), InjectOutcome::WaitingForTurn(_)));
+    assert_eq!(sent(), 1);
+    world.table.remove(DAEMON);
+    let waits = |expected: &str| {
+        let InjectOutcome::WaitingForTurn(why) = world.send() else {
+            panic!("it is still in the queue");
+        };
+        assert_eq!(why, format!("Queued in Aside. {expected}"));
+    };
+    // Not unless the person allows it.
+    waits("Waiting for Aside to be opened.");
+    assert_eq!(world.opened(), 0);
+    world.may_open();
+    waits("Opening Aside to deliver this message.");
+    assert_eq!(world.opened(), 1);
+    // The same pause as for any other message.
+    world.send();
+    assert_eq!(world.opened(), 1);
+    world.config.opener.skip(Duration::from_secs(16 * 60));
+    world.send();
+    assert_eq!(world.opened(), 2);
+    // An archived chat's message opens nothing.
+    world.config.opener.skip(Duration::from_secs(5 * 60 * 60));
+    world
+        .db
+        .execute("UPDATE sessions SET archived_at = 1", [])
+        .unwrap();
+    waits("Waiting for Aside to be opened.");
+    assert_eq!((world.opened(), sent()), (2, 1));
+}
+
+#[test]
+fn one_pass_looks_for_aside_and_opens_its_state_once_for_every_chat() {
+    let world = bridged();
+    let ids = [CHAT, "chat-two", "chat-three", "chat-four"];
+    for id in &ids[1..] {
+        world.chat(id, "new-tab");
+    }
+    let cost = |pass: &dyn Fn()| {
+        let checks = || {
+            world
+                .table
+                .aside_checks
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let before = (checks(), chats::OPENED.get());
+        pass();
+        (checks() - before.0, chats::OPENED.get() - before.1)
+    };
+    let (config, table) = (&world.config, &world.table);
     assert_eq!(
-        in_turn(&world.config, &world.table, UID, "another-chat"),
-        None
+        cost(&|| assert_eq!(present(config, table, UID, &ids).len(), 4)),
+        (1, 1)
     );
+    // Once before the reads and once after them.
+    assert_eq!(
+        cost(&|| assert_eq!(in_turn(config, table, UID, &ids).len(), 4)),
+        (2, 1)
+    );
+    assert_eq!(cost(&|| assert!(archived(config, &ids).is_empty())), (0, 1));
+    assert_eq!(
+        cost(&|| {
+            assert!(present(config, table, UID, &[]).is_empty());
+            assert!(in_turn(config, table, UID, &[]).is_empty());
+            assert!(archived(config, &[]).is_empty());
+        }),
+        (0, 0)
+    );
+}
+
+#[test]
+fn a_chat_was_shown_a_message_only_once_a_turn_carries_it() {
+    let world = bridged();
+    let shown = |parent: &str| was_shown(&world.config, CHAT, parent);
+    world.queued(&text());
+    assert!(!shown(MESSAGE), "it waits in the queue");
+    world.turn(user(&text()), Value::Null, false, false);
+    assert!(shown(MESSAGE));
+    // A channel thread is told by its id.
+    assert!(!shown("thread-7"));
+    let post = "[reply: in #swarm with post_relay_channel thread_id=\"thread-7\"]";
+    world.turn(user(post), Value::Null, false, false);
+    assert!(shown("thread-7"));
+    assert!(!shown("") && !shown("msg%"));
+    assert!(!was_shown(&world.config, "another-chat", MESSAGE));
 }
