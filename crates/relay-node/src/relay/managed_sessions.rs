@@ -10,33 +10,53 @@
 
 mod claims;
 mod discovery;
+mod registry;
+mod runtime_dir;
+mod system_runtime;
+
+pub use registry::{ManagedAuthority, ManagedBinding, ManagedLaunch};
+use registry::{
+    decode_registry, legacy_bindings, printable, private_create, private_open, registry_version,
+    seal, Record, Registry, SealedRecord, LEGACY_REGISTRY_VERSION, REGISTRY_FILE, REGISTRY_VERSION,
+};
+#[cfg(test)]
+use registry::digest;
+pub(crate) use runtime_dir::{grok_socket_path, private_short_runtime_dir};
+use runtime_dir::{grok_socket_id, managed_label, short_runtime_dir, sweep_grok_runtime_dir};
+#[cfg(test)]
+use runtime_dir::{
+    grok_leader_arguments, prepare_private_runtime_dir, spawn_detached, unix_socket_path_fits,
+};
+pub use system_runtime::ManagedRuntime;
+use system_runtime::SystemManagedRuntime;
+#[cfg(test)]
+use system_runtime::GrokInspector;
 
 use crate::relay::claude::AgentEnvironment;
-use crate::relay::existing_session::platform::{
-    self, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, UnixStream,
-};
-use crate::relay::existing_session::{self, grok, Provider, Transport};
+use crate::relay::existing_session::platform::{self, DirBuilderExt, MetadataExt};
 use crate::relay::peer::current_uid;
-use crate::relay::process::{ProcessInfo, ProcessTable};
+use crate::relay::process::ProcessTable;
 use crate::relay::sessions::DiscoveredSession;
 use crate::relay::store::{random_hex, SessionKind, Target};
-use crate::relay::{opencode_existing, opencode_serve};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use crate::relay::existing_session;
+#[cfg(test)]
+use crate::relay::existing_session::{grok, Provider, Transport};
+use crate::relay::opencode_existing;
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashSet;
+#[cfg(test)]
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ENABLE_GROK: &str = "AGENT_RELAY_ENABLE_MANAGED_GROK";
 pub const ENABLE_OPENCODE: &str = "AGENT_RELAY_ENABLE_MANAGED_OPENCODE";
-const REGISTRY_VERSION: u32 = 2;
-// Grok records in this version carry two `provider` keys; see `ManagedBinding`.
-const LEGACY_REGISTRY_VERSION: u64 = 1;
-const REGISTRY_FILE: &str = "bindings.json";
 // A cold OpenCode start can spend tens of seconds loading its session database
 // before the authenticated endpoint answers.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -46,329 +66,6 @@ const GROK_LAUNCH_INSPECT_TIMEOUT: Duration = Duration::from_secs(20);
 const GROK_VERIFY_INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 // A Grok runtime entry younger than this may belong to a launch in progress.
 const GROK_RUNTIME_SWEEP_AGE: Duration = Duration::from_secs(10 * 60);
-
-/// Starts a provider in a new process session (`detach::start`). Managed
-/// providers must outlive a core restart; reparenting alone leaves the
-/// provider in the core's process session, where a supervisor can still tear
-/// it down with the core.
-fn spawn_detached(
-    executable: &Path,
-    arguments: &[OsString],
-    directory: &Path,
-    environment: &BTreeMap<String, String>,
-) -> Result<i32, ()> {
-    let log = Path::new(if cfg!(windows) { "NUL" } else { "/dev/null" });
-    crate::relay::detach::start(None, executable, arguments, log, directory, environment)
-        .map_err(|_| ())
-}
-
-#[cfg(unix)]
-fn unix_socket_path_fits(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    // Unix-domain socket paths must leave room for their terminating NUL.
-    // Darwin's sun_path is 104 bytes; Linux's is 108.
-    let capacity = std::mem::size_of::<libc::sockaddr_un>()
-        - std::mem::offset_of!(libc::sockaddr_un, sun_path);
-    path.as_os_str().as_bytes().len() < capacity
-}
-
-/// No path fits a Unix socket on Windows, where managed Grok leaders are
-/// not available.
-#[cfg(windows)]
-fn unix_socket_path_fits(_path: &Path) -> bool {
-    false
-}
-
-fn short_runtime_dir() -> PathBuf {
-    #[cfg(unix)]
-    let base = PathBuf::from("/tmp");
-    #[cfg(windows)]
-    let base = std::env::temp_dir();
-    base.join(format!("agent-relay-managed-{}", current_uid()))
-}
-
-/// The harness a managed launch of `kind` starts, as Settings names it.
-fn managed_label(kind: SessionKind) -> &'static str {
-    match kind {
-        SessionKind::Grok => "Grok",
-        _ => "OpenCode",
-    }
-}
-
-/// Signals `pid` to end.
-#[cfg(unix)]
-fn terminate_pid(pid: i32) {
-    if pid > 0 {
-        crate::platform::process::terminate(pid as u32);
-    }
-}
-
-/// Never reached on Windows: managed providers are not available there, so
-/// no managed process exists to end.
-#[cfg(windows)]
-fn terminate_pid(_pid: i32) {}
-
-pub(crate) fn private_short_runtime_dir() -> Result<PathBuf, ()> {
-    // Fallback socket names are random and therefore never intentionally
-    // reused. A same-uid (or root) process that pre-creates this private
-    // directory can only deny service, and every ownership/mode mismatch
-    // fails closed.
-    prepare_private_runtime_dir(short_runtime_dir())
-}
-
-fn is_private_runtime_dir(directory: &Path) -> bool {
-    fs::symlink_metadata(directory).is_ok_and(|metadata| {
-        metadata.is_dir() && metadata.uid() == current_uid() && metadata.mode() & 0o077 == 0
-    })
-}
-
-/// The random id of a probe-created Grok socket path, `grok-<id>.sock`.
-fn grok_socket_id(path: &Path) -> Option<&str> {
-    grok_runtime_entry_id(path.file_name()?.to_str()?)
-}
-
-/// The id of `grok-<24 hex>.sock` or of the lock Grok keeps beside it
-/// (`grok-<id>.lock` or `grok-<id>.sock.lock`). Nothing else is a Grok
-/// runtime entry.
-fn grok_runtime_entry_id(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix("grok-")?;
-    let id = [".sock.lock", ".sock", ".lock"]
-        .into_iter()
-        .find_map(|suffix| rest.strip_suffix(suffix))?;
-    (id.len() == 24
-        && id
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
-    .then_some(id)
-}
-
-/// Removes the socket and lock files of Grok leaders that no longer listen.
-/// An id in `keep` belongs to a registry record whose leader is not known to
-/// be gone, and an entry modified at or after `cutoff` may belong to a launch
-/// still in progress; both stay. Otherwise the id is stale only on kernel
-/// evidence: its socket is absent, or a connection to it is refused because
-/// nothing listens on it. Only sockets and regular files of this uid are
-/// removed. Best effort: anything left waits for the next sweep.
-fn sweep_grok_runtime_dir(directory: &Path, keep: &HashSet<String>, cutoff: SystemTime) {
-    if !is_private_runtime_dir(directory) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if let Some(id) = name.to_str().and_then(grok_runtime_entry_id) {
-            groups.entry(id.to_owned()).or_default().push(entry.path());
-        }
-    }
-    for (id, paths) in groups {
-        if keep.contains(&id) {
-            continue;
-        }
-        let removable: Vec<(PathBuf, fs::Metadata)> = paths
-            .into_iter()
-            .filter_map(|path| {
-                let metadata = fs::symlink_metadata(&path).ok()?;
-                let file_type = metadata.file_type();
-                (metadata.uid() == current_uid()
-                    && (file_type.is_file() || FileTypeExt::is_socket(&file_type)))
-                .then_some((path, metadata))
-            })
-            .collect();
-        if removable.iter().any(|(_, metadata)| {
-            metadata
-                .modified()
-                .map_or(true, |modified| modified >= cutoff)
-        }) {
-            continue;
-        }
-        let socket = directory.join(format!("grok-{id}.sock"));
-        let stale = match fs::symlink_metadata(&socket) {
-            Err(error) => error.kind() == ErrorKind::NotFound,
-            Ok(metadata) if FileTypeExt::is_socket(&metadata.file_type()) => {
-                matches!(
-                    UnixStream::connect(&socket),
-                    Err(error) if error.kind() == ErrorKind::ConnectionRefused
-                )
-            }
-            Ok(_) => false,
-        };
-        if stale {
-            for (path, _) in removable {
-                let _ = fs::remove_file(path);
-            }
-        }
-    }
-}
-
-fn prepare_private_runtime_dir(directory: PathBuf) -> Result<PathBuf, ()> {
-    match fs::DirBuilder::new().mode(0o700).create(&directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(_) => return Err(()),
-    }
-    let metadata = fs::symlink_metadata(&directory).map_err(|_| ())?;
-    if !metadata.is_dir() || metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
-        return Err(());
-    }
-    Ok(directory)
-}
-
-pub(crate) fn grok_socket_path(runtime_dir: &Path) -> Result<PathBuf, ()> {
-    let name = format!("grok-{}.sock", random_hex(24));
-    let preferred = runtime_dir.join(&name);
-    if unix_socket_path_fits(&preferred) {
-        return Ok(preferred);
-    }
-    let fallback = private_short_runtime_dir()?.join(name);
-    unix_socket_path_fits(&fallback)
-        .then_some(fallback)
-        .ok_or(())
-}
-
-fn grok_leader_arguments(socket_path: &Path) -> [OsString; 5] {
-    [
-        OsString::from("agent"),
-        OsString::from("leader"),
-        OsString::from("--no-exit-on-disconnect"),
-        OsString::from("--leader-socket"),
-        socket_path.as_os_str().to_owned(),
-    ]
-}
-
-/// The local identity authorized to own a managed provider route.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManagedAuthority {
-    pub workspace_id: String,
-    pub owner_id: String,
-    pub owner_uid: u32,
-}
-
-/// The deliberately narrow bridge input. Endpoint, pid, socket, process
-/// start, provider workspace, marker and Basic credentials are never inputs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ManagedLaunch {
-    pub kind: SessionKind,
-    pub executable: PathBuf,
-    pub directory: PathBuf,
-    pub session_id: String,
-    pub authority: ManagedAuthority,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-// The tag must not collide with `existing_session::Binding::provider`.
-// Serde permits that collision while serializing but cannot deserialize the
-// resulting duplicate JSON object key, so a Grok binding disappeared on the
-// first picker refresh or core restart.
-#[serde(tag = "managed_provider", rename_all = "snake_case")]
-pub enum ManagedBinding {
-    Grok(existing_session::Binding),
-    OpenCode(opencode_existing::Binding),
-}
-
-impl ManagedBinding {
-    pub fn target(&self) -> Target {
-        match self {
-            Self::Grok(binding) => Target::new(SessionKind::Grok, binding.session_id.clone()),
-            Self::OpenCode(binding) => {
-                Target::new(SessionKind::OpenCode, binding.session_id.clone())
-            }
-        }
-    }
-
-    pub fn authority(&self) -> ManagedAuthority {
-        match self {
-            Self::Grok(binding) => ManagedAuthority {
-                workspace_id: binding.workspace_id.clone(),
-                owner_id: binding.owner_id.clone(),
-                owner_uid: binding.owner_uid,
-            },
-            Self::OpenCode(binding) => ManagedAuthority {
-                workspace_id: binding.relay_workspace_id.clone(),
-                owner_id: binding.owner_id.clone(),
-                owner_uid: binding.server_uid,
-            },
-        }
-    }
-
-    fn kind(&self) -> SessionKind {
-        self.target().kind
-    }
-
-    fn directory(&self) -> &Path {
-        match self {
-            Self::Grok(binding) => &binding.cwd,
-            Self::OpenCode(binding) => &binding.directory,
-        }
-    }
-
-    fn title(&self) -> String {
-        match self {
-            Self::Grok(binding) => format!("Grok {}", binding.model_id),
-            Self::OpenCode(binding) => format!("OpenCode {}", binding.session_id),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Record {
-    binding: ManagedBinding,
-    /// Sealed for a spawned agent (`adopt`): routable whatever the managed
-    /// launch flags say, never a picker row, removed when the spawn ends it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    spawned: bool,
-}
-
-impl Record {
-    fn session(&self, live: bool) -> DiscoveredSession {
-        DiscoveredSession {
-            target: self.binding.target(),
-            title: self.binding.title(),
-            directory: self.binding.directory().to_str().map(ToString::to_string),
-            updated_at_ms: None,
-            host: None,
-            live,
-            holder: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct SealedRecord {
-    // Older cores deserialize only the original fields before verifying
-    // digest. Keep that checksum stable and seal the extension separately.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    options_digest: Option<String>,
-    record: Record,
-    digest: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Registry {
-    version: u32,
-    records: Vec<SealedRecord>,
-}
-
-/// Launch and liveness seam. Production is kernel/provider backed; tests do
-/// not need to start real CLIs.
-pub trait ManagedRuntime: Send + Sync {
-    fn launch(&self, request: &ManagedLaunch, runtime_dir: &Path) -> Result<ManagedBinding, ()>;
-    fn verify(&self, binding: &ManagedBinding) -> bool;
-    /// Verify the binding and return native title metadata when available.
-    /// Providers can reuse their verification read rather than make a second
-    /// request per discovery. This metadata is never persisted as a Relay alias.
-    fn verified_title(&self, binding: &ManagedBinding) -> Result<Option<String>, ()> {
-        self.verify(binding).then_some(None).ok_or(())
-    }
-    /// Whether the exact recorded provider process is gone. A temporarily
-    /// unavailable endpoint is not dead and must keep its immutable binding.
-    fn dead(&self, binding: &ManagedBinding) -> bool {
-        !self.verify(binding)
-    }
-    fn terminate(&self, _binding: &ManagedBinding) {}
-}
 
 pub struct ManagedSessions {
     root: PathBuf,
@@ -412,7 +109,7 @@ impl ManagedSessions {
         }
     }
 
-    pub fn launch(&self, request: ManagedLaunch) -> Result<DiscoveredSession, String> {
+    fn validate_launch(&self, request: &ManagedLaunch, target: &Target) -> Result<(), String> {
         if let Some(reason) = platform::unsupported(managed_label(request.kind)) {
             return Err(reason);
         }
@@ -421,7 +118,6 @@ impl ManagedSessions {
         {
             return Err("Managed provider launch is disabled.".into());
         }
-        let target = Target::new(request.kind, request.session_id.clone());
         if !target.is_valid()
             || request.authority.owner_uid != current_uid()
             || !printable(&request.authority.workspace_id, 256)
@@ -429,62 +125,46 @@ impl ManagedSessions {
         {
             return Err("Managed provider launch was refused.".into());
         }
-        self.prepare_root()
+        Ok(())
+    }
+
+    fn reclaim_dead_binding(
+        &self,
+        existing: Record,
+        authority: &ManagedAuthority,
+    ) -> Result<(), String> {
+        if existing.binding.authority() != *authority {
+            return Err("This provider session belongs to a different managed authority.".into());
+        }
+        if !self.runtime.dead(&existing.binding) {
+            return Err("This provider session already has an immutable managed binding.".into());
+        }
+        let removed = self
+            .with_registry_lock(|records| {
+                let Some(index) = records.iter().position(|sealed| sealed.record == existing)
+                else {
+                    return Ok(false);
+                };
+                records.remove(index);
+                self.write_registry(records)?;
+                Ok(true)
+            })
             .map_err(|_| "Managed session registry is unavailable.".to_string())?;
-        let records = self
-            .read_records()
-            .map_err(|_| "Managed session registry is unavailable.".to_string())?;
-        if request.kind == SessionKind::Grok {
-            self.sweep_grok_runtime(&records);
+        if !removed {
+            return Err("This provider session binding changed during relaunch.".into());
         }
-        if let Some(existing) = records
-            .into_iter()
-            .find(|record| record.binding.target() == target)
-        {
-            if existing.binding.authority() != request.authority {
-                return Err(
-                    "This provider session belongs to a different managed authority.".into(),
-                );
-            }
-            if !self.runtime.dead(&existing.binding) {
-                return Err(
-                    "This provider session already has an immutable managed binding.".into(),
-                );
-            }
-            let removed = self
-                .with_registry_lock(|records| {
-                    let Some(index) = records.iter().position(|sealed| sealed.record == existing)
-                    else {
-                        return Ok(false);
-                    };
-                    records.remove(index);
-                    self.write_registry(records)?;
-                    Ok(true)
-                })
-                .map_err(|_| "Managed session registry is unavailable.".to_string())?;
-            if !removed {
-                return Err("This provider session binding changed during relaunch.".into());
-            }
-        }
-        let binding = self
-            .runtime
-            .launch(&request, &self.root.join("run"))
-            .map_err(|_| "The provider endpoint could not be verified.".to_string())?;
-        if binding.target() != target
-            || binding.authority() != request.authority
-            || !self.runtime.verify(&binding)
-        {
-            self.runtime.terminate(&binding);
-            return Err("The provider endpoint could not be verified.".into());
-        }
-        let record = Record {
-            binding,
-            spawned: false,
-        };
+        Ok(())
+    }
+
+    fn record_launched_binding(
+        &self,
+        record: Record,
+        target: &Target,
+    ) -> Result<DiscoveredSession, String> {
         let result = self.with_registry_lock(|records| {
             if let Some(existing) = records
                 .iter()
-                .find(|existing| existing.record.binding.target() == target)
+                .find(|existing| existing.record.binding.target() == *target)
             {
                 return if existing.record == record {
                     Ok(existing.record.session(true))
@@ -506,6 +186,43 @@ impl ManagedSessions {
                 Err("Managed session registry is unavailable.".into())
             }
         }
+    }
+
+    pub fn launch(&self, request: ManagedLaunch) -> Result<DiscoveredSession, String> {
+        let target = Target::new(request.kind, request.session_id.clone());
+        self.validate_launch(&request, &target)?;
+        self.prepare_root()
+            .map_err(|_| "Managed session registry is unavailable.".to_string())?;
+        let records = self
+            .read_records()
+            .map_err(|_| "Managed session registry is unavailable.".to_string())?;
+        if request.kind == SessionKind::Grok {
+            self.sweep_grok_runtime(&records);
+        }
+        if let Some(existing) = records
+            .into_iter()
+            .find(|record| record.binding.target() == target)
+        {
+            self.reclaim_dead_binding(existing, &request.authority)?;
+        }
+        let binding = self
+            .runtime
+            .launch(&request, &self.root.join("run"))
+            .map_err(|_| "The provider endpoint could not be verified.".to_string())?;
+        if binding.target() != target
+            || binding.authority() != request.authority
+            || !self.runtime.verify(&binding)
+        {
+            self.runtime.terminate(&binding);
+            return Err("The provider endpoint could not be verified.".into());
+        }
+        self.record_launched_binding(
+            Record {
+                binding,
+                spawned: false,
+            },
+            &target,
+        )
     }
 
     /// The exact live binding injection may use. No registry record means no
@@ -722,421 +439,6 @@ impl ManagedSessions {
         file.sync_all()?;
         fs::rename(&temp, self.root.join(REGISTRY_FILE))?;
         File::open(&self.root)?.sync_all()
-    }
-}
-
-/// The registry's `version`, read without decoding its records. A JSON
-/// value keeps the last of duplicate keys, so a v1 Grok record still parses.
-fn registry_version(bytes: &[u8]) -> Option<u64> {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()?
-        .get("version")?
-        .as_u64()
-}
-
-fn decode_registry(bytes: &[u8]) -> std::io::Result<Vec<SealedRecord>> {
-    let registry: Registry = serde_json::from_slice(bytes)
-        .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))?;
-    if registry.version != REGISTRY_VERSION {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidData,
-            "managed session registry version mismatch",
-        ));
-    }
-    for sealed in &registry.records {
-        if !sealed.valid()? {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                "managed session binding digest mismatch",
-            ));
-        }
-    }
-    Ok(registry.records)
-}
-
-/// The provider bindings a v1 registry names, tagged by v1 `provider`. A
-/// record that does not decode is skipped.
-fn legacy_bindings(bytes: &[u8]) -> Vec<ManagedBinding> {
-    let Ok(registry) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return Vec::new();
-    };
-    registry
-        .get("records")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|sealed| {
-            let binding = sealed.get("record")?.get("binding")?;
-            match binding.get("provider")?.as_str()? {
-                "grok" => serde_json::from_value(binding.clone())
-                    .ok()
-                    .map(ManagedBinding::Grok),
-                "open_code" => serde_json::from_value(binding.clone())
-                    .ok()
-                    .map(ManagedBinding::OpenCode),
-                _ => None,
-            }
-        })
-        .collect()
-}
-
-fn checksums(record: &Record) -> std::io::Result<(String, Option<String>)> {
-    if let ManagedBinding::OpenCode(binding) = &record.binding {
-        if !binding.model_options.omitted() {
-            let mut legacy = record.clone();
-            if let ManagedBinding::OpenCode(old) = &mut legacy.binding {
-                old.model_options = Default::default();
-            }
-            return Ok((digest(&legacy)?, Some(digest(record)?)));
-        }
-    }
-    Ok((digest(record)?, None))
-}
-
-impl SealedRecord {
-    fn valid(&self) -> std::io::Result<bool> {
-        let (base, options) = checksums(&self.record)?;
-        Ok(base == self.digest && options == self.options_digest)
-    }
-}
-
-fn seal(record: Record) -> std::io::Result<SealedRecord> {
-    let (digest, options_digest) = checksums(&record)?;
-    Ok(SealedRecord {
-        digest,
-        options_digest,
-        record,
-    })
-}
-
-fn digest(record: &Record) -> std::io::Result<String> {
-    let bytes = serde_json::to_vec(record).map_err(std::io::Error::other)?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
-}
-
-fn private_open(path: &Path, read_only: bool) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).custom_flags(platform::O_NOFOLLOW);
-    if !read_only {
-        options.write(true).create(true).mode(0o600);
-    }
-    let file = options.open(path)?;
-    private_file(&file)?;
-    Ok(file)
-}
-
-fn private_create(path: &Path) -> std::io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .custom_flags(platform::O_NOFOLLOW)
-        .mode(0o600)
-        .open(path)?;
-    private_file(&file)?;
-    Ok(file)
-}
-
-fn private_file(file: &File) -> std::io::Result<()> {
-    let metadata = file.metadata()?;
-    if metadata.is_file() && metadata.uid() == current_uid() && metadata.mode() & 0o077 == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::new(
-            ErrorKind::PermissionDenied,
-            "managed session registry is not private",
-        ))
-    }
-}
-
-fn printable(value: &str, max: usize) -> bool {
-    (1..=max).contains(&value.len()) && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-}
-
-struct SystemManagedRuntime {
-    table: Arc<dyn ProcessTable>,
-    agent_environment: Option<AgentEnvironment>,
-    http: opencode_existing::SystemHttp,
-    grok_inspector: Arc<dyn GrokInspector>,
-    grok_launch_inspect_timeout: Duration,
-    grok_verify_inspect_timeout: Duration,
-}
-
-trait GrokInspector: Send + Sync {
-    fn inspect(
-        &self,
-        binding: &existing_session::Binding,
-        authority: Arc<dyn grok::Authority>,
-        timeout: Duration,
-    ) -> Result<(String, String), existing_session::Failure>;
-}
-
-struct SystemGrokInspector;
-
-impl GrokInspector for SystemGrokInspector {
-    fn inspect(
-        &self,
-        binding: &existing_session::Binding,
-        authority: Arc<dyn grok::Authority>,
-        timeout: Duration,
-    ) -> Result<(String, String), existing_session::Failure> {
-        grok::inspect_session(binding, authority, timeout)
-    }
-}
-
-impl SystemManagedRuntime {
-    fn new(table: Arc<dyn ProcessTable>, agent_environment: Option<AgentEnvironment>) -> Self {
-        Self {
-            table,
-            agent_environment,
-            http: opencode_existing::SystemHttp,
-            grok_inspector: Arc::new(SystemGrokInspector),
-            grok_launch_inspect_timeout: GROK_LAUNCH_INSPECT_TIMEOUT,
-            grok_verify_inspect_timeout: GROK_VERIFY_INSPECT_TIMEOUT,
-        }
-    }
-
-    fn checked_paths(&self, request: &ManagedLaunch) -> Result<(PathBuf, PathBuf), ()> {
-        let executable = fs::canonicalize(&request.executable).map_err(|_| ())?;
-        let directory = fs::canonicalize(&request.directory).map_err(|_| ())?;
-        let executable_metadata = fs::metadata(&executable).map_err(|_| ())?;
-        let directory_metadata = fs::metadata(&directory).map_err(|_| ())?;
-        let expected_executable = match request.kind {
-            SessionKind::Grok => "grok",
-            SessionKind::OpenCode => "opencode",
-            _ => return Err(()),
-        };
-        if request
-            .executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            != Some(expected_executable)
-            || !executable_metadata.is_file()
-            || executable_metadata.mode() & 0o111 == 0
-            || executable_metadata.mode() & 0o022 != 0
-            || (executable_metadata.uid() != 0 && executable_metadata.uid() != current_uid())
-            || !directory_metadata.is_dir()
-            || directory_metadata.uid() != current_uid()
-        {
-            return Err(());
-        }
-        Ok((executable, directory))
-    }
-
-    fn environment(&self, executable: &Path) -> BTreeMap<String, String> {
-        let base: BTreeMap<String, String> = std::env::vars().collect();
-        crate::relay::workspace::without_workspace_key_env(match &self.agent_environment {
-            Some(environment) => environment(
-                &executable
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                base,
-            ),
-            None => base,
-        })
-    }
-
-    fn process(&self, pid: i32, expected_uid: u32) -> Option<ProcessInfo> {
-        self.table.process(pid).filter(|process| {
-            process.uid == expected_uid && self.table.process(pid) == Some(*process)
-        })
-    }
-
-    fn terminate_process(&self, process: ProcessInfo) {
-        if self.table.process(process.pid) == Some(process) {
-            // The kernel identity was read twice at launch and again
-            // immediately before signalling, including uid and start time.
-            terminate_pid(process.pid);
-        }
-    }
-
-    fn launch_opencode(
-        &self,
-        request: &ManagedLaunch,
-        executable: &Path,
-        directory: &Path,
-    ) -> Result<ManagedBinding, ()> {
-        let start = |arguments: &[OsString], environment: &BTreeMap<String, String>| {
-            spawn_detached(executable, arguments, directory, environment)
-        };
-        let terminate = |process| self.terminate_process(process);
-        let serve = opencode_serve::Serve {
-            table: &*self.table,
-            owner_uid: request.authority.owner_uid,
-            environment: self.environment(executable),
-            timeout: LAUNCH_TIMEOUT,
-            start: &start,
-            terminate: &terminate,
-        };
-        let authority = (
-            request.authority.workspace_id.as_str(),
-            request.authority.owner_id.as_str(),
-        );
-        opencode_serve::serve(&serve, &mut |served| {
-            let candidate = served.binding(authority, &request.session_id, executable, directory);
-            let (project_id, opencode_workspace_id) = opencode_existing::inspect_session(
-                &*self.table,
-                &self.http,
-                &candidate,
-                Duration::from_secs(3),
-            )
-            .ok()?;
-            Some(ManagedBinding::OpenCode(opencode_existing::Binding {
-                project_id,
-                opencode_workspace_id,
-                ..candidate
-            }))
-        })
-        .map_err(|_| ())
-    }
-
-    fn launch_grok(
-        &self,
-        request: &ManagedLaunch,
-        executable: &Path,
-        directory: &Path,
-        runtime_dir: &Path,
-    ) -> Result<ManagedBinding, ()> {
-        let socket_path = grok_socket_path(runtime_dir)?;
-        let marker = random_hex(64);
-        let mut environment = self.environment(executable);
-        environment.insert("AGENT_RELAY_MANAGED_SESSION_MARKER".into(), marker.clone());
-        let arguments = grok_leader_arguments(&socket_path);
-        let pid = spawn_detached(executable, &arguments, directory, &environment)?;
-        let deadline = Instant::now() + LAUNCH_TIMEOUT;
-        let mut launched_process = None;
-        while Instant::now() < deadline {
-            if let Some(process) = self.process(pid, request.authority.owner_uid) {
-                launched_process.get_or_insert(process);
-                if let Ok(socket) = fs::symlink_metadata(&socket_path) {
-                    if !FileTypeExt::is_socket(&socket.file_type())
-                        || socket.uid() != request.authority.owner_uid
-                    {
-                        std::thread::sleep(Duration::from_millis(100));
-                        continue;
-                    }
-                    let mut candidate = existing_session::Binding {
-                        provider: Provider::Grok,
-                        transport: Transport::Acp,
-                        workspace_id: request.authority.workspace_id.clone(),
-                        session_id: request.session_id.clone(),
-                        endpoint_id: String::new(),
-                        owner_id: request.authority.owner_id.clone(),
-                        credential_reference: String::new(),
-                        owner_uid: process.uid,
-                        auth_id: String::new(),
-                        protocol_id: String::new(),
-                        cwd: directory.to_path_buf(),
-                        model_id: "pending-readback".into(),
-                        agent_version: "pending-readback".into(),
-                        executable: executable.to_path_buf(),
-                        leader_pid: process.pid,
-                        leader_start: process.start,
-                        socket_path: socket_path.clone(),
-                        socket_device: socket.dev(),
-                        socket_inode: socket.ino(),
-                    };
-                    candidate.credential_reference =
-                        grok::credential_reference(&candidate, &marker);
-                    let authority: Arc<dyn grok::Authority> =
-                        Arc::new(grok::SystemAuthority::new(self.table.clone()));
-                    let inspect_timeout = deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(self.grok_launch_inspect_timeout);
-                    if inspect_timeout.is_zero() {
-                        break;
-                    }
-                    if let Ok((model_id, agent_version)) =
-                        self.grok_inspector
-                            .inspect(&candidate, authority, inspect_timeout)
-                    {
-                        return Ok(ManagedBinding::Grok(existing_session::Binding {
-                            model_id,
-                            agent_version,
-                            ..candidate
-                        }));
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if let Some(process) = launched_process {
-            self.terminate_process(process);
-        }
-        let _ = fs::remove_file(socket_path);
-        Err(())
-    }
-}
-
-impl ManagedRuntime for SystemManagedRuntime {
-    fn launch(&self, request: &ManagedLaunch, runtime_dir: &Path) -> Result<ManagedBinding, ()> {
-        let (executable, directory) = self.checked_paths(request)?;
-        match request.kind {
-            SessionKind::Grok => self.launch_grok(request, &executable, &directory, runtime_dir),
-            SessionKind::OpenCode => self.launch_opencode(request, &executable, &directory),
-            _ => Err(()),
-        }
-    }
-
-    fn verify(&self, binding: &ManagedBinding) -> bool {
-        match binding {
-            ManagedBinding::Grok(binding) => {
-                let authority: Arc<dyn grok::Authority> =
-                    Arc::new(grok::SystemAuthority::new(self.table.clone()));
-                self.grok_inspector
-                    .inspect(binding, authority, self.grok_verify_inspect_timeout)
-                    .is_ok_and(|identity| {
-                        identity == (binding.model_id.clone(), binding.agent_version.clone())
-                    })
-            }
-            ManagedBinding::OpenCode(binding) => opencode_existing::inspect_session(
-                &*self.table,
-                &self.http,
-                binding,
-                Duration::from_secs(5),
-            )
-            .is_ok_and(|identity| {
-                identity
-                    == (
-                        binding.project_id.clone(),
-                        binding.opencode_workspace_id.clone(),
-                    )
-            }),
-        }
-    }
-
-    fn verified_title(&self, binding: &ManagedBinding) -> Result<Option<String>, ()> {
-        discovery::verified_title(self, binding)
-    }
-
-    fn dead(&self, binding: &ManagedBinding) -> bool {
-        let (pid, start, uid) = match binding {
-            ManagedBinding::Grok(binding) => {
-                (binding.leader_pid, binding.leader_start, binding.owner_uid)
-            }
-            ManagedBinding::OpenCode(binding) => {
-                (binding.server_pid, binding.server_start, binding.server_uid)
-            }
-        };
-        match self.table.process(pid) {
-            Some(process) => process.start != start || process.uid != uid,
-            None => self.table.process_gone(pid),
-        }
-    }
-
-    fn terminate(&self, binding: &ManagedBinding) {
-        let (pid, start) = match binding {
-            ManagedBinding::Grok(binding) => (binding.leader_pid, binding.leader_start),
-            ManagedBinding::OpenCode(binding) => (binding.server_pid, binding.server_start),
-        };
-        if self
-            .table
-            .process(pid)
-            .is_some_and(|process| process.start == start && process.uid == current_uid())
-        {
-            terminate_pid(pid);
-        }
     }
 }
 
