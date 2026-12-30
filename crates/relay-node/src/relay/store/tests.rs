@@ -1,4 +1,5 @@
 use super::*;
+use crate::relay::links::Endpoint;
 use crate::relay::delivery::policy::Delivery;
 use serde_json::json;
 #[cfg(unix)]
