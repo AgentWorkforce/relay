@@ -9315,7 +9315,11 @@ async fn a_grant_for_another_sender_never_adopts_or_swallows_a_notice() {
     // never swallowed, and asks nothing of the app.
     *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
     send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
-    assert!(skipped_notice_detail(&h).is_some(), "the real one adopts");
+    // The notice is acknowledged before its activity is recorded.
+    eventually("the real one adopts", || {
+        skipped_notice_detail(&h).is_some()
+    })
+    .await;
     send_notice(&h, "agent-relay-connect-2", &control_notice(ROOM)).await;
     let injected = h.injector.injected();
     assert_eq!(injected.len(), 3);
