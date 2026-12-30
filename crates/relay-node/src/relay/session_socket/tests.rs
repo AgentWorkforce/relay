@@ -149,6 +149,40 @@ fn a_managed_provider_hook_uses_its_private_home_and_dev_pointer() {
 }
 
 #[test]
+fn a_hook_with_unreadable_bundle_metadata_never_asks_production() {
+    let fixture = Fixture::new();
+    let stock = fixture.hook_default_socket("com.agentrelay.desktop");
+    fixture.file(&stock, "");
+    fixture.pointer("relay-socket", &stock);
+    let probe = fixture.bundled_probe("com.agentrelay.desktop.acme");
+    let plist = probe.parent().unwrap().parent().unwrap().join("Info.plist");
+    let link = fixture.root.path().join("agent-relay-probe");
+    std::os::unix::fs::symlink(&probe, &link).unwrap();
+
+    std::fs::remove_file(&plist).unwrap();
+    assert!(fixture.hook(Some(&probe), false).is_none());
+    assert!(fixture.hook(Some(&link), false).is_none());
+    fixture.file(&plist, "<plist><dict/></plist>");
+    assert!(fixture.hook(Some(&probe), false).is_none());
+    std::fs::write(&plist, [0xff]).unwrap();
+    assert!(fixture.hook(Some(&probe), false).is_none());
+
+    // A loose helper still uses production, and a valid install record
+    // still takes precedence over bundle discovery.
+    let loose = fixture.hook(Some(&fixture.loose_probe()), false).unwrap();
+    assert_eq!(loose.socket.as_deref(), Some(stock.as_path()));
+    let profile = fixture.root.path().join("acme.sock");
+    fixture.pointer("relay-socket.acme", &profile);
+    let data = fixture.data_base().join("com.agentrelay.desktop.acme");
+    fixture.file(
+        &install_record(&probe).unwrap(),
+        &serde_json::json!({"app_data_dir": data}).to_string(),
+    );
+    let target = fixture.hook(Some(&link), false).unwrap();
+    assert_eq!(target.socket.as_deref(), Some(profile.as_path()));
+}
+
+#[test]
 fn a_bundled_profile_hook_uses_only_its_profile_pointer() {
     let fixture = Fixture::new();
     let home = fixture.home();
