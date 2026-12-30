@@ -282,6 +282,12 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// Binds the Antigravity ticket the helper process `pid` presents
+    /// (`antigravity::call`).
+    fn antigravity_present(&self, _pid: i32) -> bool {
+        false
+    }
+
     /// Resolve the actual advisory after proof, before committing idle.
     fn antigravity_hook_with_advisory(
         &self,

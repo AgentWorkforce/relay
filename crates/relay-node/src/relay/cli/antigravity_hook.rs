@@ -13,8 +13,35 @@ const MAX_INPUT: u64 = 16 << 20;
 /// (`antigravity::settings::QUESTION_TIMEOUT_SECS`).
 pub(crate) const QUESTION_WAIT: Duration = Duration::from_secs(28);
 
+/// How long the call hook waits for the core, inside the 10 s Antigravity
+/// waits for the hook. Without an answer the command runs as it was.
+const CALL_WAIT: Duration = Duration::from_secs(8);
+
+/// How long a command waits for its ticket to be bound.
+const PRESENT_WAIT: Duration = Duration::from_secs(5);
+
+/// Presents the ticket in this process's own arguments, which the core reads
+/// itself (`antigravity-call --ticket=<id>`, `relay::antigravity::call`). It
+/// goes before a person's command, so it prints nothing and never fails.
+pub fn antigravity_call(development: bool, profile: Option<&str>) {
+    let Ok(build) = crate::relay::outbound::Build::named(development, profile) else {
+        return;
+    };
+    let Some(socket) = session_hook_socket(None, &build) else {
+        return;
+    };
+    let body = json!({"relayEvent": crate::relay::antigravity::call::PRESENT}).to_string();
+    let _ = socket_response(
+        &socket,
+        "POST",
+        "/antigravity/hook",
+        body.as_bytes(),
+        PRESENT_WAIT,
+    );
+}
+
 /// Antigravity lifecycle hook client (`antigravity-hook --event
-/// start|pre|post|stop|question`). Talks only to this user's session socket.
+/// start|pre|post|stop|question|call`). Talks only to this user's session socket.
 /// On `stop` after normal turn completion (`NO_TOOL_CALL`), briefly waits for
 /// an incoming relay message. Later messages stay queued for the
 /// conversation's next hook invocation. `question` is `PreToolUse` for
@@ -42,30 +69,17 @@ pub fn antigravity_hook(development: bool, profile: Option<&str>, event: &str) -
                 .as_millis()
                 + QUESTION_WAIT.as_millis()
         );
-        let answer = serde_json::to_vec(&value)
-            .ok()
-            .and_then(|body| {
-                socket_response(&socket, "POST", "/antigravity/hook", &body, QUESTION_WAIT).ok()
-            })
-            .filter(|(status, _)| *status == 200)
-            .and_then(|(_, bytes)| parse_answer(&bytes))
-            .filter(|answer| answer["decision"] == "deny")
-            .unwrap_or_else(|| json!({}));
-        let mut stdout = std::io::stdout();
-        stdout.write_all(serde_json::to_string(&answer)?.as_bytes())?;
-        stdout.write_all(b"\n")?;
-        return Ok(());
+        return ask_once(&socket, &value, QUESTION_WAIT, |answer| {
+            answer["decision"] == "deny"
+        });
+    }
+    if event == crate::relay::antigravity::call::CALL_FLAG {
+        return ask_once(&socket, &value, CALL_WAIT, |answer| {
+            answer["overwrite"]["CommandLine"].is_string()
+        });
     }
     let wait = event == "stop" && value["terminationReason"].as_str() == Some("NO_TOOL_CALL");
-    let transcript = if wait {
-        value["transcriptPath"]
-            .as_str()
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute() && p.is_file())
-            .and_then(|p| std::fs::metadata(&p).ok().map(|m| (p, m.len())))
-    } else {
-        None
-    };
+    let transcript = wait.then(|| transcript_size(&value)).flatten();
     // Stop hooks are synchronous in Antigravity: a long poll leaves the chat
     // showing "Working" after it has already answered. Keep a short idle
     // window, while giving an in-flight poll enough time to return any
@@ -138,6 +152,37 @@ pub fn antigravity_hook(development: bool, profile: Option<&str>, event: &str) -
     Ok(())
 }
 
+/// Asks the core once and prints its answer when it is `usable`, and `{}`,
+/// which leaves the tool call as it was, when it is not or none came.
+fn ask_once(
+    socket: &std::path::Path,
+    value: &Value,
+    wait: Duration,
+    usable: impl Fn(&Value) -> bool,
+) -> Result<()> {
+    let body = serde_json::to_vec(value)?;
+    let answer = socket_response(socket, "POST", "/antigravity/hook", &body, wait)
+        .ok()
+        .filter(|(status, _)| *status == 200)
+        .and_then(|(_, bytes)| parse_answer(&bytes))
+        .filter(usable)
+        .unwrap_or_else(|| json!({}));
+    let mut line = serde_json::to_vec(&answer)?;
+    line.push(b'\n');
+    std::io::stdout().write_all(&line)?;
+    Ok(())
+}
+
+/// The conversation's transcript and its size, which grows with a new turn.
+fn transcript_size(value: &Value) -> Option<(std::path::PathBuf, u64)> {
+    let path = std::path::PathBuf::from(value["transcriptPath"].as_str()?);
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    let size = std::fs::metadata(&path).ok()?.len();
+    Some((path, size))
+}
+
 fn stop_poll_timeout(remaining: Duration) -> Duration {
     remaining.max(Duration::from_secs(2))
 }
@@ -175,6 +220,31 @@ mod tests {
         without.as_object_mut().unwrap().remove("toolCall");
         let stdin = serde_json::to_vec(&without).unwrap();
         assert!(input(stdin.as_slice(), "question").is_none());
+    }
+
+    /// The call hook asks the core only about a command that may call Agent
+    /// Relay. Every other `run_command` runs as it was, without waiting.
+    #[test]
+    fn the_call_hook_hands_over_only_commands_that_may_call_agent_relay() {
+        let stdin = |name: &str, command: &str| {
+            json!({"conversationId": "c", "toolCall":
+                {"id": "1", "name": name, "args": {"CommandLine": command, "Cwd": "/work"}}})
+            .to_string()
+        };
+        let whoami = stdin("run_command", "agent-relay-probe whoami");
+        let value = input(whoami.as_bytes(), "call").unwrap();
+        assert_eq!(value["relayEvent"], "call");
+        assert_eq!(
+            value["toolCall"],
+            json!({"name": "run_command", "args": {"CommandLine": "agent-relay-probe whoami"}})
+        );
+        for other in [
+            stdin("run_command", "npm test"),
+            stdin("read_file", "agent-relay-probe whoami"),
+            json!({"conversationId": "c"}).to_string(),
+        ] {
+            assert!(input(other.as_bytes(), "call").is_none(), "{other}");
+        }
     }
 
     #[test]
@@ -250,6 +320,21 @@ fn input<R: Read>(reader: R, event: &str) -> Option<Value> {
     }
     if let Some(idle) = hook.fully_idle {
         fields.insert("fullyIdle".into(), json!(idle));
+    }
+    // The call hook's command, when it may call Agent Relay. Any other runs
+    // as it is, without asking the core.
+    if event == crate::relay::antigravity::call::CALL_FLAG {
+        let call = hook.tool_call.as_ref()?;
+        let command = call["args"]["CommandLine"].as_str()?;
+        if call["name"] != "run_command"
+            || !crate::relay::antigravity::call::may_call_relay(command)
+        {
+            return None;
+        }
+        fields.insert(
+            "toolCall".into(),
+            json!({"name": "run_command", "args": {"CommandLine": command}}),
+        );
     }
     // The question hook's tool call, whole: its arguments are the question.
     if event == crate::relay::antigravity::QUESTION_FLAG {

@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+mod call;
 mod recorded;
 
 const SID_A: &str = "7f657d11-b145-477f-a76b-28408ec8cbb1";
@@ -119,7 +120,7 @@ fn hook_launcher(
     }
     let command = settings::installed_command(config, event).expect("managed hook installed");
     let pid = 9000
-        + ["start", "pre", "post", "stop", "question"]
+        + ["start", "pre", "post", "stop", "question", "call"]
             .iter()
             .position(|e| *e == event)
             .unwrap() as i32;
@@ -212,7 +213,10 @@ fn profile_sidecar_targets_its_own_core_and_refresh_respects_off() {
     let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
     settings.set_enabled(true).unwrap();
     assert!(settings.enabled());
-    for event in ["start", "pre", "post", "stop", "question"] {
+    // Windows has no call hook.
+    let call = (proof::PLATFORM != proof::Platform::Windows).then_some("call");
+    let events = ["start", "pre", "post", "stop", "question"];
+    for event in events.into_iter().chain(call) {
         let command = super::settings::installed_command(&config, event).unwrap();
         assert!(command.ends_with(&format!(
             "antigravity-hook --event {event} --profile=-wakeqa"

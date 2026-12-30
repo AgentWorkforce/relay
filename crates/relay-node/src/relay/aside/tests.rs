@@ -406,7 +406,8 @@ fn an_unclear_end_is_settled_by_looking_and_otherwise_in_doubt() {
 
     // It never came back.
     let mut hung = world();
-    hung.config.timeout = Duration::from_millis(300);
+    // Long enough for the program to start and log its run on a busy machine.
+    hung.config.timeout = Duration::from_secs(3);
     hung.cli("sleep 60");
     assert!(matches!(hung.send(), InjectOutcome::InDoubt(_)));
     assert!(matches!(hung.send(), InjectOutcome::InDoubt(_)));
@@ -628,7 +629,8 @@ fn a_start_that_hangs_is_ended_and_leaves_the_message_waiting() {
     let mut world = world();
     world.table.remove(DAEMON);
     world.may_open();
-    world.config.timeout = Duration::from_millis(300);
+    // Long enough for the program to start and log its run on a busy machine.
+    world.config.timeout = Duration::from_secs(3);
     world.cli("sleep 60");
     assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
     assert_eq!(world.opened(), 1);

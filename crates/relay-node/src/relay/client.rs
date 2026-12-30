@@ -14,7 +14,7 @@ use crate::relay::workspace::{Secret, Workspace};
 use relaycast::types::{
     CreateChannelRequest, CreateWebhookRequest, EventSubscription, FailDeliveryRequest, Webhook,
 };
-use relaycast::{AgentClient, ClientOptions, DmOptions, RelayCast, RelayError};
+use relaycast::{AgentClient, ClientOptions, RelayCast, RelayError};
 use serde_json::{Map, Value};
 
 /// A workspace-key client for `base_url`.
@@ -564,72 +564,8 @@ impl Sent {
     }
 }
 
-/// Sends a direct message as the agent holding `token`.
-pub async fn send_dm(
-    base_url: &str,
-    token: &Secret,
-    endpoint: &Endpoint,
-    text: &str,
-    idempotency_key: Option<String>,
-) -> relaycast::Result<Sent> {
-    crate::relay::request_log::observe(
-        "SDK: send_dm",
-        base_url,
-        serde_json::json!({}),
-        token.expose(),
-        async {
-            let value = match endpoint {
-                Endpoint::Name(name) => {
-                    agent_client(base_url, token)?
-                        .dm(
-                            name,
-                            text,
-                            Some(DmOptions {
-                                idempotency_key,
-                                ..DmOptions::default()
-                            }),
-                        )
-                        .await?
-                }
-                Endpoint::Address(address) => {
-                    let http = sdk_gaps::http(base_url, token)?;
-                    sdk_gaps::dm_address(&http, address, text, idempotency_key).await?
-                }
-            };
-            Ok(Sent::from_value(&value))
-        },
-    )
-    .await
-}
-
-/// Answers beneath `parent` as the agent holding `token`.
-pub async fn reply(
-    base_url: &str,
-    token: &Secret,
-    parent: &str,
-    text: &str,
-    idempotency_key: Option<String>,
-) -> relaycast::Result<Sent> {
-    crate::relay::request_log::observe(
-        "SDK: reply",
-        base_url,
-        serde_json::json!({"parent": parent}),
-        token.expose(),
-        async {
-            let message = agent_client(base_url, token)?
-                .reply(parent, text, None, idempotency_key)
-                .await?;
-            Ok(Sent {
-                message_id: Some(message.id),
-                conversation_id: None,
-                to: None,
-                recipients: None,
-                delivery: None,
-            })
-        },
-    )
-    .await
-}
+mod direct;
+pub use direct::{reply, send_direct, send_direct_once, send_dm, send_dm_with_attachments};
 
 /// Where a message carrying a delegate's owner approval goes.
 pub enum ApprovalDestination<'a> {
@@ -670,25 +606,6 @@ pub async fn send_with_owner_approval(
     };
     let http = sdk_gaps::http(base_url, token)?;
     let value = sdk_gaps::post_message(&http, &path, body, idempotency_key).await?;
-    Ok(Sent::from_value(&value))
-}
-
-/// Sends a direct message carrying uploaded files (their Relaycast ids).
-pub async fn send_dm_with_attachments(
-    base_url: &str,
-    token: &Secret,
-    endpoint: &Endpoint,
-    text: &str,
-    attachments: &[String],
-    idempotency_key: Option<String>,
-) -> relaycast::Result<Sent> {
-    let recipient = match endpoint {
-        Endpoint::Name(name) => ("to", name.as_str()),
-        Endpoint::Address(address) => ("address", address.as_str()),
-    };
-    let http = sdk_gaps::http(base_url, token)?;
-    let value =
-        sdk_gaps::dm_with_attachments(&http, recipient, text, attachments, idempotency_key).await?;
     Ok(Sent::from_value(&value))
 }
 

@@ -1,0 +1,10 @@
+{
+  "number": 2599,
+  "title": "fix(relay-node): name Antigravity chats that run the same command at once",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-30T09:24:38Z",
+  "mergeCommit": "a0d979f7245a6029fabc881f59fa109a4dc63339",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
