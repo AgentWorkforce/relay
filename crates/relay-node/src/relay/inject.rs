@@ -438,6 +438,11 @@ pub trait Injector: Send + Sync + 'static {
         session_token: Option<&str>,
     ) -> Option<String> {
         let (socket, needs_probe) = self.relay_socket(target)?;
+        // A resumed Codex chat can sometimes be identified from curl, but
+        // its sandbox rules only allow the typed client on this socket.
+        if target.kind == SessionKind::Codex {
+            return outbound::probe_reply_hint(&socket, to, address, reply_to, session_token);
+        }
         outbound::reply_hint_with_token(
             &socket,
             to,
