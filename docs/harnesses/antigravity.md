@@ -51,7 +51,82 @@ so the coverage row stays partial. Since agy 1.6.0, subagents have no
 not run tool hooks, so treat them as not covered until a live run says
 otherwise.
 
+## Tickets
+
+On macOS and Linux the same setting adds a second `PreToolUse` group, `^run_command$`, whose
+command is `antigravity-hook --event call`. It is what tells apart chats that
+run the same command at the same moment (`relay::antigravity::call`):
+
+1. Before a `run_command` that runs an Agent Relay program or names its socket,
+   Antigravity runs the hook and gives it the conversation's ID. The core
+   proves the hook as it proves the others and answers with
+   `overwrite.CommandLine`: the same command after
+   `<probe> antigravity-call --ticket=<id>; `. Any other command is left alone,
+   and the hook answers without asking the core.
+2. The shell runs that first, so the core sees the shell before the command
+   can replace it. It binds the ticket to that shell: a child of the runtime
+   the ticket was issued in, with a terminal, started after the ticket was
+   issued, showing exactly the command the core wrote. The chat's transcript,
+   which keeps the original command, must hold it too.
+3. That shell's pid and start time name the chat from then on, also after the
+   shell has replaced itself with its last command, and however long another
+   chat's command runs beside it.
+
+A shell that shows its ticket is bound the same way when it first asks for
+something, if the helper did not reach the core or the transcript was late.
+Two shells that show one ticket are both refused from then on. A shell whose
+ticket this core issued, but which fails a check, is refused, unless the
+runtime holds only the chat the ticket was issued to: that chat is named by
+the rules below. A command without
+a ticket (the setting is off, the hook failed, or a script calls Agent Relay
+without the command saying so) is named by the rules below. So is one with a
+ticket this core does not know, from another build, from before a restart or
+typed by the chat itself: a chat that recorded the whole command and one that
+recorded only what follows the ticket both count as its possible chats.
+
+What a person sees: Antigravity's permission prompt shows the longer command,
+and it adds a note to the result that a hook changed `CommandLine`. Antigravity
+checks permission rules against each program in the changed command. So the
+ticket is presented by the name the command uses, when that is the managed
+helper by absolute path, `~/` path or, where the command starts with it, a name
+in `~/.local/bin`, and a rule that allows that program covers both. A name later
+in the command may depend on a `PATH` the command sets first. Otherwise, or with a rule for one exact
+command, Antigravity may ask again. Rules that deny still apply.
+
+### Evidence and limits
+
+- Live on macOS with agy 1.6.5 on 2026-12-29: one, two and three chats of one
+  `agy acp` process ran one command together, each held in it for over 20
+  seconds. Every one was named as its own chat. Without tickets the overlapping
+  ones were all refused
+  (`chats_of_one_agy_running_one_command_together_are_told_apart_by_tickets`).
+- The desktop app and Linux have not had that run.
+- Windows gets no tickets. Antigravity runs a command there in `cmd` or in
+  PowerShell and does not tell the hook which, and a line for one breaks the
+  person's command in the other. Chats that overlap there stay refused.
+- Any process of the same user can read a ticket. Another chat that learns one
+  and replaces its own shell with one that shows the same command is taken for
+  the first chat while the real shell does not show it: before that starts, for
+  example while a person is asked to allow the command, or for as long as the
+  copy runs when they refuse it. The same goes if the core did not see the real
+  shell before that replaced itself, because its helper was stopped or the core
+  took more than five seconds. Once the core has seen both, both are refused.
+- A command without a ticket this core issued can still be named as another
+  chat's on macOS and Linux. That takes another chat that is running the same
+  command while the first has not recorded its own yet, or has its database
+  closed for a moment. Tickets prevent it only for the commands that get one.
+  `agy` 1.6.5 on macOS had recorded each of six commands before its hook ran.
+  The desktop app was not measured.
+- That also lets one chat have another's command refused, by copying its
+  ticket.
+- Antigravity's record of a sibling's running command that starts with `exec`
+  or `eval` can keep the hook from being proven. That command then gets no
+  ticket.
+
 ## Which chat a command belongs to
+
+A shell with a ticket this core issued is named by it. The rest of this
+section is about any other.
 
 One `language_server` runs the commands of every open chat, so a call to the
 session socket is attributed by what the runtime recorded, never by what the

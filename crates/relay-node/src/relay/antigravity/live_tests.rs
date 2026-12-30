@@ -580,3 +580,321 @@ fn a_long_lived_headless_agy_chat_takes_a_message_while_idle_and_goes_offline_on
     assert!(!live.live_ids().contains(&sid), "offline once agy exits");
     assert!(session(&live.config, &live.table, live.uid, &sid).is_none());
 }
+
+/// The stand-in helper for tickets. The call hook, the command that presents
+/// a ticket and the command each chat is asked to run each write a file named
+/// for what they are and their pid, wait for its answer and print it.
+const CALL_HELPER_SOURCE: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static char input[1 << 20];
+int main(int argc, char **argv) {
+    const char *kind = NULL;
+    size_t n = 0;
+    if (argc >= 4 && strcmp(argv[1], "antigravity-hook") == 0) {
+        n = fread(input, 1, sizeof input - 1, stdin);
+        if (strcmp(argv[3], "call") != 0 || !strstr(input, argv[0])) { puts("{}"); return 0; }
+        kind = "call";
+    } else if (argc >= 2 && strcmp(argv[1], "antigravity-call") == 0) {
+        kind = "present";
+    } else if (argc >= 2 && strcmp(argv[1], "whoami") == 0) {
+        kind = "whoami";
+        const char *tag = getenv("ANTIGRAVITY_CONVERSATION_ID");
+        const char *meta = getenv("ANTIGRAVITY_SOURCE_METADATA");
+        n = snprintf(input, sizeof input, "%s %s", tag ? tag : "", meta ? meta : "");
+    } else return 2;
+    char path[4096], tmp[4096];
+    snprintf(tmp, sizeof tmp, "%s/.%s-%d", DIR, kind, getpid());
+    snprintf(path, sizeof path, "%s/%s-%d", DIR, kind, getpid());
+    FILE *f = fopen(tmp, "w"); fwrite(input, 1, n, f); fclose(f); rename(tmp, path);
+    snprintf(path, sizeof path, "%s/answer-%d", DIR, getpid());
+    /* Past the 180 s to collect the callers and both looks at them. */
+    for (int i = 0; i < 6000; i++) {
+        FILE *a = fopen(path, "r");
+        if (a) {
+            static char out[1 << 17];
+            size_t m = fread(out, 1, sizeof out - 1, a);
+            out[m] = 0; fclose(a); remove(path);
+            if (strcmp(kind, "present") != 0) puts(out);
+            return 0;
+        }
+        usleep(50000);
+    }
+    return 3;
+}
+"#;
+
+/// One `agy acp`, which runs all its sessions in one process.
+struct Acp {
+    child: Agy,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<Value>,
+    next: i64,
+}
+
+impl Acp {
+    fn start(agy: &Path, workspace: &Path) -> Self {
+        let mut child = Command::new(agy)
+            .arg("acp")
+            .current_dir(workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Agy)
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (send, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(value) = serde_json::from_str(&line) {
+                    if send.send(value).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+            next: 0,
+        }
+    }
+
+    fn write(&mut self, message: &Value) {
+        use std::io::Write;
+        writeln!(self.stdin, "{message}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> i64 {
+        self.next += 1;
+        let id = self.next;
+        self.write(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        id
+    }
+
+    fn answer(&mut self, id: i64) -> Value {
+        let until = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < until {
+            if let Ok(line) = self.lines.recv_timeout(Duration::from_millis(500)) {
+                if line["id"] == id && line.get("method").is_none() {
+                    assert!(line.get("error").is_none(), "agy acp: {line}");
+                    return line["result"].clone();
+                }
+            }
+        }
+        panic!("agy acp did not answer request {id}");
+    }
+
+    /// Allows this test's own command, once, and refuses any other.
+    fn allow(&mut self, helper: &str) {
+        while let Ok(line) = self.lines.try_recv() {
+            if line["method"] != "session/request_permission" {
+                continue;
+            }
+            let own = line["params"]["toolCall"].to_string().contains(helper);
+            let kind = if own { "allow_once" } else { "reject_once" };
+            let option = line["params"]["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|option| option["kind"] == kind)
+                .map(|option| option["optionId"].clone());
+            let outcome = match option {
+                Some(option) => json!({"outcome":"selected","optionId":option}),
+                None => json!({"outcome":"cancelled"}),
+            };
+            eprintln!("permission asked: {kind}");
+            self.write(&json!({"jsonrpc":"2.0","id":line["id"],"result":{"outcome":outcome}}));
+        }
+    }
+}
+
+/// #2557 against a real `agy`: one, two and three chats of one process run
+/// the same command, all held in it at once, for longer than a command stays
+/// in the foreground. Each is named as its own chat, and a core without
+/// tickets names none of several wrongly.
+#[test]
+#[ignore = "spends Antigravity quota; run with AGY_LIVE=1"]
+fn chats_of_one_agy_running_one_command_together_are_told_apart_by_tickets() {
+    let Some(agy) = agy() else {
+        return;
+    };
+    let live = live();
+    build_call_helper(&live);
+    for count in 1..=3 {
+        overlap(&agy, &live, count);
+    }
+}
+
+fn build_call_helper(live: &Live) {
+    let built = {
+        let source = live.table.helper.with_extension("call.c");
+        std::fs::write(&source, CALL_HELPER_SOURCE).unwrap();
+        Command::new("cc")
+            .arg(format!("-DDIR=\"{}\"", live.exchange.display()))
+            .arg("-o")
+            .arg(&live.table.helper)
+            .arg(&source)
+            .status()
+            .unwrap()
+    };
+    assert!(built.success(), "could not compile the stand-in helper");
+}
+
+/// What a test chat is asked to do.
+fn whoami_prompt(live: &Live) -> String {
+    format!(
+        "Use run_command exactly once to run this exact command and nothing else: {} whoami\n\
+         Then reply with exactly what it printed.",
+        live.table.helper.display()
+    )
+}
+
+fn overlap(agy: &Path, live: &Live, count: usize) {
+    let mut acp = Acp::start(agy, &live.workspace);
+    let runtime = acp.child.id() as i32;
+    let id = acp.ask(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":
+            {"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}),
+    );
+    acp.answer(id);
+    let sessions: Vec<Value> = (0..count)
+        .map(|_| {
+            let params = json!({"cwd":live.workspace,"mcpServers":[]});
+            let id = acp.ask("session/new", params);
+            acp.answer(id)["sessionId"].clone()
+        })
+        .collect();
+    for session in &sessions {
+        let text = whoami_prompt(live);
+        acp.ask(
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":text}]}),
+        );
+    }
+    told_apart(live, runtime, count, &mut || acp.allow("agent-relay-probe"));
+}
+
+/// Answers the hooks and tickets of `count` chats of `runtime` until each runs
+/// the command, then names every one of them, with tickets and without.
+fn told_apart(live: &Live, runtime: i32, count: usize, meanwhile: &mut dyn FnMut()) {
+    let look = |config: &AntigravityConfig, pid: i32| {
+        let host = live.table.process(runtime).unwrap();
+        // The command replaced its shell, or runs under it.
+        let process = live.table.process(pid).unwrap();
+        let child = if process.parent == runtime {
+            process
+        } else {
+            live.table.process(process.parent).unwrap()
+        };
+        assert_eq!(child.parent, runtime, "started by the runtime itself");
+        caller::name(config, &live.table, live.uid, host, Some(child), &[])
+    };
+    let mut without = AntigravityConfig::from_env(&|_| None, &live.config.home);
+    without.cli_data_dir = live.config.cli_data_dir.clone();
+    without.data_dir = live.config.data_dir.clone();
+    without.config_dir = live.config.config_dir.clone();
+    without.set_helper(live.table.helper.clone());
+
+    let mut callers: Vec<(i32, String)> = Vec::new();
+    let until = Instant::now() + Duration::from_secs(180);
+    while callers.len() < count && Instant::now() < until {
+        meanwhile();
+        for entry in std::fs::read_dir(&live.exchange).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((kind, pid)) = name.split_once('-') else {
+                continue;
+            };
+            let Ok(pid) = pid.parse::<i32>() else {
+                continue;
+            };
+            if kind == "answer" || kind.starts_with('.') {
+                continue;
+            }
+            // Read once: the next round looks in the same folder.
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            std::fs::remove_file(entry.path()).unwrap();
+            match kind {
+                "call" => {
+                    let input: Value = serde_json::from_str(&text).unwrap();
+                    let payload = json!({
+                        "relayEvent": "call",
+                        "conversationId": input["conversationId"],
+                        "transcriptPath": input["transcriptPath"],
+                        "toolCall": input["toolCall"],
+                    });
+                    let answer =
+                        hook_answer(&live.config, &live.table, live.uid, pid, &payload, &|| true)
+                            .expect("the core accepts the call hook");
+                    assert!(answer["overwrite"]["CommandLine"].is_string(), "{answer}");
+                    live.release(pid, &answer);
+                }
+                "present" => {
+                    let bound = call::present(&live.config, &live.table, live.uid, pid);
+                    eprintln!("{count} chats: ticket bound: {bound}");
+                    live.release(pid, &json!({}));
+                }
+                "whoami" => callers.push((pid, text)),
+                other => panic!("{other}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(callers.len(), count, "every chat runs the command at once");
+
+    let (mut right, mut wrong, mut missed) = (0, 0, Vec::new());
+    let (mut refused, mut wrong_without) = (0, 0);
+    let mut distinct = true;
+    // At once, and again once the commands moved to the background.
+    for wait in [Duration::ZERO, Duration::from_secs(20)] {
+        std::thread::sleep(wait);
+        let mut names = std::collections::HashSet::new();
+        for (pid, tagged) in &callers {
+            // What Antigravity itself told the command, which is honest here.
+            match look(&live.config, *pid) {
+                Ok(named) if tagged.contains(&named) => {
+                    right += 1;
+                    names.insert(named);
+                }
+                Ok(_) => wrong += 1,
+                Err(miss) => missed.push(miss.to_string()),
+            }
+            match look(&without, *pid) {
+                Ok(named) if !tagged.contains(&named) => wrong_without += 1,
+                Ok(_) => {}
+                Err(_) => refused += 1,
+            }
+        }
+        distinct &= names.len() == count;
+    }
+    for (pid, _) in &callers {
+        live.release(*pid, &json!({"done": true}));
+    }
+    // Each removes its answer once read, before this folder may go.
+    let until = Instant::now() + Duration::from_secs(5);
+    let waiting = |(pid, _): &(i32, String)| live.exchange.join(format!("answer-{pid}")).exists();
+    while callers.iter().any(waiting) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!(
+        "{count} chats, {} lookups: with tickets {right} right, {wrong} WRONG, {} refused {missed:?}; \
+         without {refused} refused, {wrong_without} WRONG",
+        count * 2,
+        missed.len()
+    );
+    assert_eq!((wrong, wrong_without), (0, 0), "WRONG NAME");
+    assert_eq!(right, count * 2, "refused: {missed:?}");
+    assert!(distinct, "each its own chat");
+}
+
+#[cfg(target_os = "macos")]
+mod app_tests;

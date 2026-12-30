@@ -28,7 +28,10 @@
 //! `cmd` shell, whose command is in a variable, names no chat. The shell must
 //! be Windows' own PowerShell, so that a hook, MCP server or sidecar cannot be
 //! any program that is given another chat's command as its arguments.
-use super::{proof, AntigravityConfig, Host};
+//!
+//! None of this tells apart chats that start the same command at the same
+//! moment. A shell that was given a ticket (`call`) is named by it instead.
+use super::{call, proof, shell, AntigravityConfig, Host};
 use crate::relay::claude::clear::start_epoch_ms;
 use crate::relay::process::{ProcessInfo, ProcessTable, StartClock};
 use crate::relay::store::is_uuid;
@@ -145,6 +148,11 @@ pub(super) fn name_on(
     if held.is_empty() {
         return Err(Miss::Unproven);
     }
+    // A ticket this shell was given decides alone: every rule below infers
+    // from times and recorded text what the ticket was issued for.
+    if let Some(chat) = call::chat_of(config, table, (host, kind), direct_child, &held) {
+        return chat.ok_or(Miss::Unproven);
+    }
     // A desktop runtime can briefly close one chat's database while that
     // chat's shell still runs. The remaining open database alone must not
     // identify the other chat's command. Unix shells have a transcript
@@ -186,22 +194,23 @@ pub(super) fn name_on(
         })
     };
     let chosen = if platform == proof::Platform::Windows {
-        let shell = table.executable(child.pid).ok_or(Miss::Unproven)?;
-        let powershell = proof::windows_powershell().ok_or(Miss::Unproven)?;
         // How the CLI starts its shells on Windows has not been measured.
-        if kind == Host::Cli || !proof::same_path(platform, &shell, &powershell) {
+        if kind == Host::Cli {
             return Err(Miss::Unproven);
         }
-        let arguments = table.arguments(child.pid);
-        let script = powershell_command(&arguments).ok_or(Miss::Unproven)?;
-        only_chat(&|command| command.recorded == script)?
-    } else if let Some(script) = shell_command(table, child.pid) {
+        let script = shell::system_powershell_command(platform, table, child.pid)
+            .and_then(|script| call::recorded_as(config, &held, script))
+            .ok_or(Miss::Unproven)?;
+        only_chat(&|command| script.contains(&command.recorded))?
+    } else if let Some(script) = shell::shell_command(table, child.pid) {
         // A contested look found no shell here, so the process has become one
         // since, and any chat's command can do that with any script.
         if !contested.is_empty() {
             return Err(Miss::Unproven);
         }
-        chat_of_shell(config, kind, &held, &script, started).ok_or(Miss::Unproven)?
+        call::recorded_as(config, &held, script)
+            .and_then(|script| chat_of_shell(config, kind, &held, &script, started))
+            .ok_or(Miss::Unproven)?
     } else {
         // `run_command` gives its shell a terminal. Hooks and MCP servers,
         // which the runtime also starts itself and no transcript records,
@@ -230,13 +239,17 @@ fn record_slack_ms(clock: StartClock) -> i64 {
     }
 }
 
-/// The one chat of `held` that recorded exactly `script`, the command line of
-/// a shell the runtime started at `started`, when that is known.
+/// The one chat of `held` that recorded exactly one of `script`, what may have
+/// been recorded for the command line of a shell the runtime started at `started`, when that is known.
+///
+/// A chat counts only once it has recorded its command, and while the runtime
+/// has its database open. Until then another that runs the same command is
+/// taken for it; a ticket prevents that.
 fn chat_of_shell(
     config: &AntigravityConfig,
     host: Host,
     held: &[String],
-    script: &str,
+    script: &[String],
     started: Option<i64>,
 ) -> Option<String> {
     let mut matches = Vec::new();
@@ -244,7 +257,7 @@ fn chat_of_shell(
     let mut scan_budget = MAX_CALLER_SCAN_BYTES;
     for sid in held {
         match launches(config, host, sid, started, false, &mut scan_budget) {
-            Some(found) if found.commands.iter().any(|c| c.recorded == script) => {
+            Some(found) if found.commands.iter().any(|c| script.contains(&c.recorded)) => {
                 matches.push(sid.clone());
             }
             Some(_) => {}
@@ -255,6 +268,20 @@ fn chat_of_shell(
         return None;
     }
     matches.pop()
+}
+
+/// Whether `sid` recorded exactly `command` as one it could have started at
+/// `started`. A transcript that cannot be read records nothing.
+pub(super) fn records(
+    config: &AntigravityConfig,
+    host: Host,
+    sid: &str,
+    started: i64,
+    command: &str,
+) -> bool {
+    let mut scan_budget = MAX_CALLER_SCAN_BYTES;
+    launches(config, host, sid, Some(started), false, &mut scan_budget)
+        .is_some_and(|found| found.commands.iter().any(|c| c.recorded == command))
 }
 
 /// The one chat that can have started a process at `started`, if `is_its`
@@ -334,36 +361,6 @@ fn chats_since(
     chats.sort();
     chats.dedup();
     Some(chats)
-}
-
-/// The command in the arguments of a PowerShell that the desktop app's
-/// `run_command` started.
-fn powershell_command(arguments: &[String]) -> Option<&str> {
-    const SETUP: &str = "try { $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-        [Console]::OutputEncoding = $OutputEncoding } catch {}; ";
-    match arguments {
-        [_, flag, script] if flag == "-Command" => script.strip_prefix(SETUP),
-        _ => None,
-    }
-}
-
-fn shell_command(table: &dyn ProcessTable, pid: i32) -> Option<String> {
-    let args = table.arguments(pid);
-    if args.is_empty() {
-        return None;
-    }
-    let base = args[0].rsplit('/').next().unwrap_or("");
-    let shell = matches!(
-        base.trim_start_matches('-'),
-        "sh" | "zsh" | "bash" | "dash" | "fish"
-    );
-    if shell && args.len() >= 3 && matches!(args[1].as_str(), "-c" | "-lc" | "-ic") {
-        let script = args[2].as_str();
-        if !script.is_empty() {
-            return Some(script.to_owned());
-        }
-    }
-    None
 }
 
 enum TranscriptFile {
