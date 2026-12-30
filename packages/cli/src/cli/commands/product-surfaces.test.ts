@@ -274,6 +274,30 @@ describe('SURFACE_PACKAGES', () => {
     }
   });
 
+  it('installs the Relay packages Flows imports, on a major Flows accepts', () => {
+    const flows = JSON.parse(
+      readFileSync(new URL('../package.json', import.meta.resolve('@relayflows/sdk/relay-cli')), 'utf8')
+    ) as { peerDependencies: Record<string, string> };
+    const companions = SURFACE_PACKAGES['@relayflows/sdk/relay-cli']!.companions ?? [];
+    expect(companions.map(({ name }) => name).sort()).toEqual(Object.keys(flows.peerDependencies).sort());
+    const parts = (version: string) => version.split('.').map(Number) as [number, number, number];
+    const atLeast = (version: string, floor: string) => {
+      const [a, b] = [parts(version), parts(floor)];
+      const at = a.findIndex((part, index) => part !== b[index]);
+      return at === -1 || a[at]! > b[at]!;
+    };
+    for (const { name, range } of companions) {
+      const floor = /^\^(\d+\.\d+\.\d+)$/.exec(range)![1]!;
+      const [, minimum, major] = /^>=(\d+\.\d+\.\d+) <(\d+)$/.exec(flows.peerDependencies[name]!)!;
+      const cli = manifest.dependencies[name]!;
+      expect(atLeast(floor, minimum!), `${name}@${range} is older than Flows accepts`).toBe(true);
+      expect(parts(floor)[0], `${name}@${range} is newer than Flows accepts`).toBeLessThan(Number(major));
+      expect(atLeast(cli, floor) && parts(cli)[0] === parts(floor)[0], `${name} differs from this CLI`).toBe(
+        true
+      );
+    }
+  });
+
   it('names the package the specifier belongs to', () => {
     for (const [specifier, pkg] of Object.entries(SURFACE_PACKAGES)) {
       expect(specifier.startsWith(`${pkg.name}/`)).toBe(true);

@@ -12,6 +12,7 @@ import {
   startHostedJournalDaemon,
 } from './cloud-worker-hosted-process.js';
 import {
+  hasLinkedSurface,
   prepareWorkerAuthoredRuntime,
   restoreWorkerSurface,
   UNRECORDED_SURFACE_VERSION,
@@ -431,15 +432,21 @@ export function createHostedAssignmentRunner(
       const flowPath = path.join(root, payload.fileType === 'ts' ? 'workflow.flow.ts' : 'workflow.yaml');
       await privateFile(flowPath, payload.workflow);
       let surfaceVersion = receipt?.surfaceVersion;
+      const recordSurface = async (version: string | undefined) => {
+        if (!version || version === surfaceVersion) return;
+        surfaceVersion = version;
+        receipt = { ...(receipt ?? { identity, phase: 'prepared' }), surfaceVersion };
+        await privateFile(receiptPath, JSON.stringify(receipt));
+      };
       if (payload.fileType === 'ts') {
-        if (state.engineRunId)
-          await restoreWorkerSurface(flowPath, surfaceVersion ?? UNRECORDED_SURFACE_VERSION);
-        const linked = await prepareWorkerAuthoredRuntime(flowPath);
-        if (linked && linked !== surfaceVersion) {
-          surfaceVersion = linked;
-          receipt = { ...(receipt ?? { identity, phase: 'prepared' }), surfaceVersion };
-          await privateFile(receiptPath, JSON.stringify(receipt));
+        if (state.engineRunId) {
+          // Record before touching the link, so a retry still knows which
+          // Surface to restore after an interrupted swap.
+          if (!surfaceVersion && (await hasLinkedSurface(flowPath)))
+            await recordSurface(UNRECORDED_SURFACE_VERSION);
+          if (surfaceVersion) await restoreWorkerSurface(flowPath, surfaceVersion);
         }
+        await recordSurface(await prepareWorkerAuthoredRuntime(flowPath));
       }
       const dataDir = path.join(root, 'journal');
       let repositoryRemote = receipt?.repositoryRemote;
