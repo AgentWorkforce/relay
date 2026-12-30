@@ -625,12 +625,10 @@ impl Outbound {
             ("POST", "/codex/stop-hook" | "/claude/attestation" | "/copilot/hook") => {
                 self.hook_route(pid, uid, request).await
             }
-            ("POST", "/antigravity/hook") => self.hook_route(pid, uid, request).await,
             ("POST", "/antigravity/wake") => self.hook_route(pid, uid, request).await,
-            ("POST", "/copilot/mcp" | "/claude-chat/mcp") => {
+            ("POST", "/copilot/mcp" | "/claude-chat/mcp" | "/devin/acp" | "/antigravity/hook") => {
                 self.hook_route(pid, uid, request).await
             }
-            ("POST", "/devin/acp") => self.hook_route(pid, uid, request).await,
             ("POST", "/turn-end/take" | "/turn-end/shown") => {
                 self.turn_end_route(pid, uid, request).await
             }
