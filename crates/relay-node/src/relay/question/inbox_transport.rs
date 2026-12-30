@@ -366,12 +366,12 @@ async fn file_items(
                 agent_id.clone(),
                 token.clone(),
             );
-            tokio::spawn(async move {
+            crate::relay::incumbent::spawn_admitted(async move {
                 cancel(cloud.as_ref(), &bound, (&agent_id, &token), &ids).await;
             });
         }
         for index in refile {
-            tokio::spawn(recover(
+            crate::relay::incumbent::spawn_admitted(recover(
                 cloud.clone(),
                 bound.clone(),
                 (agent_id.clone(), token.clone()),
@@ -554,7 +554,7 @@ impl Core {
         {
             let cloud = self.plugins.cloud.clone();
             let (agent_id, token) = (registration.agent_id.clone(), token.clone());
-            tokio::spawn(file_items(
+            crate::relay::incumbent::spawn_admitted(file_items(
                 cloud,
                 bound.clone(),
                 (agent_id, token),
@@ -689,6 +689,14 @@ message",
                 .map(|record| record.expires.saturating_duration_since(Instant::now()))
                 .unwrap_or_default();
             tokio::time::sleep(read_wait(failing, left)).await;
+            let Ok(permit) = self.incumbent_admission(registration) else {
+                // Leave unsettled items on disk for the cancellation sweep.
+                // A paused, expired question no longer needs a live watcher.
+                if self.stopping() || state_of(reference) != Some(State::Open) {
+                    return items;
+                }
+                continue;
+            };
             // The agent's current token: a relaygate token is renewed while
             // the question is open, and the old one may be refused.
             if let Some((current, renewed)) = self.agent_credential(&registration.name) {
@@ -713,7 +721,11 @@ signed in"
                 // Closed here (expired, or answered in the session's own
                 // dialog): the owner no longer needs to answer.
                 Some(State::Expired | State::Answered) => {
-                    return self.cancel_items(registration, token, bound, &items).await;
+                    return crate::relay::incumbent::with_permit(
+                        permit.clone(),
+                        self.cancel_items(registration, token, bound, &items),
+                    )
+                    .await;
                 }
                 _ => return Vec::new(),
             }
@@ -724,7 +736,12 @@ signed in"
                 }
                 let mut body = owner_inbox::read_body(item);
                 prove(&mut body, registration, token);
-                let view = match post(self.plugins.cloud.as_ref(), bound, body).await {
+                let view = match crate::relay::incumbent::with_permit(
+                    permit.clone(),
+                    post(self.plugins.cloud.as_ref(), bound, body),
+                )
+                .await
+                {
                     Ok(view) => view,
                     Err(error) => {
                         if let Some(why) = gone(&error) {
@@ -759,7 +776,11 @@ signed in"
                     .filter(|(_, answer)| answer.is_none())
                     .map(|(item, _)| item.clone())
                     .collect();
-                return self.cancel_items(registration, token, bound, &open).await;
+                return crate::relay::incumbent::with_permit(
+                    permit.clone(),
+                    self.cancel_items(registration, token, bound, &open),
+                )
+                .await;
             }
             if answers.iter().all(Option::is_some) {
                 // The account may have changed while the last read was in
@@ -773,7 +794,10 @@ signed in"
                     return Vec::new();
                 }
                 let answers: Vec<Answer> = answers.iter().flatten().cloned().collect();
-                match self.deliver_inbox_answers(reference, &answers).await {
+                match self
+                    .deliver_inbox_answers(reference, &answers, permit.clone())
+                    .await
+                {
                     Delivered::Done => return Vec::new(),
                     Delivered::Later => continue,
                 }
@@ -796,7 +820,12 @@ signed in"
     }
 
     /// Hands `answers` to the session that asked `reference`, once.
-    async fn deliver_inbox_answers(&self, reference: &str, answers: &[Answer]) -> Delivered {
+    async fn deliver_inbox_answers(
+        &self,
+        reference: &str,
+        answers: &[Answer],
+        permit: crate::relay::incumbent::Permit,
+    ) -> Delivered {
         let Some((target, agent_id, questions, via)) = take(reference) else {
             return Delivered::Done;
         };
@@ -929,6 +958,8 @@ signed in"
                 let held = registration.clone();
                 let epoch = self.claude_delivery.hold_epoch();
                 let replied = tokio::task::spawn_blocking(move || {
+                    // Dropping the watcher does not stop a running native POST.
+                    let _permit = permit;
                     injector.opencode_reply(&held, &request, &values, &|| epoch.unchanged())
                 })
                 .await
@@ -1125,11 +1156,18 @@ impl Core {
             };
             match self.agent_credential(&entry.agent) {
                 Some((registration, token)) if registration.agent_id == entry.agent_id => {
-                    let open = cancel(
-                        self.plugins.cloud.as_ref(),
-                        bound,
-                        (&entry.agent_id, &token),
-                        &entry.items,
+                    let Ok(permit) = self.incumbent_admission(&registration) else {
+                        kept += 1;
+                        continue;
+                    };
+                    let open = crate::relay::incumbent::with_permit(
+                        permit,
+                        cancel(
+                            self.plugins.cloud.as_ref(),
+                            bound,
+                            (&entry.agent_id, &token),
+                            &entry.items,
+                        ),
                     )
                     .await;
                     if !open.is_empty() {
@@ -1223,7 +1261,7 @@ mod tests {
         intents::put(&core.config.app_data_dir, &intent).unwrap();
         let waiting = open("question-early-1");
         assert!(matches!(
-            core.deliver_inbox_answers(&waiting, &answer).await,
+            core.deliver_inbox_answers(&waiting, &answer, None).await,
             Delivered::Later
         ));
         assert_eq!(records().get(&waiting).map(|r| r.state), Some(State::Open));
@@ -1233,7 +1271,7 @@ mod tests {
         intents::put(&core.config.app_data_dir, &intent).unwrap();
         let gone = open("question-early-2");
         assert!(matches!(
-            core.deliver_inbox_answers(&gone, &answer).await,
+            core.deliver_inbox_answers(&gone, &answer, None).await,
             Delivered::Done
         ));
         assert_eq!(records().get(&gone).map(|r| r.state), Some(State::Expired));

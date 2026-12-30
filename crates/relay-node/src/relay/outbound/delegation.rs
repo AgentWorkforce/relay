@@ -129,7 +129,7 @@ impl Outbound {
             })?
             .to_string();
         // As the identity the session sends with (`/send`): its current name.
-        let (session, registration, token) = self.authorize_sender(pid, uid).await?;
+        let (session, registration, token, _permit) = self.authorize_sender(pid, uid).await?;
         self.admit(&session.target.key())?;
         Ok(self
             .core
@@ -145,7 +145,7 @@ impl Outbound {
         query: &[(String, String)],
     ) -> Result<Value, OutboundError> {
         let (approval, action) = redeem_query(query)?;
-        let (session, registration, token) = self.authorize(pid, uid).await?;
+        let (session, registration, token, _permit) = self.authorize(pid, uid).await?;
         self.admit(&session.target.key())?;
         // As the identity the approval was delivered to: a renamed session
         // has its registered agent and its aliases, each with its own id.

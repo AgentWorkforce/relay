@@ -207,6 +207,10 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
 
 /// [`fixture`], its session spawned here or opened by a person.
 async fn fixture_of(kind: SessionKind, mobile: bool, spawned: bool) -> Fixture {
+    with_fence(kind, mobile, spawned, false).await
+}
+
+async fn with_fence(kind: SessionKind, mobile: bool, spawned: bool, fenced: bool) -> Fixture {
     let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     let owner = server.seed_agent("owner", "human", json!({}));
     let requester = server.seed_agent("requester", "agent", json!({}));
@@ -214,11 +218,28 @@ async fn fixture_of(kind: SessionKind, mobile: bool, spawned: bool) -> Fixture {
     let home = tempfile::tempdir().unwrap();
     let routes = Arc::new(Routes::default());
     let sessions = Arc::new(Managed::default());
+    let mut env = std::collections::BTreeMap::new();
+    if fenced {
+        use sha2::{Digest, Sha256};
+        let path = home.path().join("binding.json");
+        let binding = serde_json::to_vec(&json!({
+          "name":child.name,"target":{"kind":kind,"id":"01a16f54-f5f0-7d10-b9d5-bef66e02d007"},
+          "routes":[
+            {"agent_id":child.id,"base_url":server.base_url,"registered_at":"2026-10-26T00:00:00Z"},
+            {"agent_id":"other","base_url":"https://second.invalid","registered_at":"2026-10-26T00:00:00Z"}
+          ]
+        })).unwrap();
+        std::fs::write(&path, &binding).unwrap();
+        env.insert(
+            "AGENT_RELAY_INCUMBENT_FENCE".to_owned(),
+            format!("{:x}:{}", Sha256::digest(&binding), path.display()),
+        );
+    }
     let config = Config {
         paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock")).unwrap(),
         home: home.path().into(),
         app_data_dir: home.path().join("app-data"),
-        env: Default::default(),
+        env,
         version: "test".into(),
         host_name: "source-test".into(),
         rediscover_every: Duration::from_secs(3600),
@@ -1359,3 +1380,105 @@ fn default_checked_spawner_refuses_an_unguarded_native_writer() {
 
 #[path = "owner_delegate_tests.rs"]
 mod owner_delegate;
+
+#[tokio::test]
+async fn incumbent_pair_pauses_before_push_and_poll_and_resumes_once() {
+    let f = with_fence(SessionKind::ClaudeTerminal, false, false, true).await;
+    let gate = f._home.path().join("gate.json");
+    let spec = &f.core.config.env["AGENT_RELAY_INCUMBENT_FENCE"];
+    let write = |paused: bool, generation: u64| {
+        std::fs::write(&gate,json!({"generation":generation,"paused":paused,"binding_sha256":spec.split_once(':').unwrap().0}).to_string()).unwrap();
+    };
+    let admit = |r: &Registration| f.core.incumbent_admission(r);
+    let first = &f.registration;
+    let mut second = first.clone();
+    second.agent_id = "other".into();
+    second.base_url = "https://second.invalid".into();
+    assert!(admit(first).is_err());
+    write(true, 1);
+    assert!(admit(first).is_err() && admit(&second).is_err());
+    let mut unrelated = second.clone();
+    unrelated.name = "other".into();
+    unrelated.target.id = "01a16f54-f5f0-7d10-b9d5-bef66e02d008".into();
+    unrelated.agent_id = "untouched".into();
+    assert!(matches!(admit(&unrelated), Ok(None)));
+    f._server
+        .queue(&first.name, "dm", None, "requester", "queued");
+    f.core.handle_native_fixture(&f.requester, first).await;
+    f.core
+        .delivery
+        .lock()
+        .unwrap()
+        .last_queue_poll
+        .insert(first.name.clone(), std::time::Instant::now());
+    f.core.drain_native_fixture(first).await;
+    assert!(!f
+        .core
+        .delivery
+        .lock()
+        .unwrap()
+        .last_queue_poll
+        .contains_key(&first.name));
+    assert!(f._server.calls("GET", "/v1/deliveries").is_empty());
+    assert!(f.routes.peer.lock().unwrap().is_empty());
+    write(false, 2);
+    let file = std::fs::File::open(f._home.path().join("binding.json")).unwrap();
+    let a = admit(first).unwrap().unwrap();
+    let b = admit(&second).unwrap().unwrap();
+    assert!(fs2::FileExt::try_lock_exclusive(&file).is_err());
+    drop(a);
+    assert!(fs2::FileExt::try_lock_exclusive(&file).is_err());
+    drop(b);
+    fs2::FileExt::try_lock_exclusive(&file).unwrap();
+    assert!(admit(first).is_err() && admit(&second).is_err());
+    drop(file);
+    second.agent_id = "drifted".into();
+    assert!(admit(&second).is_err());
+    f.core.drain_native_fixture(first).await;
+    f.core.drain_native_fixture(first).await;
+    assert_eq!(f.routes.peer.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn incumbent_cancelled_socket_keeps_blocking_cloud_permit() {
+    let f = with_fence(SessionKind::ClaudeTerminal, false, false, true).await;
+    let spec = &f.core.config.env["AGENT_RELAY_INCUMBENT_FENCE"];
+    let digest = spec.split_once(':').unwrap().0;
+    let gate = f._home.path().join("gate.json");
+    let state = |draining: bool| {
+        std::fs::write(
+            &gate,
+            json!({"generation":2,"paused":draining,"draining":draining,"binding_sha256":digest})
+                .to_string(),
+        )
+        .unwrap()
+    };
+    state(false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/request", listener.local_addr().unwrap());
+    let core = f.core.clone();
+    let r = f.registration.clone();
+    let client = tokio::spawn(crate::relay::incumbent::socket_request(async move {
+        let _permit = core.incumbent_admission(&r).unwrap().unwrap();
+        let _ =
+            crate::relay::cloud_http::send("POST", url, None, None, Duration::from_secs(10)).await;
+    }));
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    state(true);
+    assert!(f.core.incumbent_admission(&f.registration).is_err());
+    client.abort();
+    assert!(client.await.unwrap_err().is_cancelled());
+    let lock = std::fs::File::open(f._home.path().join("binding.json")).unwrap();
+    assert!(fs2::FileExt::try_lock_exclusive(&lock).is_err());
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

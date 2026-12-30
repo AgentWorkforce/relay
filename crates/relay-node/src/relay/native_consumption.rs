@@ -770,6 +770,10 @@ impl Core {
             let Some((registration, token)) = credential else {
                 continue;
             };
+            // Read evidence can outlive the socket request that queued it.
+            let Ok(_permit) = self.incumbent_admission(&registration) else {
+                continue;
+            };
             if registration.base_url != binding.base_url
                 || registration.target.id != binding.accepted.session_id
                 || !self.native_account_current(&binding.account())

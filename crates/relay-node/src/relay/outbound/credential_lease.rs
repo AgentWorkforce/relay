@@ -29,7 +29,7 @@ impl Outbound {
         request: &Request,
     ) -> Result<Value, OutboundError> {
         let lease = LeaseRequest::from_fields(&payload(request, Purpose::Json)?)?;
-        let (session, registration, token) = self.authorize(pid, uid).await?;
+        let (session, registration, token, _permit) = self.authorize(pid, uid).await?;
         self.admit(&session.target.key())?;
         Ok(self
             .core
@@ -43,7 +43,7 @@ impl Outbound {
         pid: i32,
         uid: u32,
     ) -> Result<Value, OutboundError> {
-        let (_, registration, token) = self.authorize(pid, uid).await?;
+        let (_, registration, token, _permit) = self.authorize(pid, uid).await?;
         Ok(self
             .core
             .list_credential_leases(&registration, &token)
@@ -71,7 +71,7 @@ impl Outbound {
                 )
             })?
             .to_string();
-        let (_, registration, token) = self.authorize(pid, uid).await?;
+        let (_, registration, token, _permit) = self.authorize(pid, uid).await?;
         Ok(self
             .core
             .revoke_credential_lease(&registration, &token, &lease_id)

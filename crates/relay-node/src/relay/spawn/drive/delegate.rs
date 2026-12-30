@@ -289,6 +289,11 @@ impl Core {
                         if send > 0 {
                             tokio::time::sleep(LEADER_RESEND_AFTER).await;
                         }
+                        let Some(_permit) =
+                            core.approval_copy_permit(registration, reference).await
+                        else {
+                            return;
+                        };
                         let name =
                             match core.delegate_try(registration, token, reference, &id).await {
                                 DelegateTry::Send(name) => name,

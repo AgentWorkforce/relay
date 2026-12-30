@@ -164,6 +164,9 @@ impl Core {
         source: InputSource,
     ) -> crate::relay::inject::InjectOutcome {
         use crate::relay::inject::{DeliveryRoute, InjectOutcome};
+        let Ok(_permit) = self.incumbent_admission(registration) else {
+            return InjectOutcome::Waiting("Registration held for handoff.".into());
+        };
         let blocked = if let Some(reason) =
             super::policy::sent_before_clear(registration.cleared, delivery)
         {
@@ -402,6 +405,9 @@ impl Core {
                     return failure.outcome();
                 }
             }
+            let Ok(_permit) = core.incumbent_admission(&held) else {
+                return InjectOutcome::Waiting("Registration held for handoff.".into());
+            };
             // The hand-over gate, on the thread that hands it over: a hold
             // that began while this waited for a blocking thread holds it.
             if let Some(waiting) = core.hand_over_held(&held, &routed) {

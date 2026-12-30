@@ -374,7 +374,7 @@ impl Outbound {
                 crate::relay::connect::connect_internal_error("owner_question", &connect_id)
             })??
         } else {
-            let (caller, registration, token) = self.authorize(pid, uid).await?;
+            let (caller, registration, token, _permit) = self.authorize(pid, uid).await?;
             if registration.target != caller.target {
                 return Err(OutboundError::not_registered());
             }
@@ -392,6 +392,7 @@ impl Outbound {
         target: &Target,
         body: Value,
     ) -> Result<Value, OutboundError> {
+        let _permit = self.target_permit(target)?;
         let workspace = self
             .core
             .workspace()
@@ -423,6 +424,7 @@ impl Outbound {
         if registration.missing_since.is_some() {
             return Err(OutboundError::not_registered());
         }
+        let _permit = self.registration_permit(&registration)?;
         self.admit(&registration.target.key())?;
         let cloud = &self.core.plugins.cloud;
         let generation = cloud.identity_sync_generation();

@@ -111,7 +111,7 @@ impl Outbound {
                 "Mobile handoff requires Claude Code 2.1.310 or later in the 2.1 release series.",
             ));
         }
-        let (_, registration, _) = self.authorize(pid, uid).await?;
+        let (_, registration, _, _permit) = self.authorize(pid, uid).await?;
         let runtime = self.mobile_runtime(&registration.target, pid).await?;
         // A poll from the session's own process is the evidence that it has
         // loaded the plugin; a teammate's message is routed here only then.
@@ -233,7 +233,11 @@ impl Outbound {
         fields: &Map<String, Value>,
     ) -> Result<Value, OutboundError> {
         let (lease, started, refusal) = acknowledgement(fields)?;
-        let (_, registration, _) = self.authorize(pid, uid).await?;
+        // The plugin submits an already leased prompt exactly once. Record
+        // its outcome even during drain. The journal verifies the existing
+        // lease, runtime and owner. Poll, result and delivery retry still
+        // require their own admissions before handing off or sending.
+        let (_, registration, _) = self.authenticate_session(pid, uid).await?;
         let runtime = self.mobile_runtime(&registration.target, pid).await?;
         let binding = self
             .core

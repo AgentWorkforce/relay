@@ -492,6 +492,14 @@ fn connect_gone_error(code: &str, message: String) -> OutboundError {
     )
 }
 
+// Keep the admission permit alive for the whole operation, including awaits.
+type AuthorizedSession = (
+    DiscoveredSession,
+    Registration,
+    Secret,
+    crate::relay::incumbent::Permit,
+);
+
 impl Outbound {
     pub fn new(core: Arc<Core>, direct_delivery: Arc<dyn DirectDelivery>) -> Outbound {
         Outbound::with_clock(core, direct_delivery, Arc::new(Instant::now))
@@ -536,7 +544,7 @@ impl Outbound {
         // Boxed: every route's state lives on the heap, so a caller (a
         // connection task, a test driving many requests) holds only a
         // pointer instead of the largest route's whole state machine.
-        Box::pin(self.route(pid, uid, request)).await
+        crate::relay::incumbent::socket_request(Box::pin(self.route(pid, uid, request))).await
     }
 
     async fn route(&self, pid: i32, uid: u32, request: &Request) -> Result<Value, OutboundError> {
@@ -582,7 +590,7 @@ impl Outbound {
             ("POST", "/end") => {
                 // Keep the session proved by the kernel lookup. A second
                 // caller lookup could lose attribution and serve as person.
-                let (session, _, _) = self.authorize(pid, uid).await?;
+                let (session, _, _, _permit) = self.authorize(pid, uid).await?;
                 self.admit(&session.target.key())?;
                 let fields = payload(request, Purpose::Json)?;
                 let raw = Value::Object(fields);
@@ -1915,8 +1923,39 @@ impl Outbound {
         self.core.close_connect(joined, code);
     }
 
+    fn held(_: ()) -> OutboundError {
+        OutboundError::new(
+            409,
+            "registration_held",
+            "This registration is held for handoff.",
+        )
+    }
+    fn registration_permit(
+        &self,
+        registration: &Registration,
+    ) -> Result<crate::relay::incumbent::Permit, OutboundError> {
+        self.core
+            .incumbent_admission(registration)
+            .map_err(Self::held)
+    }
+    fn target_permit(
+        &self,
+        target: &crate::relay::store::Target,
+    ) -> Result<crate::relay::incumbent::Permit, OutboundError> {
+        self.core
+            .incumbent_target_admission(target)
+            .map_err(Self::held)
+    }
+
     /// The caller's session, its registration and the token it acts with.
-    async fn authorize(
+    async fn authorize(&self, pid: i32, uid: u32) -> Result<AuthorizedSession, OutboundError> {
+        let (session, registration, token) = self.authenticate_session(pid, uid).await?;
+        let permit = self.registration_permit(&registration)?;
+        Ok((session, registration, token, permit))
+    }
+
+    /// Identity only. New work and outbound writes must use authorize.
+    async fn authenticate_session(
         &self,
         pid: i32,
         uid: u32,
@@ -2051,7 +2090,7 @@ impl Outbound {
                 "An owner approval goes on a direct message or channel post, not a reply.",
             ));
         }
-        let (session, registration, token) = self.authorize_sender(pid, uid).await?;
+        let (session, registration, token, _permit) = self.authorize_sender(pid, uid).await?;
         if channel.is_some() && request.contains_key("reply_to") {
             return Err(OutboundError::new(
                 400,
@@ -2520,6 +2559,7 @@ impl Outbound {
             }
         };
         let session = self.identify(pid, uid).await?;
+        let _permit = self.target_permit(&session.target)?;
         if !is_supported_kind(session.target.kind) {
             return Err(OutboundError::new(
                 400,
@@ -2602,6 +2642,7 @@ impl Outbound {
             )
         })?;
         let session = self.identify(pid, uid).await?;
+        let _permit = self.target_permit(&session.target)?;
         if !is_supported_kind(session.target.kind) || !self.core.allows_self_registration() {
             return Err(OutboundError::new(403, "not_allowed", "This chat cannot register itself on Agent Relay. Check its Desktop integration and self-registration setting."));
         }
@@ -2635,6 +2676,7 @@ impl Outbound {
         let Some(registration) = registration else {
             return Ok(json!({"registered": false, "already_unregistered": true}));
         };
+        let _permit = self.registration_permit(&registration)?;
         self.core
             .unregister(&registration.name)
             .await
@@ -2658,7 +2700,7 @@ impl Outbound {
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.as_str())
         };
-        let (session, registration, _) = self.authorize(pid, uid).await?;
+        let (session, registration, _, _permit) = self.authorize(pid, uid).await?;
         self.admit(&session.target.key())?;
         // A gate agent has no workspace key: relaygate answers the roster
         // to its own token, filtered to the agents it may reach.
@@ -2869,7 +2911,9 @@ impl Outbound {
         let core = self.core.clone();
         let clock = self.clock.clone();
         let (cache_key, base, key) = (cache_key.to_string(), base.to_string(), key.clone());
+        let permit = crate::relay::incumbent::retained_permit();
         let task = tokio::spawn(async move {
+            let _permit = permit;
             let result = async {
                 let workspace = core.relaycast_scope(&base, &key);
                 if !core.relaycast_poll_allowed(&workspace) {
@@ -2937,6 +2981,7 @@ impl Outbound {
     ) -> Result<Value, OutboundError> {
         let session = self.identify(pid, uid).await?;
         self.admit(&session.target.key())?;
+        let _permit = self.target_permit(&session.target)?;
         self.setup.handle(&session, route, request).await
     }
 }

@@ -108,6 +108,7 @@ pub mod hook_agents;
 pub mod hook_owner;
 pub mod hook_program;
 pub mod hosted_mcp;
+mod incumbent;
 pub mod inject;
 pub mod integration_defaults;
 pub mod integrations;

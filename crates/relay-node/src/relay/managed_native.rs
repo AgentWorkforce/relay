@@ -879,6 +879,9 @@ impl Core {
         let r = r.clone();
         let d = d.clone();
         match tokio::task::spawn_blocking(move || {
+            let Ok(_permit) = core.incumbent_admission(&r) else {
+                return Offer::Outcome(waiting());
+            };
             let guard = CheckedAdmission(|| {
                 core.store.reload().map_err(|_| waiting())?;
                 authority.check(&core, &r).map_err(|e| e.outcome())?;

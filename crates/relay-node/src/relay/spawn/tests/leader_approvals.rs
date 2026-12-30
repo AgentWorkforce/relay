@@ -76,6 +76,10 @@ pub(super) struct Fixture {
 /// person, with `lead` the workspace's one leader. `dead` makes every
 /// spawned session it is asked about one that has ended.
 async fn fixture_with(dead: bool, account: bool) -> Fixture {
+    fixture_for_thread(dead, account, None).await
+}
+
+async fn fixture_for_thread(dead: bool, account: bool, paused_thread: Option<&str>) -> Fixture {
     let server = FakeRelaycast::start(Default::default()).await;
     let owner = server.seed_agent("owner", "human", json!({}));
     let requester = server.seed_agent("grokbot", "agent", json!({}));
@@ -93,11 +97,34 @@ async fn fixture_with(dead: bool, account: bool) -> Fixture {
         dead,
         ..FakeSpawner::default()
     });
+    let mut env = std::collections::BTreeMap::new();
+    if let Some(thread) = paused_thread {
+        use sha2::{Digest, Sha256};
+        let path = home.path().join("binding.json");
+        let binding=serde_json::to_vec(&json!({
+          "name":child.name,"target":{"kind":"codex","id":thread},
+          "routes":[
+            {"agent_id":child.id,"base_url":server.base_url,"registered_at":"2026-10-28T00:00:00Z"},
+            {"agent_id":"other","base_url":"https://second.invalid","registered_at":"2026-10-26T00:00:00Z"}
+          ]
+        })).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&binding));
+        std::fs::write(&path, binding).unwrap();
+        env.insert(
+            "AGENT_RELAY_INCUMBENT_FENCE".to_string(),
+            format!("{}:{}", digest, path.display()),
+        );
+        std::fs::write(
+            home.path().join("gate.json"),
+            json!({"generation":1,"paused":true,"binding_sha256":digest}).to_string(),
+        )
+        .unwrap();
+    }
     let config = crate::relay::daemon::Config {
         paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock")).unwrap(),
         home: home.path().into(),
         app_data_dir: home.path().join("app-data"),
-        env: Default::default(),
+        env,
         version: "0.0.0-test".into(),
         host_name: "Test Desk.local".into(),
         rediscover_every: Duration::from_secs(3600),
@@ -2197,4 +2224,26 @@ async fn interactive_approvals_and_full_access_choices_go_to_the_owner() {
     let recipients: Vec<String> = f.approval_dms().into_iter().map(|(to, _, _)| to).collect();
     assert_eq!(recipients, [f.owner.name.clone(), f.owner.name.clone()]);
     assert!(codex_drive::unforwarded(THREAD).is_empty());
+}
+
+#[tokio::test]
+async fn incumbent_pause_keeps_leader_copy_beyond_retry_budget() {
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd769";
+    let f = fixture_for_thread(false, true, Some(THREAD)).await;
+    f.set(Some(true), Some(false), None);
+    unclaimed(&f);
+    let registration = f.spawned("codex", THREAD);
+    let notice = codex_request(THREAD, 769);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(copies_to(&f, "lead").is_empty());
+    let gate = f._home.path().join("gate.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&gate).unwrap()).unwrap();
+    state["generation"] = json!(2);
+    state["paused"] = json!(false);
+    std::fs::write(gate, state.to_string()).unwrap();
+    copies_settled(&f.core, 1).await;
+    assert_eq!(copies_to(&f, "lead").len(), 1);
 }

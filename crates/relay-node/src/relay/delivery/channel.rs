@@ -142,6 +142,9 @@ impl Core {
         let Some((registration, token)) = current else {
             return Vec::new();
         };
+        let Ok(_permit) = self.incumbent_admission(&registration) else {
+            return Vec::new();
+        };
         if self.stopping() || registration.missing_since.is_some() {
             return Vec::new();
         }
@@ -415,7 +418,11 @@ impl Core {
                         .map(|post| post.message_id.clone())
                         .unwrap_or(key);
                     let spawner = self.plugins.spawner.clone();
+                    let Ok(permit) = self.incumbent_admission(&registered) else {
+                        return;
+                    };
                     let outcome = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
                         let route = DeliveryRoute {
                             delivery_id: &delivery_id,
                             message_id: &answer_ref,
