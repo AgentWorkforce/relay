@@ -1,7 +1,9 @@
 //! Exact release validation and execution for native spawn control.
-use super::actions::{idempotency_options, receipt};
+use super::actions::idempotency_options;
 use super::claims;
-use super::{caller_in, in_workspace, key, not_owner, segment, workspace, Caller, Resolved};
+use super::{
+    caller_in, in_workspace, key, not_owner, receipt, segment, workspace, Caller, Resolved,
+};
 use crate::relay::contract::spawn_control::{SpawnControlInvocation, SpawnReleaseParams};
 use crate::relay::daemon::{CallContext, Core, SpawnCall, SpawnRequest};
 use crate::relay::protocol::RpcError;

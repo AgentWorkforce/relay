@@ -1,8 +1,8 @@
 //! Spawn invoke, status lookup, and exact release actions for native spawn control.
 use super::targets::targets;
 use super::{
-    caller_in, in_workspace, invalid, key, malformed, outside_scope, refused, scoped_directory,
-    scoped_harness, segment, workspace, workspace_http, Caller, Resolved,
+    caller_in, in_workspace, invalid, key, malformed, outside_scope, receipt, refused,
+    scoped_directory, scoped_harness, segment, workspace, workspace_http, Caller, Resolved,
 };
 use crate::relay::contract::spawn_control::{
     SpawnControlAction, SpawnControlInvocation, SpawnInvocationParams, SpawnInvokeParams,
@@ -15,42 +15,6 @@ use crate::relay::workspace::Workspace;
 use relaycast::RequestOptions;
 use serde_json::{json, Value};
 
-pub(super) fn receipt(data: &Value) -> Result<SpawnControlInvocation, RpcError> {
-    let id = data
-        .get("invocation_id")
-        .or_else(|| data.get("id"))
-        .and_then(Value::as_str)
-        .ok_or_else(malformed)?;
-    segment(id).map_err(|_| malformed())?;
-    let status = data["status"]
-        .as_str()
-        .filter(|s| ["pending", "dispatched", "running", "completed", "failed"].contains(s))
-        .ok_or_else(malformed)?;
-    let output = &data["output"];
-    let code = error_code(data);
-    Ok(SpawnControlInvocation {
-        id: id.into(),
-        agent_id: None,
-        status: status.into(),
-        node_id: data
-            .get("dispatched_node_id")
-            .or_else(|| data.get("handler_node_id"))
-            .and_then(Value::as_str)
-            .filter(|s| segment(s).is_ok())
-            .map(str::to_string),
-        name: output["name"]
-            .as_str()
-            .filter(|s| segment(s).is_ok())
-            .map(str::to_string),
-        spawned: output["spawned"] == true,
-        ready: output["ready"] == true,
-        released: output["released"] == true,
-        task_unconfirmed: output["warning"] == "spawn_task_unconfirmed"
-            || output["warning"]["code"] == "spawn_task_unconfirmed",
-        error_code: code,
-    })
-}
-
 const STRICT_SPAWN_REPLAY_RESUME_SCHEMA: &str = "relay.spawn.invoke.logical-replay-resume/1";
 const STRICT_SPAWN_REPLAY_RESUME_CAPABILITY: &str = "relay.spawn.replay-resume/1";
 
@@ -61,39 +25,6 @@ fn strict_spawn_receipt(data: &Value) -> Result<SpawnControlInvocation, RpcError
         return Err(malformed());
     }
     receipt(data)
-}
-
-/// Only stable allowlisted codes cross the bridge. Legacy plain errors append
-/// free-form reasons; structured details are projected to their code alone.
-pub(super) fn error_code(data: &Value) -> Option<String> {
-    let known = |candidate: &str| {
-        [
-            "spawn_failed",
-            "spawn_invalid_input",
-            "spawn_harness_unavailable",
-            "spawn_harness_unsupported",
-            "spawn_capacity_exceeded",
-            "capacity_changed",
-            "spawn_target_unavailable",
-            "spawn_target_offline",
-            "spawn_agent_name_in_use",
-            "spawn_disabled",
-            "spawn_account_refused",
-            "release_identity_mismatch",
-            "release_failed",
-            "handler_unavailable",
-            "capability_mismatch",
-        ]
-        .contains(&candidate)
-    };
-    let plain = data["error"]
-        .as_str()
-        .map(|error| error.split(':').next().unwrap_or("").trim())
-        .filter(|code| known(code));
-    let structured = data["error_details"]["code"]
-        .as_str()
-        .filter(|code| known(code));
-    plain.or(structured).map(str::to_string)
 }
 
 pub(super) async fn invoke(

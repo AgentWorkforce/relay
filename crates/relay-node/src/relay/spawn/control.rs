@@ -22,9 +22,9 @@ mod targets;
 
 #[cfg(test)]
 use crate::relay::workspace::KeyKind;
-#[cfg(test)]
-use actions::{error_code, local_spawn_identity, receipt, session_provenance};
 use actions::{invocation, invoke};
+#[cfg(test)]
+use actions::{local_spawn_identity, session_provenance};
 use release::release;
 #[cfg(test)]
 use release::{release_target, release_target_ownership, ReleaseOwnership};
@@ -384,6 +384,75 @@ fn scoped_directory(
         .iter()
         .any(|root| std::fs::canonicalize(root).is_ok_and(|root| directory.starts_with(root)));
     allowed.then_some(directory).ok_or_else(outside_scope)
+}
+
+fn receipt(data: &Value) -> Result<SpawnControlInvocation, RpcError> {
+    let id = data
+        .get("invocation_id")
+        .or_else(|| data.get("id"))
+        .and_then(Value::as_str)
+        .ok_or_else(malformed)?;
+    segment(id).map_err(|_| malformed())?;
+    let status = data["status"]
+        .as_str()
+        .filter(|s| ["pending", "dispatched", "running", "completed", "failed"].contains(s))
+        .ok_or_else(malformed)?;
+    let output = &data["output"];
+    let code = error_code(data);
+    Ok(SpawnControlInvocation {
+        id: id.into(),
+        agent_id: None,
+        status: status.into(),
+        node_id: data
+            .get("dispatched_node_id")
+            .or_else(|| data.get("handler_node_id"))
+            .and_then(Value::as_str)
+            .filter(|s| segment(s).is_ok())
+            .map(str::to_string),
+        name: output["name"]
+            .as_str()
+            .filter(|s| segment(s).is_ok())
+            .map(str::to_string),
+        spawned: output["spawned"] == true,
+        ready: output["ready"] == true,
+        released: output["released"] == true,
+        task_unconfirmed: output["warning"] == "spawn_task_unconfirmed"
+            || output["warning"]["code"] == "spawn_task_unconfirmed",
+        error_code: code,
+    })
+}
+
+/// Only stable allowlisted codes cross the bridge. Legacy plain errors append
+/// free-form reasons; structured details are projected to their code alone.
+fn error_code(data: &Value) -> Option<String> {
+    let known = |candidate: &str| {
+        [
+            "spawn_failed",
+            "spawn_invalid_input",
+            "spawn_harness_unavailable",
+            "spawn_harness_unsupported",
+            "spawn_capacity_exceeded",
+            "capacity_changed",
+            "spawn_target_unavailable",
+            "spawn_target_offline",
+            "spawn_agent_name_in_use",
+            "spawn_disabled",
+            "spawn_account_refused",
+            "release_identity_mismatch",
+            "release_failed",
+            "handler_unavailable",
+            "capability_mismatch",
+        ]
+        .contains(&candidate)
+    };
+    let plain = data["error"]
+        .as_str()
+        .map(|error| error.split(':').next().unwrap_or("").trim())
+        .filter(|code| known(code));
+    let structured = data["error_details"]["code"]
+        .as_str()
+        .filter(|code| known(code));
+    plain.or(structured).map(str::to_string)
 }
 
 #[cfg(test)]

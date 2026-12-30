@@ -47,7 +47,7 @@ pub(crate) use codex_runtime::{
 pub use command_line::CommandLine;
 pub use fake::{FakeProcess, FakeProcesses};
 pub(crate) use matching::scan_codex_locked_threads;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 use matching::terminal_device;
 pub use matching::{
     claude_program_file, claude_start_matches, claude_start_seconds, codex_locked_threads,
