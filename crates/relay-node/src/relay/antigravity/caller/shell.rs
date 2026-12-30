@@ -1,40 +1,9 @@
 //! Shell command parsing and hook-helper invocation detection.
 
-use crate::relay::process::ProcessTable;
 use std::path::Path;
 
 /// Marks a redirection the shell acts on, to tell it from quoted text.
 const REDIRECTS: char = '\u{1}';
-
-/// The command in the arguments of a PowerShell that the desktop app's
-/// `run_command` started.
-pub(super) fn powershell_command(arguments: &[String]) -> Option<&str> {
-    const SETUP: &str = "try { $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-        [Console]::OutputEncoding = $OutputEncoding } catch {}; ";
-    match arguments {
-        [_, flag, script] if flag == "-Command" => script.strip_prefix(SETUP),
-        _ => None,
-    }
-}
-
-pub(super) fn shell_command(table: &dyn ProcessTable, pid: i32) -> Option<String> {
-    let args = table.arguments(pid);
-    if args.is_empty() {
-        return None;
-    }
-    let base = args[0].rsplit('/').next().unwrap_or("");
-    let shell = matches!(
-        base.trim_start_matches('-'),
-        "sh" | "zsh" | "bash" | "dash" | "fish"
-    );
-    if shell && args.len() >= 3 && matches!(args[1].as_str(), "-c" | "-lc" | "-ic") {
-        let script = args[2].as_str();
-        if !script.is_empty() {
-            return Some(script.to_owned());
-        }
-    }
-    None
-}
 
 #[derive(Default)]
 struct QuoteState {

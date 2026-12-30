@@ -1,11 +1,14 @@
 //! `POST /send`: request validation, reply parent verification, file upload,
 //! gate renewal retry, and receipt formatting.
 
+use super::input::SendInput;
+use super::native_dispatch::Caller;
 use super::send_files::{requested_files, upload_files, Attached};
 use super::{delegation, retry_unkeyed_after, send_trace, Outbound, OutboundError};
 use crate::relay::client::{self, Sent};
 use crate::relay::links::Endpoint;
-use crate::relay::store::{Registration, ReplyRoute};
+use crate::relay::sessions::DiscoveredSession;
+use crate::relay::store::{OwnSocketClaim, Registration, ReplyRoute};
 use crate::relay::workspace::Secret;
 use serde_json::{json, Map, Value};
 use std::time::Duration;
@@ -31,6 +34,14 @@ struct SendDispatch<'a> {
     reply_to: Option<&'a str>,
     attachments: &'a [String],
     owner_approval: Option<&'a Map<String, Value>>,
+    single_attempt: bool,
+}
+
+struct RetryContext<'a> {
+    caller: &'a Caller,
+    request: &'a Map<String, Value>,
+    idempotency_key: Option<String>,
+    session: &'a DiscoveredSession,
 }
 
 fn recipient_error() -> OutboundError {
@@ -44,37 +55,11 @@ fn recipient_error() -> OutboundError {
 fn parse_send_request<'a>(
     request: &'a Map<String, Value>,
 ) -> Result<ParsedSend<'a>, OutboundError> {
-    if request.contains_key("from") {
-        return Err(OutboundError::new(
-            400,
-            "sender_not_allowed",
-            "The sender is the calling session; do not name one.",
-        ));
-    }
-    let by_address = request.contains_key("address");
-    let by_name = request.contains_key("to");
-    let by_channel = request.contains_key("channel");
-    if usize::from(by_address) + usize::from(by_name) + usize::from(by_channel) != 1 {
-        return Err(recipient_error());
-    }
-    let channel = if by_channel {
-        Some(parse_send_channel(&request["channel"])?)
-    } else {
-        None
-    };
-    let endpoint = if by_channel {
-        None
-    } else {
-        Some(parse_send_endpoint(
-            &request[if by_address { "address" } else { "to" }],
-            by_address,
-        )?)
-    };
-    let text = request
-        .get("text")
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| OutboundError::new(400, "invalid_text", "The message has no text."))?;
+    let SendInput {
+        channel,
+        endpoint,
+        text,
+    } = SendInput::parse(request)?;
     record_send_trace_recipient(channel.as_deref(), endpoint.as_ref());
     let paths = requested_files(request)?;
     let owner_approval = delegation::requested_owner_approval(request)?;
@@ -92,46 +77,6 @@ fn parse_send_request<'a>(
         paths,
         owner_approval,
     })
-}
-
-fn parse_send_channel(value: &Value) -> Result<String, OutboundError> {
-    value
-        .as_str()
-        .map(str::trim)
-        .map(|value| value.strip_prefix('#').unwrap_or(value))
-        .filter(|value| {
-            !value.is_empty()
-                && !value.starts_with('#')
-                && value.chars().count() <= 200
-                && !value
-                    .chars()
-                    .any(|character| character.is_whitespace() || character.is_control())
-        })
-        .map(str::to_owned)
-        .ok_or_else(recipient_error)
-}
-
-fn parse_send_endpoint(value: &Value, by_address: bool) -> Result<Endpoint, OutboundError> {
-    let raw = value
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(recipient_error)?;
-    let endpoint = Endpoint::parse(raw).map_err(|error| {
-        let code = if by_address {
-            "invalid_address"
-        } else {
-            "invalid_recipient"
-        };
-        OutboundError::new(400, code, error.to_string())
-    })?;
-    if by_address && !endpoint.is_address() {
-        return Err(OutboundError::new(
-            400,
-            "invalid_address",
-            "An address must be of the form \"agent@machine\".",
-        ));
-    }
-    Ok(endpoint)
 }
 
 fn record_send_trace_recipient(channel: Option<&str>, endpoint: Option<&Endpoint>) {
@@ -206,8 +151,21 @@ impl Outbound {
         request: &Map<String, Value>,
         idempotency_key: Option<String>,
     ) -> Result<Value, OutboundError> {
+        self.send_with_caller(Caller::Process { pid, uid }, request, idempotency_key)
+            .await
+    }
+
+    pub(super) async fn send_with_caller(
+        &self,
+        caller: Caller,
+        request: &Map<String, Value>,
+        idempotency_key: Option<String>,
+    ) -> Result<Value, OutboundError> {
+        caller.validate_request(request, idempotency_key.as_deref())?;
         let parsed = parse_send_request(request)?;
-        let (session, registration, initial_token) = self.authorize_sender(pid, uid).await?;
+        let (session, registration, initial_token) = caller
+            .authorize(self, request, idempotency_key.as_deref())
+            .await?;
         let reply_to = self.resolve_reply_to(
             request,
             &registration,
@@ -236,27 +194,45 @@ impl Outbound {
         // Checked under the renewal lock with the current token, after the
         // session's rate limit and before anything is uploaded, claimed or
         // sent (relay#2331).
+        let reply_check = super::send_reply::ReplyCheck {
+            caller: &caller,
+            request,
+            idempotency_key: idempotency_key.as_deref(),
+            session: &session,
+        };
         let reply_binding = self
             .verify_reply_binding(
                 &registration,
                 &mut token,
                 reply_to.as_ref(),
                 parsed.endpoint.as_ref(),
+                &reply_check,
             )
             .await?;
         let reply_to = reply_to.map(|(parent, _)| parent);
         // Every file is uploaded before anything is claimed or sent: a file
         // that cannot be sent leaves no half-sent message and no lost
         // automatic answer behind.
+        caller.recheck(
+            self,
+            request,
+            idempotency_key.as_deref(),
+            &session,
+            &registration,
+        )?;
         let confine = (session.directory.clone(), &self.core.config);
         send_trace::mark(send_trace::Stage::Uploading);
         let attached = upload_files(&registration.base_url, &token, parsed.paths, confine).await?;
         let attachments: Vec<String> = attached.iter().map(|a| a.file_id.clone()).collect();
-        if let Some(endpoint) = &parsed.endpoint {
-            self.core
-                .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
-                .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))?;
-        }
+        caller.recheck(
+            self,
+            request,
+            idempotency_key.as_deref(),
+            &session,
+            &registration,
+        )?;
+        let mut claim =
+            self.claim_for_send(&registration, parsed.endpoint.as_ref(), reply_to.as_deref())?;
         let destination = match (&parsed.channel, &parsed.endpoint) {
             (Some(channel), None) => SendDestination::Channel(channel.as_str()),
             (None, Some(endpoint)) => SendDestination::Direct(endpoint),
@@ -269,9 +245,16 @@ impl Outbound {
             reply_to: reply_to.as_deref(),
             attachments: &attachments,
             owner_approval: parsed.owner_approval.as_ref(),
+            single_attempt: caller.direct_only(),
+        };
+        let retry = RetryContext {
+            caller: &caller,
+            request,
+            idempotency_key,
+            session: &session,
         };
         let sent = self
-            .send_with_retries(&dispatch, idempotency_key, &mut token)
+            .send_with_retries(&dispatch, &retry, &mut claim, &mut token)
             .await?;
         send_trace::mark(send_trace::Stage::Receipt);
         let sent = self.settle(sent, &registration, &parsed.endpoint).await?;
@@ -305,12 +288,18 @@ impl Outbound {
     async fn send_with_retries(
         &self,
         dispatch: &SendDispatch<'_>,
-        idempotency_key: Option<String>,
+        retry: &RetryContext<'_>,
+        claim: &mut Option<OwnSocketClaim<'_>>,
         token: &mut Secret,
     ) -> Result<Result<Sent, relaycast::RelayError>, OutboundError> {
+        let key_ref = retry.idempotency_key.as_deref();
+        let owner = (retry.session, dispatch.registration);
         send_trace::mark(send_trace::Stage::Writing);
+        retry
+            .caller
+            .recheck_before_send(self, retry.request, key_ref, owner, claim)?;
         let mut first = self
-            .dispatch_send(dispatch, idempotency_key.clone(), token.clone())
+            .dispatch_send(dispatch, retry.idempotency_key.clone(), token.clone())
             .await;
         // relaygate refused the gate agent's token (it expired): nothing was
         // sent, so it registers again, once, under the lock held above, and
@@ -319,16 +308,24 @@ impl Outbound {
             && first
                 .as_ref()
                 .is_err_and(crate::relay::sdk_gaps::is_gate_unauthenticated)
-            && self
+        {
+            retry
+                .caller
+                .recheck_before_send(self, retry.request, key_ref, owner, claim)?;
+            if self
                 .core
                 .renew_gate_locked(&dispatch.registration.name, Some(token))
                 .await
                 == crate::relay::agents::Renewal::Renewed
-        {
-            *token = self.current_gate_token(dispatch.registration)?;
-            first = self
-                .dispatch_send(dispatch, idempotency_key.clone(), token.clone())
-                .await;
+            {
+                *token = self.current_gate_token(dispatch.registration)?;
+                retry
+                    .caller
+                    .recheck_before_send(self, retry.request, key_ref, owner, claim)?;
+                first = self
+                    .dispatch_send(dispatch, retry.idempotency_key.clone(), token.clone())
+                    .await;
+            }
         }
         match first {
             // An unkeyed first attempt stays on Relaycast's fast path. A
@@ -336,10 +333,13 @@ impl Outbound {
             // that unambiguous transport failure is retried with a generated
             // key. Timeouts and mid-response failures may have committed and
             // are returned to the caller instead of risking a second message.
-            Err(error) if idempotency_key.is_none() && retry_unkeyed_after(&error) => {
+            Err(error) if key_ref.is_none() && retry_unkeyed_after(&error) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let key = format!("probe-send-v1-{}", crate::relay::store::random_uuid());
                 send_trace::retry_key(&key);
+                retry
+                    .caller
+                    .recheck_before_send(self, retry.request, key_ref, owner, claim)?;
                 Ok(self.dispatch_send(dispatch, Some(key), token.clone()).await)
             }
             result => Ok(result),
@@ -373,25 +373,29 @@ impl Outbound {
                 .await
             }
             SendDestination::Direct(endpoint) => {
-                match (dispatch.reply_to, dispatch.attachments.is_empty()) {
-                    (Some(parent), _) => {
-                        client::reply(base, &token, parent, dispatch.text, key).await
-                    }
-                    (None, true) => {
-                        client::send_dm(base, &token, endpoint, dispatch.text, key).await
-                    }
-                    (None, false) => {
-                        client::send_dm_with_attachments(
-                            base,
-                            &token,
-                            endpoint,
-                            dispatch.text,
-                            dispatch.attachments,
-                            key,
-                        )
-                        .await
-                    }
+                // Authority is rechecked before every attempt, so the SDK
+                // may not repeat a verified native send by itself.
+                if dispatch.single_attempt {
+                    return client::send_direct_once(
+                        base,
+                        &token,
+                        endpoint,
+                        dispatch.reply_to,
+                        dispatch.text,
+                        key,
+                    )
+                    .await;
                 }
+                client::send_direct(
+                    base,
+                    &token,
+                    endpoint,
+                    dispatch.reply_to,
+                    dispatch.text,
+                    dispatch.attachments,
+                    key,
+                )
+                .await
             }
         }
     }

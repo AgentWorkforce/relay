@@ -334,6 +334,7 @@ jobs:
           relay::antigravity::tests::windows_
           relay::antigravity::tests::install_layouts_
           relay::antigravity::tests::recorded::
+          relay::antigravity::tests::call::
       - name: Test Windows Antigravity wake sidecar
         run: 'cargo test --locked --lib relay::cli::antigravity_sidecar::tests::'
 

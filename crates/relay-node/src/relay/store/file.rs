@@ -312,10 +312,13 @@ impl HandleState {
         // A save adopts what other processes wrote, this setting included.
         crate::relay::codex::compact::adopt(saved.hides_relay_messages());
         crate::relay::session_tokens::set_enabled(saved.session_send_tokens_on());
-        // The launch registrations are never saved: they stay as they are.
+        // The launch registrations and held send claims are never saved:
+        // they stay as they are.
         let launch_gates = std::mem::take(&mut self.store.launch_gates);
+        let held = std::mem::take(&mut self.store.held_socket_claims);
         self.store = saved;
         self.store.launch_gates = launch_gates;
+        self.store.held_socket_claims = held;
         self.save_error = None;
         // A migration that could not be written back is written now.
         if matches!(self.load_error, Some(StoreError::Write { .. })) {

@@ -1132,12 +1132,15 @@ async fn an_idle_connect_inbox_backs_off_and_a_delivery_or_send_makes_it_fast_ag
                 .is_some_and(|delivery| delivery.state == "acked")
     })
     .await;
+    // The waits start again from 0.1 s, and the first may be over by now: two
+    // more reads take up to 0.6 s. An inbox still idle would need almost 2 s.
     let after_delivery = reads();
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    assert!(
-        reads() >= after_delivery + 2,
-        "a delivery puts the inbox back on the fast poll"
-    );
+    eventually_for(
+        "a delivery to put the inbox back on the fast poll",
+        Duration::from_millis(1200),
+        || reads() >= after_delivery + 2,
+    )
+    .await;
 
     tokio::time::sleep(Duration::from_secs(3)).await;
     h.call_text(IN_CODEX, "POST", "/connect/send?to=connect-host", "Yes.")
@@ -9312,7 +9315,11 @@ async fn a_grant_for_another_sender_never_adopts_or_swallows_a_notice() {
     // never swallowed, and asks nothing of the app.
     *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
     send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
-    assert!(skipped_notice_detail(&h).is_some(), "the real one adopts");
+    // The notice is acknowledged before its activity is recorded.
+    eventually("the real one adopts", || {
+        skipped_notice_detail(&h).is_some()
+    })
+    .await;
     send_notice(&h, "agent-relay-connect-2", &control_notice(ROOM)).await;
     let injected = h.injector.injected();
     assert_eq!(injected.len(), 3);

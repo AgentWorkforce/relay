@@ -4,7 +4,6 @@ use super::policy::Delivery;
 use super::{queue_read_matches_credential, QueueRead, Work};
 use crate::relay::client;
 use crate::relay::daemon::Core;
-use crate::relay::links::Endpoint;
 use crate::relay::protocol::RpcError;
 use crate::relay::push::PushTarget;
 use crate::relay::state::Listing;
@@ -221,36 +220,6 @@ impl Core {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .presence_confirmed(&target.agent, sent_at);
         }
-    }
-
-    /// Before a session sends through the relay-send socket as `agent`:
-    /// claims the automatic final answer that send replaces (the exact turn
-    /// for `reply_to`, else the latest from `endpoint`), on disk, so the
-    /// answer loop never sends a second one. When the claim cannot be saved
-    /// nothing may be sent.
-    pub fn claim_socket_reply(
-        &self,
-        agent: &str,
-        endpoint: &Endpoint,
-        reply_to: Option<&str>,
-    ) -> Result<(), RpcError> {
-        let Some((registration, _)) = self.agent_credential(agent) else {
-            return Ok(());
-        };
-        // Read in the same change as the claim: during a rename the old
-        // name still sends, but its answers are already the new agent's.
-        self.store
-            .update(|store| {
-                let owner = store.reply_owner(&registration).agent_id.clone();
-                store.claim_socket_reply(&owner, endpoint, reply_to)
-            })
-            .map(drop)
-            .map_err(|error| {
-                RpcError::new(
-                    crate::relay::protocol::ErrorKind::StoreFailed,
-                    format!("Could not save reply state, so nothing was sent. {error}"),
-                )
-            })
     }
 
     /// The messages a session was shown a reply command for: the parents

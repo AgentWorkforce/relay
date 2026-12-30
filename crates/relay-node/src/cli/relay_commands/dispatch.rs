@@ -224,14 +224,7 @@ fn try_run_other_hook(command: RelayCommands) -> Result<Option<RelayCommands>> {
         RelayCommands::CopilotHook { dev, event } => {
             relay::cli::copilot_hook(dev, &event).map(|()| None)
         }
-        RelayCommands::AntigravityHook {
-            dev,
-            profile,
-            event,
-        } => relay::cli::antigravity_hook(dev, profile.as_deref(), &event).map(|()| None),
-        RelayCommands::AntigravitySidecar { dev, profile } => {
-            relay::cli::antigravity_sidecar(dev, profile.as_deref()).map(|()| None)
-        }
+        RelayCommands::Antigravity(command) => command.run().map(|()| None),
         RelayCommands::CursorHook { dev, wait } => {
             relay::cli::cursor_hook(dev, wait).map(|()| None)
         }

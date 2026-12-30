@@ -80,32 +80,45 @@ fn is_reset_event(payload_type: &str) -> bool {
     )
 }
 
-fn run_event_state(record: &Value, active: &mut Option<String>) -> Option<State> {
-    let run = record["payload"]["run_id"]
+enum RunEvent {
+    Skip,
+    Abort,
+    State(State),
+}
+
+fn run_event_state(record: &Value, active: &mut Option<String>) -> RunEvent {
+    let Some(run) = record["payload"]["run_id"]
         .as_str()
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+    else {
+        return RunEvent::Abort;
+    };
     let event = &record["payload"]["event"];
-    let kind = event["kind"].as_str()?;
+    let Some(kind) = event["kind"].as_str() else {
+        return RunEvent::Abort;
+    };
     if kind == "started" {
         *active = Some(run.to_owned());
-        return Some(State::InProgress);
+        return RunEvent::State(State::InProgress);
     }
     if active.as_deref() != Some(run) {
-        return None;
+        return RunEvent::Skip;
     }
     match kind {
         "terminal" => {
             *active = None;
-            match event["terminal"].as_str()? {
-                "interrupted" => Some(State::Interrupted),
-                "failed" => Some(State::Failed),
-                _ => Some(State::harness(run_state(record)?)),
+            match event["terminal"].as_str() {
+                Some("interrupted") => RunEvent::State(State::Interrupted),
+                Some("failed") => RunEvent::State(State::Failed),
+                Some(_) => run_state(record)
+                    .map_or(RunEvent::Abort, |s| RunEvent::State(State::harness(s))),
+                None => RunEvent::Abort,
             }
         }
         "reasoning_committed" | "tool_result_batch_committed" | "model_completed" => {
-            Some(State::InProgress)
+            RunEvent::State(State::InProgress)
         }
-        _ => run_state(record).map(State::harness),
+        _ => run_state(record).map_or(RunEvent::Skip, |s| RunEvent::State(State::harness(s))),
     }
 }
 
@@ -152,8 +165,9 @@ fn classify_line(
         return LineAction::Skip;
     }
     match run_event_state(&r, active) {
-        Some(state) => LineAction::Run(at, state),
-        None => LineAction::Skip,
+        RunEvent::State(state) => LineAction::Run(at, state),
+        RunEvent::Skip => LineAction::Skip,
+        RunEvent::Abort => LineAction::Abort,
     }
 }
 
@@ -200,5 +214,37 @@ impl KindEvidence for Evidence {
         let rows = muse::status_candidates(&local.config.muse, local.processes(), local.config.uid);
         let (row, p, _) = unique(local, &rows, &t.id)?;
         (row.paseo_agent.is_none() && local.processes().has_terminal(p.pid)).then_some(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_terminal_event_clears_stale_in_progress_status() {
+        let now_us = now_ms() * 1000;
+        let started = serde_json::json!({
+            "stream": {"id": "sess-1"},
+            "recorded_at": now_us - 2000,
+            "payload_type": "runtime.session",
+            "payload": {
+                "kind": "run",
+                "run_id": "run-1",
+                "event": {"kind": "started"}
+            }
+        });
+        let malformed_terminal = serde_json::json!({
+            "stream": {"id": "sess-1"},
+            "recorded_at": now_us - 1000,
+            "payload_type": "runtime.session",
+            "payload": {
+                "kind": "run",
+                "run_id": "run-1",
+                "event": {"kind": "terminal"}
+            }
+        });
+        let bytes = format!("{started}\n{malformed_terminal}\n");
+        assert!(latest(bytes.as_bytes(), "sess-1", 0).is_none());
     }
 }

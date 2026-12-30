@@ -129,22 +129,7 @@ impl Outbound {
         uid: u32,
     ) -> Result<(DiscoveredSession, Registration, Secret), OutboundError> {
         let session = self.identify(pid, uid).await?;
-        let registration = self
-            .core
-            .once_spawns_save(|store| store.registration_for(&session.target).cloned())
-            .await
-            .ok_or_else(|| OutboundError::not_registered())?;
-        let (registration, token) =
-            self.core
-                .agent_credential(&registration.name)
-                .ok_or_else(|| {
-                    OutboundError::new(
-                        403,
-                        "not_a_relay_session",
-                        format!("@{} has no token in this app.", registration.name),
-                    )
-                })?;
-        Ok((session, registration, token))
+        self.authorize_registered_session(session).await
     }
 
     pub(super) fn admit(&self, session_key: &str) -> Result<(), OutboundError> {

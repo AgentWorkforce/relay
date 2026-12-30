@@ -7,13 +7,14 @@
 //! queue, join its channels and send as it. Removing something already gone
 //! counts as removed.
 
+mod direct;
 mod messaging;
 
+pub use direct::{reply, send_direct, send_direct_once, send_dm, send_dm_with_attachments};
 pub use messaging::{
     create_channel, create_reply_subscription, create_webhook, delete_channel, delete_subscription,
     delete_webhook, ensure_channel, join_channel, leave_channel, list_subscriptions, list_webhooks,
-    reply, send_channel, send_dm, send_dm_with_attachments, send_with_owner_approval,
-    ApprovalDestination, CreatedWebhook, Sent,
+    send_channel, send_with_owner_approval, ApprovalDestination, CreatedWebhook, Sent,
 };
 
 use crate::relay::delivery::policy::Delivery;

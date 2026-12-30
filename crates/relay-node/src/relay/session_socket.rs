@@ -51,6 +51,7 @@ const ALIAS_PREFIX: &str = "agent-relay-probe-";
 pub(crate) struct ProviderHookTarget {
     pub home: PathBuf,
     pub socket: Option<PathBuf>,
+    pub build: Build,
     private: bool,
 }
 
@@ -69,15 +70,23 @@ pub(crate) fn provider_hook_target(legacy_dev: bool) -> Option<ProviderHookTarge
         &crate::relay::paths::home().ok()?,
         run_as().as_deref(),
         legacy_dev,
+        &|key| std::env::var(key).ok(),
     )
 }
 
 /// A managed Dev probe needs its private profile record. If that record
 /// disappears or Dev is down, its hooks must never fall back to production.
+///
+/// Every other hook asks the build that installed its helper: that build's
+/// pointer, else its own default socket when it exists (a running core
+/// whose pointer was not written, or was removed and not yet put back).
+/// Another build's pointer or socket is never tried in its place. `env`
+/// only places that default socket; `AGENT_RELAY_SOCKET` is not read.
 fn provider_hook_target_at(
     home: &Path,
     probe: Option<&Path>,
     legacy_dev: bool,
+    env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<ProviderHookTarget> {
     let private = !legacy_dev
         && probe.and_then(Path::file_stem) == Some(std::ffi::OsStr::new(DEVELOPMENT_PROBE_STEM));
@@ -86,73 +95,66 @@ fn provider_hook_target_at(
     } else {
         home.to_path_buf()
     };
-    let build = if private || legacy_dev {
-        Build::Development
+    let (build, socket) = if private || legacy_dev {
+        let build = Build::Development;
+        let socket = pointed_socket(home, &build).ok();
+        (build, socket)
     } else {
         // Managed hooks do not carry a socket argument. Bind the hook to the
         // build that installed its helper, just as session commands do.
-        Lookup {
+        let lookup = Lookup {
             home,
-            env: &|_| None,
+            env,
             executable: probe.map(Path::to_path_buf),
             uid: crate::relay::peer::current_uid(),
-        }
-        .installed()
-        .map(|installed| installed.build)
-        .unwrap_or(Build::Production)
+        };
+        let (build, known) = match lookup.installed() {
+            Some(installed) => (installed.build, installed.app_data_dir),
+            None => (Build::Production, None),
+        };
+        let data = known.or_else(|| lookup.data_dir_of(&build));
+        let socket = lookup.socket_of(&build, data.as_deref()).ok();
+        (build, socket)
     };
     Some(ProviderHookTarget {
         home: client_home,
-        socket: pointed_socket(home, &build).ok(),
+        socket,
+        build,
         private,
     })
 }
 
 fn private_hook_home(probe: &Path) -> Option<PathBuf> {
+    use crate::platform::fs::{owned_by_current_user, private_to_owner};
     let path = install_record(probe)?;
-    if !is_private_regular_file(&path) {
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file()
+        || !owned_by_current_user(&metadata)
+        || !private_to_owner(&metadata, 0o022)
+    {
         return None;
     }
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let data = Path::new(value["app_data_dir"].as_str()?);
     let home = PathBuf::from(value["provider_home"].as_str()?);
-    valid_private_home(probe, data, &home).then_some(home)
-}
-
-fn is_private_regular_file(path: &Path) -> bool {
-    use crate::platform::fs::{owned_by_current_user, private_to_owner};
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| {
-        metadata.is_file() && owned_by_current_user(&metadata) && private_to_owner(&metadata, 0o022)
-    })
-}
-
-fn valid_private_home(probe: &Path, data: &Path, home: &Path) -> bool {
-    let Ok(relative) = home.strip_prefix(data) else {
-        return false;
-    };
-    let normal_relative = !relative.as_os_str().is_empty()
-        && relative
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)));
+    let relative = home.strip_prefix(data).ok()?;
     if !data.is_absolute()
         || Build::of(data) != Build::Development
-        || !normal_relative
+        || relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
         || !home.is_dir()
     {
-        return false;
+        return None;
     }
-    let (Ok(resolved_data), Some(probe_dir), Ok(resolved_home)) = (
-        std::fs::canonicalize(data),
-        probe
-            .parent()
-            .and_then(|dir| std::fs::canonicalize(dir).ok()),
-        std::fs::canonicalize(home),
-    ) else {
-        return false;
-    };
-    probe_dir.starts_with(&resolved_data)
-        && resolved_home != resolved_data
-        && resolved_home.starts_with(&resolved_data)
+    let resolved_data = std::fs::canonicalize(data).ok()?;
+    let resolved_probe_directory = std::fs::canonicalize(probe.parent()?).ok()?;
+    if !resolved_probe_directory.starts_with(&resolved_data) {
+        return None;
+    }
+    let resolved_home = std::fs::canonicalize(&home).ok()?;
+    (resolved_home != resolved_data && resolved_home.starts_with(resolved_data)).then_some(home)
 }
 
 fn install_record(probe: &Path) -> Option<PathBuf> {
@@ -317,6 +319,20 @@ impl Lookup<'_> {
         Err(looked)
     }
 
+    /// Where `build` keeps its data when nothing says: Agent Relay's own
+    /// default directory, or a profile build's beside it
+    /// (`com.agentrelay.desktop.<id>`). A hashed profile id does not give
+    /// its directory's name back, and Agent Relay Dev is told its own.
+    fn data_dir_of(&self, build: &Build) -> Option<PathBuf> {
+        let stock = app_store::default_data_dir(self.env, self.home);
+        let directory = match build {
+            Build::Production => stock,
+            Build::Profile(id) => stock.parent()?.join(format!("{}.{id}", app_store::APP_ID)),
+            Build::Development => return None,
+        };
+        (Build::of(&directory) == *build).then_some(directory)
+    }
+
     /// Step 4: the build that installed this probe, if its place tells.
     pub fn installed(&self) -> Option<Installed> {
         let run_as = self.executable.as_deref()?;
@@ -416,465 +432,5 @@ fn or_list(paths: &[PathBuf]) -> String {
         .join(" or ")
 }
 
-#[cfg(test)]
-#[cfg(unix)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    const PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0">
-<dict>
-	<key>CFBundleExecutable</key>
-	<string>Agent Relay</string>
-	<key>CFBundleIdentifier</key>
-	<string>com.example.desktop</string>
-</dict>
-</plist>
-"#;
-
-    struct Fixture {
-        root: tempfile::TempDir,
-        env: HashMap<String, String>,
-    }
-
-    impl Fixture {
-        fn new() -> std::io::Result<Fixture> {
-            let root = tempfile::tempdir()?;
-            // A default socket too long for its data directory falls back
-            // under `$TMPDIR`, kept inside the fixture.
-            let mut env = HashMap::new();
-            env.insert(
-                "XDG_DATA_HOME".to_string(),
-                root.path().join("data").display().to_string(),
-            );
-            env.insert("TMPDIR".to_string(), root.path().display().to_string());
-            Ok(Fixture { root, env })
-        }
-
-        fn home(&self) -> PathBuf {
-            self.root.path().join("h")
-        }
-
-        fn lookup<T>(&self, executable: Option<PathBuf>, run: impl FnOnce(&Lookup) -> T) -> T {
-            let home = self.home();
-            let env = |key: &str| self.env.get(key).cloned();
-            run(&Lookup {
-                home: &home,
-                env: &env,
-                executable,
-                uid: 501,
-            })
-        }
-
-        fn data_base(&self) -> PathBuf {
-            let env = |key: &str| self.env.get(key).cloned();
-            let dir = app_store::default_data_dir(&env, &self.home());
-            dir.parent().map(Path::to_path_buf).unwrap_or(dir)
-        }
-
-        /// The default socket of the build whose data directory is
-        /// `name` under the fixture's data folder.
-        fn default_socket(&self, name: &str) -> PathBuf {
-            let env = |key: &str| self.env.get(key).cloned();
-            default_socket(&env, &self.data_base().join(name), 501)
-        }
-
-        fn pointer(&self, name: &str, socket: &Path) -> std::io::Result<()> {
-            let directory = pointer_directory(&self.home());
-            std::fs::create_dir_all(&directory)?;
-            std::fs::write(directory.join(name), format!("{}\n", socket.display()))
-        }
-
-        fn file(&self, path: &Path, text: &str) -> std::io::Result<PathBuf> {
-            let parent = path.parent().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
-            })?;
-            std::fs::create_dir_all(parent)?;
-            std::fs::write(path, text)?;
-            Ok(path.to_path_buf())
-        }
-
-        /// A bare probe outside any bundle, with no sidecar.
-        fn loose_probe(&self) -> std::io::Result<PathBuf> {
-            self.file(&self.root.path().join("bin/agent-relay-probe"), "")
-        }
-
-        /// A probe inside `<App>.app` whose bundle id is `identifier`.
-        fn bundled_probe(&self, identifier: &str) -> std::io::Result<PathBuf> {
-            let app = self.root.path().join("Applications/Some App.app");
-            self.file(
-                &app.join("Contents/Info.plist"),
-                &PLIST.replace("com.example.desktop", identifier),
-            )?;
-            self.file(&app.join("Contents/Helpers/Some App Helper"), "")
-        }
-
-        fn socket(&self, executable: Option<PathBuf>) -> Result<PathBuf, String> {
-            self.lookup(executable, |lookup| {
-                lookup.socket().map_err(|error| error.to_string())
-            })
-        }
-    }
-
-    #[test]
-    fn a_managed_provider_hook_uses_its_private_home_and_dev_pointer() {
-        let fixture = Fixture::new().unwrap();
-        let home = fixture.home();
-        let stock = fixture.root.path().join("stock.sock");
-        let dev = fixture.root.path().join("dev.sock");
-        fixture.pointer("relay-socket", &stock).unwrap();
-        fixture.pointer("relay-socket.dev", &dev).unwrap();
-        let data = fixture.root.path().join("com.agentrelay.desktop.dev");
-        let clients = data.join("mcp/clients");
-        std::fs::create_dir_all(&clients).unwrap();
-        let probe = fixture
-            .file(&data.join("mcp/bin").join(DEVELOPMENT_PROBE_STEM), "")
-            .unwrap();
-        fixture
-            .file(
-                &install_record(&probe).unwrap(),
-                &serde_json::json!({"app_data_dir": data, "provider_home": clients}).to_string(),
-            )
-            .unwrap();
-        let target = provider_hook_target_at(&home, Some(&probe), false).unwrap();
-        assert_eq!(target.home, clients);
-        assert_eq!(target.socket.as_deref(), Some(dev.as_path()));
-        #[cfg(unix)]
-        {
-            let alias = fixture.root.path().join("alias");
-            std::os::unix::fs::symlink(&data, &alias).unwrap();
-            let invoked = alias.join(probe.strip_prefix(&data).unwrap());
-            let target = provider_hook_target_at(&home, Some(&invoked), false).unwrap();
-            assert_eq!(target.home, clients);
-            assert_eq!(target.socket.as_deref(), Some(dev.as_path()));
-        }
-        let production =
-            provider_hook_target_at(&home, Some(&fixture.loose_probe().unwrap()), false).unwrap();
-        assert_eq!(production.home, home);
-        assert_eq!(production.socket.as_deref(), Some(stock.as_path()));
-        let legacy = provider_hook_target_at(&home, None, true).unwrap();
-        assert_eq!(legacy.home, home);
-        assert_eq!(legacy.socket.as_deref(), Some(dev.as_path()));
-    }
-
-    #[test]
-    fn a_bundled_profile_hook_uses_only_its_profile_pointer() {
-        let fixture = Fixture::new().unwrap();
-        let home = fixture.home();
-        let stock = fixture.root.path().join("stock.sock");
-        let profile = fixture.root.path().join("aae2e.sock");
-        fixture.pointer("relay-socket", &stock).unwrap();
-        let probe = fixture
-            .bundled_probe("com.agentrelay.desktop.aae2e")
-            .unwrap();
-
-        let missing = provider_hook_target_at(&home, Some(&probe), false).unwrap();
-        assert!(missing.socket.is_none(), "profile must not use production");
-
-        fixture.pointer("relay-socket.aae2e", &profile).unwrap();
-        let target = provider_hook_target_at(&home, Some(&probe), false).unwrap();
-        assert_eq!(target.home, home);
-        assert_eq!(target.socket.as_deref(), Some(profile.as_path()));
-
-        let production = fixture.bundled_probe("com.agentrelay.desktop").unwrap();
-        let target = provider_hook_target_at(&home, Some(&production), false).unwrap();
-        assert_eq!(target.socket.as_deref(), Some(stock.as_path()));
-    }
-
-    #[test]
-    fn a_dev_provider_hook_never_falls_back_to_production() {
-        let fixture = Fixture::new().unwrap();
-        let home = fixture.home();
-        fixture
-            .pointer("relay-socket", &fixture.root.path().join("stock.sock"))
-            .unwrap();
-        let data = fixture.root.path().join("com.agentrelay.desktop.dev");
-        let probe = fixture
-            .file(&data.join("mcp/bin").join(DEVELOPMENT_PROBE_STEM), "")
-            .unwrap();
-        let record = install_record(&probe).unwrap();
-        assert!(provider_hook_target_at(&home, Some(&probe), false).is_none());
-        fixture
-            .file(
-                &record,
-                &serde_json::json!({"app_data_dir": data, "provider_home": home}).to_string(),
-            )
-            .unwrap();
-        assert!(provider_hook_target_at(&home, Some(&probe), false).is_none());
-        let clients = data.join("mcp/clients");
-        std::fs::create_dir_all(&clients).unwrap();
-        fixture
-            .file(
-                &record,
-                &serde_json::json!({"app_data_dir": data, "provider_home": clients}).to_string(),
-            )
-            .unwrap();
-        let target = provider_hook_target_at(&home, Some(&probe), false).unwrap();
-        assert_eq!(target.home, clients);
-        assert!(target.socket.is_none());
-    }
-
-    #[test]
-    fn an_explicit_socket_wins_over_every_default() {
-        let socket = resolve(Some(Path::new("/s/relay.sock")), Some(&Build::Development));
-        assert_eq!(socket.unwrap(), Path::new("/s/relay.sock"));
-    }
-
-    #[test]
-    fn the_environment_names_the_socket_before_the_install() {
-        let mut fixture = Fixture::new().unwrap();
-        let probe = fixture.bundled_probe("com.example.desktop").unwrap();
-        fixture
-            .pointer("relay-socket", Path::new("/stock/relay.sock"))
-            .unwrap();
-        fixture
-            .env
-            .insert(SOCKET_ENV.into(), " /env/relay.sock \n".into());
-        assert_eq!(
-            fixture.socket(Some(probe.clone())).unwrap(),
-            Path::new("/env/relay.sock")
-        );
-        fixture
-            .env
-            .insert(SOCKET_ENV.into(), "relative.sock".into());
-        assert_eq!(
-            fixture.socket(Some(probe.clone())).unwrap_err(),
-            "AGENT_RELAY_SOCKET must be an absolute path to a session socket, got relative.sock."
-        );
-        // An empty value is not set.
-        fixture.env.insert(SOCKET_ENV.into(), " ".into());
-        assert_ne!(
-            fixture.socket(Some(probe)).ok().as_deref(),
-            Some(Path::new(" "))
-        );
-    }
-
-    #[test]
-    fn a_sidecar_names_the_build_that_installed_a_shared_copy() {
-        let fixture = Fixture::new().unwrap();
-        let probe = fixture.loose_probe().unwrap();
-        let data = fixture.data_base().join("com.example.desktop");
-        let profile = Build::of(&data);
-        fixture
-            .file(
-                &probe.with_file_name("agent-relay-probe.install.json"),
-                &serde_json::json!({ "app_data_dir": data }).to_string(),
-            )
-            .unwrap();
-        fixture
-            .pointer("relay-socket", Path::new("/stock/relay.sock"))
-            .unwrap();
-        // Its pointer answers; the stock one is never used in its place.
-        fixture
-            .pointer(&profile.pointer_name(), Path::new("/profile/relay.sock"))
-            .unwrap();
-        assert_eq!(
-            fixture.socket(Some(probe.clone())).unwrap(),
-            Path::new("/profile/relay.sock")
-        );
-        // Without a pointer, its default socket when it exists.
-        std::fs::remove_file(pointer_directory(&fixture.home()).join(profile.pointer_name()))
-            .unwrap();
-        let socket = fixture.default_socket("com.example.desktop");
-        fixture.file(&socket, "").unwrap();
-        assert_eq!(fixture.socket(Some(probe.clone())).unwrap(), socket);
-        // A relative directory is not a sidecar.
-        fixture
-            .file(
-                &probe.with_file_name("agent-relay-probe.install.json"),
-                r#"{"app_data_dir": "com.example.desktop"}"#,
-            )
-            .unwrap();
-        assert_eq!(
-            fixture.socket(Some(probe)).unwrap(),
-            Path::new("/stock/relay.sock")
-        );
-    }
-
-    #[test]
-    fn a_sidecar_beside_the_resolved_probe_is_read_through_a_link() {
-        let fixture = Fixture::new().unwrap();
-        let probe = fixture.loose_probe().unwrap();
-        let data = fixture.data_base().join("com.agentrelay.desktop.acme");
-        fixture
-            .file(
-                &probe.with_file_name("agent-relay-probe.install.json"),
-                &serde_json::json!({ "app_data_dir": data }).to_string(),
-            )
-            .unwrap();
-        let link = fixture.root.path().join("links/probe");
-        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&probe, &link).unwrap();
-        let installed = fixture.lookup(Some(link), |lookup| lookup.installed().unwrap());
-        assert_eq!(installed.build, Build::Profile("acme".into()));
-    }
-
-    #[test]
-    fn a_bundled_probe_belongs_to_its_bundle_id() {
-        let fixture = Fixture::new().unwrap();
-        let probe = fixture
-            .bundled_probe("com.agentrelay.desktop.acme")
-            .unwrap();
-        fixture
-            .pointer("relay-socket", Path::new("/stock/relay.sock"))
-            .unwrap();
-        fixture
-            .pointer("relay-socket.acme", Path::new("/acme/relay.sock"))
-            .unwrap();
-        assert_eq!(
-            fixture.socket(Some(probe.clone())).unwrap(),
-            Path::new("/acme/relay.sock")
-        );
-        // Reached through the alias link, it is still the bundle's.
-        let alias = fixture
-            .home()
-            .join(".agentworkforce/desktop/bin/agent-relay-probe");
-        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&probe, &alias).unwrap();
-        assert_eq!(
-            fixture.socket(Some(alias)).unwrap(),
-            Path::new("/acme/relay.sock")
-        );
-        // The stock app's bundle is Agent Relay.
-        let stock = Fixture::new().unwrap();
-        let probe = stock.bundled_probe("com.agentrelay.desktop").unwrap();
-        stock
-            .pointer("relay-socket", Path::new("/stock/relay.sock"))
-            .unwrap();
-        stock
-            .pointer("relay-socket.acme", Path::new("/acme/relay.sock"))
-            .unwrap();
-        assert_eq!(
-            stock.socket(Some(probe)).unwrap(),
-            Path::new("/stock/relay.sock")
-        );
-    }
-
-    #[test]
-    fn a_profile_alias_name_names_its_build() {
-        let fixture = Fixture::new().unwrap();
-        let bin = fixture.root.path().join("bin");
-        let acme = fixture
-            .file(&bin.join("agent-relay-probe-acme"), "")
-            .unwrap();
-        let dev = fixture
-            .file(&bin.join("agent-relay-probe-dev"), "")
-            .unwrap();
-        let installed = |path: PathBuf| fixture.lookup(Some(path), |lookup| lookup.installed());
-        assert_eq!(
-            installed(acme).unwrap().build,
-            Build::Profile("acme".into())
-        );
-        assert_eq!(installed(dev).unwrap().build, Build::Development);
-        // Agent Relay's alias name is also the shared copy's: it says nothing.
-        assert_eq!(installed(fixture.loose_probe().unwrap()), None);
-        let odd = fixture
-            .file(&bin.join("agent-relay-probe-Not_An_Id"), "")
-            .unwrap();
-        assert_eq!(installed(odd), None);
-    }
-
-    #[test]
-    fn a_probe_that_names_no_build_asks_agent_relay() {
-        let fixture = Fixture::new().unwrap();
-        let probe = fixture.loose_probe().unwrap();
-        fixture
-            .pointer("relay-socket", Path::new("/stock/relay.sock"))
-            .unwrap();
-        assert_eq!(
-            fixture.socket(Some(probe.clone())).unwrap(),
-            Path::new("/stock/relay.sock")
-        );
-        // No pointer: the stock default socket, when it exists.
-        std::fs::remove_file(pointer_directory(&fixture.home()).join("relay-socket")).unwrap();
-        let socket = fixture.default_socket("com.agentrelay.desktop");
-        fixture.file(&socket, "").unwrap();
-        assert_eq!(fixture.socket(Some(probe)).unwrap(), socket);
-        // Nor without knowing where this probe is.
-        assert_eq!(fixture.socket(None).unwrap(), socket);
-    }
-
-    #[test]
-    fn nothing_found_names_every_path_looked_at() {
-        let fixture = Fixture::new().unwrap();
-        let pointers = pointer_directory(&fixture.home());
-        let stock_socket = fixture.default_socket("com.agentrelay.desktop");
-        assert_eq!(
-            fixture.socket(Some(fixture.loose_probe().unwrap())).unwrap_err(),
-            format!(
-                "No Agent Relay session socket was found at {} or {}. Start the app, or pass --socket <path> or set AGENT_RELAY_SOCKET.",
-                pointers.join("relay-socket").display(),
-                stock_socket.display()
-            )
-        );
-        // A profile build's bundle: its own paths, never the stock pointer,
-        // which is named as another running build.
-        let probe = fixture
-            .bundled_probe("com.agentrelay.desktop.acme")
-            .unwrap();
-        fixture
-            .pointer("relay-socket", Path::new("/stock/relay.sock"))
-            .unwrap();
-        let app = fixture.root.path().join("Applications/Some App.app");
-        assert_eq!(
-            fixture.socket(Some(probe)).unwrap_err(),
-            format!(
-                "the acme profile build of Agent Relay is not running: this probe belongs to it (installed from {} (com.agentrelay.desktop.acme)), and it has no session socket at {} or {}. Another build has a pointer: Agent Relay (neither --dev nor --profile). Pass that build's flag to go through it. Start the app, or pass --socket <path> or set AGENT_RELAY_SOCKET.",
-                app.display(),
-                pointers.join("relay-socket.acme").display(),
-                fixture
-                    .default_socket("com.agentrelay.desktop.acme")
-                    .display()
-            )
-        );
-        // An alias name knows no data directory: only the pointer.
-        let alias = fixture
-            .file(&fixture.root.path().join("bin/agent-relay-probe-dev"), "")
-            .unwrap();
-        assert_eq!(
-            fixture.socket(Some(alias)).unwrap_err(),
-            format!(
-                "Agent Relay Dev is not running: this probe belongs to it (run as agent-relay-probe-dev), and it has no session socket at {}. Another build has a pointer: Agent Relay (neither --dev nor --profile). Pass that build's flag to go through it. Start the app, or pass --socket <path> or set AGENT_RELAY_SOCKET.",
-                pointers.join("relay-socket.dev").display()
-            )
-        );
-    }
-
-    #[test]
-    fn argv_zero_is_found_where_it_was_run_from() {
-        let fixture = Fixture::new().unwrap();
-        let bin = fixture.root.path().join("bin");
-        let probe = fixture
-            .file(&bin.join("agent-relay-probe-acme"), "")
-            .unwrap();
-        let path = std::env::join_paths([fixture.root.path().join("none"), bin.clone()]).ok();
-        assert_eq!(
-            invoked_path(Path::new("agent-relay-probe-acme"), path.clone()),
-            Some(probe.clone())
-        );
-        assert_eq!(invoked_path(Path::new("missing"), path), None);
-        assert_eq!(invoked_path(&probe, None), Some(probe));
-        assert_eq!(
-            invoked_path(Path::new("./x/probe"), None),
-            Some(std::env::current_dir().unwrap().join("./x/probe"))
-        );
-        assert_eq!(invoked_path(Path::new(""), None), None);
-    }
-
-    #[test]
-    fn reads_only_a_reverse_dns_bundle_identifier() {
-        assert_eq!(
-            bundle_identifier(PLIST).as_deref(),
-            Some("com.example.desktop")
-        );
-        for bad in ["..", "com..x", "com/x.y", "single", ""] {
-            assert_eq!(
-                bundle_identifier(&PLIST.replace("com.example.desktop", bad)),
-                None,
-                "{bad}"
-            );
-        }
-        assert_eq!(bundle_identifier("bplist00"), None);
-    }
-}
+#[cfg(all(test, unix))]
+mod tests;

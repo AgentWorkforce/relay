@@ -28,7 +28,10 @@
 //! `cmd` shell, whose command is in a variable, names no chat. The shell must
 //! be Windows' own PowerShell, so that a hook, MCP server or sidecar cannot be
 //! any program that is given another chat's command as its arguments.
-use super::{proof, AntigravityConfig, Host};
+//!
+//! None of this tells apart chats that start the same command at the same
+//! moment. A shell that was given a ticket (`call`) is named by it instead.
+use super::{call, proof, shell as host_shell, AntigravityConfig, Host};
 use crate::relay::claude::clear::start_epoch_ms;
 use crate::relay::process::{ProcessInfo, ProcessTable, StartClock};
 use crate::relay::store::is_uuid;
@@ -38,9 +41,7 @@ mod recorded;
 mod shell;
 mod transcript;
 
-#[cfg(test)]
 use shell::last_command;
-use shell::{powershell_command, shell_command};
 pub(super) use transcript::{inflight_hook_invocation, read_tail, transcript_path};
 use transcript::{launches, transcript_file, TranscriptFile};
 
@@ -148,6 +149,11 @@ pub(super) fn name_on(
     if held.is_empty() {
         return Err(Miss::Unproven);
     }
+    // A ticket this shell was given decides alone: every rule below infers
+    // from times and recorded text what the ticket was issued for.
+    if let Some(chat) = call::chat_of(config, table, (host, kind), direct_child, &held) {
+        return chat.ok_or(Miss::Unproven);
+    }
     // A desktop runtime can briefly close one chat's database while that
     // chat's shell still runs. The remaining open database alone must not
     // identify the other chat's command. Unix shells have a transcript
@@ -195,13 +201,14 @@ fn choose_caller(ctx: &MatchContext<'_>, child: ProcessInfo) -> Result<String, M
     if ctx.platform == proof::Platform::Windows {
         return windows_caller(ctx, child);
     }
-    if let Some(script) = shell_command(ctx.table, child.pid) {
+    if let Some(script) = host_shell::shell_command(ctx.table, child.pid) {
         // A contested look found no shell here, so the process has become one
         // since, and any chat's command can do that with any script.
         if !ctx.contested.is_empty() {
             return Err(Miss::Unproven);
         }
-        return chat_of_shell(ctx.config, ctx.kind, ctx.held, &script, ctx.started)
+        return call::recorded_as(ctx.config, ctx.held, script)
+            .and_then(|script| chat_of_shell(ctx.config, ctx.kind, ctx.held, &script, ctx.started))
             .ok_or(Miss::Unproven);
     }
     // `run_command` gives its shell a terminal. Hooks and MCP servers,
@@ -215,15 +222,14 @@ fn choose_caller(ctx: &MatchContext<'_>, child: ProcessInfo) -> Result<String, M
 }
 
 fn windows_caller(ctx: &MatchContext<'_>, child: ProcessInfo) -> Result<String, Miss> {
-    let shell = ctx.table.executable(child.pid).ok_or(Miss::Unproven)?;
-    let powershell = proof::windows_powershell().ok_or(Miss::Unproven)?;
     // How the CLI starts its shells on Windows has not been measured.
-    if ctx.kind == Host::Cli || !proof::same_path(ctx.platform, &shell, &powershell) {
+    if ctx.kind == Host::Cli {
         return Err(Miss::Unproven);
     }
-    let arguments = ctx.table.arguments(child.pid);
-    let script = powershell_command(&arguments).ok_or(Miss::Unproven)?;
-    only_chat_matching(ctx, &|command| command.recorded == script)
+    let script = host_shell::system_powershell_command(ctx.platform, ctx.table, child.pid)
+        .and_then(|script| call::recorded_as(ctx.config, ctx.held, script))
+        .ok_or(Miss::Unproven)?;
+    only_chat_matching(ctx, &|command| script.contains(&command.recorded))
 }
 
 fn only_chat_matching(
@@ -280,13 +286,17 @@ fn record_slack_ms(clock: StartClock) -> i64 {
     }
 }
 
-/// The one chat of `held` that recorded exactly `script`, the command line of
-/// a shell the runtime started at `started`, when that is known.
+/// The one chat of `held` that recorded exactly one of `script`, what may have
+/// been recorded for the command line of a shell the runtime started at `started`, when that is known.
+///
+/// A chat counts only once it has recorded its command, and while the runtime
+/// has its database open. Until then another that runs the same command is
+/// taken for it; a ticket prevents that.
 fn chat_of_shell(
     config: &AntigravityConfig,
     host: Host,
     held: &[String],
-    script: &str,
+    script: &[String],
     started: Option<i64>,
 ) -> Option<String> {
     let mut matches = Vec::new();
@@ -294,7 +304,7 @@ fn chat_of_shell(
     let mut scan_budget = MAX_CALLER_SCAN_BYTES;
     for sid in held {
         match launches(config, host, sid, started, false, &mut scan_budget) {
-            Some(found) if found.commands.iter().any(|c| c.recorded == script) => {
+            Some(found) if found.commands.iter().any(|c| script.contains(&c.recorded)) => {
                 matches.push(sid.clone());
             }
             Some(_) => {}
@@ -305,6 +315,20 @@ fn chat_of_shell(
         return None;
     }
     matches.pop()
+}
+
+/// Whether `sid` recorded exactly `command` as one it could have started at
+/// `started`. A transcript that cannot be read records nothing.
+pub(super) fn records(
+    config: &AntigravityConfig,
+    host: Host,
+    sid: &str,
+    started: i64,
+    command: &str,
+) -> bool {
+    let mut scan_budget = MAX_CALLER_SCAN_BYTES;
+    launches(config, host, sid, Some(started), false, &mut scan_budget)
+        .is_some_and(|found| found.commands.iter().any(|c| c.recorded == command))
 }
 
 /// The one chat that can have started a process at `started`, if `is_its`
@@ -400,7 +424,7 @@ impl Command {
     /// Whether a shell given this command can have replaced itself with the
     /// program whose arguments are `arguments`.
     fn became(&self, arguments: &[String]) -> bool {
-        shell::last_command(&self.recorded).is_some_and(|words| words == *arguments)
+        last_command(&self.recorded).is_some_and(|words| words == *arguments)
     }
 }
 

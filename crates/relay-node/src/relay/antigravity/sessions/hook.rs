@@ -1,11 +1,11 @@
 //! Hook-authenticated state observation and relay message answering.
 
-use super::super::{proof, AntigravityConfig, Host};
+use super::super::hook_proof::{self, Proven};
+use super::super::AntigravityConfig;
 use super::summaries::non_blank;
 use super::{fresh_record, Record};
 use crate::relay::process::{ProcessInfo, ProcessTable};
 use crate::relay::session_status::hook::{Hook, Phase};
-use crate::relay::store::is_uuid;
 use serde_json::{json, Value};
 use std::io;
 use std::path::Path;
@@ -89,32 +89,6 @@ fn save_record(config: &AntigravityConfig, sid: &str, record: &Record) -> Option
     crate::platform::fs::write_atomic(&config.state().join(format!("{sid}.json")), &bytes).ok()
 }
 
-fn transcript_path_belongs_to_sid(
-    config: &AntigravityConfig,
-    host: Host,
-    sid: &str,
-    raw: &str,
-) -> bool {
-    let path = Path::new(raw);
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return false;
-    }
-    let lexical_brain = config.brain_of(host).join(sid);
-    let resolved_brain = std::fs::canonicalize(config.brain_of(host))
-        .map(|b| b.join(sid))
-        .unwrap_or_else(|_| lexical_brain.clone());
-    let candidates = [lexical_brain, resolved_brain];
-    let resolved_path = std::fs::canonicalize(path);
-    match resolved_path {
-        Ok(canon) => candidates.iter().any(|brain| canon.starts_with(brain)),
-        Err(_) => candidates.iter().any(|brain| path.starts_with(brain)),
-    }
-}
-
 /// Handle a peer-authenticated Antigravity lifecycle hook request from the
 /// session socket (`POST /antigravity/hook`).
 ///
@@ -146,9 +120,25 @@ pub(crate) fn hook_with_advisory(
     take: &mut dyn FnMut() -> bool,
 ) -> Option<Value> {
     let table = table.uncached().unwrap_or(table);
-    let sid = payload["conversationId"].as_str().filter(|s| is_uuid(s))?;
-    let event = payload["relayEvent"].as_str()?;
-    let (hook, runtime) = authenticate_hook(config, table, uid, pid, sid, event, payload)?;
+    let Proven {
+        sid,
+        event,
+        hook,
+        runtime,
+        host: _,
+    } = hook_proof::prove(config, table, uid, pid, payload)?;
+    if event == super::super::call::CALL_FLAG {
+        return still_current().then(|| {
+            super::super::call::issue(
+                super::super::proof::PLATFORM,
+                config,
+                table,
+                runtime,
+                sid,
+                payload,
+            )
+        });
+    }
     let phase = hook_phase(event, payload);
     let activity = Hook::capture(table, runtime, hook, sid, phase);
     let _lock = record_lock(config, sid).ok()?;
@@ -181,59 +171,6 @@ fn hook_phase(event: &str, payload: &Value) -> Phase {
         "stop" if payload["terminationReason"] == "NO_TOOL_CALL" => Phase::Idle,
         _ => Phase::Unknown,
     }
-}
-
-fn authenticate_hook(
-    config: &AntigravityConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-    pid: i32,
-    sid: &str,
-    event: &str,
-    payload: &Value,
-) -> Option<(ProcessInfo, ProcessInfo)> {
-    if !matches!(event, "start" | "pre" | "post" | "stop" | "question") || !config.enabled() {
-        return None;
-    }
-    let hook = table.process(pid).filter(|p| p.uid == uid)?;
-    if !super::super::settings::caller_is_hook(config, table, pid, event) {
-        return None;
-    }
-    let runtime = proof::hook_runtime(config, table, pid, uid, event)?;
-    let (_, host) = proof::host(table, runtime.pid, uid).filter(|(rt, _)| *rt == runtime)?;
-    if let Some(transcript_path) = payload["transcriptPath"].as_str().filter(|s| !s.is_empty()) {
-        if !transcript_path_belongs_to_sid(config, host, sid, transcript_path) {
-            return None;
-        }
-    }
-    if !proof::hook_environment_ok(config, table, pid, sid) {
-        return None;
-    }
-    let held = proof::held(config, table, runtime.pid, uid);
-    if !held.iter().any(|id| id == sid)
-        || has_sibling_hook_invocation(config, host, sid, &held, event)
-    {
-        return None;
-    }
-    (table.process(pid) == Some(hook) && table.process(runtime.pid) == Some(runtime))
-        .then_some((hook, runtime))
-}
-
-fn has_sibling_hook_invocation(
-    config: &AntigravityConfig,
-    host: Host,
-    sid: &str,
-    held: &[String],
-    event: &str,
-) -> bool {
-    if held.len() <= 1 {
-        return false;
-    }
-    let helper = config.helper();
-    held.iter().any(|other| {
-        other != sid
-            && super::super::caller::inflight_hook_invocation(config, host, other, &helper, event)
-    })
 }
 
 fn hook_still_waiting(

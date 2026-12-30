@@ -36,6 +36,8 @@ pub mod turn_hook;
 // Exact-binding check for Cloud's post-send voice attestation.
 pub(crate) mod voice;
 
+#[cfg(target_os = "linux")]
+pub(crate) use install::mise_data_dir;
 pub use install::{default_home, executable_candidates};
 pub use processes::CodexProcessSession;
 pub use router::{CodexRouter, CodexRoutes, QueueError, SystemCodexRoutes};

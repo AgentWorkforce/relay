@@ -1,12 +1,21 @@
 //! Reply parent authorization and private-conversation verification for
 //! `POST /send` (`relay#2331`).
 
+use super::native_dispatch::Caller;
 use super::{Outbound, OutboundError};
 use crate::relay::links::Endpoint;
+use crate::relay::sessions::DiscoveredSession;
 use crate::relay::spawn::drive::PairConversation;
 use crate::relay::store::{Registration, ReplyBinding, ReplyRoute};
 use crate::relay::workspace::Secret;
 use serde_json::{Map, Value};
+
+pub(super) struct ReplyCheck<'a> {
+    pub(super) caller: &'a Caller,
+    pub(super) request: &'a Map<String, Value>,
+    pub(super) idempotency_key: Option<&'a str>,
+    pub(super) session: &'a DiscoveredSession,
+}
 
 fn refuse_reply_binding(code: &str, why: &str) -> OutboundError {
     OutboundError::new(409, code, why)
@@ -86,6 +95,7 @@ impl Outbound {
         token: &mut Secret,
         reply_to: Option<&(String, ReplyRoute)>,
         endpoint: Option<&Endpoint>,
+        check: &ReplyCheck<'_>,
     ) -> Result<Option<(ReplyRoute, bool)>, OutboundError> {
         let (Some((_, route)), Some(endpoint)) = (reply_to, endpoint) else {
             return Ok(None);
@@ -119,9 +129,17 @@ impl Outbound {
                     "That reply parent is in a channel thread others read, so the reply would not go only to that address. Answer in the thread with \"channel\" and \"thread_id\" or the sender's name, or send a new message without \"reply_to\".",
                 ))
             }
+            // A verified native call is direct text only: never a
+            // reply into a channel thread others read.
+            ReplyBinding::Thread if check.caller.direct_only() => {
+                return Err(refuse_reply_binding(
+                    "reply_target_not_direct",
+                    "That reply parent is in a channel thread, and this native transport sends only direct messages. Send a new message without \"reply_to\".",
+                ))
+            }
             ReplyBinding::Thread => false,
             ReplyBinding::DirectCandidate { peer_id, channel } => {
-                self.confirm_pair_conversation(registration, token, &peer_id, &channel)
+                self.confirm_pair_conversation(registration, token, &peer_id, &channel, check)
                     .await?
             }
         };
@@ -134,6 +152,7 @@ impl Outbound {
         token: &mut Secret,
         peer_id: &str,
         channel: &str,
+        check: &ReplyCheck<'_>,
     ) -> Result<bool, OutboundError> {
         // A DM parent may be in a group, or a 1:1 a third agent joined:
         // confirm before anything is sent. The parent may have reached any of
@@ -174,7 +193,7 @@ impl Outbound {
                 break;
             }
             if !self
-                .renew_refused_identities(registration, token, &mut identities, refused)
+                .renew_refused_identities(registration, token, &mut identities, refused, check)
                 .await?
             {
                 break;
@@ -215,11 +234,19 @@ impl Outbound {
         token: &mut Secret,
         identities: &mut [(Registration, Secret)],
         refused: Vec<usize>,
+        check: &ReplyCheck<'_>,
     ) -> Result<bool, OutboundError> {
         let mut renewed = false;
         for index in refused {
             if index == 0 {
                 // This session's sender, under the lock already held.
+                check.caller.recheck(
+                    self,
+                    check.request,
+                    check.idempotency_key,
+                    check.session,
+                    registration,
+                )?;
                 if registration.gate.is_some()
                     && self
                         .core
@@ -233,7 +260,10 @@ impl Outbound {
                 }
                 continue;
             }
-            if self.renew_earlier_identity(&mut identities[index]).await {
+            if self
+                .renew_earlier_identity(registration, &mut identities[index], check)
+                .await?
+            {
                 renewed = true;
             }
         }
@@ -243,18 +273,30 @@ impl Outbound {
     /// An earlier identity of the session: its own lock, taken only if free,
     /// so two sends never wait on each other's locks. A busy lock leaves the
     /// refusal standing.
-    async fn renew_earlier_identity(&self, entry: &mut (Registration, Secret)) -> bool {
+    async fn renew_earlier_identity(
+        &self,
+        registration: &Registration,
+        entry: &mut (Registration, Secret),
+        check: &ReplyCheck<'_>,
+    ) -> Result<bool, OutboundError> {
         let (other, stale) = entry.clone();
         if other.gate.is_none() {
-            return false;
+            return Ok(false);
         }
-        let Ok(_other_renewal) = self.core.gate_locks.get(&other.name).try_lock_owned() else {
-            return false;
+        let Ok(_other_lock) = self.core.gate_locks.get(&other.name).try_lock_owned() else {
+            return Ok(false);
         };
+        check.caller.recheck(
+            self,
+            check.request,
+            check.idempotency_key,
+            check.session,
+            registration,
+        )?;
         if self.core.renew_gate_locked(&other.name, Some(&stale)).await
             != crate::relay::agents::Renewal::Renewed
         {
-            return false;
+            return Ok(false);
         }
         let Some(current) = self
             .core
@@ -267,9 +309,9 @@ impl Outbound {
                     && current.workspace_key == other.workspace_key
             })
         else {
-            return false;
+            return Ok(false);
         };
         *entry = current;
-        true
+        Ok(true)
     }
 }

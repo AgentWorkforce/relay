@@ -76,6 +76,8 @@ mod replies;
 mod retired_threads;
 mod session_kind;
 pub mod session_refresh;
+mod socket_claims;
+pub use socket_claims::{HeldSocketClaims, OwnSocketClaim};
 mod settings_extras;
 pub mod spawn;
 
@@ -461,6 +463,9 @@ pub struct Store {
     /// never saved.
     #[serde(skip)]
     pub launch_gates: LaunchGates,
+    /// The automatic answers sends in flight claimed, kept in memory alone.
+    #[serde(skip)]
+    pub held_socket_claims: HeldSocketClaims,
 }
 
 impl fmt::Debug for Store {

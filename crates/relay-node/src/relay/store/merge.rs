@@ -226,6 +226,7 @@ impl Store {
             ),
             // Never saved: the holder keeps its own (`HandleState::saved`).
             launch_gates: Default::default(),
+            held_socket_claims: Default::default(),
         };
         result.finish_merged(base, ours, theirs);
         result
