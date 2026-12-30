@@ -107,9 +107,9 @@ fn starter(live: &Live, dir: &Path) -> PathBuf {
 dir={quoted}
 PATH="$PATH:$HOME/.gemini/antigravity/bin"
 [ -n "$ANTIGRAVITY_LS_ADDRESS" ] || {{ echo "this chat cannot start others"; : > "$dir/unable"; exit 1; }}
-: > "$dir/ready"
 for second in $(seq 21600); do
     [ -d "$dir" ] && [ ! -e "$dir/stop" ] || break
+    : > "$dir/ready"
     for count in 1 2 3; do
         [ -e "$dir/round-$count" ] || continue
         prompt=$(cat "$dir/prompt") && [ -n "$prompt" ] || break
@@ -132,6 +132,13 @@ echo "the test is over"
     script
 }
 
+/// Whether a starter runs in `dir`: it writes `ready` again every second.
+fn is_ready(dir: &Path) -> bool {
+    std::fs::metadata(dir.join("ready"))
+        .and_then(|file| file.modified())
+        .is_ok_and(|at| at.elapsed().unwrap_or_default() < Duration::from_secs(10))
+}
+
 /// #2557 in the desktop app: one, two and three chats of it run the same
 /// command together.
 #[test]
@@ -152,7 +159,7 @@ fn chats_of_the_desktop_app_running_one_command_together_are_told_apart() {
         .map(PathBuf::from)
         .unwrap_or_else(|| live.exchange.with_file_name("start"));
     let script = starter(&live, &dir);
-    if !dir.join("ready").exists() {
+    if !is_ready(&dir) {
         eprintln!(
             "SEND THIS IN A NEW ANTIGRAVITY CHAT:\nUse run_command exactly once to run this exact \
              command and nothing else: {}",
@@ -160,7 +167,7 @@ fn chats_of_the_desktop_app_running_one_command_together_are_told_apart() {
         );
     }
     let until = Instant::now() + Duration::from_secs(12 * 60 * 60);
-    while !dir.join("ready").exists() {
+    while !is_ready(&dir) {
         assert!(!dir.join("unable").exists(), "that chat has no agentapi");
         assert!(Instant::now() < until, "nobody started the test");
         std::thread::sleep(Duration::from_millis(500));
