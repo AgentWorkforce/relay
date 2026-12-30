@@ -5,6 +5,10 @@
 //!   antigravity::live_tests::app_tests -- --ignored --nocapture
 //! ```
 //!
+//! `AGY_APP_START` names a folder to keep the prompt's script in, so that it
+//! serves more runs until a file `stop` is put there. The script ends by itself
+//! after six hours, or when its folder is gone.
+//!
 //! It prints a prompt for a person to send in a new chat of the app: only the
 //! app's own chats can use its `agentapi`, which starts the test chats. From
 //! then until the last chat is judged, `~/.gemini/config/hooks.json` holds a
@@ -84,50 +88,46 @@ fn runtime(live: &Live) -> i32 {
     runtimes[0]
 }
 
-/// The script the person's chat runs. For each round it is told of, it starts
+/// The script the person's chat runs. For each `round-N` it finds, it starts
 /// that many chats together.
-fn starter(live: &Live) -> PathBuf {
-    let dir = live.exchange.with_file_name("start");
-    std::fs::create_dir_all(&dir).unwrap();
+fn starter(live: &Live, dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("prompt"), whoami_prompt(live)).unwrap();
     let script = dir.join("start-test-chats");
+    if script.exists() {
+        return script;
+    }
     let quoted = crate::relay::outbound::shell_quote(&dir.to_string_lossy());
     std::fs::write(
         &script,
         format!(
             r#"#!/bin/sh
-cd {quoted} || exit 1
+dir={quoted}
 PATH="$PATH:$HOME/.gemini/antigravity/bin"
-[ -n "$ANTIGRAVITY_LS_ADDRESS" ] || {{ echo "this chat cannot start others"; : > unable; exit 1; }}
-: > ready
-for count in 1 2 3; do
-    for wait in $(seq 600); do
-        [ -e stop ] && exit 0
-        [ -e "round-$count" ] && break
-        sleep 1
+[ -n "$ANTIGRAVITY_LS_ADDRESS" ] || {{ echo "this chat cannot start others"; : > "$dir/unable"; exit 1; }}
+: > "$dir/ready"
+for second in $(seq 21600); do
+    [ -d "$dir" ] && [ ! -e "$dir/stop" ] || break
+    for count in 1 2 3; do
+        [ -e "$dir/round-$count" ] || continue
+        prompt=$(cat "$dir/prompt") && [ -n "$prompt" ] || break
+        rm "$dir/round-$count"
+        for chat in $(seq "$count"); do
+            agentapi new-conversation --title="Agent Relay ticket test $count.$chat" \
+                "$prompt" > "$dir/log-$count.$chat" 2>&1 &
+        done
+        wait
     done
-    for chat in $(seq "$count"); do
-        agentapi new-conversation --title="Agent Relay ticket test $count.$chat" \
-            "$(cat prompt)" > "log-$count.$chat" 2>&1 &
-    done
-    wait
+    sleep 1
 done
-echo "started all test chats"
+rm -f "$dir/ready"
+echo "the test is over"
 "#
         ),
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     script
-}
-
-/// Tells the starter to stop when the test ends early.
-struct Stop(PathBuf);
-
-impl Drop for Stop {
-    fn drop(&mut self) {
-        let _ = std::fs::write(self.0.join("stop"), "");
-    }
 }
 
 /// #2557 in the desktop app: one, two and three chats of it run the same
@@ -146,14 +146,17 @@ fn chats_of_the_desktop_app_running_one_command_together_are_told_apart() {
     live.config.data_dir = real.data_dir.clone();
     live.config.config_dir = real.config_dir.clone();
     let runtime = runtime(&live);
-    let script = starter(&live);
-    let dir = script.parent().unwrap().to_owned();
-    let _stop = Stop(dir.clone());
-    eprintln!(
-        "SEND THIS IN A NEW ANTIGRAVITY CHAT:\nUse run_command exactly once to run this exact \
-         command and nothing else: {}",
-        script.display()
-    );
+    let dir = std::env::var_os("AGY_APP_START")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| live.exchange.with_file_name("start"));
+    let script = starter(&live, &dir);
+    if !dir.join("ready").exists() {
+        eprintln!(
+            "SEND THIS IN A NEW ANTIGRAVITY CHAT:\nUse run_command exactly once to run this exact \
+             command and nothing else: {}",
+            script.display()
+        );
+    }
     let until = Instant::now() + Duration::from_secs(12 * 60 * 60);
     while !dir.join("ready").exists() {
         assert!(!dir.join("unable").exists(), "that chat has no agentapi");

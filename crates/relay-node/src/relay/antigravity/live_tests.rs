@@ -616,7 +616,7 @@ int main(int argc, char **argv) {
         if (a) {
             static char out[1 << 17];
             size_t m = fread(out, 1, sizeof out - 1, a);
-            out[m] = 0; fclose(a);
+            out[m] = 0; fclose(a); remove(path);
             if (strcmp(kind, "present") != 0) puts(out);
             return 0;
         }
@@ -727,8 +727,10 @@ fn chats_of_one_agy_running_one_command_together_are_told_apart_by_tickets() {
     let Some(agy) = agy() else {
         return;
     };
+    let live = live();
+    build_call_helper(&live);
     for count in 1..=3 {
-        overlap(&agy, count);
+        overlap(&agy, &live, count);
     }
 }
 
@@ -756,9 +758,7 @@ fn whoami_prompt(live: &Live) -> String {
     )
 }
 
-fn overlap(agy: &Path, count: usize) {
-    let live = live();
-    build_call_helper(&live);
+fn overlap(agy: &Path, live: &Live, count: usize) {
     let mut acp = Acp::start(agy, &live.workspace);
     let runtime = acp.child.id() as i32;
     let id = acp.ask(
@@ -775,15 +775,13 @@ fn overlap(agy: &Path, count: usize) {
         })
         .collect();
     for session in &sessions {
-        let text = whoami_prompt(&live);
+        let text = whoami_prompt(live);
         acp.ask(
             "session/prompt",
             json!({"sessionId":session,"prompt":[{"type":"text","text":text}]}),
         );
     }
-    told_apart(&live, runtime, count, &mut || {
-        acp.allow("agent-relay-probe")
-    });
+    told_apart(live, runtime, count, &mut || acp.allow("agent-relay-probe"));
 }
 
 /// Answers the hooks and tickets of `count` chats of `runtime` until each runs
@@ -807,7 +805,6 @@ fn told_apart(live: &Live, runtime: i32, count: usize, meanwhile: &mut dyn FnMut
     without.config_dir = live.config.config_dir.clone();
     without.set_helper(live.table.helper.clone());
 
-    let mut done = std::collections::HashSet::new();
     let mut callers: Vec<(i32, String)> = Vec::new();
     let until = Instant::now() + Duration::from_secs(180);
     while callers.len() < count && Instant::now() < until {
@@ -820,10 +817,12 @@ fn told_apart(live: &Live, runtime: i32, count: usize, meanwhile: &mut dyn FnMut
             let Ok(pid) = pid.parse::<i32>() else {
                 continue;
             };
-            if kind == "answer" || !done.insert(name.clone()) {
+            if kind == "answer" || kind.starts_with('.') {
                 continue;
             }
+            // Read once: the next round looks in the same folder.
             let text = std::fs::read_to_string(entry.path()).unwrap();
+            std::fs::remove_file(entry.path()).unwrap();
             match kind {
                 "call" => {
                     let input: Value = serde_json::from_str(&text).unwrap();
