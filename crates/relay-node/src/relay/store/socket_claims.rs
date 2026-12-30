@@ -104,6 +104,19 @@ impl HeldSocketClaims {
 }
 
 impl Store {
+    /// Retire the agent's pending answers and any in-flight undo authority
+    /// together. Re-enabling automatic replies must not revive old work.
+    pub(crate) fn retire_automatic_answers(&mut self, agent_id: &str) {
+        self.held_socket_claims
+            .held
+            .retain(|(agent, _), _| agent != agent_id);
+        for reply in self.replies.iter_mut().flatten() {
+            if reply.agent_id == agent_id {
+                reply.claimed = Some(true);
+            }
+        }
+    }
+
     /// Claims the automatic answer a socket send replaces, before the send.
     /// `reply_to` names the exact turn; a plain DM answers the latest
     /// injection from that endpoint, so repeated sends never consume an

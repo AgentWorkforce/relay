@@ -258,6 +258,32 @@ fn answers(core: &Core) -> Vec<Reply> {
 }
 
 #[tokio::test]
+async fn turning_automatic_answers_off_and_on_retires_a_held_claim() {
+    let h = Harness::start().await;
+    native(&h, CHAT, "native-a").await;
+    queue_answer(&h, "native-a", "peer", None);
+    let claim = h
+        .core
+        .claim_own_socket_reply("native-a", &Endpoint::Name("peer".into()), None)
+        .unwrap();
+    h.core
+        .set_reply_setting("native-a", Some(false))
+        .await
+        .unwrap();
+    h.core
+        .set_reply_setting("native-a", Some(true))
+        .await
+        .unwrap();
+    assert!(
+        !claim.release(),
+        "retired work cannot be restored by an old send"
+    );
+    assert_eq!(answers(&h.core)[0].claimed, Some(true));
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn native_authority_lost_after_the_claim_restores_only_this_sends_claim() {
     // (prior claim, a later send reaches the same answer, claimed after)
     for (prior, successor, claimed_after) in [
