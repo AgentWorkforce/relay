@@ -26,7 +26,12 @@ impl Core {
     /// Whether conversation `id` (listed as `candidate`) proved the address
     /// `key` names within [`PROOF_TTL`] and still has the agent it proved
     /// as a participant.
-    pub(super) fn proven(&self, key: &(String, String, String), id: &str, candidate: &Value) -> bool {
+    pub(super) fn proven(
+        &self,
+        key: &(String, String, String),
+        id: &str,
+        candidate: &Value,
+    ) -> bool {
         let state = self
             .messaging
             .lock()
@@ -278,7 +283,10 @@ impl Core {
             Endpoint::Name(name) => {
                 let conversations: Vec<Value> =
                     conversations.into_iter().map(|c| c.conversation).collect();
-                Ok((find_conversation(&conversations, &identity.name, name), None))
+                Ok((
+                    find_conversation(&conversations, &identity.name, name),
+                    None,
+                ))
             }
         }
     }

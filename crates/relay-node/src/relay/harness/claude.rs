@@ -64,7 +64,10 @@ pub use cli::{
     account_environment, arguments, first_message, log_state, registry_status, task_taken,
     LOGIN_OVERRIDES,
 };
-use cli::{apply_model_options, not_ready, read_from, read_head, session_log_state, LOG_HEAD, READY_TIMEOUT};
+use cli::{
+    apply_model_options, not_ready, read_from, read_head, session_log_state, LOG_HEAD,
+    READY_TIMEOUT,
+};
 
 pub const BUILTIN: Builtin = Builtin {
     descriptor: &DESCRIPTOR,

@@ -261,11 +261,7 @@ async fn call_messaging(
     })
 }
 
-async fn call_misc(
-    core: &Arc<Core>,
-    method: &str,
-    raw: Value,
-) -> Option<Result<Value, RpcError>> {
+async fn call_misc(core: &Arc<Core>, method: &str, raw: Value) -> Option<Result<Value, RpcError>> {
     Some(match method {
         method::SettingsGet::NAME => {
             answer::<method::SettingsGet, _>(raw, |_| async { settings_values(core.settings()) })

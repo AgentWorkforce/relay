@@ -193,16 +193,16 @@ impl Outbound {
         self.admit(&session.target.key())?;
         let lock = self.core.target_locks.get(&session.target.key());
         let _changing = lock.lock().await;
-        let (replacing, rotation_guard) = match self.prepare_connect_join_slot(&session, &req).await?
-        {
-            JoinSlot::AlreadyJoined(current) => {
-                return Ok(repeated_join(self.connect_join_result(&session, &current)));
-            }
-            JoinSlot::Proceed {
-                replacing,
-                rotation_guard,
-            } => (replacing, rotation_guard),
-        };
+        let (replacing, rotation_guard) =
+            match self.prepare_connect_join_slot(&session, &req).await? {
+                JoinSlot::AlreadyJoined(current) => {
+                    return Ok(repeated_join(self.connect_join_result(&session, &current)));
+                }
+                JoinSlot::Proceed {
+                    replacing,
+                    rotation_guard,
+                } => (replacing, rotation_guard),
+            };
         let joiner = self.core.plugins.connect_cloud.clone();
         // A room whose invitation advertises control-room-v1 is a
         // self-hosted Control room; any other keeps the hosted path below.
@@ -212,7 +212,9 @@ impl Outbound {
             let issuing_site = req.issuing_site.to_owned();
             tokio::task::spawn_blocking(move || joiner.invitation(&issuing_site, &id))
                 .await
-                .map_err(|_| crate::relay::connect::connect_internal_error("join", &req.requested_id))?
+                .map_err(|_| {
+                    crate::relay::connect::connect_internal_error("join", &req.requested_id)
+                })?
         };
         match invitation {
             Some(Err(error)) => Err(error),
@@ -361,8 +363,8 @@ impl Outbound {
                 "Use 2–48 lowercase letters, digits and single dashes.",
             ));
         }
-        let cloud_site =
-            (req.issuing_site != crate::relay::links::built_in_site_url()).then_some(req.issuing_site);
+        let cloud_site = (req.issuing_site != crate::relay::links::built_in_site_url())
+            .then_some(req.issuing_site);
         let request_hash = join_request_hash_at(
             cloud_site,
             &req.requested_id,

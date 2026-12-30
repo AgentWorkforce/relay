@@ -155,9 +155,17 @@ pub fn run(
         full_access,
         &runtime.join(format!("{launch_id}.devin.log")),
     )?;
-    let (session, alias) =
-        initialize_session(&rx, &mut input, options, directory, runtime, launch_id, build)?;
-    publish_record(runtime, launch_id, &session, provider.0.id(), &socket, executable)?;
+    let (session, alias) = initialize_session(
+        &rx, &mut input, options, directory, runtime, launch_id, build,
+    )?;
+    publish_record(
+        runtime,
+        launch_id,
+        &session,
+        provider.0.id(),
+        &socket,
+        executable,
+    )?;
     // Retain the identity record as evidence for an unreleased, ended worker.
     drive(&listener, &mut provider, &mut input, &rx, &session, &alias)
 }

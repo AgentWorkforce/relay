@@ -304,9 +304,10 @@ fn candidate_binding(
     // listens on its own home's `leader.sock`, read from its environment.
     let default_socket = grok::default_leader_socket(processes, pid);
     let socket_path = grok::leader_socket(&processes.arguments(pid), default_socket.as_deref())?;
-    let (Some(executable), Ok(socket)) =
-        (processes.executable(pid), fs::symlink_metadata(&socket_path))
-    else {
+    let (Some(executable), Ok(socket)) = (
+        processes.executable(pid),
+        fs::symlink_metadata(&socket_path),
+    ) else {
         return None;
     };
     let mut candidate = Binding {

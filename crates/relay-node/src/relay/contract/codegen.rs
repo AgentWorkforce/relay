@@ -20,12 +20,12 @@ mod schema;
 mod swift;
 
 use schema::{def, ensure, generator, topic_name, ty};
-use swift::{
-    swift_enum, swift_member, swift_name, swift_struct, swift_tagged, swift_type,
-    SWIFT_JSON_VALUE, UNKNOWN,
-};
 #[cfg(test)]
 use swift::camel;
+use swift::{
+    swift_enum, swift_member, swift_name, swift_struct, swift_tagged, swift_type, SWIFT_JSON_VALUE,
+    UNKNOWN,
+};
 
 /// The command that regenerates the checked-in files.
 pub const REGENERATE: &str = "crates/relay-node/scripts/generate-contract.sh";
@@ -156,9 +156,7 @@ impl Contract {
                     let def = def(name, schema)?;
                     if let Some(existing) = defs.get(name) {
                         ensure(existing == &def, || {
-                            format!(
-                                "{name} reads differently as a {mode} than as a result"
-                            )
+                            format!("{name} reads differently as a {mode} than as a result")
                         })?;
                     }
                     defs.insert(name.clone(), def);
@@ -207,10 +205,18 @@ impl Contract {
         let _ = writeln!(out, "}}\n");
         let _ = writeln!(out, "/// Every bridge method's wire name.");
         let _ = writeln!(out, "public enum CoreMethod {{");
-        let _ = writeln!(out, "    /// The JSON-RPC notification every event travels under.");
+        let _ = writeln!(
+            out,
+            "    /// The JSON-RPC notification every event travels under."
+        );
         let _ = writeln!(out, "    public static let event = \"{EVENT_METHOD}\"");
         for method in &self.methods {
-            let _ = writeln!(out, "    public static let {} = \"{}\"", swift_name(method.name), method.name);
+            let _ = writeln!(
+                out,
+                "    public static let {} = \"{}\"",
+                swift_name(method.name),
+                method.name
+            );
         }
         let _ = writeln!(out, "}}\n");
         out.push_str(SWIFT_JSON_VALUE);
@@ -252,7 +258,10 @@ impl Contract {
             out,
             "    /// The event `topic` carries, or nil for a topic or payload this build\n    /// does not read."
         );
-        let _ = writeln!(out, "    public static func decode(topic: String, data: Data) -> CoreEvent? {{");
+        let _ = writeln!(
+            out,
+            "    public static func decode(topic: String, data: Data) -> CoreEvent? {{"
+        );
         let _ = writeln!(out, "        let decoder = JSONDecoder()");
         let _ = writeln!(out, "        switch Topic(rawValue: topic) {{");
         for (topic, data) in &self.events {
@@ -272,7 +281,10 @@ impl Contract {
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "}}\n");
-        let _ = writeln!(out, "/// One typed call per method a pooled connection answers.");
+        let _ = writeln!(
+            out,
+            "/// One typed call per method a pooled connection answers."
+        );
         let _ = writeln!(out, "extension CoreClient {{");
         let calls: Vec<String> = self
             .methods
@@ -341,8 +353,7 @@ mod tests {
                     doc,
                     cases,
                     fallback,
-                } => swift_enum(&mut out, name, doc, cases, fallback, contract.open(name))
-                    .unwrap(),
+                } => swift_enum(&mut out, name, doc, cases, fallback, contract.open(name)).unwrap(),
                 Def::Tagged {
                     doc,
                     tag,

@@ -265,9 +265,7 @@ impl LocalSessions {
 
     fn local_activation_check(&self) -> impl Fn(&DiscoveredSession) -> bool + '_ {
         let claude_registry = claude::registry(&self.config.claude, &*self.scans);
-        move |session: &DiscoveredSession| {
-            self.session_locally_activates(session, &claude_registry)
-        }
+        move |session: &DiscoveredSession| self.session_locally_activates(session, &claude_registry)
     }
 
     fn session_locally_activates(

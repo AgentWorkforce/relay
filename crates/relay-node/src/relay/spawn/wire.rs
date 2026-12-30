@@ -39,11 +39,11 @@ mod advertisement;
 mod invoke;
 pub use action::*;
 pub use advertisement::*;
+pub(crate) use invoke::valid_name;
 pub use invoke::{
     delivery_agent, invoke, Invoke, ModelOptions, ReleaseRequest, SpawnRequest,
     LAUNCH_CREDENTIAL_PREFIX, MAX_TASK_BYTES,
 };
-pub(crate) use invoke::valid_name;
 
 /// The capacity this node offers. A bare `spawn` must never be advertised:
 /// Relaycast would pin every spawn in the workspace to this node.

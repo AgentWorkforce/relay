@@ -208,12 +208,7 @@ fn present(directory: &Path) -> std::collections::HashSet<String> {
         .collect()
 }
 
-fn copy_native_choice(
-    entry_path: &Path,
-    to: &Path,
-    file: &str,
-    uid: u32,
-) -> std::io::Result<()> {
+fn copy_native_choice(entry_path: &Path, to: &Path, file: &str, uid: u32) -> std::io::Result<()> {
     let Some(stem) = file.strip_suffix(".native-choice") else {
         return Ok(());
     };
@@ -337,8 +332,8 @@ fn move_queued(
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
-    use crate::relay::delivery::policy::MessageRef;
     use super::*;
+    use crate::relay::delivery::policy::MessageRef;
     use crate::relay::peer::current_uid;
     use crate::relay::process::{FakeProcess, FakeProcesses};
     use std::os::unix::fs::PermissionsExt;

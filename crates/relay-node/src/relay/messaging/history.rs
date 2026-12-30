@@ -172,14 +172,13 @@ impl Core {
         // The lookup's read of the newest page is the page asked for.
         let page = match newest.filter(|_| before.is_none()) {
             Some(page) => page,
-            None => {
-                self.person_read(
+            None => self
+                .person_read(
                     &scope,
                     sdk_gaps::dm_messages(&http, &selected, HISTORY_LIMIT, before),
                 )
                 .await
-                .map_err(|error| *error)?
-            }
+                .map_err(|error| *error)?,
         };
         // Reading the history is not reading it on Relaycast: an app that
         // follows a conversation in the background would mark it read on

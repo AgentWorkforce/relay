@@ -37,7 +37,10 @@ impl Relayfile {
 
     /// Where Relaycast posts the agent's thread replies so they go back to
     /// the provider, and the secret it signs them with.
-    pub(super) async fn writeback_secret(&self, channel: &str) -> Result<(String, Secret), RpcError> {
+    pub(super) async fn writeback_secret(
+        &self,
+        channel: &str,
+    ) -> Result<(String, Secret), RpcError> {
         let value = self
             .call(
                 "GET",

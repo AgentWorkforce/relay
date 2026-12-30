@@ -146,7 +146,13 @@ impl Core {
         let mut needs_probe: Option<bool> = None;
         for delivery in deliveries.into_iter().filter(|d| d.is_pending()) {
             let step = self
-                .process_connect_delivery(&session, &workspace, &mut acks, &mut needs_probe, delivery)
+                .process_connect_delivery(
+                    &session,
+                    &workspace,
+                    &mut acks,
+                    &mut needs_probe,
+                    delivery,
+                )
                 .await;
             if step == PollStep::Break {
                 break;

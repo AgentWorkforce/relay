@@ -34,13 +34,13 @@ use crate::relay::claude_settings::write_keeping_file;
 use crate::relay::existing_session::platform;
 #[cfg(test)]
 use discovery::decode_record;
-pub(crate) use discovery::{
-    is_opencode_process, open_database, plugin_candidate, plugin_marker, private_dir,
-    socket_identity,
-};
 pub use discovery::{
     archived_ids, binding, discover, holder, is_route_reference, needing_restart, open_processes,
     route_reference, HeldSession, Miss, OpenProcess,
+};
+pub(crate) use discovery::{
+    is_opencode_process, open_database, plugin_candidate, plugin_marker, private_dir,
+    socket_identity,
 };
 /// Whether `id` has the shape of an OpenCode session id the registry
 /// accepts, `ses_` and 4 to 128 letters or digits, as the plugin's

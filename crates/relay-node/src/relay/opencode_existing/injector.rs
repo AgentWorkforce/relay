@@ -493,7 +493,10 @@ impl OpenCodeInjector {
                 None,
                 Duration::from_secs(10),
             );
-            match user.as_ref().map(|user| (user.status, user.body.as_slice())) {
+            match user
+                .as_ref()
+                .map(|user| (user.status, user.body.as_slice()))
+            {
                 Some((401 | 403, _)) => return Outcome::InDoubt(Failure::AuthenticationRefused),
                 Some((200, body)) => match user_message_state(body, request, user_message_id) {
                     UserMessageState::Matched => return self.complete(request, user_message_id),

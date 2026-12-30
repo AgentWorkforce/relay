@@ -237,10 +237,7 @@ impl Core {
             for ((registration, observation), sample) in
                 registrations.iter().zip(observed).zip(idle_samples)
             {
-                if !current
-                    .iter()
-                    .any(|r| same_registration(r, registration))
-                {
+                if !current.iter().any(|r| same_registration(r, registration)) {
                     continue;
                 }
                 let (changed, transition, unfinished, idle_mark) = {
@@ -255,7 +252,13 @@ impl Core {
                 if let Some(mark) = idle_mark {
                     outcome.idle_leaders.push((registration.clone(), mark));
                 }
-                record_transition(&mut state, &mut outcome, registration, transition, unfinished);
+                record_transition(
+                    &mut state,
+                    &mut outcome,
+                    registration,
+                    transition,
+                    unfinished,
+                );
             }
         }
         let names: HashSet<&str> = current.iter().map(|r| r.name.as_str()).collect();
@@ -265,10 +268,7 @@ impl Core {
 
     /// Checks queued deliveries, releases gate registrations, records pending
     /// counts, and reports each agent seen to have ended unreleased.
-    async fn handle_ended_agents(
-        &self,
-        ended: Vec<(crate::relay::store::Registration, bool)>,
-    ) {
+    async fn handle_ended_agents(&self, ended: Vec<(crate::relay::store::Registration, bool)>) {
         let ledger = self.ledger();
         for (registration, turn_in_progress) in ended {
             // What it was sent and never took stays in its Relaycast queue.

@@ -4,19 +4,19 @@ mod deliver;
 mod deliver_guard;
 mod format;
 
-use super::policy::Delivery;
 #[cfg(test)]
 use super::policy::injected_text;
+use super::policy::Delivery;
 #[cfg(test)]
 use super::Retry;
 use super::{DeliveryOutcome, DeliveryState};
-#[cfg(test)]
-use format::requester_native_input;
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::daemon::Core;
 use crate::relay::spawn::drive::OwnerReply;
 use crate::relay::store::Registration;
 use crate::relay::workspace::Secret;
+#[cfg(test)]
+use format::requester_native_input;
 use std::sync::{Arc, MutexGuard, PoisonError};
 #[cfg(test)]
 use std::time::{Duration, Instant};

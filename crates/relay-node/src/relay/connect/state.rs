@@ -4,7 +4,9 @@ use super::ledger::{
 };
 use super::lifecycle::CONNECT_EXPIRY_GRACE_MS;
 use super::session::{ConnectSession, SavedClaim};
-use super::state_records::{left_seat_key, ControlSend, JoinAttempt, LeftSeat, OriginGate, CONNECT_LEAVES_BOUND};
+use super::state_records::{
+    left_seat_key, ControlSend, JoinAttempt, LeftSeat, OriginGate, CONNECT_LEAVES_BOUND,
+};
 use super::types::log_safe;
 use crate::platform::fs::{create_private_dir, write_atomic_outcome, AtomicWriteError};
 use crate::relay::store::Target;

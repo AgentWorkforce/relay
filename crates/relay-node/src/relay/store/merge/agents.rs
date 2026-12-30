@@ -148,8 +148,7 @@ pub(super) fn merge_agents(
     theirs: &Store,
     retired_owner_inputs: Option<&BTreeSet<String>>,
 ) -> (Vec<Registration>, BTreeMap<String, Secret>) {
-    let (base_names, ours_names, theirs_names) =
-        (names_of(base), names_of(ours), names_of(theirs));
+    let (base_names, ours_names, theirs_names) = (names_of(base), names_of(ours), names_of(theirs));
     let (base_agents, ours_agents, theirs_agents) =
         (agents_of(base), agents_of(ours), agents_of(theirs));
     let base_by_name = by_name(&base_agents);

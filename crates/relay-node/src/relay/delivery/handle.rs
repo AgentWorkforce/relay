@@ -146,8 +146,12 @@ impl Core {
         let outcome = self
             .deliver_session_text(registration, delivery, prepared.text, prepared.source)
             .await;
-        if self.defer_uncertain_native_attempt(registration, delivery, &outcome, input_text.is_some())
-        {
+        if self.defer_uncertain_native_attempt(
+            registration,
+            delivery,
+            &outcome,
+            input_text.is_some(),
+        ) {
             return;
         }
         self.apply_handle_outcome(
@@ -533,5 +537,4 @@ impl Core {
         }
         false
     }
-
 }

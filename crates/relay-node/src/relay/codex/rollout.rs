@@ -8,8 +8,8 @@
 
 mod files;
 mod input_receipt;
-pub(crate) use files::{durable_history, DurableHistory};
 pub use files::rollout_path;
+pub(crate) use files::{durable_history, DurableHistory};
 pub(crate) use input_receipt::consumed_input;
 
 use super::CodexConfig;

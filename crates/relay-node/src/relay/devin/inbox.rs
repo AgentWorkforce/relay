@@ -28,36 +28,36 @@ pub(super) mod test_sync;
 mod types;
 
 pub(super) use claim::claim_in;
+pub(super) use claim::claim_origin_if;
 pub use claim::{
     claim_exact, claim_exact_if, delivered, in_doubt, submitted, submitted_if, undelivered,
 };
-pub(super) use claim::claim_origin_if;
-use claim::{publish_record, transition};
 #[cfg(test)]
 use claim::{claim_nonce, claim_using, create_claim_file};
-pub(super) use deferral::{confirm_unwritten_claim, defer_origin_if};
-pub(super) use deferral::{DeferralFailure, DeferralPhase};
+use claim::{publish_record, transition};
 pub use deferral::defer_unsubmitted;
+pub(super) use deferral::{confirm_unwritten_claim, defer_origin_if};
 #[cfg(test)]
 use deferral::{restore_claim_fence, restore_claim_fence_using, RollbackFailure};
-pub use observe::observe_claim;
-pub(super) use observe::{observe_source_locked, settle_hook};
+pub(super) use deferral::{DeferralFailure, DeferralPhase};
 #[cfg(test)]
 use observe::observe;
+pub use observe::observe_claim;
+pub(super) use observe::{observe_source_locked, settle_hook};
 pub(super) use origin::{retained_exact, staged_origin, StagedOrigin};
-pub use storage::pending_exact;
-pub(super) use storage::{capacity_outcome, route_lock, staged_exact};
 #[cfg(test)]
 use storage::capacity_locked;
+pub use storage::pending_exact;
+pub(super) use storage::{capacity_outcome, route_lock, staged_exact};
 use storage::{
     claim_count, journal_lock, open_record, private_dir, prune_settled, read_record, staged_paths,
     staged_text,
 };
 #[cfg(test)]
 use storage::{private_dir_with, rollback_temporary_name};
+use types::{awaiting_submission, hash, invalid, name_matches, submission_expired, Record, State};
 pub(super) use types::{body_digest, staged_body_matches, MAX_TEXT};
 pub use types::{message_file, Claim, Consumer, ProcessBirth, Receipt};
-use types::{awaiting_submission, hash, invalid, name_matches, submission_expired, Record, State};
 
 const CLAIMED: &str = "claimed";
 const MAX_RECORD: u64 = MAX_TEXT * 6 + 4096;

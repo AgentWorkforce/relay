@@ -13,7 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn native_submission_allowed(core: &Core, account: &CloudAccount, canonical: &Registration) -> bool {
+fn native_submission_allowed(
+    core: &Core,
+    account: &CloudAccount,
+    canonical: &Registration,
+) -> bool {
     core.native_account_current(account)
         && core.native_continuation_registration(canonical).as_ref() == Some(canonical)
         && core.native_managed_binding_current(canonical)

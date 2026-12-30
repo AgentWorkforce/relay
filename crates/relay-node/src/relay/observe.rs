@@ -16,7 +16,9 @@ use crate::relay::observer;
 use crate::relay::paths::{self, CorePaths};
 use crate::relay::protocol::MAX_FRAME_BYTES;
 use anyhow::Result;
-use link::{AbortOnDrop, Finder, Link, Missing, Source, Waiting, ANSWER_WITHIN, LOOK_EVERY, LOOK_RARELY};
+use link::{
+    AbortOnDrop, Finder, Link, Missing, Source, Waiting, ANSWER_WITHIN, LOOK_EVERY, LOOK_RARELY,
+};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
@@ -201,7 +203,11 @@ impl Observe {
             } else {
                 retry
             };
-            if self.pause_while_answering(delay, &mut requests).await.is_err() {
+            if self
+                .pause_while_answering(delay, &mut requests)
+                .await
+                .is_err()
+            {
                 return Ok(());
             }
             if !waiting_for_restart {

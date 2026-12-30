@@ -221,11 +221,8 @@ pub fn plugins_with_options(
         relay_send_socket: &relay_send_socket,
         probe_alias,
     };
-    let stop_hook_settings = setup::build_stop_hook_settings(
-        &hook_ctx,
-        stop_hook_inbox.clone(),
-        home_hooks.clone(),
-    );
+    let stop_hook_settings =
+        setup::build_stop_hook_settings(&hook_ctx, stop_hook_inbox.clone(), home_hooks.clone());
     // Claude Code SessionStart hook (`claude::session_hook`), on by default
     // after sign-in unless the person chose Off.
     let session_hook_settings = setup::build_session_hook_settings(&hook_ctx);

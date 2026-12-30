@@ -63,8 +63,7 @@ impl Core {
             Err(escalation) => return Some(escalation),
         };
         let _sending = Sending(reference.clone());
-        let bodies =
-            build_inbox_bodies(registration, asked, token, &asker, &key, total);
+        let bodies = build_inbox_bodies(registration, asked, token, &asker, &key, total);
         let (sent, outcome) = tokio::sync::oneshot::channel::<Vec<Filed>>();
         let (keep, kept) = tokio::sync::oneshot::channel::<()>();
         // Filed together, apart from this call. The filing keeps what it

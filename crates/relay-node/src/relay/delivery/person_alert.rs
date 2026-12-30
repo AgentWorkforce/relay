@@ -304,12 +304,7 @@ impl Core {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .person_alerts
-            .admit(
-            &identity.agent_id,
-            sender,
-            message_id,
-            now_ms(),
-        );
+            .admit(&identity.agent_id, sender, message_id, now_ms());
         match admission {
             Admission::Notify => {
                 let body = body_preview(message["text"].as_str().unwrap_or_default());

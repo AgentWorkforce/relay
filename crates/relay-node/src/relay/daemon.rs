@@ -39,12 +39,12 @@ use tokio::sync::{mpsc, watch};
 mod core_state;
 pub mod key_rotation;
 mod lifecycle;
-pub use lifecycle::{
-    serve, serve_with, set_plugin_builder, BoundSocket, InstanceLock, PluginBuilder, StopSignals,
-};
 pub(crate) use lifecycle::stop_on_signals;
 #[cfg(test)]
 use lifecycle::{own_defaults, OwnDefaults};
+pub use lifecycle::{
+    serve, serve_with, set_plugin_builder, BoundSocket, InstanceLock, PluginBuilder, StopSignals,
+};
 mod plugins;
 pub use plugins::{
     AccountPlugin, CallContext, ConnectSeats, ConnectionCaller, ExternalCaller, MethodExtension,
@@ -427,7 +427,6 @@ impl Core {
         crate::relay::settings_watch::attach_plugins(&core);
         (core, signal_rx)
     }
-
 }
 
 #[cfg(target_os = "macos")]

@@ -77,11 +77,10 @@ impl Outbound {
         self.admit(&session.target.key())?;
         let fields = payload(request, Purpose::Json)?;
         let raw = Value::Object(fields);
-        let approved_id = crate::relay::person_guard::redeem_agent_end_for_session(
-            &self.core, &session, &raw,
-        )
-        .await
-        .map_err(|error| OutboundError::new(403, "end_refused", error.message))?;
+        let approved_id =
+            crate::relay::person_guard::redeem_agent_end_for_session(&self.core, &session, &raw)
+                .await
+                .map_err(|error| OutboundError::new(403, "end_refused", error.message))?;
         let name = raw["name"]
             .as_str()
             .ok_or_else(|| OutboundError::new(400, "invalid_end", "Name the agent to end."))?;

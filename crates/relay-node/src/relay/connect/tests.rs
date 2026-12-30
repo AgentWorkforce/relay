@@ -1,4 +1,6 @@
-use super::client::{control_room_availability, join_at, site_invitation, CloudJoinClient, ConnectJoinClient};
+use super::client::{
+    control_room_availability, join_at, site_invitation, CloudJoinClient, ConnectJoinClient,
+};
 use super::control::{ControlInvitation, ControlJoin, ControlRoomSeat};
 use super::ledger::{
     connect_handoff_ttl_ms, FailedOutcome, HandledOutcome, PendingAction, PendingDeliveryKind,
@@ -88,13 +90,7 @@ impl Injector for RecordingInjector {
             .push((target.clone(), message_id.into()));
     }
 
-    fn reply_hint(
-        &self,
-        _: &Target,
-        _: Option<&str>,
-        _: Option<&str>,
-        _: &str,
-    ) -> Option<String> {
+    fn reply_hint(&self, _: &Target, _: Option<&str>, _: Option<&str>, _: &str) -> Option<String> {
         None
     }
 
@@ -140,8 +136,7 @@ fn connect_reply_commands_quote_the_socket_and_encode_the_sender() {
     )
     .unwrap();
     assert!(
-        claude
-            .contains(" connect-send --socket '/tmp/Relay Socket'\"'\"'s/run.sock' --to host "),
+        claude.contains(" connect-send --socket '/tmp/Relay Socket'\"'\"'s/run.sock' --to host "),
         "{claude}"
     );
     assert!(claude.ends_with(" --body 'your reply']"), "{claude}");
@@ -181,9 +176,9 @@ fn mac_codex_reply_uses_probe_and_the_exact_socket() {
     assert!(hint.starts_with("[reply: "));
     assert!(!hint.contains(" | "));
     assert!(hint.ends_with(" --body 'your reply']"));
-    assert!(hint.contains(
-        " connect-send --socket '/tmp/Relay Socket'\"'\"'s/run.sock' --to host.o_k "
-    ));
+    assert!(
+        hint.contains(" connect-send --socket '/tmp/Relay Socket'\"'\"'s/run.sock' --to host.o_k ")
+    );
     assert!(!hint.contains("socket-request"));
     assert!(!hint.contains("curl"));
     // A name that could break the hint gets no probe command at all.
@@ -360,9 +355,7 @@ fn join_request_fingerprints_keep_secrets_out_of_persisted_state() {
 
 /// A loopback site answering one GET by path from `routes` (a bare 404
 /// page for any other path); returns its origin and the path asked.
-fn site_by_path(
-    routes: Vec<(String, u16, String)>,
-) -> (String, std::thread::JoinHandle<String>) {
+fn site_by_path(routes: Vec<(String, u16, String)>) -> (String, std::thread::JoinHandle<String>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -429,8 +422,8 @@ fn a_self_hosted_rooms_state_is_read_from_its_json_invitation() {
         matches!(answer.unwrap(), ConnectAvailability::Gone { code, .. } if code == "connect_ended")
     );
     assert_eq!(asked, invitation);
-    let expired = json!({"connect_id": id, "protocol": "control-room-v1", "state": "expired"})
-        .to_string();
+    let expired =
+        json!({"connect_id": id, "protocol": "control-room-v1", "state": "expired"}).to_string();
     let (answer, _) = ask(vec![(invitation.clone(), 200, expired)]);
     assert!(
         matches!(answer.unwrap(), ConnectAvailability::Gone { code, .. } if code == "connect_expired")
@@ -492,8 +485,7 @@ fn a_join_declares_that_connect_presence_follows_the_session() {
 #[test]
 fn join_timeouts_are_explicitly_safe_to_retry() {
     assert_eq!(CONNECT_JOIN_TIMEOUT, Duration::from_secs(45));
-    let error =
-        join_transport_error("https://api.example.test/x", cloud_http::RawError::TimedOut);
+    let error = join_transport_error("https://api.example.test/x", cloud_http::RawError::TimedOut);
     assert_eq!(error.status, 504);
     assert_eq!(error.code, "connect_join_timeout");
     assert!(error.message.contains("safe to retry"));

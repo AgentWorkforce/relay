@@ -137,7 +137,11 @@ impl Core {
             .is_err()
     }
 
-    async fn read_final_answer(&self, registration: &Registration, reply: &Reply) -> Option<String> {
+    async fn read_final_answer(
+        &self,
+        registration: &Registration,
+        reply: &Reply,
+    ) -> Option<String> {
         let injector = self.plugins.injector.clone();
         let registered = registration.clone();
         let reference = reply.message_ref();

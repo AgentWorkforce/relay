@@ -54,9 +54,9 @@ mod daemon;
 pub(crate) mod runtimes;
 mod sessions;
 mod spawn;
-pub use daemon::{codex_daemon_possible, managed_daemon_executable, CodexDaemon};
 #[cfg(test)]
 use daemon::daemon_start_problem;
+pub use daemon::{codex_daemon_possible, managed_daemon_executable, CodexDaemon};
 pub(super) const SESSIONS: &dyn super::runtime::BuiltinSessions = &sessions::Sessions;
 
 pub const BUILTIN: Builtin = Builtin {

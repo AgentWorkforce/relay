@@ -41,7 +41,9 @@ fn recipient_error() -> OutboundError {
     )
 }
 
-fn parse_send_request<'a>(request: &'a Map<String, Value>) -> Result<ParsedSend<'a>, OutboundError> {
+fn parse_send_request<'a>(
+    request: &'a Map<String, Value>,
+) -> Result<ParsedSend<'a>, OutboundError> {
     if request.contains_key("from") {
         return Err(OutboundError::new(
             400,
@@ -370,21 +372,27 @@ impl Outbound {
                 )
                 .await
             }
-            SendDestination::Direct(endpoint) => match (dispatch.reply_to, dispatch.attachments.is_empty()) {
-                (Some(parent), _) => client::reply(base, &token, parent, dispatch.text, key).await,
-                (None, true) => client::send_dm(base, &token, endpoint, dispatch.text, key).await,
-                (None, false) => {
-                    client::send_dm_with_attachments(
-                        base,
-                        &token,
-                        endpoint,
-                        dispatch.text,
-                        dispatch.attachments,
-                        key,
-                    )
-                    .await
+            SendDestination::Direct(endpoint) => {
+                match (dispatch.reply_to, dispatch.attachments.is_empty()) {
+                    (Some(parent), _) => {
+                        client::reply(base, &token, parent, dispatch.text, key).await
+                    }
+                    (None, true) => {
+                        client::send_dm(base, &token, endpoint, dispatch.text, key).await
+                    }
+                    (None, false) => {
+                        client::send_dm_with_attachments(
+                            base,
+                            &token,
+                            endpoint,
+                            dispatch.text,
+                            dispatch.attachments,
+                            key,
+                        )
+                        .await
+                    }
                 }
-            },
+            }
         }
     }
 

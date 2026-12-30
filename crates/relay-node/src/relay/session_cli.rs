@@ -305,9 +305,9 @@ impl SessionCommand {
                 owner_approval,
                 session_token,
             } => send_arguments(recipient, reply_to, thread, owner_approval, session_token),
-            SessionCommand::Agents | SessionCommand::Whoami | SessionCommand::AskOwnerQuestion { .. } => {
-                Vec::new()
-            }
+            SessionCommand::Agents
+            | SessionCommand::Whoami
+            | SessionCommand::AskOwnerQuestion { .. } => Vec::new(),
             SessionCommand::End { name, approval_ref } => {
                 vec![name.as_str(), "--approval-ref", approval_ref.as_str()]
             }

@@ -199,11 +199,9 @@ async fn try_deliveries(
         .map_err(|error| DeliveryAttempt::Fatal(OutboundError::relaycast(&error)))?;
     match http.get(path, None, None).await {
         Ok(snapshot) => Ok(snapshot),
-        Err(error) if error.is_auth_rejection() => {
-            Err(DeliveryAttempt::AuthRejected(OutboundError::relaycast(
-                &error,
-            )))
-        }
+        Err(error) if error.is_auth_rejection() => Err(DeliveryAttempt::AuthRejected(
+            OutboundError::relaycast(&error),
+        )),
         Err(error) => {
             let error = OutboundError::relaycast(&error);
             if error.status != 404 {

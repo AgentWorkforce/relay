@@ -324,12 +324,7 @@ impl LocalSessions {
         (table.process(pid) == Some(caller)).then_some(row)
     }
 
-    pub(super) fn codex_hook_turn_matches_impl(
-        &self,
-        pid: i32,
-        thread: &str,
-        turn: &str,
-    ) -> bool {
+    pub(super) fn codex_hook_turn_matches_impl(&self, pid: i32, thread: &str, turn: &str) -> bool {
         let Some(path) = self
             .codex_config_for(thread)
             .and_then(|config| codex::rollout::rollout_path(&config, thread))

@@ -24,7 +24,12 @@ fn is_retryable_waiting(outcome: &InjectOutcome) -> bool {
     )
 }
 
-fn begin_dispatch(path: &Path, key: &str, id: &str, owner: &Option<String>) -> Result<bool, String> {
+fn begin_dispatch(
+    path: &Path,
+    key: &str,
+    id: &str,
+    owner: &Option<String>,
+) -> Result<bool, String> {
     journal::edit(path, |store| {
         let entry = store
             .entry(key, id)
@@ -46,7 +51,10 @@ fn dispatch_state(result: &Result<bool, TurnError>) -> State {
 }
 
 impl CodexRouter {
-    pub(super) fn submit_native(&self, req: &NativeSubmission<'_>) -> Result<InjectOutcome, String> {
+    pub(super) fn submit_native(
+        &self,
+        req: &NativeSubmission<'_>,
+    ) -> Result<InjectOutcome, String> {
         if let Some(early) = self.check_initial_admission(req)? {
             return Ok(early);
         }

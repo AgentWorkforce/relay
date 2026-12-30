@@ -36,10 +36,10 @@ mod windows;
 pub use held::{attributable, held, held_by};
 #[cfg(test)]
 pub(crate) use windows::windows_argv;
+use windows::windows_hook_shell;
 pub(crate) use windows::windows_key;
 #[cfg(any(windows, test))]
 pub(crate) use windows::{windows_agy_install, windows_in_install};
-use windows::windows_hook_shell;
 
 /// The platform whose install layout and hook launch the proof follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

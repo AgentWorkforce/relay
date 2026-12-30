@@ -263,7 +263,11 @@ impl Core {
         // whether or not the list names it.
         let from_requester = relayed && crate::relay::spawn::from_requester(registration, delivery);
         let leader = self
-            .classify_leader_sender(registration, delivery, relayed && !native && !from_requester)
+            .classify_leader_sender(
+                registration,
+                delivery,
+                relayed && !native && !from_requester,
+            )
             .await;
         let teammate = relayed
             && !native
@@ -398,7 +402,8 @@ impl Core {
         text: &str,
     ) {
         if !self.owner_delegate_lapsed(&delivery.id, text)
-            || super::super::policy::owner_delegate_name(text).as_deref() != delivery.sender.as_deref()
+            || super::super::policy::owner_delegate_name(text).as_deref()
+                != delivery.sender.as_deref()
             || !self.owner_route_absent(registration).await
         {
             return;

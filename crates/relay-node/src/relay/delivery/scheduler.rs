@@ -49,7 +49,11 @@ impl<'a> PollLanes<'a> {
             && self.consumptions_finished
     }
 
-    fn restart_due(&mut self, core: &'a Arc<Core>, present: Vec<(Registration, Secret, WorkspaceScope)>) {
+    fn restart_due(
+        &mut self,
+        core: &'a Arc<Core>,
+        present: Vec<(Registration, Secret, WorkspaceScope)>,
+    ) {
         // A held Connect read can outlive a full heartbeat
         // interval. Keep due presence and refusal work moving,
         // refreshing registrations after archives/removals.

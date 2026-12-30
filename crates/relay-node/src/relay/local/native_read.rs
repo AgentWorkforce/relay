@@ -45,8 +45,11 @@ impl LocalSessions {
         ) {
             return None;
         }
-        let turn_id =
-            codex::app_server::watch::consuming_turn(&read_caller.thread, &read_caller.call, &witness)?;
+        let turn_id = codex::app_server::watch::consuming_turn(
+            &read_caller.thread,
+            &read_caller.call,
+            &witness,
+        )?;
         // Preserve all original kernel identities and the helper's actual
         // executable/argv across the watcher wait. Stdio and unknown turns
         // intentionally have no consumption proof.
@@ -130,7 +133,8 @@ impl LocalSessions {
 }
 
 fn same_helper_executable(helper_executable: &Path, helper: &Path) -> bool {
-    helper_executable == helper || same_file::is_same_file(helper_executable, helper).unwrap_or(false)
+    helper_executable == helper
+        || same_file::is_same_file(helper_executable, helper).unwrap_or(false)
 }
 
 fn caller_still_unchanged(
@@ -145,8 +149,8 @@ fn caller_still_unchanged(
     let processes_match = table.process(pid) == Some(caller.process)
         && table.process(spawned.pid) == Some(spawned)
         && table.process(server.pid) == Some(server);
-    let server_matches =
-        table.executable(server.pid).as_deref() == Some(executable) && table.is_trusted_codex(executable);
+    let server_matches = table.executable(server.pid).as_deref() == Some(executable)
+        && table.is_trusted_codex(executable);
     let helper_matches = table.arguments(pid) == caller.argv
         && table.executable(pid).as_deref() == Some(caller.helper_executable.as_path())
         && table.is_trusted_native_read_helper(pid, helper);

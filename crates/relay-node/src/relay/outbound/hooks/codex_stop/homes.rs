@@ -83,8 +83,8 @@ struct Fixture {
 }
 
 fn fixture() -> Result<Fixture, String> {
-    let temp =
-        tempfile::tempdir().map_err(|error| format!("the system temp folder is writable: {error}"))?;
+    let temp = tempfile::tempdir()
+        .map_err(|error| format!("the system temp folder is writable: {error}"))?;
     let home = std::fs::canonicalize(temp.path())
         .map_err(|error| format!("the temp folder was just created: {error}"))?;
     let (codex, second) = (home.join(".codex"), home.join(".codex-2"));
@@ -93,8 +93,9 @@ fn fixture() -> Result<Fixture, String> {
             .map_err(|error| format!("the test owns its new temp folder: {error}"))?;
     }
     let config = Config {
-        paths: CorePaths::for_socket(home.join("core.sock"))
-            .map_err(|error| format!("a socket in the test's own temp folder is allowed: {error}"))?,
+        paths: CorePaths::for_socket(home.join("core.sock")).map_err(|error| {
+            format!("a socket in the test's own temp folder is allowed: {error}")
+        })?,
         home: home.clone(),
         app_data_dir: home.join("data"),
         env: BTreeMap::new(),

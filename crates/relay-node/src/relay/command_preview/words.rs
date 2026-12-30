@@ -144,7 +144,14 @@ impl<'a> WordScanner<'a> {
         true
     }
 
-    fn track_program(&mut self, core: &str, lower: &str, raw: &str, starts_nested: bool, quoted_end: bool) {
+    fn track_program(
+        &mut self,
+        core: &str,
+        lower: &str,
+        raw: &str,
+        starts_nested: bool,
+        quoted_end: bool,
+    ) {
         if self.new_segment || starts_nested {
             let candidate = lower.rsplit('/').next().unwrap_or_default().to_string();
             let assignment = core.contains('=') && !core.starts_with('-');
@@ -169,9 +176,7 @@ impl<'a> WordScanner<'a> {
         if matches!(lower, "set" | "config" | "configure") {
             self.sets_value = true;
         }
-        if raw.ends_with(';')
-            || matches!(raw, "&&" | "||" | "|" | ";" | "&")
-            || raw.ends_with("&&")
+        if raw.ends_with(';') || matches!(raw, "&&" | "||" | "|" | ";" | "&") || raw.ends_with("&&")
         {
             self.new_segment = true;
             self.quoted_boundary = quoted_end;
@@ -266,8 +271,7 @@ fn word_hard_limit(text: &str, word: &Word, region_ends: &[usize]) -> usize {
         && bytes
             .get(region_ends[word.range.start] + 1)
             .is_some_and(|b| {
-                !b.is_ascii_whitespace()
-                    && !matches!(b, b';' | b'|' | b'&' | b')' | b'<' | b'>')
+                !b.is_ascii_whitespace() && !matches!(b, b';' | b'|' | b'&' | b')' | b'<' | b'>')
             });
     if joined {
         text.len()
@@ -309,7 +313,13 @@ pub(super) fn words(text: &str, spans: &mut Vec<Range<usize>>) {
             state.new_segment = true;
             continue;
         }
-        state.track_program(core, &lower, raw, starts_nested, quoted_map[word.range.end - 1]);
+        state.track_program(
+            core,
+            &lower,
+            raw,
+            starts_nested,
+            quoted_map[word.range.end - 1],
+        );
         assignments(text, word, script, hard, spans);
         headers(text, word, &words[index + 1..], spans);
         state.apply_flag_rules(text, word, core, &lower, hard, spans);

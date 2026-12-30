@@ -73,7 +73,11 @@ impl V2Http<'_> {
         }
     }
 
-    fn create_session(&self, ctx: &RequestContext<'_>, body: Option<&[u8]>) -> Option<HttpResponse> {
+    fn create_session(
+        &self,
+        ctx: &RequestContext<'_>,
+        body: Option<&[u8]>,
+    ) -> Option<HttpResponse> {
         let request: Value = serde_json::from_slice(body?).ok()?;
         let mut create = json!({
             "location": {"directory": ctx.directory.to_str()?},
@@ -151,7 +155,14 @@ impl V2Http<'_> {
         let mut newest_first: Vec<Value> = Vec::new();
         let mut url = ctx.api(&format!("/session/{id}/message?order=desc&limit={PAGE}"));
         for _ in 0..PAGES {
-            let answer = self.send("GET", &url, ctx.authorization, ctx.directory, None, ctx.timeout)?;
+            let answer = self.send(
+                "GET",
+                &url,
+                ctx.authorization,
+                ctx.directory,
+                None,
+                ctx.timeout,
+            )?;
             if answer.status != 200 {
                 return Some(answer);
             }

@@ -100,11 +100,9 @@ impl Outbound {
         .await
         {
             Ok(sent) => Ok(sent),
-            Err(error) => {
-                Err(self
-                    .handle_hosted_connect_send_error(joined, name, key, error)
-                    .await)
-            }
+            Err(error) => Err(self
+                .handle_hosted_connect_send_error(joined, name, key, error)
+                .await),
         }
     }
 
@@ -138,14 +136,17 @@ impl Outbound {
         if matches!(
             error,
             relaycast::RelayError::Api {
-                status: 404 | 410, ..
+                status: 404 | 410,
+                ..
             }
         ) {
             self.close_connect_serialized(joined, "connect_ended").await;
             return OutboundError::new(410, "connect_ended", "This Connect expired or ended.");
         }
         if error.is_auth_rejection() {
-            return self.handle_hosted_connect_auth_rejection(joined, &error).await;
+            return self
+                .handle_hosted_connect_auth_rejection(joined, &error)
+                .await;
         }
         if error.status().is_none() {
             crate::relay::connect::log_connect_failure(

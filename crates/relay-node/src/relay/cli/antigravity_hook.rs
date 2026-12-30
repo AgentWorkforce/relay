@@ -112,9 +112,9 @@ fn transcript_snapshot(value: &Value, wait: bool) -> Option<(std::path::PathBuf,
 }
 
 fn transcript_changed(transcript: &Option<(std::path::PathBuf, u64)>) -> bool {
-    transcript
-        .as_ref()
-        .is_some_and(|(path, start_len)| std::fs::metadata(path).is_ok_and(|m| m.len() != *start_len))
+    transcript.as_ref().is_some_and(|(path, start_len)| {
+        std::fs::metadata(path).is_ok_and(|m| m.len() != *start_len)
+    })
 }
 
 fn poll_timeout(event: &str, wait: bool, remaining: Duration) -> Duration {

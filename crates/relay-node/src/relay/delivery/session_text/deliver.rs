@@ -207,8 +207,13 @@ impl Core {
                     .await
             };
             return Some(
-                self.deliver_mobile_turn(registration, delivery, &text, source == InputSource::Owner)
-                    .await,
+                self.deliver_mobile_turn(
+                    registration,
+                    delivery,
+                    &text,
+                    source == InputSource::Owner,
+                )
+                .await,
             );
         }
         if source != InputSource::Owner {

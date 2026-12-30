@@ -114,11 +114,7 @@ impl<'a> HomeSet<'a> {
     }
 
     /// Proves which shared home holds `thread`, recording it in `index`.
-    pub(in crate::relay::local) fn prove(
-        &self,
-        index: &CodexHomeIndex,
-        thread: &str,
-    ) -> HomeProof {
+    pub(in crate::relay::local) fn prove(&self, index: &CodexHomeIndex, thread: &str) -> HomeProof {
         let hint = index.get(thread);
         if let Some(HomeKey::Home(home)) = &hint {
             if self.other(home).is_none() {
@@ -314,6 +310,8 @@ fn prove_none_found(hint: Option<HomeKey>, unreadable: &[HomeKey]) -> HomeProof 
 fn archived_ids_in_home(config: &CodexConfig, unhinted: &[&Target]) -> Option<HashSet<String>> {
     match catalog_missing(config)? {
         true => Some(HashSet::new()),
-        false => codex::threads::archived_ids_checked(config, unhinted.iter().map(|t| t.id.as_str())),
+        false => {
+            codex::threads::archived_ids_checked(config, unhinted.iter().map(|t| t.id.as_str()))
+        }
     }
 }

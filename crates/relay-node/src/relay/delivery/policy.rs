@@ -5,8 +5,12 @@ mod attachment;
 mod authority;
 pub mod frame;
 mod integration_event;
-pub use attachment::{attachment_list, format_size, with_attachments, Attachment, MAX_ATTACHMENTS};
 pub(crate) use attachment::is_plain_id;
+pub use attachment::{attachment_list, format_size, with_attachments, Attachment, MAX_ATTACHMENTS};
+pub(crate) use authority::{
+    as_worded_before, as_worded_now, delegate_approval_line, owner_delegate_name,
+    unverified_approval_line, with_owner_delegate_line_again, with_unverified_approval_line,
+};
 pub use authority::{
     delegate_framed, delegate_line, leader_framed, leader_line, owner_authority_framed,
     owner_delegate_framed, owner_delegate_line, owner_display, owner_framed, with_delegate_line,
@@ -14,10 +18,6 @@ pub use authority::{
     without_delegate_line, without_leader_line, without_owner_delegate_line, DELEGATE_LINE_END,
     DELEGATE_LINE_END_CONFIG, DELEGATE_LINE_START, MAX_OWNER_DISPLAY, OWNER_AUTHORITY_LINE,
     OWNER_DELEGATE_LINE_START, OWNER_LINE,
-};
-pub(crate) use authority::{
-    as_worded_before, as_worded_now, delegate_approval_line, owner_delegate_name,
-    unverified_approval_line, with_owner_delegate_line_again, with_unverified_approval_line,
 };
 #[cfg(test)]
 use authority::{
@@ -475,8 +475,6 @@ pub fn injected_text(
     };
     frame::closed(&head, &body, &reference, &delivery.attachments)
 }
-
-
 
 /// `value` on one line: brackets become parentheses, control, format and
 /// line-separator characters become spaces, and whitespace runs collapse.

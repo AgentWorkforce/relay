@@ -87,12 +87,12 @@ pub use hints::{fetch_hint, reply_hint, reply_hint_with_token};
 pub use http::payload;
 pub(crate) use identity::with_send_token;
 pub use session_routes::SESSION_ROUTES;
+#[cfg(test)]
+use socket::http_response;
 use socket::{
     accept_loop, answers, owned_socket, private_directory, read_request, remove_pointer,
     remove_socket, write_error, write_pointer, write_response, Identity,
 };
-#[cfg(test)]
-use socket::http_response;
 pub(crate) use socket_path::is_development;
 #[cfg(test)]
 use socket_path::socket_for;

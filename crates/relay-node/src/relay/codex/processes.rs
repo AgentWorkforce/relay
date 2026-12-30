@@ -16,13 +16,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod hosts;
+pub(super) use hosts::is_stdio_app_server;
 pub use hosts::{
     app_server_login_problem, codex_app_executable, conductor_executable, drains_queue,
     is_codex_app_codex, is_conductor_codex, is_paseo_codex, is_proxied_app_server,
     is_terminal_codex, paseo_threads, running_app_server_executable, running_app_server_in,
     running_executable,
 };
-pub(super) use hosts::is_stdio_app_server;
 #[cfg(test)]
 use hosts::{
     is_orca_codex, is_windows_orca_codex, is_windows_orca_daemon_host, outer_app_bundle,

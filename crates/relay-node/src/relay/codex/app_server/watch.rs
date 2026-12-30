@@ -477,10 +477,7 @@ pub(crate) fn arm_answer(thread: &str, turn: &str, message_id: &str, request_id:
 
 /// Take advisory deltas for the exact request. An ingress must authorize its
 /// consumer separately; this internal seam cannot publish to a person.
-#[expect(
-    dead_code,
-    reason = "awaiting the caller-scoped Cloud stream ingress"
-)]
+#[expect(dead_code, reason = "awaiting the caller-scoped Cloud stream ingress")]
 pub(crate) fn take_answer(
     thread: &str,
     turn: &str,

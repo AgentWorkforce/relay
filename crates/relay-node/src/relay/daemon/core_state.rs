@@ -115,7 +115,11 @@ impl Core {
         }
     }
 
-    pub(super) fn report_relaycast_backoff(&self, workspace: &WorkspaceScope, notice: &BackoffNotice) {
+    pub(super) fn report_relaycast_backoff(
+        &self,
+        workspace: &WorkspaceScope,
+        notice: &BackoffNotice,
+    ) {
         self.hub
             .activity(Level::Warning, notice.message(workspace.label()));
     }

@@ -178,8 +178,7 @@ fn dispatch_entry(entry: &Entry, request: &SendRequest<'_>) -> Result<Receipt, S
         .load(request.agent)
         .map_err(|_| SendError::Storage)?;
     let still_bound = state.pending.is_none()
-        && state.approved_enrollment_ref.as_deref()
-            == Some(entry.approved_enrollment_ref.as_str())
+        && state.approved_enrollment_ref.as_deref() == Some(entry.approved_enrollment_ref.as_str())
         && state.incarnation.as_ref().is_some_and(|i| {
             i.id == entry.incarnation_id
                 && i.workspace_id == entry.intent.workspace_id

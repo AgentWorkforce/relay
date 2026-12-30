@@ -65,7 +65,12 @@
 
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::client;
+#[cfg(test)]
+use crate::relay::cloud_session::{CloudAccount, CloudError};
+use crate::relay::contract::directory::MessagingOwner;
 use crate::relay::daemon::Core;
+#[cfg(test)]
+use crate::relay::links::Endpoint;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::sdk_gaps;
 use crate::relay::state::Listing;
@@ -74,11 +79,6 @@ use crate::relay::workspace::{Secret, Workspace};
 #[cfg(test)]
 use serde_json::json;
 use serde_json::Value;
-#[cfg(test)]
-use crate::relay::cloud_session::{CloudAccount, CloudError};
-use crate::relay::contract::directory::MessagingOwner;
-#[cfg(test)]
-use crate::relay::links::Endpoint;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -112,17 +112,17 @@ mod owner;
 mod send;
 mod state;
 
-pub use binding::{endpoint_binding, threaded};
 use binding::may_prove;
+pub use binding::{endpoint_binding, threaded};
 pub use conversations::{direct_conversations, find_conversation};
-pub use state::{gate_person_name, DirectMessage, MessagingState, PersonIdentity, LISTING_TTL};
+#[cfg(test)]
+use state::LISTING_KEPT;
 use state::{
     account_key, gate_identity_error, is_identity_workspace, paused, person_channel,
     person_gate_waiting, person_workspace_scope, sign_in_required, stored_workspace_of, text,
     workspace_changed, Checked, Listed, ListingKey, Proven, DETAILS_KEPT, PAUSED,
 };
-#[cfg(test)]
-use state::LISTING_KEPT;
+pub use state::{gate_person_name, DirectMessage, MessagingState, PersonIdentity, LISTING_TTL};
 
 #[cfg(test)]
 mod tests {

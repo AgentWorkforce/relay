@@ -375,7 +375,6 @@ impl Journal {
                 && matches!(entry.state, State::Queued { until } if until > now)
         })
     }
-
 }
 
 fn cancel(entry: &mut Entry) {

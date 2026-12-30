@@ -66,11 +66,7 @@ pub(super) fn pinned_directory(
 }
 
 /// Every directory the registration was pinned to, newest first.
-fn pinned_directories(
-    config: &PiConfig,
-    uid: u32,
-    registration: &Registration,
-) -> Vec<PathBuf> {
+fn pinned_directories(config: &PiConfig, uid: u32, registration: &Registration) -> Vec<PathBuf> {
     let mut directories: Vec<_> = rebind::chain(config, uid, registration)
         .into_iter()
         .map(|pin| pin.directory)

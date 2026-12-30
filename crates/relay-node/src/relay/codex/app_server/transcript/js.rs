@@ -244,7 +244,9 @@ fn decode_hex_escape(chars: &[char], at: usize) -> Option<(char, usize)> {
     if hex.len() != 2 {
         return None;
     }
-    let decoded = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)?;
+    let decoded = u32::from_str_radix(&hex, 16)
+        .ok()
+        .and_then(char::from_u32)?;
     Some((decoded, at + 2))
 }
 

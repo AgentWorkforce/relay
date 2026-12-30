@@ -246,9 +246,7 @@ impl Core {
             ));
         }
         let available = self.plugins.spawner.available().contains(&request.harness);
-        let (account, account_label) = self
-            .resolve_spawn_account(link, request, available)
-            .await?;
+        let (account, account_label) = self.resolve_spawn_account(link, request, available).await?;
         if self
             .store
             .read(|store| store.registrations.iter().any(|r| r.name == request.name))
@@ -321,9 +319,10 @@ impl Core {
         });
         let resolved = match &requested {
             None => None,
-            Some(requested) => self
-                .lookup_spawn_account(request, requested, available)
-                .await?,
+            Some(requested) => {
+                self.lookup_spawn_account(request, requested, available)
+                    .await?
+            }
         };
         // A harness whose default login cannot host an agent is admitted
         // only for a spawn naming a shared login that can; one without an

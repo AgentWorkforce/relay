@@ -1,8 +1,6 @@
 //! Settings-file targeting, transactional editing, backup, and rollback.
 
-use super::{
-    permissions, rollback::store_planned, ClaudeSessionHookSettings, BACKUP_SUFFIX,
-};
+use super::{permissions, rollback::store_planned, ClaudeSessionHookSettings, BACKUP_SUFFIX};
 use crate::relay::claude_settings::{
     claude_settings_edit_lock, resolve_symlinks, write_keeping_file, ClaudeSettings,
 };
@@ -295,7 +293,9 @@ impl ClaudeSessionHookSettings {
         };
         let normal = permissions::without_empty(value);
         match serde_json::from_slice::<Value>(&original) {
-            Ok(saved) if !self.holds_ours(&saved) && permissions::without_empty(&saved) == normal => {
+            Ok(saved)
+                if !self.holds_ours(&saved) && permissions::without_empty(&saved) == normal =>
+            {
                 write_keeping_file(resolved, None, &original, BACKUP_SUFFIX, 0o600)
                     .map_err(|_| Self::fail(resolved, "cannot be restored"))?;
                 spent.push(backup);

@@ -93,15 +93,11 @@ fn decode_session_update(value: &Value) -> Event {
         ],
     );
     match update_kind.as_deref() {
-        Some("user_message_chunk") => {
-            text_at(value, &[&["params", "update", "content", "text"]]).map_or(
-                Event::Other,
-                |text| Event::Echoed {
-                    session_id: text_at(value, &[&["params", "sessionId"]]),
-                    text,
-                },
-            )
-        }
+        Some("user_message_chunk") => text_at(value, &[&["params", "update", "content", "text"]])
+            .map_or(Event::Other, |text| Event::Echoed {
+                session_id: text_at(value, &[&["params", "sessionId"]]),
+                text,
+            }),
         Some("agent_message_chunk") => text_at(
             value,
             &[

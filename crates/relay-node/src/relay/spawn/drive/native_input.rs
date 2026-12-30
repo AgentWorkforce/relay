@@ -254,8 +254,14 @@ impl Core {
             None
         } else {
             Some(
-                self.attest_owner_bot_expiry(registration, delivery, &account, generation, selected)
-                    .await?,
+                self.attest_owner_bot_expiry(
+                    registration,
+                    delivery,
+                    &account,
+                    generation,
+                    selected,
+                )
+                .await?,
             )
         };
         let authority = Authority {
@@ -292,7 +298,9 @@ impl Core {
         let record = sdk_gaps::get_agent(&http, &owner.name)
             .await
             .map_err(|_| Failure::Waiting("Waiting to verify the owner's immutable identity."))?
-            .ok_or(Failure::Waiting("Waiting for the owner's immutable identity."))?;
+            .ok_or(Failure::Waiting(
+                "Waiting for the owner's immutable identity.",
+            ))?;
         let exact_owner = owner.base_url == registration.base_url
             && record["id"].as_str() == Some(owner.agent_id.as_str());
         if !self.native_input_account_current(account, generation) {
@@ -384,9 +392,9 @@ impl Core {
                     ))
                 }
             }
-            OwnerInputVerdict::NotOwner => {
-                Err(Failure::NotOwner("The platform verified this is an ordinary peer."))
-            }
+            OwnerInputVerdict::NotOwner => Err(Failure::NotOwner(
+                "The platform verified this is an ordinary peer.",
+            )),
             OwnerInputVerdict::Unsupported if selected => {
                 if self.native_input_confirmed(registration, delivery) {
                     Err(Failure::Waiting(

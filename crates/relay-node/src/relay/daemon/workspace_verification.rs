@@ -27,11 +27,11 @@ impl Core {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| {
-            RpcError::new(
-                ErrorKind::NotSignedIn,
-                "No Agent Relay workspace key was found.",
-            )
-        })?;
+                RpcError::new(
+                    ErrorKind::NotSignedIn,
+                    "No Agent Relay workspace key was found.",
+                )
+            })?;
         if workspace.is_gate_only() {
             return self.verify_gate_workspace(&workspace).await;
         }

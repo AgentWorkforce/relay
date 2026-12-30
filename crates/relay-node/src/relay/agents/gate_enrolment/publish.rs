@@ -102,10 +102,7 @@ impl Core {
             // Worked out before the lock is taken; an earlier wait still
             // running is never shortened by a later, shorter answer.
             let until = wait_until(retry_after.unwrap_or(RENEW_RETRY));
-            let mut renewals = self
-                .gate_renewals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut renewals = self.gate_renewals.lock().unwrap_or_else(|e| e.into_inner());
             keep_later(&mut renewals.patch_not_before, base, until);
         }
         result.map(drop).map_err(|error| match error {

@@ -80,8 +80,7 @@ impl Core {
         let Some((registration, token)) = credential else {
             return;
         };
-        if registration.base_url != attempt.base_url
-            || registration.target.id != attempt.session_id
+        if registration.base_url != attempt.base_url || registration.target.id != attempt.session_id
         {
             return;
         }
@@ -134,7 +133,8 @@ impl Core {
         if !matches!(discovery, Ok(true)) {
             return;
         }
-        let result = sdk_gaps::settle_native_delivery(&http, &attempt.delivery_id, acceptance).await;
+        let result =
+            sdk_gaps::settle_native_delivery(&http, &attempt.delivery_id, acceptance).await;
         self.observe_relaycast_write_result(scope, &result);
         if result.is_ok_and(|record| confirms_attempt(&record, attempt)) {
             self.mark_native_settlement_confirmed(attempt);

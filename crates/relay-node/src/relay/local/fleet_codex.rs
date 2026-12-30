@@ -250,8 +250,7 @@ fn codex_sqlite_home_from_env(
     match table.environment_var(pid, "CODEX_SQLITE_HOME") {
         Some(raw) if !raw.trim().is_empty() => {
             let path = PathBuf::from(raw.trim());
-            if !path.is_absolute()
-                || fleet_worker_name(table, pid).as_deref() != Some(worker_name)
+            if !path.is_absolute() || fleet_worker_name(table, pid).as_deref() != Some(worker_name)
             {
                 return Err(FleetCodexBindingError::Refused(
                     "The fleet Codex process has an invalid CODEX_SQLITE_HOME.".into(),

@@ -26,17 +26,19 @@ mod probe;
 mod self_hosted;
 mod send;
 
-use host::{complete_create, complete_end, complete_extend, discard_if_gone, save, HostServices, LiveHost};
+use host::{
+    complete_create, complete_end, complete_extend, discard_if_gone, save, HostServices, LiveHost,
+};
 #[cfg(test)]
 use host::{mcp_result, tool_result};
+#[cfg(test)]
+use probe::{
+    connect_data_dir, connect_session_socket, connect_socket, existing_socket, local_connect_state,
+    probe_ready, running_socket, LocalState,
+};
 use probe::{
     connect_directory, ensure_probe, join, join_with, private_directory, private_file,
     private_options, socket_call, socket_call_with_headers,
-};
-#[cfg(test)]
-use probe::{
-    connect_data_dir, connect_session_socket, connect_socket, existing_socket,
-    local_connect_state, probe_ready, running_socket, LocalState,
 };
 
 #[derive(Subcommand)]
@@ -333,7 +335,8 @@ fn run_end_command(
     saved: Option<HostState>,
     force: bool,
 ) -> Result<Value> {
-    let mut state = saved.ok_or_else(|| error("This coding session has no hosted Connect room."))?;
+    let mut state =
+        saved.ok_or_else(|| error("This coding session has no hosted Connect room."))?;
     let ended = complete_end(path, &mut state, force, &mut LiveHost(socket))?;
     // Never leave a different room the host joined after leaving
     // its own room. Terminal reconciliation may already have left.

@@ -166,7 +166,10 @@ fn macos_rollout_birth_ns(path: &Path) -> Option<i128> {
 /// held thread. Age is `birth_ns` from the open inode, not a fresh lookup
 /// of the path. A tie, a lock with no rollout, or a rollout with no birth
 /// time is `None`.
-pub(super) fn oldest_held_rollout(locked: &BTreeSet<String>, files: &[OpenedFile]) -> Option<String> {
+pub(super) fn oldest_held_rollout(
+    locked: &BTreeSet<String>,
+    files: &[OpenedFile],
+) -> Option<String> {
     let mut born_at = BTreeMap::<String, i128>::new();
     for file in files {
         let Some(thread) = rollout_thread_of_path(&file.path) else {

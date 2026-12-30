@@ -82,7 +82,8 @@ fn paseo_session_for_pid(table: &dyn ProcessTable, uid: u32, pid: i32) -> Option
         return None;
     }
     let agent_id = table.environment_var(pid, "PASEO_AGENT_ID")?;
-    let cwd = crate::relay::paseo::normalize_directory(&table.environment_var(pid, "PASEO_AGENT_CWD")?);
+    let cwd =
+        crate::relay::paseo::normalize_directory(&table.environment_var(pid, "PASEO_AGENT_CWD")?);
     if !Path::new(&cwd).is_absolute() {
         return None;
     }

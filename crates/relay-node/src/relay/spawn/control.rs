@@ -2,11 +2,11 @@
 //! This is deliberately not an HTTP proxy: callers supply no URL, token, headers or output schema.
 use crate::relay::contract::spawn_control::*;
 use crate::relay::contract::{answer, method};
+#[cfg(test)]
+use crate::relay::daemon::SpawnRequest;
 use crate::relay::daemon::{
     CallContext, ConnectionCaller, Core, ExternalCaller, SpawnCall, SpawnCallers,
 };
-#[cfg(test)]
-use crate::relay::daemon::SpawnRequest;
 use crate::relay::diagnostic_http::HttpClient;
 use crate::relay::protocol::{ErrorKind, RefusalReason, RpcError};
 use crate::relay::sdk_gaps;
@@ -20,17 +20,17 @@ mod claims;
 mod release;
 mod targets;
 
-use actions::{invocation, invoke};
-use release::release;
-use targets::{targets, with_own_accounts};
-#[cfg(test)]
-use actions::{error_code, local_spawn_identity, receipt, session_provenance};
-#[cfg(test)]
-use release::{release_target, release_target_ownership, ReleaseOwnership};
 #[cfg(test)]
 use crate::relay::workspace::KeyKind;
 #[cfg(test)]
+use actions::{error_code, local_spawn_identity, receipt, session_provenance};
+use actions::{invocation, invoke};
+use release::release;
+#[cfg(test)]
+use release::{release_target, release_target_ownership, ReleaseOwnership};
+#[cfg(test)]
 use targets::target;
+use targets::{targets, with_own_accounts};
 
 pub(crate) async fn call(
     core: &Arc<Core>,

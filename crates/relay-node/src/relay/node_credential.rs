@@ -147,9 +147,7 @@ pub fn rejects(kind: KeyKind, error: &RelayError) -> bool {
 /// Refuses to build a client that would send a node-scoped credential
 /// anywhere but a Control broker (`…/relay-node`): such a call is not
 /// available, and the credential never reaches Relaycast.
-pub(crate) fn check_destination(
-    options: &ClientOptions,
-) -> Result<(), Box<RelayError>> {
+pub(crate) fn check_destination(options: &ClientOptions) -> Result<(), Box<RelayError>> {
     if !options.api_key.trim_start().starts_with(NODE_KEY_PREFIX) {
         return Ok(());
     }

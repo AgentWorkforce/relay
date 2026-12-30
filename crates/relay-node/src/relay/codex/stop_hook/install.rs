@@ -434,7 +434,9 @@ impl CodexStopHookSettings {
             }
             // An earlier build copied a file that already held this
             // hook: the copy has nothing the file does not.
-            Ok(saved) if self.holds_ours(&saved) && self.without_ours(saved.clone()).0 == *value => {
+            Ok(saved)
+                if self.holds_ours(&saved) && self.without_ours(saved.clone()).0 == *value =>
+            {
                 let _ = std::fs::remove_file(&backup);
                 Ok(None)
             }

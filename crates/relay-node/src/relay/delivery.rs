@@ -545,10 +545,10 @@ mod interval_tests {
     use super::*;
 
     use crate::relay::daemon::Config;
-    use crate::relay::push::PushState;
-    use crate::relay::store::{SessionKind, Target};
     use crate::relay::paths::CorePaths;
+    use crate::relay::push::PushState;
     use crate::relay::push::PushTiming;
+    use crate::relay::store::{SessionKind, Target};
 
     #[test]
     fn queue_poll_cadence_is_per_registration_push_state() {

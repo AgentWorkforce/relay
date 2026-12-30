@@ -141,11 +141,13 @@ fn is_redirection_step(word: &str) -> Option<usize> {
         return None;
     }
     // Skip `<file` or `< file` leading redirections before the command word.
-    Some(if matches!(op, "<" | ">" | ">>" | "<<<" | "<>" | "<&" | ">&") {
-        2
-    } else {
-        1
-    })
+    Some(
+        if matches!(op, "<" | ">" | ">>" | "<<<" | "<>" | "<&" | ">&") {
+            2
+        } else {
+            1
+        },
+    )
 }
 
 /// Split a shell command line on unquoted `;`, `|`, `&`, or `\n` separators so

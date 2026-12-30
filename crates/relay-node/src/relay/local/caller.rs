@@ -21,7 +21,11 @@ fn is_codex_executable_name(table: &dyn ProcessTable, pid: i32) -> bool {
         .is_some_and(|exe| exe.file_stem().is_some_and(|name| name == "codex"))
 }
 
-fn refused_walk(pid: i32, code: &'static str, result: Result<Target, CallerMiss>) -> Result<Target, CallerMiss> {
+fn refused_walk(
+    pid: i32,
+    code: &'static str,
+    result: Result<Target, CallerMiss>,
+) -> Result<Target, CallerMiss> {
     result.inspect_err(|_| crate::relay::diagnostics::attribution_refused(pid, code))
 }
 
@@ -103,9 +107,7 @@ impl LocalSessions {
         // `GROK_SESSION_ID`, the way Codex gives `CODEX_THREAD_ID`. It
         // decides alone, once the process is proven to run under a Grok
         // leader of this user and Grok lists that session.
-        if let Some(result) =
-            self.resolve_grok_tag(pid, opencode_nearest, devin_nearest, &claude)
-        {
+        if let Some(result) = self.resolve_grok_tag(pid, opencode_nearest, devin_nearest, &claude) {
             return result;
         }
         // One Grok leader can hold several sessions, and without
@@ -395,13 +397,21 @@ impl LocalSessions {
         self.codex_resume_target(frame.pid, process)
     }
 
-    fn muse_walk_target(&self, pid: i32, process: ProcessInfo) -> Option<Result<Target, CallerMiss>> {
+    fn muse_walk_target(
+        &self,
+        pid: i32,
+        process: ProcessInfo,
+    ) -> Option<Result<Target, CallerMiss>> {
         let table = &*self.table;
         if !self.config.muse_open || !crate::relay::muse::is_muse_process(table, process.pid) {
             return None;
         }
-        let session =
-            crate::relay::muse::session_for_pid(&self.config.muse, table, self.config.uid, process.pid);
+        let session = crate::relay::muse::session_for_pid(
+            &self.config.muse,
+            table,
+            self.config.uid,
+            process.pid,
+        );
         let same = table.process(process.pid) == Some(process);
         let found = session
             .filter(|_| same)

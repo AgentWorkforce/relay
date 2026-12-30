@@ -196,10 +196,7 @@ impl Core {
     /// without a gate, so this does nothing there.
     pub(crate) async fn retry_gate_cleanups(&self) {
         let due: Vec<GateCleanup> = {
-            let mut cleanups = self
-                .gate_cleanups
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut cleanups = self.gate_cleanups.lock().unwrap_or_else(|e| e.into_inner());
             if cleanups.is_empty() {
                 return;
             }

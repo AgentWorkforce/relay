@@ -228,11 +228,7 @@ fn apply_legacy_webhook(registration: &mut Registration, record: &Value) {
     }
 }
 
-fn apply_legacy_integrations(
-    store: &mut Store,
-    integrations: Map<String, Value>,
-    workspace: &str,
-) {
+fn apply_legacy_integrations(store: &mut Store, integrations: Map<String, Value>, workspace: &str) {
     for (session, records) in integrations {
         let Some(index) = registration_index(store, &session) else {
             continue;
@@ -251,7 +247,8 @@ fn apply_legacy_integration(
     workspace: &str,
     own_channel: &str,
 ) {
-    let (Some(provider), Some(resource)) = (record["provider"].as_str(), record["resource"].as_str())
+    let (Some(provider), Some(resource)) =
+        (record["provider"].as_str(), record["resource"].as_str())
     else {
         return;
     };

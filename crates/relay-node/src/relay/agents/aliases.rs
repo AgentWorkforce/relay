@@ -186,7 +186,13 @@ impl Core {
         Ok((Some(result?), true))
     }
 
-    async fn undo_rename_alias(&self, base_url: &str, key: &Secret, gate: bool, alias: &AgentAlias) {
+    async fn undo_rename_alias(
+        &self,
+        base_url: &str,
+        key: &Secret,
+        gate: bool,
+        alias: &AgentAlias,
+    ) {
         if gate {
             self.undo_gate_enrolment(base_url, &alias.token, &alias.name, &alias.agent_id)
                 .await;
@@ -201,10 +207,11 @@ impl Core {
         raw_new_name: &str,
         expected: Option<&crate::relay::automatic_edit::AutomaticEdit>,
     ) -> Result<Renamed, RpcError> {
-        let (snapshot, new_name) = match self.validate_rename_target(name, raw_new_name, expected)? {
-            RenamePlan::Unchanged(renamed) => return Ok(renamed),
-            RenamePlan::Proceed(registration, new_name) => (registration, new_name),
-        };
+        let (snapshot, new_name) =
+            match self.validate_rename_target(name, raw_new_name, expected)? {
+                RenamePlan::Unchanged(renamed) => return Ok(renamed),
+                RenamePlan::Proceed(registration, new_name) => (registration, new_name),
+            };
         let lock = self.target_locks.get(&snapshot.target.key());
         let Ok(_changing) = lock.try_lock() else {
             return Err(busy());

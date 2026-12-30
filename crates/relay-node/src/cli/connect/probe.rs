@@ -474,7 +474,12 @@ pub(super) fn ensure_probe(home: &Path, start: bool, joining: bool) -> Result<Pa
     ))
 }
 
-pub(super) fn join(socket: &Path, link: &str, name: Option<&str>, claim: Option<&str>) -> Result<Value> {
+pub(super) fn join(
+    socket: &Path,
+    link: &str,
+    name: Option<&str>,
+    claim: Option<&str>,
+) -> Result<Value> {
     join_with(socket, link, name, claim.map(|claim| ("host_claim", claim)))
 }
 

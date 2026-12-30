@@ -14,34 +14,34 @@ mod registry;
 mod runtime_dir;
 mod system_runtime;
 
-pub use registry::{ManagedAuthority, ManagedBinding, ManagedLaunch};
+#[cfg(test)]
+use registry::digest;
 use registry::{
     decode_registry, legacy_bindings, printable, private_create, private_open, registry_version,
     seal, Record, Registry, SealedRecord, LEGACY_REGISTRY_VERSION, REGISTRY_FILE, REGISTRY_VERSION,
 };
-#[cfg(test)]
-use registry::digest;
-pub(crate) use runtime_dir::{grok_socket_path, private_short_runtime_dir};
-use runtime_dir::{grok_socket_id, managed_label, short_runtime_dir, sweep_grok_runtime_dir};
+pub use registry::{ManagedAuthority, ManagedBinding, ManagedLaunch};
 #[cfg(test)]
 use runtime_dir::{
     grok_leader_arguments, prepare_private_runtime_dir, spawn_detached, unix_socket_path_fits,
 };
-pub use system_runtime::ManagedRuntime;
-use system_runtime::SystemManagedRuntime;
+use runtime_dir::{grok_socket_id, managed_label, short_runtime_dir, sweep_grok_runtime_dir};
+pub(crate) use runtime_dir::{grok_socket_path, private_short_runtime_dir};
 #[cfg(test)]
 use system_runtime::GrokInspector;
+pub use system_runtime::ManagedRuntime;
+use system_runtime::SystemManagedRuntime;
 
 use crate::relay::claude::AgentEnvironment;
+use crate::relay::existing_session;
 use crate::relay::existing_session::platform::{self, DirBuilderExt, MetadataExt};
+#[cfg(test)]
+use crate::relay::existing_session::{grok, Provider, Transport};
+use crate::relay::opencode_existing;
 use crate::relay::peer::current_uid;
 use crate::relay::process::ProcessTable;
 use crate::relay::sessions::DiscoveredSession;
 use crate::relay::store::{random_hex, SessionKind, Target};
-use crate::relay::existing_session;
-#[cfg(test)]
-use crate::relay::existing_session::{grok, Provider, Transport};
-use crate::relay::opencode_existing;
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::collections::HashSet;

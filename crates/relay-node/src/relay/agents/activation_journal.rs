@@ -73,7 +73,8 @@ impl Core {
         let scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
         if !self.relaycast_write_allowed(&scope) {
             return Some(
-                "Relaycast writes to the workspace are paused after an earlier failure.".to_string(),
+                "Relaycast writes to the workspace are paused after an earlier failure."
+                    .to_string(),
             );
         }
         // A pending Desktop owner pauses before admission. A gate 401

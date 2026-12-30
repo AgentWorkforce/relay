@@ -2,7 +2,10 @@
 
 use super::*;
 
-fn validate_relink_current(current: &Registration, expected: &Registration) -> Result<(), RpcError> {
+fn validate_relink_current(
+    current: &Registration,
+    expected: &Registration,
+) -> Result<(), RpcError> {
     let unchanged = current.agent_id == expected.agent_id
         && current.base_url == expected.base_url
         && current.workspace_key == expected.workspace_key
@@ -33,10 +36,9 @@ fn registration_still_held_in_store(
         .is_some_and(|(current, _)| current.base_url == registration.base_url)
         || (!is_relink
             && registration.gate.is_none()
-            && store
-                .registrations
-                .iter()
-                .any(|current| current.base_url == registration.base_url && current.answers_to(agent_name)))
+            && store.registrations.iter().any(|current| {
+                current.base_url == registration.base_url && current.answers_to(agent_name)
+            }))
 }
 
 fn persist_registration_in_store(
@@ -132,11 +134,7 @@ impl Core {
             // there is no workspace key to register with.
             Some(gate_url) => {
                 let (issued, enrolment) = self
-                    .enrol_at_gate(
-                        gate_url,
-                        name,
-                        owner.map(|owner| owner.user_id.as_str()),
-                    )
+                    .enrol_at_gate(gate_url, name, owner.map(|owner| owner.user_id.as_str()))
                     .await?;
                 let agent = crate::relay::sdk_gaps::RegisteredAgent {
                     // relaygate's answer names no agent: it is the name asked for.
@@ -232,13 +230,7 @@ impl Core {
         is_relink: bool,
     ) {
         if self.store.read(|store| {
-            registration_still_held_in_store(
-                store,
-                registration,
-                &agent.id,
-                &agent.name,
-                is_relink,
-            )
+            registration_still_held_in_store(store, registration, &agent.id, &agent.name, is_relink)
         }) {
             return;
         }
@@ -288,8 +280,9 @@ impl Core {
             .register_remote_identity(&request, owner.as_ref(), repository.as_deref())
             .await?;
         let registration = self.build_registration_record(&request, &agent, gate);
-        let same_owner =
-            request.relink.is_none_or(|(_, owner)| self.agent_owner().as_ref() == Some(owner));
+        let same_owner = request
+            .relink
+            .is_none_or(|(_, owner)| self.agent_owner().as_ref() == Some(owner));
         let saved = self.store.update_latest(|store| {
             persist_registration_in_store(
                 store,

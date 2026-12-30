@@ -234,16 +234,8 @@ fn only_chat_matching(
     open.extend_from_slice(ctx.contested);
     let slack = record_slack_ms(ctx.table.start_clock());
     let started = ctx.started.ok_or(Miss::Unproven)?;
-    let found = only_chat_to_start(
-        ctx.config,
-        ctx.kind,
-        open,
-        ctx.held,
-        started,
-        slack,
-        is_its,
-    )
-    .and_then(|sid| ctx.held.contains(&sid).then_some(sid).ok_or(Miss::Unproven));
+    let found = only_chat_to_start(ctx.config, ctx.kind, open, ctx.held, started, slack, is_its)
+        .and_then(|sid| ctx.held.contains(&sid).then_some(sid).ok_or(Miss::Unproven));
     // A chat whose transcript is gone had nothing to start as far as this
     // look can tell, but an earlier one saw that it did.
     let readable = ctx.contested.iter().all(|sid| {

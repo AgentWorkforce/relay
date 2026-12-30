@@ -50,7 +50,9 @@ impl LocalSessions {
             return Some(several_targets(self.antigravity_held(table, current, uid)));
         }
         if cursor_cli::editor::is_editor_host(table, current) {
-            return Some(several_targets(self.cursor_editor_held(table, current, uid)));
+            return Some(several_targets(
+                self.cursor_editor_held(table, current, uid),
+            ));
         }
         if crate::relay::opencode::is_opencode_process(table, current) {
             return Some(several_targets(self.opencode_held(current)));
@@ -65,10 +67,15 @@ impl LocalSessions {
     }
 
     fn antigravity_held(&self, table: &dyn ProcessTable, current: i32, uid: u32) -> Vec<Target> {
-        crate::relay::antigravity::proof::attributable(&self.config.antigravity, table, current, uid)
-            .into_iter()
-            .map(|sid| Target::new(SessionKind::Antigravity, sid))
-            .collect()
+        crate::relay::antigravity::proof::attributable(
+            &self.config.antigravity,
+            table,
+            current,
+            uid,
+        )
+        .into_iter()
+        .map(|sid| Target::new(SessionKind::Antigravity, sid))
+        .collect()
     }
 
     fn cursor_editor_held(&self, table: &dyn ProcessTable, current: i32, uid: u32) -> Vec<Target> {

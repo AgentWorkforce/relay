@@ -97,7 +97,10 @@ pub(super) enum PollOutcome {
 }
 
 #[cfg(unix)]
-pub(super) fn classify_poll_result(ready: libc::c_int, left: Duration) -> std::io::Result<PollOutcome> {
+pub(super) fn classify_poll_result(
+    ready: libc::c_int,
+    left: Duration,
+) -> std::io::Result<PollOutcome> {
     if ready > 0 {
         return Ok(PollOutcome::Ready);
     }

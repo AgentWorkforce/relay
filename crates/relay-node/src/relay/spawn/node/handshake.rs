@@ -6,8 +6,8 @@ use super::enroll::{
     RENAME_UNAVAILABLE,
 };
 use super::enrollment::{forget, node_file, save, Enrollment};
-use super::{wire, NodeConfig, NodeHost, NodeInfo, NodeLink};
 use super::wire::NodeIdentity;
+use super::{wire, NodeConfig, NodeHost, NodeInfo, NodeLink};
 use crate::relay::sdk_gaps;
 use crate::relay::store::random_uuid;
 use crate::relay::workspace::Secret;

@@ -105,8 +105,7 @@ fn durable_history_for_app_server(
     let Ok(home) = codex::stop_hook::trust::live::process_home(table, app_server_pid, None) else {
         return codex::rollout::DurableHistory::Uninspectable;
     };
-    let Ok(sqlite_home) =
-        codex::stop_hook::trust::live::sqlite_home(table, app_server_pid, &home)
+    let Ok(sqlite_home) = codex::stop_hook::trust::live::sqlite_home(table, app_server_pid, &home)
     else {
         return codex::rollout::DurableHistory::Uninspectable;
     };

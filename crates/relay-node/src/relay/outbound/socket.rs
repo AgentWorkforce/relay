@@ -18,7 +18,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Reads one HTTP/1.1 request; `None` when the peer closed without one (a
 /// liveness probe).
-pub(super) async fn read_request(stream: &mut CoreStream) -> Result<Option<Request>, OutboundError> {
+pub(super) async fn read_request(
+    stream: &mut CoreStream,
+) -> Result<Option<Request>, OutboundError> {
     let mut data = Vec::new();
     let Some(header_end) = read_request_head(stream, &mut data).await? else {
         return Ok(None);
@@ -70,7 +72,9 @@ async fn read_request_head(
     }
 }
 
-fn parse_request_head(head: &str) -> Result<(String, &str, HashMap<String, String>), OutboundError> {
+fn parse_request_head(
+    head: &str,
+) -> Result<(String, &str, HashMap<String, String>), OutboundError> {
     let mut lines = head.split("\r\n");
     let first = lines.next().unwrap_or_default();
     let parts: Vec<&str> = first.split_whitespace().collect();
@@ -157,11 +161,7 @@ pub(super) async fn write_response_after(
 
 /// One complete HTTP/1.1 response; `Retry-After` only when the failure
 /// named one, so a caller backs off as long as the upstream asked.
-pub(super) fn http_response(
-    status: u16,
-    payload: &Value,
-    retry_after_secs: Option<u64>,
-) -> String {
+pub(super) fn http_response(status: u16, payload: &Value, retry_after_secs: Option<u64>) -> String {
     let body = format!("{payload}\n");
     let retry_after = retry_after_secs
         .map(|secs| format!("Retry-After: {secs}\r\n"))

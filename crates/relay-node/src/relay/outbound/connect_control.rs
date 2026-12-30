@@ -20,7 +20,11 @@ async fn call_control(
     let client = client.clone();
     tokio::task::spawn_blocking(move || client.control(request))
         .await
-        .unwrap_or_else(|_| Err(crate::relay::connect::connect_internal_error("join", connect_id)))
+        .unwrap_or_else(|_| {
+            Err(crate::relay::connect::connect_internal_error(
+                "join", connect_id,
+            ))
+        })
 }
 
 fn control_status_request(

@@ -94,15 +94,17 @@ fn managed_muse_process_socket_and_durable_acceptance_round_trip() {
         .expect("fake MSP host initializes and resumes the exact session");
     let manager = Arc::new(HostManager::bind(binding, engine).unwrap());
     let bound = manager.binding().clone();
-    let adapter = Arc::new(MuseMspAdapter::new(agent_relay_node::relay::existing_session::muse::MuseMspConfig {
-        workspace_id: bound.workspace_id.clone(),
-        owner_id: bound.owner_id.clone(),
-        owner_uid: bound.owner_uid,
-        endpoint_id: bound.endpoint_id.clone(),
-        auth_id: bound.auth_id.clone(),
-        authority: Arc::new(SystemAuthority::default()),
-        transport: Arc::new(SystemControlTransport),
-    }));
+    let adapter = Arc::new(MuseMspAdapter::new(
+        agent_relay_node::relay::existing_session::muse::MuseMspConfig {
+            workspace_id: bound.workspace_id.clone(),
+            owner_id: bound.owner_id.clone(),
+            owner_uid: bound.owner_uid,
+            endpoint_id: bound.endpoint_id.clone(),
+            auth_id: bound.auth_id.clone(),
+            authority: Arc::new(SystemAuthority::default()),
+            transport: Arc::new(SystemControlTransport),
+        },
+    ));
     let coordinator = Coordinator::new(
         Gate::enabled([Provider::Muse]),
         Journal::new(directory.path().join("journal")).unwrap(),

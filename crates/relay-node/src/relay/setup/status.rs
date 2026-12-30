@@ -172,8 +172,9 @@ impl Setup {
         // session starts, the first build whose session policy admits it
         // claims it; one that does not only looks.
         let would_activate = self.auto_activates(session).await;
-        let activated_elsewhere =
-            self.session_activated_elsewhere(session, would_activate, registration.is_some()).await;
+        let activated_elsewhere = self
+            .session_activated_elsewhere(session, would_activate, registration.is_some())
+            .await;
         let auto_activates = would_activate && !activated_elsewhere;
         let mut result = json!({
             "version": self.core.config().version,

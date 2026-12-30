@@ -45,8 +45,8 @@ mod pairs;
 mod replies;
 mod requester;
 mod routing;
-pub(crate) use delegate::DelegateApprover;
 pub(crate) use crate::relay::harness::runtime::ReplyDecision;
+pub(crate) use delegate::DelegateApprover;
 
 /// The known requester of a session still assigned to an agent profile.
 fn permission_requester(registration: &Registration) -> Option<&SpawnRequester> {

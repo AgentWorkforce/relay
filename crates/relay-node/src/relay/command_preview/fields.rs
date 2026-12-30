@@ -194,12 +194,7 @@ fn redact_header_at(
 
 /// `Authorization: value`, `"token": "value"` and other sensitive headers
 /// or fields in `word`, with the `following` words.
-pub(super) fn headers(
-    text: &str,
-    word: &Word,
-    following: &[Word],
-    spans: &mut Vec<Range<usize>>,
-) {
+pub(super) fn headers(text: &str, word: &Word, following: &[Word], spans: &mut Vec<Range<usize>>) {
     let mut search = word.range.start;
     while let Some(offset) = text[search..word.range.end].find(':') {
         let colon = search + offset;

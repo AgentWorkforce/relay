@@ -40,7 +40,11 @@ pub(super) fn generation(payload: &Value) -> Option<&str> {
 
 /// Runs `run` holding the conversation's waiting lock; `None` when the
 /// lock cannot be taken.
-pub(super) fn locked<T>(config: &CursorConfig, session: &str, run: impl FnOnce() -> T) -> Option<T> {
+pub(super) fn locked<T>(
+    config: &CursorConfig,
+    session: &str,
+    run: impl FnOnce() -> T,
+) -> Option<T> {
     let dir = dir(config);
     let _ = crate::platform::fs::create_private_dir_all(&dir);
     let _ = platform::set_mode(&config.inbox(), 0o700);
@@ -317,7 +321,10 @@ pub(in crate::relay::cursor_cli) fn observe(
 
 /// A follow-up has been handed back to Cursor. Its next generation may
 /// have no prompt hook, so stop presenting the previous turn as idle.
-pub(in crate::relay::cursor_cli) fn continued(config: &CursorConfig, payload: &Value) -> Option<()> {
+pub(in crate::relay::cursor_cli) fn continued(
+    config: &CursorConfig,
+    payload: &Value,
+) -> Option<()> {
     let sid = payload_session(payload)?;
     let generation = generation(payload)?;
     locked(config, sid, || {

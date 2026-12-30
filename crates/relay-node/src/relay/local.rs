@@ -62,19 +62,19 @@ mod paths;
 use paths::{expand_path, is_under};
 mod session_directory;
 use session_directory::fleet_key;
-mod routes;
-mod terminal;
 mod caller;
 mod codex_witness;
 mod fleet_codex;
+mod routes;
+mod terminal;
 pub(crate) use fleet_codex::fleet_worker_home;
-use fleet_codex::{FleetCodexResolution, FleetCodexResolutionRouter, FleetCodexRouter};
 #[cfg(test)]
 use fleet_codex::{verified_fleet_codex_binding, FleetCodexBinding, FleetCodexBindingError};
+use fleet_codex::{FleetCodexResolution, FleetCodexResolutionRouter, FleetCodexRouter};
 mod grok_routes;
 use grok_routes::{
-    existing_grok_bindings, existing_grok_claim, grok_route, ExistingClaim, GrokInspect,
-    GrokRoute, EXISTING_GROK_INSPECT_TIMEOUT,
+    existing_grok_bindings, existing_grok_claim, grok_route, ExistingClaim, GrokInspect, GrokRoute,
+    EXISTING_GROK_INSPECT_TIMEOUT,
 };
 mod injector_impl;
 mod provider_delivery;
@@ -269,7 +269,6 @@ pub struct LocalInjector {
     managed_cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
-
 impl LocalInjector {
     pub fn new(
         config: LocalConfig,
@@ -311,7 +310,6 @@ impl LocalInjector {
         self
     }
 
-
     /// Launches agent CLIs with the supplied `environment` hook.
     pub fn with_agent_environment(mut self, environment: Option<claude::AgentEnvironment>) -> Self {
         self.claude = claude::SystemRunner { environment };
@@ -332,8 +330,8 @@ mod opencode_reply;
 mod pi_caller;
 mod plugins;
 pub use plugins::{
-    discovery_plugins, is_development, local_config, plugins, plugins_for, plugins_with, plugins_with_options,
-    ClientProfile,
+    discovery_plugins, is_development, local_config, plugins, plugins_for, plugins_with,
+    plugins_with_options, ClientProfile,
 };
 
 // Codex runtime admission uses portable process and file fixtures. Keep it

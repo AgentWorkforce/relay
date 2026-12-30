@@ -541,17 +541,17 @@ impl RegistrySpawner {
 }
 
 mod process;
-pub(crate) use process::{agent_environment, start_with_input, stop_process};
-#[cfg(windows)]
-pub(crate) use process::{holds_input, write_input, write_input_checked};
 #[cfg(test)]
 use process::child_environment;
-#[cfg(test)]
-#[cfg(unix)]
-use process::{make_fifo, start_detached};
+pub(crate) use process::{agent_environment, start_with_input, stop_process};
 #[cfg(test)]
 #[cfg(windows)]
 pub(crate) use process::{hold_input, release_input};
+#[cfg(windows)]
+pub(crate) use process::{holds_input, write_input, write_input_checked};
+#[cfg(test)]
+#[cfg(unix)]
+use process::{make_fifo, start_detached};
 
 #[cfg(test)]
 mod tests {

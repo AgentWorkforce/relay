@@ -133,10 +133,7 @@ impl Core {
         .is_some())
     }
 
-    async fn is_automatic_candidate_current(
-        &self,
-        candidate: Option<&AutomaticCandidate>,
-    ) -> bool {
+    async fn is_automatic_candidate_current(&self, candidate: Option<&AutomaticCandidate>) -> bool {
         let Some(candidate) = candidate else {
             return false;
         };
@@ -182,10 +179,10 @@ impl Core {
         attempt: &RegistrationAttempt<'_>,
         candidate_name: &str,
     ) -> Result<Registration, RpcError> {
-        if let Some(holder) = self
-            .store
-            .read(|s| s.name_holder(candidate_name, &attempt.session.target).cloned())
-        {
+        if let Some(holder) = self.store.read(|s| {
+            s.name_holder(candidate_name, &attempt.session.target)
+                .cloned()
+        }) {
             let location = if holder.base_url == attempt.workspace.base_url {
                 String::new()
             } else {
@@ -246,7 +243,8 @@ impl Core {
                 Err(error) => {
                     // A spawn saved this session's registration meanwhile:
                     // it is answered as that agent.
-                    if let Some(existing) = self.saved_spawn_registration_now(&attempt.session.target)
+                    if let Some(existing) =
+                        self.saved_spawn_registration_now(&attempt.session.target)
                     {
                         return Ok(Err(existing));
                     }

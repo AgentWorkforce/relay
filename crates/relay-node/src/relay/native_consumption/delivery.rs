@@ -1,9 +1,7 @@
 //! Delivery-time observation, ticket issuance, and retry loop for explicit
 //! native consumption evidence (`super::NativeRead`).
 
-use super::{
-    input_recipient_matches, text_digest, NativeRead, ReadBinding, ReadTurn, Store,
-};
+use super::{input_recipient_matches, text_digest, NativeRead, ReadBinding, ReadTurn, Store};
 use crate::relay::cloud_session::CloudAccount;
 use crate::relay::daemon::Core;
 use crate::relay::message_pointer::{self, Kept};
@@ -372,8 +370,7 @@ impl Core {
 
 #[cfg(test)]
 fn note_changed_registration_fields(current: &Registration, registration: &Registration) {
-    if current == registration
-        || std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() != Ok("yes")
+    if current == registration || std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() != Ok("yes")
     {
         return;
     }

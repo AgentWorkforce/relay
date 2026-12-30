@@ -108,13 +108,15 @@ pub fn send(
 
 fn check_data_dir(data_dir: &Path) -> Option<InjectOutcome> {
     match std::fs::metadata(data_dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Some(InjectOutcome::Waiting("that Devin session is not running".into()))
-        }
-        Err(_) => Some(InjectOutcome::Retry("Could not inspect Devin's data root.".into())),
-        Ok(meta) if !meta.is_dir() => {
-            Some(InjectOutcome::Retry("Devin's data root is unavailable.".into()))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(InjectOutcome::Waiting(
+            "that Devin session is not running".into(),
+        )),
+        Err(_) => Some(InjectOutcome::Retry(
+            "Could not inspect Devin's data root.".into(),
+        )),
+        Ok(meta) if !meta.is_dir() => Some(InjectOutcome::Retry(
+            "Devin's data root is unavailable.".into(),
+        )),
         Ok(_) => None,
     }
 }
@@ -167,9 +169,7 @@ fn check_existing_delivery(
     if inbox.join(DRAINED_DIR).join(name).exists() {
         return Some(InjectOutcome::Delivered);
     }
-    if let Some(outcome) =
-        oversized_outcome(inbox::recovery::retained(inbox, name), "retained")
-    {
+    if let Some(outcome) = oversized_outcome(inbox::recovery::retained(inbox, name), "retained") {
         return Some(outcome);
     }
     if let Some(outcome) =

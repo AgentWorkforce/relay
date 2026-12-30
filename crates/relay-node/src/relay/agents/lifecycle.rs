@@ -369,7 +369,8 @@ impl Core {
         let mut failures = Vec::new();
 
         // An agent joins and stays by itself only while its session uploads.
-        let mut eligible = crate::relay::admission::admit(self, &mut found, &moved, &mut failures).await;
+        let mut eligible =
+            crate::relay::admission::admit(self, &mut found, &moved, &mut failures).await;
         found.retain(|target, _| !moved.contains(target));
         // One build on this computer keeps each session on the relay.
         self.yield_held_sessions(&mut eligible, &live).await;

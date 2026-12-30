@@ -66,7 +66,8 @@ fn open_summaries_db(config: &AntigravityConfig, host: Host) -> Result<Option<Co
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Ok(_) | Err(_) => return Err(()),
     }
-    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| ())?;
+    let conn =
+        Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| ())?;
     let _ = conn.busy_timeout(Duration::from_millis(500));
     Ok(Some(conn))
 }
@@ -129,9 +130,11 @@ pub(super) fn read_summary(
         })
         .optional()
         .ok()?;
-    Some(row.map(|(title, workspace_uris, parent, last_modified_time)| {
-        summary_from_row(&title, &workspace_uris, &parent, &last_modified_time)
-    }))
+    Some(
+        row.map(|(title, workspace_uris, parent, last_modified_time)| {
+            summary_from_row(&title, &workspace_uris, &parent, &last_modified_time)
+        }),
+    )
 }
 
 /// Collect child subagent conversation IDs recorded under any of `host`'s

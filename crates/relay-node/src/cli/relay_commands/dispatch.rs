@@ -111,7 +111,11 @@ fn try_run_local(command: RelayCommands) -> Result<Option<RelayCommands>> {
     }
 }
 
-fn spawn_build(dev: bool, profile: Option<String>, runtime: &Path) -> Result<relay::outbound::Build> {
+fn spawn_build(
+    dev: bool,
+    profile: Option<String>,
+    runtime: &Path,
+) -> Result<relay::outbound::Build> {
     // Which build spawned this host: `--profile`, `--dev` (or a legacy
     // `spawned-dev` runtime folder), else Agent Relay.
     let development = dev || (profile.is_none() && runtime.ends_with("spawned-dev"));
@@ -188,8 +192,9 @@ fn try_run_claude_hook(command: RelayCommands) -> Result<Option<RelayCommands>> 
             dev,
             socket,
             profile,
-        } => relay::cli::claude_session_hook(socket.as_deref(), &build(dev, profile)?)
-            .map(|()| None),
+        } => {
+            relay::cli::claude_session_hook(socket.as_deref(), &build(dev, profile)?).map(|()| None)
+        }
         RelayCommands::ClaudeStopHook {
             dev,
             socket,
@@ -227,7 +232,9 @@ fn try_run_other_hook(command: RelayCommands) -> Result<Option<RelayCommands>> {
         RelayCommands::AntigravitySidecar { dev, profile } => {
             relay::cli::antigravity_sidecar(dev, profile.as_deref()).map(|()| None)
         }
-        RelayCommands::CursorHook { dev, wait } => relay::cli::cursor_hook(dev, wait).map(|()| None),
+        RelayCommands::CursorHook { dev, wait } => {
+            relay::cli::cursor_hook(dev, wait).map(|()| None)
+        }
         other => Ok(Some(other)),
     }
 }
@@ -237,7 +244,9 @@ fn fallback_error(command: RelayCommands) -> Result<()> {
         command,
         RelayCommands::AskOwnerQuestion { .. } | RelayCommands::GetOwnerQuestion { .. }
     ) {
-        Err(user_error("Owner question commands require a session socket."))
+        Err(user_error(
+            "Owner question commands require a session socket.",
+        ))
     } else {
         Err(user_error(
             "Name exactly one of --to, --address or --channel.",

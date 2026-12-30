@@ -1,7 +1,9 @@
 //! Private runtime directory, socket path, and detached process helpers for
 //! managed provider launches.
 
-use crate::relay::existing_session::platform::{DirBuilderExt, FileTypeExt, MetadataExt, UnixStream};
+use crate::relay::existing_session::platform::{
+    DirBuilderExt, FileTypeExt, MetadataExt, UnixStream,
+};
 use crate::relay::peer::current_uid;
 use crate::relay::store::{random_hex, SessionKind};
 use std::collections::{BTreeMap, HashSet};

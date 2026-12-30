@@ -44,13 +44,13 @@ use crate::relay::links;
 use std::path::Path;
 
 mod store;
+#[cfg(test)]
+use std::path::PathBuf;
+#[cfg(test)]
+use store::{credential_ref, without_verbatim_prefix, PROJECT_DATA_DIR};
 use store::{
     project_data_dir, read_active_store_key, read_project_session, trimmed, ProjectSession, Route,
 };
-#[cfg(test)]
-use store::{credential_ref, without_verbatim_prefix, PROJECT_DATA_DIR};
-#[cfg(test)]
-use std::path::PathBuf;
 
 /// Workspace-key environment variables, highest precedence first.
 pub const WORKSPACE_KEY_ENV_VARS: [&str; 3] = super::WORKSPACE_KEY_ENV;
@@ -336,9 +336,7 @@ fn untrusted_route_message(build: Build<'_>) -> String {
     }
     let own = match build.site_relaycast {
         Some(origin) => format!("only its own Relaycast origin {origin} counts"),
-        None => {
-            "only its own Relaycast origin counts, and its sign-in has named none".to_string()
-        }
+        None => "only its own Relaycast origin counts, and its sign-in has named none".to_string(),
     };
     format!(
         "The persisted Relaycast workspace route is not trusted: this build is for {}, \

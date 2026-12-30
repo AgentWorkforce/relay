@@ -179,7 +179,13 @@ fn scan_entries(
         ambiguous,
     );
     if !desktops.is_empty() {
-        collect_recorded_desktop_entries(config, &desktops, &mut seen, &mut entries, &mut withheld)?;
+        collect_recorded_desktop_entries(
+            config,
+            &desktops,
+            &mut seen,
+            &mut entries,
+            &mut withheld,
+        )?;
     }
     Some(Live { entries, withheld })
 }

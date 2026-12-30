@@ -30,10 +30,10 @@ pub mod mcp;
 mod record;
 
 pub(crate) use record::deliver_with_legacy_dev;
-pub use record::{deliver, legacy_dev_runtime, runtime, Record};
-use record::{deliver_guarded, exchange, observe_receipt, read_record, verified};
 #[cfg(unix)]
 use record::write_record;
+pub use record::{deliver, legacy_dev_runtime, runtime, Record};
+use record::{deliver_guarded, exchange, observe_receipt, read_record, verified};
 
 use super::{
     Builtin, Descriptor, FullAccess, HarnessAdapter, HarnessContext, HarnessId, Installed,
@@ -45,7 +45,9 @@ use crate::relay::inject::InjectOutcome;
 use crate::relay::outbound::Build;
 use crate::relay::process::ProcessTable;
 use crate::relay::spawn::intents::Intent;
-use crate::relay::spawn::launch::{stop_process, Launch, LaunchError, Launched, SpawnedProcess, Started};
+use crate::relay::spawn::launch::{
+    stop_process, Launch, LaunchError, Launched, SpawnedProcess, Started,
+};
 use crate::relay::spawn::lifecycle::Observation;
 use crate::relay::spawn::observe::Watched;
 use crate::relay::state::{ProcessLiveness, WorkState};

@@ -32,25 +32,27 @@ mod native;
 mod types;
 mod v2;
 
-pub use auth::route_authorization;
 #[cfg(test)]
 use auth::exact_process_credentials;
-pub use http::SystemHttp;
-#[cfg(unix)]
-use http::{check_socket_error, classify_connect_error, classify_poll_result, ConnectAction, PollOutcome};
+pub use auth::route_authorization;
 #[cfg(test)]
 use http::parse_http_response;
+pub use http::SystemHttp;
+#[cfg(unix)]
+use http::{
+    check_socket_error, classify_connect_error, classify_poll_result, ConnectAction, PollOutcome,
+};
 pub use injector::OpenCodeInjector;
-use journal::Journal;
 #[cfg(test)]
 use journal::Claim;
+use journal::Journal;
 pub use metadata::{inspect_session, inspect_session_metadata, SessionMetadata};
 pub(crate) use types::credential_reference;
+use types::{binding_valid, completion, printable, session_matches, MAX_BODY};
 pub use types::{
     transport, Binding, Clock, Failure, HttpResponse, HttpTransport, Outcome, ReplyOutcome,
     Request, SystemClock,
 };
-use types::{binding_valid, completion, printable, session_matches, MAX_BODY};
 pub use v2::{v2_rule, Api, V2Http};
 
 use crate::relay::existing_session::platform::{self, MetadataExt};
@@ -58,9 +60,9 @@ use crate::relay::existing_session::platform::{self, MetadataExt};
 use crate::relay::process::ProcessTable;
 use crate::relay::store::random_hex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
+use serde_json::Value;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
@@ -70,10 +72,10 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 #[cfg(test)]
-use std::time::Instant;
-#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 /// Connects to a Unix socket within `timeout`: a process that is alive but
 /// not accepting (a full backlog) must not hold delivery forever, and the

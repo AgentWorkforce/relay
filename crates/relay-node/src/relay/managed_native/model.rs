@@ -1,13 +1,13 @@
 //! Data types, paths, bindings, and outcome helpers for managed native Claude.
 
+#[cfg(test)]
+use crate::relay::daemon::Core;
+use crate::relay::inject::InjectOutcome;
 use crate::relay::{
     daemon::Config,
     delivery::policy::{Delivery, MessageRef},
     store::{Registration, SessionKind},
 };
-#[cfg(test)]
-use crate::relay::daemon::Core;
-use crate::relay::inject::InjectOutcome;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;

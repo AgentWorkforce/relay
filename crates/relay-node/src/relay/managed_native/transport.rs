@@ -224,7 +224,10 @@ pub(super) fn save(paths: &Paths, path: &Path, record: &impl Serialize) -> io::R
     )
 }
 
-pub(super) fn mobile_claim(paths: &Paths, input: &Input) -> Result<Option<MobileClaim>, InjectOutcome> {
+pub(super) fn mobile_claim(
+    paths: &Paths,
+    input: &Input,
+) -> Result<Option<MobileClaim>, InjectOutcome> {
     let claim: Option<MobileClaim> = optional(&paths.mobile(input)).map_err(|_| waiting())?;
     if claim
         .as_ref()
@@ -311,7 +314,10 @@ fn merge_prior_record(
     if !record.matches(input) {
         return Err(refused());
     }
-    if let Some(old) = prior.as_ref().filter(|old| old.attempted && record.attempted) {
+    if let Some(old) = prior
+        .as_ref()
+        .filter(|old| old.attempted && record.attempted)
+    {
         if old.digest != record.digest || old.descriptor != record.descriptor {
             return Err(uncertain());
         }

@@ -2,7 +2,10 @@
 
 use super::frames::{msp_frame_channel, read_msp_frames, text, MspFrameReader};
 use super::platform::CommandExt;
-use super::{Binding, Failure, MspEngine, Outcome, MAX_BUFFERED_MSP_FRAMES, MAX_RECEIPT_ID, MUSE_RECEIPT_PREFIX};
+use super::{
+    Binding, Failure, MspEngine, Outcome, MAX_BUFFERED_MSP_FRAMES, MAX_RECEIPT_ID,
+    MUSE_RECEIPT_PREFIX,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;

@@ -41,7 +41,8 @@ impl CloudAccess for QaAccount {
     }
 }
 fn read(path: &Path) -> Result<Value, String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("owned QA fixture missing: {error}"))?;
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("owned QA fixture missing: {error}"))?;
     serde_json::from_slice(&bytes).map_err(|error| format!("invalid QA fixture: {error}"))
 }
 fn word<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -236,7 +237,10 @@ async fn owned_native_consume_sender_reconnect_qa() {
     std::fs::create_dir_all(&home).unwrap();
     let mut env = BTreeMap::new();
     env.insert("PATH".into(), "/opt/homebrew/bin:/usr/bin:/bin".into());
-    env.insert("CODEX_HOME".into(), word(operator, "profile").unwrap().into());
+    env.insert(
+        "CODEX_HOME".into(),
+        word(operator, "profile").unwrap().into(),
+    );
     env.insert(
         "CODEX_SQLITE_HOME".into(),
         word(operator, "profile").unwrap().into(),
@@ -292,7 +296,10 @@ async fn owned_native_consume_sender_reconnect_qa() {
             store.mobile_native_continuation = Some(false);
             store.mobile_claude_handoff = Some(false);
             store.show_relay_messages = Some(true);
-            store.add(registration.clone(), Secret::new(word(actor, "token").unwrap()));
+            store.add(
+                registration.clone(),
+                Secret::new(word(actor, "token").unwrap()),
+            );
         })
         .unwrap();
     assert!(core.rediscover_workspace());

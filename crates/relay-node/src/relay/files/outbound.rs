@@ -216,7 +216,9 @@ pub(super) fn put_with_access(
             let location = response.header("location");
             if crate::relay::cf_access::is_access_block(url, status, location, None, b"") {
                 crate::relay::cf_access::report_block(url);
-                Err(crate::relay::cf_access::blocked_message_with(configured, url))
+                Err(crate::relay::cf_access::blocked_message_with(
+                    configured, url,
+                ))
             } else {
                 Err(format!("upload refused (HTTP {status})"))
             }

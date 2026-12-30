@@ -106,7 +106,8 @@ impl Core {
             message_id: delivery.message_id.clone(),
             final_attempt,
         };
-        self.handle_connect_inject_outcome(&ctx, acks, outcome).await
+        self.handle_connect_inject_outcome(&ctx, acks, outcome)
+            .await
     }
 
     fn pending_delivery_state(&self, ledger: &str) -> (PendingAction, bool) {
@@ -311,7 +312,9 @@ impl Core {
                 self.handle_accepted_outcome(ctx, behind_turn, reason, settlement)
             }
             Err(_) => {
-                let detail = "In doubt; the local session handoff stopped unexpectedly and was not resent.".to_string();
+                let detail =
+                    "In doubt; the local session handoff stopped unexpectedly and was not resent."
+                        .to_string();
                 self.record_and_settle_handled(ctx, acks, HandledOutcome::InDoubt, detail)
                     .await;
                 PollStep::Continue
@@ -348,14 +351,8 @@ impl Core {
                 None,
                 Some(DeliverySettlement::Visible),
             );
-            self.settle_connect_delivery(
-                ctx.session,
-                ctx.workspace,
-                acks,
-                &ctx.delivery.id,
-                None,
-            )
-            .await;
+            self.settle_connect_delivery(ctx.session, ctx.workspace, acks, &ctx.delivery.id, None)
+                .await;
         } else {
             self.settle_connect_delivery(
                 ctx.session,

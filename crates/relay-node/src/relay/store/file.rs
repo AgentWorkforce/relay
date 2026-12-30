@@ -1,4 +1,6 @@
-use super::{random_hex, random_uuid, session_refresh, Decoded, LaunchGates, Store, REMEMBERED_DELIVERIES};
+use super::{
+    random_hex, random_uuid, session_refresh, Decoded, LaunchGates, Store, REMEMBERED_DELIVERIES,
+};
 use fs2::FileExt;
 use std::path::{Path, PathBuf};
 use std::{

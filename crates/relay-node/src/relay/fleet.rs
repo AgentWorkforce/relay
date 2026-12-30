@@ -20,11 +20,11 @@
 
 mod discovery;
 mod worker;
-pub use discovery::{broker_sources, loopback_origin, BrokerSource, NodeClaim};
-pub use worker::{BrokerClient, BrokerError, Worker, WorkerState};
 use discovery::claims_readable;
 #[cfg(test)]
 use discovery::CLAIMS_DIRECTORY;
+pub use discovery::{broker_sources, loopback_origin, BrokerSource, NodeClaim};
+pub use worker::{BrokerClient, BrokerError, Worker, WorkerState};
 
 use crate::relay::contract::{answer, method, Done};
 use crate::relay::protocol::{ErrorKind, RpcError};

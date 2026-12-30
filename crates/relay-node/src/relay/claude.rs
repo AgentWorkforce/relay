@@ -16,13 +16,14 @@
 //! Processes are read through a `ProcessTable` and commands run through a
 //! `CommandRunner`, so tests use fakes and never start a session or a CLI.
 
-use crate::relay::delivery::final_answer;
-use crate::relay::process::ProcessTable;
-use crate::relay::sessions::DiscoveredSession;
-#[cfg(test)]
-use crate::relay::inject::InjectOutcome;
 #[cfg(test)]
 use crate::relay::contract::agents::SessionHolder;
+use crate::relay::delivery::final_answer;
+#[cfg(test)]
+use crate::relay::inject::InjectOutcome;
+use crate::relay::process::ProcessTable;
+use crate::relay::sessions::DiscoveredSession;
+use crate::relay::store::{is_uuid, SessionKind, Target};
 #[cfg(test)]
 use serde_json::Value;
 #[cfg(test)]
@@ -31,7 +32,6 @@ use std::path::Path;
 use std::sync::Mutex;
 #[cfg(test)]
 use std::time::Duration;
-use crate::relay::store::{is_uuid, SessionKind, Target};
 
 mod cloud;
 mod config;

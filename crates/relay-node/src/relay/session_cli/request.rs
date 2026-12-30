@@ -195,10 +195,7 @@ fn get_owner_question_request(request_id: &str, connect: bool) -> Result<Session
     }
     Ok(SessionRequest {
         method: "GET",
-        path: format!(
-            "{}?request_id={request_id}",
-            owner_questions_route(connect)
-        ),
+        path: format!("{}?request_id={request_id}", owner_questions_route(connect)),
     })
 }
 
@@ -258,7 +255,11 @@ fn end_body(name: &str, approval_ref: &str) -> Result<Vec<u8>> {
     }))?)
 }
 
-fn register_body(name: Option<&str>, description: Option<&str>, mcp: Option<&str>) -> Result<Vec<u8>> {
+fn register_body(
+    name: Option<&str>,
+    description: Option<&str>,
+    mcp: Option<&str>,
+) -> Result<Vec<u8>> {
     let mut fields = serde_json::Map::new();
     if let Some(name) = name {
         if crate::relay::agents::normalize_name(name).is_none() {

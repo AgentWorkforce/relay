@@ -1,9 +1,7 @@
 //! Launching a detached Devin ACP host and waiting for it to accept its
 //! initial task.
 
-use super::{
-    exchange, read_record, runtime, verified, DevinAdapter, SpawnFacet, MARKER,
-};
+use super::{exchange, read_record, runtime, verified, DevinAdapter, SpawnFacet, MARKER};
 use crate::relay::spawn::launch::{
     scope_unit, start_scoped_or_plain, Launch, LaunchError, Launched, SpawnedProcess, Started,
     TaskHandoff,
@@ -14,7 +12,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 impl DevinAdapter {
-    fn launch_prerequisites(&self, launch: &Launch) -> Result<(&Path, &Path, PathBuf), LaunchError> {
+    fn launch_prerequisites(
+        &self,
+        launch: &Launch,
+    ) -> Result<(&Path, &Path, PathBuf), LaunchError> {
         let executable = self
             .executable
             .as_deref()
@@ -50,14 +51,7 @@ impl DevinAdapter {
                 .iter()
                 .map(std::ffi::OsString::from)
                 .collect::<Vec<_>>();
-            crate::relay::detach::start(
-                scope,
-                helper,
-                &args,
-                &log,
-                &launch.directory,
-                &environment,
-            )
+            crate::relay::detach::start(scope, helper, &args, &log, &launch.directory, &environment)
         };
         match &self.systemd_run {
             Some(systemd) => start_scoped_or_plain(systemd, &scope_unit(&launch.session_id), start),

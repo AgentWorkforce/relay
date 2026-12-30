@@ -157,11 +157,7 @@ impl Outbound {
         Ok(json!({"agents": rows, "fetched_at_ms": fetched_at_ms, "stale": stale}))
     }
 
-    fn roster_key(
-        &self,
-        registration: &Registration,
-        gate: bool,
-    ) -> Result<Secret, OutboundError> {
+    fn roster_key(&self, registration: &Registration, gate: bool) -> Result<Secret, OutboundError> {
         let key = if gate {
             self.core.store.read(|s| s.token(&registration.name))
         } else {

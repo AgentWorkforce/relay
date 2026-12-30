@@ -1,9 +1,9 @@
 //! In-memory question records, lifecycle state transitions, deduplication, and
 //! hook-attempt tracking.
 
+use super::opencode::closed_in_session;
 use super::owner_inbox;
 use super::text::{self, Answer, Question};
-use super::opencode::closed_in_session;
 use crate::relay::store::{Registration, Target};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -243,7 +243,10 @@ not depend on it and act on the reply when it arrives as a message. It expires i
 
 /// An open question the same agent already asked from the same session
 /// with the same input: its reference and inbox.
-pub(in crate::relay::question) fn open_for(base_key: &str, agent_id: &str) -> Option<(String, String)> {
+pub(in crate::relay::question) fn open_for(
+    base_key: &str,
+    agent_id: &str,
+) -> Option<(String, String)> {
     let now = Instant::now();
     records()
         .iter()

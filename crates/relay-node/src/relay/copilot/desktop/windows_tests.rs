@@ -53,8 +53,7 @@ fn signed_windows_app_runtime_holds_exact_chat_and_hook() {
 
 #[test]
 fn signed_windows_app_chat_takes_a_relay_offer_from_its_stop_hook() {
-    const HELPER: &str =
-        r"C:\Users\me\AppData\Local\Programs\AgentRelay\bin\agent-relay-probe.exe";
+    const HELPER: &str = r"C:\Users\me\AppData\Local\Programs\AgentRelay\bin\agent-relay-probe.exe";
     let (_temporary, config, table) = fixture().expect("windows copilot fixture");
     let sid = proof::held(&config, &table, 102, 501).pop().unwrap();
     CopilotSettings::new(&config, HELPER.into())
@@ -78,7 +77,8 @@ fn signed_windows_app_chat_takes_a_relay_offer_from_its_stop_hook() {
             .collect();
     };
     set_hook("start", "sessionStart");
-    let mut payload = json!({"sessionId":sid.clone(),"relayEvent":"start","relayBinding":"windows-app-binding"});
+    let mut payload =
+        json!({"sessionId":sid.clone(),"relayEvent":"start","relayBinding":"windows-app-binding"});
     assert_eq!(
         hook_answer(&config, &table, 501, 103, &payload),
         Some(json!({}))

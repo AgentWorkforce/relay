@@ -54,11 +54,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub use state::{stop_seen, turn_seen};
 pub(crate) use state::activity;
-pub(super) use state::{continued, observe, stale_stop};
 #[cfg(test)]
 use state::{activity_path, read_turn, turn_file, TURN_VERSION};
+pub(super) use state::{continued, observe, stale_stop};
+pub use state::{stop_seen, turn_seen};
 
 /// The flag Agent Relay's `stop` entry runs its hook with.
 pub const WAIT_FLAG: &str = "--wait";

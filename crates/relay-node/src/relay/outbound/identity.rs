@@ -39,9 +39,7 @@ impl Outbound {
                 .token_caller(original)
                 .await
                 .ok_or_else(|| OutboundError::codex_witness_refused(pid, refusal)),
-            Err(CallerMiss::Unattributed) => self
-                .token_caller_or_unattributed(pid, original)
-                .await,
+            Err(CallerMiss::Unattributed) => self.token_caller_or_unattributed(pid, original).await,
             // The token is not tried again after the wait. A token-bearing
             // request whose caller changed during the first look is refused.
             Err(CallerMiss::Contested(contest)) => {

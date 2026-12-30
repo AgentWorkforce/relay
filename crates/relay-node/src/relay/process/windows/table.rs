@@ -1,8 +1,8 @@
 //! Safe `SystemProcesses` lookup and open-file scan helpers on Windows.
 
+use super::super::{OpenFilesError, OpenedFile, ProcessInfo, SystemProcesses};
 use super::cache::{cached, read_facts, Facts, OPEN_FILES_TIMEOUT, OPEN_FILES_WALKS};
 use super::handles::open_disk_files;
-use super::super::{OpenFilesError, OpenedFile, ProcessInfo, SystemProcesses};
 use super::{
     creation_micros_on, kernel_process_list, parent_pid, Owned, ERROR_ACCESS_DENIED,
     ERROR_INVALID_PARAMETER,

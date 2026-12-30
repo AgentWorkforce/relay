@@ -30,17 +30,16 @@
 //! the session socket's `POST /delegation/redeem`, as its own agent
 //! ([`Core::redeem_delegation`]).
 
-use crate::relay::delivery::policy::is_control_or_newline;
-use crate::relay::store::Store;
-use serde_json::{json, Value};
 #[cfg(test)]
 use crate::relay::cloud_session::CloudError;
 #[cfg(test)]
 use crate::relay::daemon::Core;
+use crate::relay::delivery::policy::is_control_or_newline;
 #[cfg(test)]
 use crate::relay::delivery::policy::Delivery;
 #[cfg(test)]
 use crate::relay::store::Registration;
+use crate::relay::store::Store;
 #[cfg(test)]
 use crate::relay::workspace::Secret;
 #[cfg(test)]
@@ -49,6 +48,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 #[cfg(test)]
 use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
 #[cfg(test)]
 use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};

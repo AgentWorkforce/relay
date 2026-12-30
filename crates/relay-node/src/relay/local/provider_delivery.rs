@@ -11,11 +11,15 @@ fn muse_delivery_outcome(
     use crate::relay::existing_session::{Failure, Outcome};
     match outcome {
         Outcome::Delivered { .. } => InjectOutcome::Delivered,
-        Outcome::Retry(_) if hosted => InjectOutcome::Retry("Paseo could not take this message.".into()),
+        Outcome::Retry(_) if hosted => {
+            InjectOutcome::Retry("Paseo could not take this message.".into())
+        }
         Outcome::Retry(_) => InjectOutcome::Retry("The Muse courier is unavailable.".into()),
         // Only a running turn makes the Paseo route wait. Nothing was
         // handed over, so this is `Waiting`, not `WaitingForTurn`.
-        Outcome::Waiting(_) if hosted => InjectOutcome::Waiting(paseo_muse::WAITING_FOR_TURN.into()),
+        Outcome::Waiting(_) if hosted => {
+            InjectOutcome::Waiting(paseo_muse::WAITING_FOR_TURN.into())
+        }
         Outcome::Waiting(_) => InjectOutcome::Waiting("The Muse courier is not ready.".into()),
         Outcome::InDoubt(_) if hosted => InjectOutcome::InDoubt(
             "Paseo may have received this message; operator reconciliation is required.".into(),
@@ -39,14 +43,18 @@ fn managed_grok_outcome(outcome: crate::relay::existing_session::Outcome) -> Inj
     use crate::relay::existing_session::Outcome;
     match outcome {
         Outcome::Delivered { .. } => InjectOutcome::Delivered,
-        Outcome::Retry(_) => InjectOutcome::Retry("The managed Grok endpoint is unavailable.".into()),
+        Outcome::Retry(_) => {
+            InjectOutcome::Retry("The managed Grok endpoint is unavailable.".into())
+        }
         Outcome::Waiting(_) => {
             InjectOutcome::Waiting("The managed Grok session is not ready.".into())
         }
         Outcome::InDoubt(_) => InjectOutcome::InDoubt(
             "Grok may have accepted this message; operator reconciliation is required.".into(),
         ),
-        Outcome::Refused(_) => InjectOutcome::Refused("The managed Grok binding was refused.".into()),
+        Outcome::Refused(_) => {
+            InjectOutcome::Refused("The managed Grok binding was refused.".into())
+        }
     }
 }
 
@@ -391,7 +399,11 @@ impl LocalInjector {
         muse_delivery_outcome(outcome, hosted)
     }
 
-    pub(super) fn session_final_answer(&self, target: &Target, message_ref: &str) -> Option<String> {
+    pub(super) fn session_final_answer(
+        &self,
+        target: &Target,
+        message_ref: &str,
+    ) -> Option<String> {
         match target.kind {
             SessionKind::Copilot => {
                 crate::relay::copilot::final_answer(&self.config.copilot, &target.id, message_ref)

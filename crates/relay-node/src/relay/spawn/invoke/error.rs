@@ -1,10 +1,10 @@
 //! Persistent and wire representations of a terminal spawn failure.
 
+use super::super::lifecycle;
 use super::super::node::NodeLink;
 use super::super::wire::{self, HarnessId, SpawnFailure};
-use super::super::lifecycle;
-use serde_json::Value;
 use chrono::Utc;
+use serde_json::Value;
 
 /// Why a spawn did not happen: a plain `error` string, or one of the agreed
 /// codes with `error_details`.

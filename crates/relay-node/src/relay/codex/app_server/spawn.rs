@@ -188,9 +188,11 @@ fn nested_names(entry: &Value, field: &str) -> Vec<String> {
 
 fn entry_has_dotted_name(name: &str, entry: &Value) -> bool {
     name.contains('.')
-        || APPROVAL_NESTED_FIELDS
-            .iter()
-            .any(|(field, _)| nested_names(entry, field).iter().any(|inner| inner.contains('.')))
+        || APPROVAL_NESTED_FIELDS.iter().any(|(field, _)| {
+            nested_names(entry, field)
+                .iter()
+                .any(|inner| inner.contains('.'))
+        })
 }
 
 fn approve_nested_entries(fields: &mut serde_json::Map<String, Value>, field: &str, key: &str) {

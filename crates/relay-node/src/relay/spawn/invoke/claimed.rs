@@ -128,7 +128,9 @@ impl Core {
         let (registration, displaced) = self
             .save_spawned_registration(link, request, &agent, &launched, &mut in_flight, at_gate)
             .await?;
-        Ok(self.finish_spawned(request, &directory, registration, displaced, &mut in_flight).await)
+        Ok(self
+            .finish_spawned(request, &directory, registration, displaced, &mut in_flight)
+            .await)
     }
 
     fn spawn_requester_lookup(
@@ -476,7 +478,10 @@ fn resolve_spawn_directory(
 ) -> PathBuf {
     match fork {
         Some(fork) => fork.directory.clone(),
-        None => request.directory.clone().unwrap_or_else(|| home.to_path_buf()),
+        None => request
+            .directory
+            .clone()
+            .unwrap_or_else(|| home.to_path_buf()),
     }
 }
 

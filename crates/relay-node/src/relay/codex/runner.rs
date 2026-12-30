@@ -12,13 +12,13 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 mod proxy;
-pub use proxy::ChannelReader;
-pub(crate) use proxy::stderr_tail;
 #[cfg(test)]
 use proxy::describe_proxy_exit;
-use proxy::{ChildProxy, StderrTail};
+pub(crate) use proxy::stderr_tail;
+pub use proxy::ChannelReader;
 #[cfg(test)]
 use proxy::{tail_redacted_by, PROXY_STDERR_KEPT, REASON_TAIL_CHARS};
+use proxy::{ChildProxy, StderrTail};
 
 /// How one command run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]

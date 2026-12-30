@@ -1,7 +1,10 @@
 //! T3 Code dispatch claim, confirmation, and observation for native router entries.
 
-use super::{journal, receipt_path, valid_input, CodexRouter, InjectOutcome, MessageRef, Path, State, T3Handoff, TurnError};
 use super::digest;
+use super::{
+    journal, receipt_path, valid_input, CodexRouter, InjectOutcome, MessageRef, Path, State,
+    T3Handoff, TurnError,
+};
 
 pub(super) const T3_PENDING: &str =
     "T3 Code accepted the message and is waiting for Codex to record it.";
@@ -41,16 +44,19 @@ impl CodexRouter {
         result: Result<Option<T3Handoff>, TurnError>,
     ) -> InjectOutcome {
         match result {
-            Ok(Some(receipt)) => match self.save_native(path, key, id, State::T3Accepted(receipt)) {
-                Ok(State::Started) => InjectOutcome::Delivered,
-                Ok(_) => InjectOutcome::Accepted(T3_PENDING.into()),
-                Err(reason) => InjectOutcome::InDoubt(reason),
-            },
-            Err(TurnError::Refused(reason)) => match self.save_native(path, key, id, State::Refused)
-            {
-                Ok(_) => InjectOutcome::Refused(reason),
-                Err(reason) => InjectOutcome::InDoubt(reason),
-            },
+            Ok(Some(receipt)) => {
+                match self.save_native(path, key, id, State::T3Accepted(receipt)) {
+                    Ok(State::Started) => InjectOutcome::Delivered,
+                    Ok(_) => InjectOutcome::Accepted(T3_PENDING.into()),
+                    Err(reason) => InjectOutcome::InDoubt(reason),
+                }
+            }
+            Err(TurnError::Refused(reason)) => {
+                match self.save_native(path, key, id, State::Refused) {
+                    Ok(_) => InjectOutcome::Refused(reason),
+                    Err(reason) => InjectOutcome::InDoubt(reason),
+                }
+            }
             Err(TurnError::InDoubt(reason)) => InjectOutcome::InDoubt(reason),
             Ok(None) => InjectOutcome::InDoubt("T3 Code did not confirm the turn handoff.".into()),
         }

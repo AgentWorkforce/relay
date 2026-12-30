@@ -1,12 +1,12 @@
 //! The `NodeHost` implementation bridging `SpawnNode` back into `Core`.
 
-use super::CoreHost;
 use super::super::lifecycle::{self, NodeSeen, WorkCounts};
 use super::super::node::{NodeHost, NodeInfo, NodeLink};
 use super::super::resources;
 use super::super::wire::{
     self, Advertisement, Configured, HarnessId, InventoryAgent, Invoke, Live, SpawnFailure,
 };
+use super::CoreHost;
 use crate::relay::harness;
 use crate::relay::state::{Level, SpawnSlots, SpawnState, SpawnStatus};
 use crate::relay::workspace::Secret;

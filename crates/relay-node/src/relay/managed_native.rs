@@ -4,11 +4,19 @@
 mod model;
 mod transport;
 
-use model::{
-    canonical_uuid, eligible, refused, uncertain, waiting, Descriptor, Input, Offer, Paths,
-    Record, FRAME_LIMIT,
-};
+#[cfg(test)]
+use crate::platform::fs;
+#[cfg(test)]
+use model::hash;
 pub(crate) use model::Observation;
+use model::{
+    canonical_uuid, eligible, refused, uncertain, waiting, Descriptor, Input, Offer, Paths, Record,
+    FRAME_LIMIT,
+};
+#[cfg(test)]
+use std::io;
+#[cfg(test)]
+use std::path::Path;
 pub(crate) use transport::MobileRoute;
 use transport::{
     check_initial_offer, descriptor, live, lock_mobile_route, lock_route, mobile_claim,
@@ -16,16 +24,10 @@ use transport::{
     settled_record, wait_for_receipt,
 };
 #[cfg(test)]
-use model::hash;
-#[cfg(test)]
 use transport::{durable_dirs, durable_dirs_with, read_json};
-#[cfg(test)]
-use crate::platform::fs;
-#[cfg(test)]
-use std::io;
-#[cfg(test)]
-use std::path::Path;
 
+#[cfg(test)]
+use crate::relay::delivery::policy::MessageRef;
 use crate::relay::{
     daemon::Core,
     delivery::policy::Delivery,
@@ -34,15 +36,13 @@ use crate::relay::{
     process::{ProcessInfo, ProcessTable, SystemProcesses},
     store::{Registration, SessionKind},
 };
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(test)]
+use std::time::Instant;
 use std::{path::PathBuf, time::Duration};
 #[cfg(test)]
 use transport::LOCK_WAIT;
-#[cfg(test)]
-use crate::relay::delivery::policy::MessageRef;
-#[cfg(test)]
-use std::time::Instant;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 
 const RECEIPT_WAIT: Duration = Duration::from_secs(5);
 
@@ -248,7 +248,13 @@ fn offer_route(
         Err(outcome) => return Offer::Outcome(outcome),
     };
     let guard = CheckedAdmission(|| {
-        verify_send_preconditions(paths, &prepared.descriptor, table, prepared.processes, admit)
+        verify_send_preconditions(
+            paths,
+            &prepared.descriptor,
+            table,
+            prepared.processes,
+            admit,
+        )
     });
     if let Err(o) = guard.check() {
         return Offer::Outcome(o);
@@ -382,7 +388,9 @@ impl Core {
             Ok(a) => a,
             Err(outcome) => return Some(outcome),
         };
-        let result = self.submit_managed_route(core, paths, input, r, d, authority).await;
+        let result = self
+            .submit_managed_route(core, paths, input, r, d, authority)
+            .await;
         match result {
             Ok(Offer::Outcome(o)) => Some(o),
             Ok(Offer::Absent) => None,

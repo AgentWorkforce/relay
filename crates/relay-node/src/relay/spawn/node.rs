@@ -32,12 +32,12 @@ mod handshake;
 pub(crate) use control_retry::Asked;
 pub(crate) use control_retry::Results;
 pub(crate) use control_retry::KEEP as RESULT_KEEP;
+pub(crate) use enroll::GATE_ONLY_UNAVAILABLE;
 #[cfg(test)]
 use enroll::{
     enroll_named, rename, replay_rename, rotate, saved, wanted_name, Refused, ALTERNATES,
     RENAME_UNAVAILABLE,
 };
-pub(crate) use enroll::GATE_ONLY_UNAVAILABLE;
 #[cfg(test)]
 use enrollment::{
     alternate, fingerprint, forget, load, node_file, pending, pending_file, read, save,

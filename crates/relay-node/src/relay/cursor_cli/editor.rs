@@ -23,8 +23,8 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use records::{live, sessions, EditorSession};
 pub(super) use records::{claim, holds, holds_another, owner, Workspace};
+pub use records::{live, sessions, EditorSession};
 #[cfg(test)]
 pub(super) use records::{lock_file, read, remove_stale, Record};
 

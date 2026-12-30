@@ -1,6 +1,8 @@
 //! Spawn target listing and advertised account projection for native spawn control.
 use super::{malformed, segment};
-use crate::relay::contract::spawn_control::{SpawnControlAccount, SpawnControlTarget, SpawnTargets};
+use crate::relay::contract::spawn_control::{
+    SpawnControlAccount, SpawnControlTarget, SpawnTargets,
+};
 use crate::relay::daemon::Core;
 use crate::relay::diagnostic_http::HttpClient;
 use crate::relay::protocol::RpcError;

@@ -26,12 +26,10 @@ impl Signer {
     }
 
     pub(crate) fn sign_with(&self, header: &Value, claims: &Value) -> String {
-        let head = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(header).expect("serialize test delegation JWS header"),
-        );
-        let body = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(claims).expect("serialize test delegation JWS claims"),
-        );
+        let head = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(header).expect("serialize test delegation JWS header"));
+        let body = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(claims).expect("serialize test delegation JWS claims"));
         let signed = format!("{head}.{body}");
         let signature = URL_SAFE_NO_PAD.encode(self.pair.sign(signed.as_bytes()).as_ref());
         format!("{signed}.{signature}")

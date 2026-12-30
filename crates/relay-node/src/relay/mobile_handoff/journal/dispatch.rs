@@ -1,6 +1,8 @@
 //! Polling, acknowledgement, and refusal recording on `super::Journal`.
 
-use super::{expire, Action, Active, Binding, Journal, Refusal, Runtime, State, LEASE_MS, MAX_ENTRIES};
+use super::{
+    expire, Action, Active, Binding, Journal, Refusal, Runtime, State, LEASE_MS, MAX_ENTRIES,
+};
 use crate::relay::store::random_uuid;
 
 impl Journal {

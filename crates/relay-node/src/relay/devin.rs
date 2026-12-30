@@ -50,8 +50,8 @@ pub use discovery::{
 };
 pub use pending::PendingMessage;
 pub use session_id::is_session_id;
-pub use settings::{DevinSettings, SETTING};
 use settings::DEVIN;
+pub use settings::{DevinSettings, SETTING};
 
 #[cfg(test)]
 #[cfg(windows)]

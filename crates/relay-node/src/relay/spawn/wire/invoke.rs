@@ -245,7 +245,7 @@ fn parse_spawn_invoke(
         .to_string();
     if task.len() > MAX_TASK_BYTES {
         return Err(err(
-            "spawn_invalid_input: task is longer than 8192 bytes".into(),
+            "spawn_invalid_input: task is longer than 8192 bytes".into()
         ));
     }
     let directory = parse_spawn_directory(input).map_err(|r| err(r.to_string()))?;

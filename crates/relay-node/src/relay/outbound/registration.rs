@@ -94,7 +94,12 @@ impl Outbound {
         }
         let registered = self
             .core
-            .register_session(&session, name.as_deref(), parsed.description.as_deref(), true)
+            .register_session(
+                &session,
+                name.as_deref(),
+                parsed.description.as_deref(),
+                true,
+            )
             .await
             .map_err(|error| match error.data.kind {
                 ErrorKind::Conflict => OutboundError::new(409, "name_taken", error.message),
@@ -110,7 +115,10 @@ impl Outbound {
         }))
     }
 
-    async fn ensure_not_fleet_owned(&self, session: &DiscoveredSession) -> Result<(), OutboundError> {
+    async fn ensure_not_fleet_owned(
+        &self,
+        session: &DiscoveredSession,
+    ) -> Result<(), OutboundError> {
         // The kernel already named the exact session; its fleet
         // ownership is read fresh, never from a listing that may lag.
         let directory = self.core.plugins.sessions.clone();
@@ -202,7 +210,9 @@ impl Outbound {
         // The probe the rules and hints name (the space-free link when it is
         // in use), so the SessionStart hook's commands match Claude's rules:
         // the hook runs in a process of its own, which cannot tell.
-        if let (Some(fields), Some(probe)) = (status.as_object_mut(), super::fetch::probe_executable()) {
+        if let (Some(fields), Some(probe)) =
+            (status.as_object_mut(), super::fetch::probe_executable())
+        {
             fields.insert("probe".into(), json!(probe.to_string_lossy()));
         }
         Ok(status)

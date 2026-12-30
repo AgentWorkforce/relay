@@ -234,9 +234,8 @@ fn run_cursor_hook_target(
     // The build's turn-end advisory, asked of the core only once
     // `run_hook_with` has proved this hook runs under the conversation's
     // holder and its turn completed.
-    let take = |session: &str| {
-        turn_end_take(target.socket.as_deref()?, SessionKind::CursorCli, session)
-    };
+    let take =
+        |session: &str| turn_end_take(target.socket.as_deref()?, SessionKind::CursorCli, session);
     let shown = |session: &str, ids: &[String]| {
         if let Some(socket) = target.socket.as_deref() {
             turn_end_shown(socket, SessionKind::CursorCli, session, ids);
@@ -279,9 +278,10 @@ pub fn cursor_hook(development: bool, wait: bool) -> Result<()> {
     let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
     let payload = serde_json::from_slice::<Value>(&input).unwrap_or_else(|_| json!({}));
     let mut stdout = std::io::stdout();
-    let answered = crate::relay::session_socket::provider_hook_target(development).is_some_and(
-        |target| run_cursor_hook_target(development, wait, &target, &payload, &mut stdout),
-    );
+    let answered =
+        crate::relay::session_socket::provider_hook_target(development).is_some_and(|target| {
+            run_cursor_hook_target(development, wait, &target, &payload, &mut stdout)
+        });
     if !answered {
         let output = crate::relay::cursor_cli::no_answer(&payload);
         stdout.write_all(output.to_string().as_bytes())?;

@@ -92,9 +92,8 @@ fn fixture() -> anyhow::Result<(
 )> {
     let (home, config, mut table, _) = proof::tests::fixture();
     let user_home = crate::relay::paths::home()?;
-    let exe = user_home.join(
-        "Library/Caches/github-copilot-sdk/cli/copilot-sdk-runtime-1.0.106/copilot-runtime",
-    );
+    let exe = user_home
+        .join("Library/Caches/github-copilot-sdk/cli/copilot-sdk-runtime-1.0.106/copilot-runtime");
     let bundle = std::path::PathBuf::from("/Applications/GitHub Copilot.app");
     let host = bundle.join("Contents/MacOS/github");
     let trusted = table

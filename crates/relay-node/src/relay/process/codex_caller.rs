@@ -94,10 +94,7 @@ fn evaluate_trusted_codex_tag(
                 None,
             ),
             Some(_) => (CodexTag::Ambiguous, Some("codex_tag_thread_lock_missing")),
-            None => (
-                CodexTag::Ambiguous,
-                Some("codex_tag_executable_unreadable"),
-            ),
+            None => (CodexTag::Ambiguous, Some("codex_tag_executable_unreadable")),
         };
     }
     if vouches_from(&files, &locks, app_server, &thread) {

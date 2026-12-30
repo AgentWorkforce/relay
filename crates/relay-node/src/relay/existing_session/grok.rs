@@ -10,14 +10,14 @@ mod client;
 mod events;
 mod proof;
 mod rpc;
+pub use client::SystemAcpTransport;
 #[cfg(all(test, unix))]
 use client::{ensure_budget, validate_loaded_response};
 pub(crate) use client::{inspect_session, leader_identity, LeaderClient};
-pub use client::SystemAcpTransport;
+pub(crate) use events::loaded_session_id;
+use events::Event;
 #[cfg(all(test, unix))]
 use events::{decode_event, PromptEvidence};
-use events::Event;
-pub(crate) use events::loaded_session_id;
 use proof::leader_proves;
 pub(crate) use proof::verify_title_binding;
 

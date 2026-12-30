@@ -52,7 +52,12 @@ fn recipient_from(
     }
 }
 
-fn subscribe_command(channel: &str, remove: bool, create: bool, topic: Option<&String>) -> SessionCommand {
+fn subscribe_command(
+    channel: &str,
+    remove: bool,
+    create: bool,
+    topic: Option<&String>,
+) -> SessionCommand {
     if create {
         SessionCommand::CreateChannel {
             channel: channel.to_string(),

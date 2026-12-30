@@ -27,7 +27,11 @@ pub(super) fn preserves_journals(base: &Store, side: &Store) -> bool {
         && (base.auto_activation_failures.is_none() || side.auto_activation_failures.is_some())
 }
 
-fn merge_retired_owner_inputs(base: &Store, ours: &Store, theirs: &Store) -> Option<BTreeSet<String>> {
+fn merge_retired_owner_inputs(
+    base: &Store,
+    ours: &Store,
+    theirs: &Store,
+) -> Option<BTreeSet<String>> {
     let mut keys: Option<BTreeSet<String>> = if [base, ours, theirs]
         .iter()
         .all(|s| s.retired_owner_inputs.is_none())
@@ -79,7 +83,11 @@ fn merge_owner_input_intents(
     Some(pending)
 }
 
-fn merge_retired_native_reads(base: &Store, ours: &Store, theirs: &Store) -> Option<BTreeSet<String>> {
+fn merge_retired_native_reads(
+    base: &Store,
+    ours: &Store,
+    theirs: &Store,
+) -> Option<BTreeSet<String>> {
     if [base, ours, theirs]
         .iter()
         .all(|s| s.retired_native_reads.is_none())
@@ -211,7 +219,11 @@ pub(super) fn merge_test_senders(
     (!merged.is_empty()).then_some(merged)
 }
 
-pub(super) fn merge_refused_delivery_ids(base: &Store, ours: &Store, theirs: &Store) -> Vec<String> {
+pub(super) fn merge_refused_delivery_ids(
+    base: &Store,
+    ours: &Store,
+    theirs: &Store,
+) -> Vec<String> {
     let ours_list = if ours.refused_delivery_ids.is_empty() {
         &base.refused_delivery_ids
     } else {
@@ -291,7 +303,10 @@ pub(super) fn merge_pending_native_settlements(
 
 /// Both sides' entries, once each: a default applied on either side stays
 /// applied, so it is never applied twice.
-pub(super) fn union(ours: &Option<Vec<String>>, theirs: &Option<Vec<String>>) -> Option<Vec<String>> {
+pub(super) fn union(
+    ours: &Option<Vec<String>>,
+    theirs: &Option<Vec<String>>,
+) -> Option<Vec<String>> {
     if ours.is_none() && theirs.is_none() {
         return None;
     }

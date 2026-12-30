@@ -28,12 +28,12 @@ pub use adapter::{
 pub use courier::{SystemCourier, DELIVERY_TIMEOUT};
 pub use receipts::SystemReceipts;
 
-use courier::{CourierProc, PrivateStore};
 #[cfg(unix)]
 use courier::{
-    open_private_dir, private_name, private_store_target_key, CreatedPrivateDir,
-    InheritedDataHome, PendingPrivateDir,
+    open_private_dir, private_name, private_store_target_key, CreatedPrivateDir, InheritedDataHome,
+    PendingPrivateDir,
 };
+use courier::{CourierProc, PrivateStore};
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;

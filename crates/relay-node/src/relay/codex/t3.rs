@@ -5,7 +5,9 @@ use super::app_server::TurnError;
 use super::router::T3Handoff;
 use super::runner::{RunOutcome, SystemRunner};
 use super::{processes, CodexConfig, CodexProcessSession};
-use crate::relay::process::{codex_runtime_proofs, file_birth_ns, CodexRuntimeProof, ProcessTable, StartClock};
+use crate::relay::process::{
+    codex_runtime_proofs, file_birth_ns, CodexRuntimeProof, ProcessTable, StartClock,
+};
 use crate::relay::store::is_uuid;
 use crate::relay::t3_code::{self, Backend};
 use rusqlite::{params, Connection, OpenFlags};
@@ -206,7 +208,9 @@ impl BindingCheck<'_> {
         }
         if (active || first.is_some())
             && !proofs
-                .get_or_insert_with(|| codex_runtime_proofs(self.table, self.uid, &self.config.home))
+                .get_or_insert_with(|| {
+                    codex_runtime_proofs(self.table, self.uid, &self.config.home)
+                })
                 .iter()
                 .any(|proof| {
                     proof.thread() == native

@@ -29,12 +29,12 @@ mod outbound;
 pub mod store;
 
 pub use confine::{read_agent_file, AgentFiles};
+#[cfg(test)]
+use outbound::put_with_access;
+use outbound::read_opened_file;
 pub use outbound::{
     content_type_for, read_local_file, upload, LocalFile, LocalFileError, UploadError,
 };
-use outbound::read_opened_file;
-#[cfg(test)]
-use outbound::put_with_access;
 pub use store::Sender;
 
 /// The largest file saved for a session or sent by one.

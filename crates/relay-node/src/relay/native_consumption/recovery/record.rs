@@ -3,9 +3,7 @@
 use crate::relay::cloud_session::CloudAccount;
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::{Delivery, MessageRef};
-use crate::relay::native_consumption::{
-    input_recipient_current, text_digest, ReadBinding,
-};
+use crate::relay::native_consumption::{input_recipient_current, text_digest, ReadBinding};
 use crate::relay::sdk_gaps::NativeDeliveryAcceptance;
 use crate::relay::store::{PendingNativeSettlement, Registration, Store, StoreError};
 use serde::{Deserialize, Serialize};
@@ -167,13 +165,8 @@ pub(super) fn journal_path(core: &Core, base: &str, recipient: &str, delivery: &
 }
 
 pub(super) fn journal_name(base: &str, recipient: &str, delivery: &str) -> String {
-    let key = serde_json::json!([
-        "relay.native-input-recovery.v1",
-        base,
-        recipient,
-        delivery
-    ])
-    .to_string();
+    let key = serde_json::json!(["relay.native-input-recovery.v1", base, recipient, delivery])
+        .to_string();
     format!("{}.json", text_digest(&key))
 }
 

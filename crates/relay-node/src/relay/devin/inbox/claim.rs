@@ -253,7 +253,13 @@ fn open_exclusive_claim(path: &Path, hook: bool) -> io::Result<Option<File>> {
     }
 }
 
-fn fail_claim(file: &mut File, record: Record, directory: &Path, hook: bool, error: io::Error) -> io::Result<ClaimStep> {
+fn fail_claim(
+    file: &mut File,
+    record: Record,
+    directory: &Path,
+    hook: bool,
+    error: io::Error,
+) -> io::Result<ClaimStep> {
     record_uncertainty(file, record, directory);
     if hook {
         Ok(ClaimStep::Skip)

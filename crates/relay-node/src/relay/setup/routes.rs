@@ -11,9 +11,7 @@ fn required_enabled(request: &Map<String, Value>) -> Result<bool, OutboundError>
         .get("enabled")
         .and_then(Value::as_bool)
         .filter(|_| request_has_only(request, "enabled"))
-        .ok_or_else(|| {
-            OutboundError::new(400, "invalid_enabled", "enabled must be true or false.")
-        })
+        .ok_or_else(|| OutboundError::new(400, "invalid_enabled", "enabled must be true or false."))
 }
 
 fn require_registration<'a>(
@@ -87,11 +85,7 @@ impl Setup {
             .and_then(Value::as_str)
             .filter(|m| request_has_only(request, "mode") && ["new", "all", "selected"].contains(m))
             .ok_or_else(|| {
-                OutboundError::new(
-                    400,
-                    "invalid_mode",
-                    "mode must be new, all, or selected.",
-                )
+                OutboundError::new(400, "invalid_mode", "mode must be new, all, or selected.")
             })?;
         let _sharing = self.sharing.lock().await;
         self.set_sharing(mode)

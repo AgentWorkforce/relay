@@ -65,17 +65,17 @@ use crate::relay::delivery::final_answer::capped;
 use crate::relay::process::ProcessTable;
 use crate::relay::sessions::DiscoveredSession;
 use crate::relay::store::{SessionKind, Target};
-use runner::{CodexRunner, SystemRunner};
-use std::collections::BTreeSet;
-use std::path::PathBuf;
-#[cfg(test)]
-use std::path::Path;
-#[cfg(test)]
-use install::{is_executable_file, is_shim, newest_first};
 #[cfg(all(test, unix))]
 use install::npm_native_executable;
 #[cfg(all(test, windows))]
 use install::windows_desktop_executables;
+#[cfg(test)]
+use install::{is_executable_file, is_shim, newest_first};
+use runner::{CodexRunner, SystemRunner};
+use std::collections::BTreeSet;
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Where this computer's Codex keeps its state and command line.
 #[derive(Clone, Debug, PartialEq, Eq)]

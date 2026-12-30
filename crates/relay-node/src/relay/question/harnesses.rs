@@ -1,7 +1,9 @@
 //! Harness-specific question escalation entry points (Codex, Copilot,
 //! Antigravity).
 
-use super::records::{note_hook_attempt, reason, take_hook_attempt, Via, CODEX_LIMIT, ROUTE_LIMIT, TTL};
+use super::records::{
+    note_hook_attempt, reason, take_hook_attempt, Via, CODEX_LIMIT, ROUTE_LIMIT, TTL,
+};
 use super::{settings, text, Asked, Escalation};
 use crate::relay::codex::app_server::drive;
 use crate::relay::daemon::Core;

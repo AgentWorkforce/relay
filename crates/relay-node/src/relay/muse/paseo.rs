@@ -1,6 +1,8 @@
 //! Paseo-hosted `muse serve` discovery and remembered session store paths.
 
-use super::{active_sessions, is_muse_process, session_log, MuseConfig, RegistrySession, COURIER_MARKER};
+use super::{
+    active_sessions, is_muse_process, session_log, MuseConfig, RegistrySession, COURIER_MARKER,
+};
 use crate::relay::existing_session::platform;
 use crate::relay::process::ProcessTable;
 use crate::relay::store::is_uuid;

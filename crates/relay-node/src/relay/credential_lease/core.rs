@@ -222,7 +222,8 @@ impl Core {
         let broker = if self.leases_unavailable().is_some() {
             Value::Null
         } else {
-            self.fetch_broker_leases(&registration.agent_id, token).await
+            self.fetch_broker_leases(&registration.agent_id, token)
+                .await
         };
         json!({"ok": true, "held": held, "broker": broker})
     }

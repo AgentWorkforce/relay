@@ -56,12 +56,7 @@ fn is_final_answer(data: &Value) -> bool {
         && (data["toolRequests"].is_null() || data["toolRequests"].is_array())
 }
 
-fn step_turn(
-    kind: &str,
-    data: &Value,
-    active: &mut Option<String>,
-    answer: &mut bool,
-) -> TurnStep {
+fn step_turn(kind: &str, data: &Value, active: &mut Option<String>, answer: &mut bool) -> TurnStep {
     match kind {
         "assistant.turn_start" => start_turn(data, active, answer),
         "assistant.message" => step_assistant_message(data, active, answer),

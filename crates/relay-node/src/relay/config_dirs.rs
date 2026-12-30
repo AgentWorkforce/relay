@@ -19,12 +19,18 @@ mod fs;
 mod journal;
 mod types;
 
-pub use fs::{parse_list, running_dirs, siblings};
-pub(crate) use fs::{expand_tilde, file_stamp, lock_path, real, write_private, Stamp};
 use fs::FileLock;
+pub(crate) use fs::{expand_tilde, file_stamp, lock_path, real, write_private, Stamp};
+pub use fs::{parse_list, running_dirs, siblings};
 pub use journal::Journal;
-use journal::{folders_of, is_active, new_revision, record_write, take_writes_for, undo, Revised, Revision, Written};
-pub use types::{choice, has_choice, origin_shared, shared_as_chosen, FolderChoice, Origin, Record, Recorded, WatchedDir};
+use journal::{
+    folders_of, is_active, new_revision, record_write, take_writes_for, undo, Revised, Revision,
+    Written,
+};
+pub use types::{
+    choice, has_choice, origin_shared, shared_as_chosen, FolderChoice, Origin, Record, Recorded,
+    WatchedDir,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};

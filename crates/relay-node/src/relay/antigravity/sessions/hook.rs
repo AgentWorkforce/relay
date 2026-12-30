@@ -210,7 +210,9 @@ fn authenticate_hook(
         return None;
     }
     let held = proof::held(config, table, runtime.pid, uid);
-    if !held.iter().any(|id| id == sid) || has_sibling_hook_invocation(config, host, sid, &held, event) {
+    if !held.iter().any(|id| id == sid)
+        || has_sibling_hook_invocation(config, host, sid, &held, event)
+    {
         return None;
     }
     (table.process(pid) == Some(hook) && table.process(runtime.pid) == Some(runtime))

@@ -1715,8 +1715,7 @@ mod tests {
         );
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         write_every_event(home, &[commands[0].clone(), command.clone()]);
-        let settings =
-            settings_for(home, command).with_mcp_server(hosted_mcp::server_for(&config));
+        let settings = settings_for(home, command).with_mcp_server(hosted_mcp::server_for(&config));
 
         settings.refresh();
 

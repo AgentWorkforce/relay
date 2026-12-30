@@ -204,7 +204,11 @@ impl Core {
     /// delivery policy's own decision for it is to deliver it
     /// (`ClaudeDeliveryPolicy::organization_decision`, the rule `decide`
     /// applies). Without a hold, always.
-    pub(super) fn organization_admits(&self, registration: &Registration, delivery: &Delivery) -> bool {
+    pub(super) fn organization_admits(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> bool {
         self.claude_delivery
             .organization_decision(registration, delivery)
             .is_none_or(|decision| decision == ClaudeConsent::Deliver)

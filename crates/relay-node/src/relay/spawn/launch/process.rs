@@ -324,7 +324,9 @@ pub(crate) fn stop_process(table: &dyn ProcessTable, pid: i32, start: Option<u64
 /// A spawned agent's environment: `environment` without the credential
 /// variables (`agent_environment`), so no agent inherits the node's
 /// credential.
-pub(super) fn child_environment(environment: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub(super) fn child_environment(
+    environment: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     agent_environment(environment)
 }
 

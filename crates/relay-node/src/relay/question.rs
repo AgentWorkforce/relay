@@ -74,16 +74,16 @@ use crate::relay::links::Endpoint;
 use crate::relay::sdk_gaps;
 use crate::relay::store::Registration;
 use crate::relay::workspace::Secret;
+use opencode::close_in_session;
 use opencode::now_ms;
 #[cfg(test)]
 use opencode::{close_answered_in_session, OPENCODE_TRIED_FILE};
-use opencode::close_in_session;
+#[cfg(test)]
+use records::{check, expire, expire_now, known, set_state, Unchecked, KEEP};
 use records::{
     open_for, opened, outcome_unknown, records, release, reopen, reserve, settle, Record, Reserved,
     Sending, State, IN_FLIGHT_POLL,
 };
-#[cfg(test)]
-use records::{check, expire, expire_now, known, set_state, Unchecked, KEEP};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;

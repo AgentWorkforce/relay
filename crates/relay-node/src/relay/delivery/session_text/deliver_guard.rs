@@ -13,7 +13,8 @@ impl Core {
         delivery: &Delivery,
         source: InputSource,
     ) -> Option<InjectOutcome> {
-        if let Some(reason) = super::super::policy::sent_before_clear(registration.cleared, delivery)
+        if let Some(reason) =
+            super::super::policy::sent_before_clear(registration.cleared, delivery)
         {
             return Some(InjectOutcome::Refused(reason));
         }

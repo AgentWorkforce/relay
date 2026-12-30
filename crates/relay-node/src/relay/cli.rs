@@ -24,12 +24,12 @@ pub use hooks::{
     claude_question_hook, claude_session_hook, claude_stop_hook, codex_stop_hook,
     session_hook_socket,
 };
-pub use provider_hooks::{cursor_hook, devin_hook};
-pub(crate) use hooks::{QUESTION_HOOK_WAIT, SESSION_START_TIMEOUT};
-#[cfg(test)]
-pub(crate) use hooks::{hook_start_margin, session_start_timeout, CODEX_HOOK_WRITE_FAILED};
 #[cfg(test)]
 use hooks::{codex_hook_answer, write_codex_hook_answer};
+#[cfg(test)]
+pub(crate) use hooks::{hook_start_margin, session_start_timeout, CODEX_HOOK_WRITE_FAILED};
+pub(crate) use hooks::{QUESTION_HOOK_WAIT, SESSION_START_TIMEOUT};
+pub use provider_hooks::{cursor_hook, devin_hook};
 pub use socket_request::socket_request;
 #[cfg(test)]
 use socket_request::socket_request_allowed;

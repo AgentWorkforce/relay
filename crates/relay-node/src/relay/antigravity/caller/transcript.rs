@@ -18,11 +18,7 @@ pub(super) enum TranscriptFile {
     Unreadable,
 }
 
-pub(super) fn transcript_file(
-    config: &AntigravityConfig,
-    host: Host,
-    sid: &str,
-) -> TranscriptFile {
+pub(super) fn transcript_file(config: &AntigravityConfig, host: Host, sid: &str) -> TranscriptFile {
     if !is_uuid(sid) {
         return TranscriptFile::Unreadable;
     }

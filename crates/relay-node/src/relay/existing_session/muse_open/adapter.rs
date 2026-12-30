@@ -1,9 +1,9 @@
 //! Courier adapter trait, target binding, and journaled delivery entry point.
 
-use super::courier::COURIER_LINGER;
 use super::super::{
     Binding, Coordinator, Failure, Gate, Journal, Outcome, Provider, Request, Transport,
 };
+use super::courier::COURIER_LINGER;
 use crate::relay::muse::MuseConfig;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

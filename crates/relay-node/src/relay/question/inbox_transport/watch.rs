@@ -95,10 +95,7 @@ signed in"
                     )
                     .await;
             }
-            if let Some(done) = self
-                .deliver_ready_answers(reference, bound, &answers)
-                .await
-            {
+            if let Some(done) = self.deliver_ready_answers(reference, bound, &answers).await {
                 return done;
             }
         }
@@ -257,9 +254,13 @@ signed in"
                 self.deliver_session_inbox_answer(reference, &registration, &questions, answers)
                     .await
             }
-            Via::Codex { request } => {
-                self.deliver_codex_inbox_answer(reference, &registration, &request, &questions, answers)
-            }
+            Via::Codex { request } => self.deliver_codex_inbox_answer(
+                reference,
+                &registration,
+                &request,
+                &questions,
+                answers,
+            ),
             Via::OpenCode { request } => {
                 self.deliver_opencode_inbox_answer(reference, &registration, request, answers)
                     .await

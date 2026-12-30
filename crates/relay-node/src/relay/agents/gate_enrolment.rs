@@ -241,10 +241,7 @@ impl Core {
     /// Forgets a gate agent's renewal state: it was registered anew or
     /// removed.
     pub(crate) fn forget_gate_renewal(&self, name: &str) {
-        let mut renewals = self
-            .gate_renewals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut renewals = self.gate_renewals.lock().unwrap_or_else(|e| e.into_inner());
         renewals.not_before.remove(name);
         renewals.stopped.remove(name);
         renewals.errors.remove(name);
@@ -303,10 +300,7 @@ impl Core {
     /// and why it failed. Foreground enrolments honour it as well as the
     /// background renewal.
     pub(crate) fn person_renewal_wait(&self, channel: &str) -> Option<(Duration, Option<String>)> {
-        let renewals = self
-            .gate_renewals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let renewals = self.gate_renewals.lock().unwrap_or_else(|e| e.into_inner());
         let wait = renewals
             .not_before
             .get(channel)?
@@ -325,10 +319,7 @@ impl Core {
             .retry_after_secs
             .map(Duration::from_secs)
             .unwrap_or(RENEW_RETRY);
-        let mut renewals = self
-            .gate_renewals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut renewals = self.gate_renewals.lock().unwrap_or_else(|e| e.into_inner());
         renewals.not_before.insert(channel.into(), wait_until(wait));
         if stop {
             renewals.stopped.insert(channel.into());
@@ -365,10 +356,7 @@ impl Core {
     }
 
     fn may_renew(&self, name: &str) -> bool {
-        let renewals = self
-            .gate_renewals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let renewals = self.gate_renewals.lock().unwrap_or_else(|e| e.into_inner());
         !renewals.stopped.contains(name)
             && renewals
                 .not_before
@@ -554,12 +542,11 @@ impl Core {
                 return Renewal::NotRenewed;
             }
         };
-        let issued = match gate_register(&registration.base_url, &device, name, recovery.expose())
-            .await
-        {
-            Ok(issued) => issued,
-            Err(error) => return self.record_gate_register_error(name, &error),
-        };
+        let issued =
+            match gate_register(&registration.base_url, &device, name, recovery.expose()).await {
+                Ok(issued) => issued,
+                Err(error) => return self.record_gate_register_error(name, &error),
+            };
         if issued.agent_id != registration.agent_id {
             // The same name and recovery always answer the same agent; a
             // different one is not this agent, and its token is not kept.
@@ -578,10 +565,7 @@ impl Core {
     fn renewal_failed(&self, name: &str, message: String, wait: Option<Duration>, stop: bool) {
         {
             let until = wait.map(wait_until);
-            let mut renewals = self
-                .gate_renewals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut renewals = self.gate_renewals.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(until) = until {
                 renewals.not_before.insert(name.into(), until);
             }

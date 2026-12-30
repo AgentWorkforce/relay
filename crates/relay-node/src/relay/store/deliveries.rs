@@ -1,6 +1,4 @@
-use super::{
-    Store, PENDING_REFUSAL_MARKER, REFUSED_DELIVERY_MARKER, REMEMBERED_DELIVERIES,
-};
+use super::{Store, PENDING_REFUSAL_MARKER, REFUSED_DELIVERY_MARKER, REMEMBERED_DELIVERIES};
 use crate::relay::workspace::Secret;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

@@ -384,10 +384,9 @@ fn reconcile_alias_generation(
     } else if alias.owner_input_generation.is_none() {
         alias.owner_input_generation = old
             .and_then(|r| {
-                r.alias
-                    .iter()
-                    .chain(r.retired())
-                    .find(|a| a.agent_id == alias.agent_id && a.registered_at == alias.registered_at)
+                r.alias.iter().chain(r.retired()).find(|a| {
+                    a.agent_id == alias.agent_id && a.registered_at == alias.registered_at
+                })
             })
             .map(|a| a.owner_input_generation.clone())
             .unwrap_or_else(|| {

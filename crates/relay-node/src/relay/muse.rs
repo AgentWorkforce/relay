@@ -46,9 +46,9 @@ mod identity;
 pub(crate) use identity::is_muse_process;
 
 mod paseo;
-pub use paseo::{open_session, remember_store, remembered_store, session_for_pid, OpenSession};
 use paseo::paseo_sessions;
 pub(crate) use paseo::status_candidates;
+pub use paseo::{open_session, remember_store, remembered_store, session_for_pid, OpenSession};
 
 /// Env var the probe sets on a courier Muse session it launches, so courier
 /// sessions are never listed, bound, or treated as a relay caller.

@@ -1,6 +1,6 @@
 use super::*;
-use crate::relay::links::Endpoint;
 use crate::relay::delivery::policy::Delivery;
+use crate::relay::links::Endpoint;
 use serde_json::json;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;

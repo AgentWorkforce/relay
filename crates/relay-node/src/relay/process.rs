@@ -34,12 +34,12 @@ mod rollout;
 mod snapshot;
 mod table;
 
+#[cfg(test)]
+use codex_caller::codex_tagged_caller_diagnostic;
 pub use codex_caller::{
     codex_caller_thread, codex_tagged_caller, has_codex_writer_for_caller,
     has_trusted_codex_ancestor, is_codex_tui, CodexTag,
 };
-#[cfg(test)]
-use codex_caller::codex_tagged_caller_diagnostic;
 pub(crate) use codex_hook::{has_unambiguous_codex_hook_writer, with_codex_hook_rollout};
 pub(crate) use codex_runtime::{
     codex_runtime_proofs, lock_in_home, trusted_codex_host, CodexRuntimeProof,
@@ -47,6 +47,8 @@ pub(crate) use codex_runtime::{
 pub use command_line::CommandLine;
 pub use fake::{FakeProcess, FakeProcesses};
 pub(crate) use matching::scan_codex_locked_threads;
+#[cfg(unix)]
+use matching::terminal_device;
 pub use matching::{
     claude_program_file, claude_start_matches, claude_start_seconds, codex_locked_threads,
     codex_selection_is_ambiguous, codex_thread_of_lock, resume_argument, trusted_claude_process,
@@ -54,8 +56,8 @@ pub use matching::{
 };
 #[cfg(target_os = "linux")]
 use matching::{linux_has_terminal, split_nul};
-#[cfg(unix)]
-use matching::terminal_device;
+#[cfg(test)]
+use rollout::oldest_held_rollout;
 pub(crate) use rollout::{
     codex_process_vouches_for_reader, codex_process_vouches_for_thread, file_birth_ns,
     rollout_thread_of_path,
@@ -64,8 +66,6 @@ use rollout::{
     codex_writer_locks, open_rollout_proofs, rollout_proof, subagent_chain_reaches, vouches_from,
     RolloutProof,
 };
-#[cfg(test)]
-use rollout::oldest_held_rollout;
 pub use snapshot::ProcessSnapshot;
 pub(crate) use table::start_epoch_ms;
 pub use table::{OpenFilesError, OpenedFile, ProcessInfo, ProcessTable, StartClock};

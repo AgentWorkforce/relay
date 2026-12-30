@@ -52,17 +52,17 @@ use std::time::{Duration, Instant};
 
 mod output;
 
+#[cfg(test)]
+use crate::relay::spawn::observe::read_tail;
+#[cfg(test)]
+use output::find_executable_in;
 pub use output::{
     arguments, conversation_id, find_executable, last_state, log_state, task_taken, user_turn,
 };
-#[cfg(test)]
-use output::find_executable_in;
 use output::{
     length, mark_unfinished, not_ready, owned_safely, read_head, safe_id, starting, submitted,
     unfinished, LOG_EVENT_MAX, LOG_HEAD, LOG_TAIL,
 };
-#[cfg(test)]
-use crate::relay::spawn::observe::read_tail;
 #[cfg(test)]
 use serde_json::Value;
 #[cfg(test)]
