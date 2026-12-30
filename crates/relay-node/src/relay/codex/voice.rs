@@ -332,5 +332,11 @@ mod tests {
 }
 
 // Held until a publisher running outside the model's trust boundary exists.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the outbox's own tests use it until a publisher outside the model's trust boundary exists"
+    )
+)]
 mod outbox;

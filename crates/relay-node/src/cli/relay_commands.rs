@@ -1,4 +1,5 @@
 //! Local relay command-line entry points, shared by the desktop helper.
+use crate::cli::antigravity_commands::AntigravityCommands;
 use crate::cli::{output, user_error};
 use crate::relay;
 use anyhow::Result;
@@ -408,23 +409,8 @@ pub enum RelayCommands {
         #[arg(long, value_parser = ["start", "before", "tool", "stop"])]
         event: String,
     },
-    /// Antigravity's native lifecycle hook (`~/.gemini/config/hooks.json`).
-    AntigravityHook {
-        #[arg(long)]
-        dev: bool,
-        #[arg(long, conflicts_with = "dev")]
-        profile: Option<String>,
-        #[arg(long, value_parser = ["start", "pre", "post", "stop", "question"])]
-        event: String,
-    },
-    /// Antigravity App's managed idle-wake sidecar.
-    #[command(hide = true)]
-    AntigravitySidecar {
-        #[arg(long)]
-        dev: bool,
-        #[arg(long, conflicts_with = "dev")]
-        profile: Option<String>,
-    },
+    #[command(flatten)]
+    Antigravity(AntigravityCommands),
     /// Agent Relay's Cursor CLI hook, which Cursor runs after each tool call,
     /// when a turn ends and before a prompt starts one: hands the session
     /// the relay messages waiting for it (`additional_context`, or
@@ -947,14 +933,7 @@ pub fn run(command: RelayCommands) -> Result<()> {
         } => relay::cli::codex_stop_hook(socket.as_deref(), &codex_hook_build(dev, profile)?),
         RelayCommands::DevinHook { dev, question } => relay::cli::devin_hook(dev, question),
         RelayCommands::CopilotHook { dev, event } => relay::cli::copilot_hook(dev, &event),
-        RelayCommands::AntigravityHook {
-            dev,
-            profile,
-            event,
-        } => relay::cli::antigravity_hook(dev, profile.as_deref(), &event),
-        RelayCommands::AntigravitySidecar { dev, profile } => {
-            relay::cli::antigravity_sidecar(dev, profile.as_deref())
-        }
+        RelayCommands::Antigravity(command) => command.run(),
         RelayCommands::CursorHook { dev, wait } => relay::cli::cursor_hook(dev, wait),
         RelayCommands::ClaudeSessionHook {
             dev,

@@ -606,9 +606,11 @@ pub fn claim_exact_if(
         &inbox,
         session,
         consumer,
-        vec![path],
-        Some(expected_text),
-        1,
+        Selection {
+            paths: vec![path],
+            expected: Some(expected_text),
+            limit: 1,
+        },
         &mut publish_record,
         &mut || Ok(admit()),
     )?;
@@ -632,9 +634,11 @@ pub(super) fn claim_origin_if(
         &inbox,
         session,
         consumer,
-        vec![path.clone()],
-        Some(text),
-        1,
+        Selection {
+            paths: vec![path.clone()],
+            expected: Some(text),
+            limit: 1,
+        },
         &mut publish_record,
         &mut || Ok(origin.matches_checked(&path)? && admit()),
     )?;
@@ -734,25 +738,37 @@ fn claim_using(
         inbox,
         session,
         consumer,
-        paths,
-        expected,
-        limit,
+        Selection {
+            paths,
+            expected,
+            limit,
+        },
         publish,
         &mut || Ok(true),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The staged files to claim, at most `limit` of them. With `expected`, a
+/// file whose text differs is an error.
+struct Selection<'a> {
+    paths: Vec<PathBuf>,
+    expected: Option<&'a str>,
+    limit: usize,
+}
+
 fn claim_using_checked(
     inbox: &Path,
     session: &str,
     consumer: &Consumer,
-    paths: Vec<PathBuf>,
-    expected: Option<&str>,
-    limit: usize,
+    selection: Selection<'_>,
     publish: &mut impl FnMut(&mut File, &Record, &Path) -> io::Result<()>,
     admit: &mut impl FnMut() -> io::Result<bool>,
 ) -> io::Result<Vec<Claim>> {
+    let Selection {
+        paths,
+        expected,
+        limit,
+    } = selection;
     if !is_session_id(session) {
         return Err(invalid("invalid Devin session"));
     }

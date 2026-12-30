@@ -1,5 +1,6 @@
 //! Session discovery and kernel-authenticated caller operations.
 use super::*;
+mod antigravity;
 mod mobile_claude_roots;
 use crate::relay::harness::sessions as facets;
 
@@ -75,20 +76,17 @@ impl SessionDirectory for LocalSessions {
         )
     }
 
+    fn antigravity_present(&self, pid: i32) -> bool {
+        antigravity::present(self, pid)
+    }
+
     fn antigravity_wake_candidate(
         &self,
         pid: i32,
         allowed: &(dyn Fn(&str, &str) -> bool + Sync),
         still_current: &(dyn Fn() -> bool + Sync),
     ) -> Option<String> {
-        crate::relay::antigravity::wake_candidate(
-            &self.config.antigravity,
-            &*self.table,
-            self.config.uid,
-            pid,
-            allowed,
-            still_current,
-        )
+        antigravity::wake_candidate(self, pid, allowed, still_current)
     }
 
     fn mobile_claude_config_roots(&self) -> std::collections::BTreeMap<Target, PathBuf> {

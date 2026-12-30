@@ -1,0 +1,10 @@
+{
+  "number": 2581,
+  "title": "fix(relay-node): ask a hook's own default socket when its pointer is missing",
+  "author": "wilson-swe",
+  "mergedAt": "2026-12-30T03:16:57Z",
+  "mergeCommit": "9cf8daa3501932a748c0decf5ffcfed8be6f76c3",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

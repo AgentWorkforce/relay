@@ -64,7 +64,7 @@ pub struct HomeHooks {
 }
 
 impl HomeHooks {
-    pub fn new(
+    pub(crate) fn new(
         default_home: PathBuf,
         default: Arc<StopHookInbox>,
         state_dir: Option<PathBuf>,
@@ -78,13 +78,14 @@ impl HomeHooks {
     }
 
     /// The default home's inbox.
-    pub fn default_inbox(&self) -> &Arc<StopHookInbox> {
+    #[cfg(test)]
+    pub(crate) fn default_inbox(&self) -> &Arc<StopHookInbox> {
         &self.default
     }
 
     /// The inbox of the other Codex home `home` (by its watched path), made
     /// on first use: not ready until the hook is in that home.
-    pub fn inbox(&self, home: &Path) -> Arc<StopHookInbox> {
+    pub(crate) fn inbox(&self, home: &Path) -> Arc<StopHookInbox> {
         lock(&self.homes)
             .entry(home.to_path_buf())
             .or_insert_with(|| {
@@ -121,7 +122,7 @@ impl HomeHooks {
     /// refuses the call: a relative path, or a home that is not shared or
     /// not watched at all. The name is only the call's claim; the thread
     /// must still be proven in that home before anything is handed over.
-    pub fn for_claim(&self, claim: Option<&Path>) -> Option<Arc<StopHookInbox>> {
+    pub(crate) fn for_claim(&self, claim: Option<&Path>) -> Option<Arc<StopHookInbox>> {
         let Some(claim) = claim else {
             return Some(self.default.clone());
         };
@@ -157,7 +158,7 @@ impl CodexStopHookSettings {
     /// Also puts the hook in every other Codex home `homes` shares, each
     /// with its own inbox from `hooks`. Needs [`Self::with_state_dir`],
     /// which records the homes the hook was put in.
-    pub fn with_other_homes(mut self, homes: CodexHomes, hooks: Arc<HomeHooks>) -> Self {
+    pub(crate) fn with_other_homes(mut self, homes: CodexHomes, hooks: Arc<HomeHooks>) -> Self {
         self.others = Some(OtherHomes {
             homes,
             hooks,

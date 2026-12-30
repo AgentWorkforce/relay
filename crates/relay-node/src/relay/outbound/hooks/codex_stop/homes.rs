@@ -83,14 +83,15 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let temp = tempfile::tempdir().unwrap();
-    let home = std::fs::canonicalize(temp.path()).unwrap();
+    let temp = tempfile::tempdir().expect("the system temp folder is writable");
+    let home = std::fs::canonicalize(temp.path()).expect("the temp folder was just created");
     let (codex, second) = (home.join(".codex"), home.join(".codex-2"));
     for folder in [&codex, &second] {
-        std::fs::create_dir_all(folder).unwrap();
+        std::fs::create_dir_all(folder).expect("the test owns its new temp folder");
     }
     let config = Config {
-        paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
+        paths: CorePaths::for_socket(home.join("core.sock"))
+            .expect("a socket in the test's own temp folder is allowed"),
         home: home.clone(),
         app_data_dir: home.join("data"),
         env: BTreeMap::new(),
@@ -148,7 +149,10 @@ fn stop(thread: &str, home: Option<&Path>) -> Map<String, Value> {
     if let Some(home) = home {
         fields["codex_home"] = json!(home);
     }
-    fields.as_object().unwrap().clone()
+    fields
+        .as_object()
+        .expect("fields is built above as a JSON object")
+        .clone()
 }
 
 fn handed(answer: &Value, text: &str) -> bool {

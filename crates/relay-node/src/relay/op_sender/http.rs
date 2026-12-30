@@ -344,6 +344,24 @@ pub enum SendError {
     Storage,
 }
 
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SendError::Unconfigured => "OP sending is not configured for this actor",
+            SendError::Proof(error) => return error.fmt(f),
+            SendError::Refused(refusal) => return write!(f, "the Engine refused: {refusal}"),
+            SendError::NotAccepted => "the message was not accepted; it may be sent again",
+            SendError::InDoubt => "whether the message was accepted is unknown",
+            SendError::OriginalUnavailable => "the original message was accepted, then deleted",
+            SendError::LifecyclePending => "an OP sender enrollment operation is pending",
+            SendError::Busy => "another call is working on this OP sender",
+            SendError::Storage => "OP sender state could not be read or made durable",
+        })
+    }
+}
+
+impl std::error::Error for SendError {}
+
 impl ProtectedSend {
     /// Freezes a send for `agent` (Core-local id) from its stored
     /// incarnation and key, under the actor's lock and after settling its

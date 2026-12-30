@@ -2034,7 +2034,7 @@ mod tests {
 }
 
 pub(crate) mod antigravity_hook;
-pub use antigravity_hook::antigravity_hook;
+pub use antigravity_hook::{antigravity_call, antigravity_hook};
 mod antigravity_sidecar;
 pub use antigravity_sidecar::antigravity_sidecar;
 mod copilot_hook;

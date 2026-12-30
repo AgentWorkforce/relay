@@ -156,28 +156,29 @@ mod windows_tests {
         crate::relay::copilot::CopilotConfig,
         FakeProcesses,
     ) {
-        let (temporary, config, table, _) = proof::tests::fixture();
-        let local = crate::relay::paths::home().unwrap().join("AppData/Local");
+        let (temporary, config, mut table, _) = proof::tests::fixture();
+        let home = crate::relay::paths::home().expect("tests need a home folder");
+        let local = home.join("AppData/Local");
         let runtime = local.join("github-copilot-sdk/cli/1.0.80/copilot.exe");
         let bundle = local.join("Programs/GitHub Copilot");
         let host = bundle.join("github.exe");
+        let trusted = table.trusted_copilot.get_mut().expect("not shared yet");
+        trusted.extend([runtime.clone(), host.clone()]);
         table
-            .trusted_copilot
-            .lock()
-            .unwrap()
-            .extend([runtime.clone(), host.clone()]);
-        table.trusted_copilot_bundles.lock().unwrap().insert(bundle);
-        {
-            let mut processes = table.processes.lock().unwrap();
-            let child = processes.get_mut(&102).unwrap();
-            child.parent = 100;
-            child.executable = Some(runtime);
-            child.arguments = ["copilot.exe", "--server", "--stdio", "--no-auto-update"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            processes.get_mut(&100).unwrap().executable = Some(host);
-        }
+            .trusted_copilot_bundles
+            .get_mut()
+            .expect("not shared yet")
+            .insert(bundle);
+        let processes = table.processes.get_mut().expect("not shared yet");
+        let child = processes.get_mut(&102).expect("the fixture adds pid 102");
+        child.parent = 100;
+        child.executable = Some(runtime);
+        child.arguments = ["copilot.exe", "--server", "--stdio", "--no-auto-update"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let app = processes.get_mut(&100).expect("the fixture adds pid 100");
+        app.executable = Some(host);
         (temporary, config, table)
     }
 
@@ -436,31 +437,31 @@ mod tests {
         crate::relay::copilot::CopilotConfig,
         FakeProcesses,
     ) {
-        let (home, config, table, _) = proof::tests::fixture();
-        let user_home = crate::relay::paths::home().unwrap();
+        let (home, config, mut table, _) = proof::tests::fixture();
+        let user_home = crate::relay::paths::home().expect("tests need a home folder");
         let exe = user_home.join(
             "Library/Caches/github-copilot-sdk/cli/copilot-sdk-runtime-1.0.106/copilot-runtime",
         );
         let bundle = std::path::PathBuf::from("/Applications/GitHub Copilot.app");
         let host = bundle.join("Contents/MacOS/github");
+        let trusted = table.trusted_copilot.get_mut().expect("not shared yet");
+        trusted.extend([exe.clone(), host.clone()]);
         table
-            .trusted_copilot
-            .lock()
-            .unwrap()
-            .extend([exe.clone(), host.clone()]);
-        table.trusted_copilot_bundles.lock().unwrap().insert(bundle);
-        {
-            let mut processes = table.processes.lock().unwrap();
-            let runtime = processes.get_mut(&102).unwrap();
-            runtime.parent = 100;
-            runtime.executable = Some(exe);
-            runtime.arguments = vec![
-                "copilot-runtime".into(),
-                "--server".into(),
-                "--stdio".into(),
-            ];
-            processes.get_mut(&100).unwrap().executable = Some(host);
-        }
+            .trusted_copilot_bundles
+            .get_mut()
+            .expect("not shared yet")
+            .insert(bundle);
+        let processes = table.processes.get_mut().expect("not shared yet");
+        let runtime = processes.get_mut(&102).expect("the fixture adds pid 102");
+        runtime.parent = 100;
+        runtime.executable = Some(exe);
+        runtime.arguments = vec![
+            "copilot-runtime".into(),
+            "--server".into(),
+            "--stdio".into(),
+        ];
+        let app = processes.get_mut(&100).expect("the fixture adds pid 100");
+        app.executable = Some(host);
         (home, config, table)
     }
 

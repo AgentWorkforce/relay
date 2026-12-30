@@ -1098,7 +1098,7 @@ impl LocalInjector {
     }
 
     /// Gives each other home's router its own hook inbox from `hooks`.
-    pub fn with_codex_home_hooks(mut self, hooks: Arc<codex::stop_hook::HomeHooks>) -> Self {
+    pub(crate) fn with_codex_home_hooks(mut self, hooks: Arc<codex::stop_hook::HomeHooks>) -> Self {
         self.home_hooks = Some(hooks);
         self
     }
