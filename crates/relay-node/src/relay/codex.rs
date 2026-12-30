@@ -180,12 +180,7 @@ pub fn executable_candidates(env: &dyn Fn(&str) -> Option<String>, home: &Path) 
     }
     #[cfg(not(windows))]
     {
-        unix_executable_candidates(env, home, &|root| {
-            Ok(std::fs::read_dir(root)?
-                .flatten()
-                .map(|entry| entry.path())
-                .collect())
-        })
+        unix_executable_candidates(env, home, &read_version_dirs).collect()
     }
 }
 
@@ -300,73 +295,79 @@ pub(crate) fn mise_data_dir(env: &dyn Fn(&str) -> Option<String>, home: &Path) -
 }
 
 #[cfg(not(windows))]
-fn unix_executable_candidates(
+fn read_version_dirs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    Ok(std::fs::read_dir(root)?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect())
+}
+
+#[cfg(not(windows))]
+fn unix_executable_candidates<'a>(
     env: &dyn Fn(&str) -> Option<String>,
     home: &Path,
-    read_dirs: &dyn Fn(&Path) -> std::io::Result<Vec<PathBuf>>,
-) -> Vec<PathBuf> {
-    let versions = |root: &Path| versions_with(root, &["bin/codex"], read_dirs);
-    let mut candidates = Vec::new();
-    if cfg!(target_os = "macos") {
-        candidates.push(PathBuf::from(
-            "/Applications/ChatGPT.app/Contents/Resources/codex",
-        ));
-        candidates.push(PathBuf::from(
-            "/Applications/Codex.app/Contents/Resources/codex",
-        ));
-    }
+    read_dirs: &'a dyn Fn(&Path) -> std::io::Result<Vec<PathBuf>>,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    let installs = mise_data_dir(env, home).join("installs");
+    let mise = installs.join("codex");
+    let mut fixed = Vec::new();
     if cfg!(target_os = "macos") {
         for app in ["ChatGPT", "Codex"] {
-            candidates.push(PathBuf::from(format!(
+            fixed.push(PathBuf::from(format!(
+                "/Applications/{app}.app/Contents/Resources/codex"
+            )));
+        }
+        for app in ["ChatGPT", "Codex"] {
+            fixed.push(PathBuf::from(format!(
                 "/Applications/{app}.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
             )));
         }
     }
-    let installs = mise_data_dir(env, home).join("installs");
-    let mise = installs.join("codex");
-    candidates.push(mise.join("latest/bin/codex"));
-    candidates.push(home.join(".local/bin/codex"));
-    candidates.extend(versions(&mise));
-    // mise's npm backend (`mise use -g npm:@openai/codex`): npm's
-    // `--prefix` layout puts the launcher in `bin`, a pnpm-style installer
-    // in `node_modules/.bin` (possibly as a wrapper script that needs Node),
-    // so the package's own launcher is tried before it and
-    // `npm_native_executable` finds the bundled binary from there. Older mise kept the `@` in the folder name.
-    for folder in MISE_NPM_CODEX {
-        candidates.extend(versions_with(
-            &installs.join(folder),
-            &[
-                "bin/codex",
-                "node_modules/@openai/codex/bin/codex.js",
-                "node_modules/.bin/codex",
-            ],
-            read_dirs,
-        ));
-    }
-    candidates.extend(versions(&home.join(".nvm/versions/node")));
-    candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
-    candidates.push(PathBuf::from("/usr/local/bin/codex"));
-    // `npm install -g @openai/codex` under a node mise provides: the global
-    // bin of each mise node version, newest first. After the system
-    // locations, so a Codex left behind in an old node never displaces a
-    // Homebrew install that was reachable before.
-    candidates.extend(versions(&installs.join("node")));
-    if let Some(path) = env("PATH") {
-        candidates.extend(
-            path.split(':')
-                .filter(|dir| dir.starts_with('/'))
-                .map(|dir| Path::new(dir).join("codex")),
-        );
-    }
-    candidates.retain(|path| !is_shim(path));
-    candidates
+    fixed.push(mise.join("latest/bin/codex"));
+    fixed.push(home.join(".local/bin/codex"));
+    let nvm = home.join(".nvm/versions/node");
+    let mise_node = installs.join("node");
+    let path = env("PATH").unwrap_or_default();
+    let path: Vec<_> = path
+        .split(':')
+        .filter(|dir| dir.starts_with('/'))
+        .map(|dir| Path::new(dir).join("codex"))
+        .collect();
+
+    fixed
         .into_iter()
+        .chain(
+            std::iter::once_with(move || versions_with(&mise, &["bin/codex"], read_dirs)).flatten(),
+        )
+        // Try npm's launcher before pnpm's wrapper so it can resolve to
+        // the bundled native executable without needing Node on PATH.
+        .chain(MISE_NPM_CODEX.into_iter().flat_map(move |folder| {
+            versions_with(
+                &installs.join(folder),
+                &[
+                    "bin/codex",
+                    "node_modules/@openai/codex/bin/codex.js",
+                    "node_modules/.bin/codex",
+                ],
+                read_dirs,
+            )
+        }))
+        .chain(
+            std::iter::once_with(move || versions_with(&nvm, &["bin/codex"], read_dirs)).flatten(),
+        )
+        .chain(["/opt/homebrew/bin/codex", "/usr/local/bin/codex"].map(PathBuf::from))
+        // An old mise node install does not displace a system install.
+        .chain(
+            std::iter::once_with(move || versions_with(&mise_node, &["bin/codex"], read_dirs))
+                .flatten(),
+        )
+        .chain(path)
+        .filter(|path| !is_shim(path))
         .flat_map(|path| {
             npm_native_executable(&path)
                 .into_iter()
                 .chain(std::iter::once(path))
         })
-        .collect()
 }
 
 /// How many threads discovery lists.

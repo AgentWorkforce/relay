@@ -2,8 +2,9 @@
 
 #[cfg(target_os = "macos")]
 use super::startup;
-use super::{executable_candidates, is_executable_file, is_shim};
+use super::{is_executable_file, is_shim};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// Where this computer's Codex keeps its state and command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,8 +13,10 @@ pub struct CodexConfig {
     pub home: PathBuf,
     /// Codex's SQLite home: `CODEX_SQLITE_HOME`, else `CODEX_HOME`.
     pub sqlite_home: PathBuf,
-    /// The `codex` command line that runs `codex queue`, when installed.
+    /// The configured CLI or the result available when this config was built.
     pub executable: Option<PathBuf>,
+    /// Shared result when the startup budget expired before discovery finished.
+    pub(crate) startup_executable: Option<Arc<OnceLock<Option<PathBuf>>>>,
     /// The Codex desktop app's window router socket.
     pub ipc_socket: PathBuf,
 }
@@ -32,7 +35,14 @@ impl CodexConfig {
     /// `executable_candidates`; never a version-manager shim.
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> CodexConfig {
         Self::with_executable(env, home, || {
-            resolve_executable(env, home, executable_candidates)
+            resolve_executable(env, home, || {
+                #[cfg(windows)]
+                let mut candidates = super::executable_candidates(env, home).into_iter();
+                #[cfg(not(windows))]
+                let mut candidates =
+                    super::unix_executable_candidates(env, home, &super::read_version_dirs);
+                candidates.find(|path| is_executable_file(path))
+            })
         })
     }
 
@@ -45,12 +55,19 @@ impl CodexConfig {
         Self::from_env(env, home)
     }
 
+    /// Read the CLI result without waiting for an outstanding startup probe.
+    pub(crate) fn executable(&self) -> Option<&Path> {
+        self.executable
+            .as_deref()
+            .or_else(|| self.startup_executable.as_ref()?.get()?.as_deref())
+    }
+
     /// Configuration for operations that only use Codex's on-disk state.
     pub(crate) fn for_state(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> Self {
         Self::with_executable(env, home, || None)
     }
 
-    pub(super) fn with_executable(
+    fn with_executable(
         env: &dyn Fn(&str) -> Option<String>,
         home: &Path,
         executable: impl FnOnce() -> Option<PathBuf>,
@@ -64,6 +81,7 @@ impl CodexConfig {
             home: codex_home,
             sqlite_home,
             executable: executable(),
+            startup_executable: None,
         }
     }
 }
@@ -77,15 +95,13 @@ fn nonempty_env(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<Strin
 pub(super) fn resolve_executable(
     env: &dyn Fn(&str) -> Option<String>,
     home: &Path,
-    candidates: impl FnOnce(&dyn Fn(&str) -> Option<String>, &Path) -> Vec<PathBuf>,
+    candidate: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     match nonempty_env(env, "RELAY_DESKTOP_CODEX") {
         Some(value) => {
             Some(expand(&value, home)).filter(|path| is_executable_file(path) && !is_shim(path))
         }
-        None => candidates(env, home)
-            .into_iter()
-            .find(|path| is_executable_file(path)),
+        None => candidate(),
     }
 }
 

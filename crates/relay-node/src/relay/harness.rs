@@ -222,6 +222,8 @@ pub struct HarnessContext {
     pub antigravity: Option<crate::relay::antigravity::AntigravityConfig>,
     /// The core's session socket for OpenCode's managed owner-inbox tools.
     pub opencode_owner_socket: Option<PathBuf>,
+    /// CLI discovery shared with the core plugins.
+    pub codex: Option<crate::relay::codex::CodexConfig>,
 }
 
 impl HarnessContext {
@@ -243,6 +245,7 @@ impl HarnessContext {
             systemd_run: crate::relay::spawn::launch::systemd_run(&lookup, &|path| path.exists()),
             antigravity: None,
             opencode_owner_socket: None,
+            codex: None,
         }
     }
 

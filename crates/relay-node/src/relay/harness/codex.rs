@@ -185,7 +185,10 @@ pub struct CodexAdapter {
 impl CodexAdapter {
     pub fn new(cx: &HarnessContext) -> CodexAdapter {
         let env = |key: &str| cx.var(key);
-        let codex = CodexConfig::for_startup(&env, &cx.home);
+        let codex = cx
+            .codex
+            .clone()
+            .unwrap_or_else(|| CodexConfig::for_startup(&env, &cx.home));
         let relay_home = crate::relay::workspace::relay_home(&env, &cx.home);
         let index = CodexHomeIndex::default();
         index.attach(
@@ -307,7 +310,7 @@ impl CodexAdapter {
             .ok_or_else(|| HOME_NOT_SHARED.to_string())?;
         let other = !same_codex_home(&config.home, &self.codex.home);
         let (home, sqlite_home) = (&config.home, &config.sqlite_home);
-        let cli = self.codex.executable.clone();
+        let cli = self.codex.executable().map(Path::to_path_buf);
         // A terminal Codex is not the daemon. Start the package when no
         // app-server is up, then proxy with that package rather than the CLI.
         // Started whenever it can be, as a launch does: a running
@@ -430,7 +433,7 @@ impl HarnessAdapter for CodexAdapter {
     }
 
     fn detect(&self) -> Installed {
-        match &self.codex.executable {
+        match self.codex.executable() {
             None => Installed::No,
             Some(_) if !codex_daemon_possible(&self.codex.home) => {
                 Installed::Unusable(CODEX_NO_DAEMON.into())
@@ -471,7 +474,7 @@ impl SpawnFacet for CodexAdapter {
     /// watched and shared, or whose sharing choice cannot be read
     /// (`CodexHomes::watched`), is not.
     fn spawnable_in(&self, account: &Path) -> bool {
-        self.codex.executable.is_some()
+        self.codex.executable().is_some()
             && self.shared_home(account).is_some_and(|(_, config)| {
                 codex_daemon_possible(&config.home) || codex_daemon_possible(&self.codex.home)
             })
@@ -501,7 +504,7 @@ impl SpawnFacet for CodexAdapter {
 
     fn launch(&self, launch: &Launch, on_started: Started) -> Result<Launched, LaunchError> {
         let result = (|| {
-            let Some(cli) = self.codex.executable.clone() else {
+            let Some(cli) = self.codex.executable().map(Path::to_path_buf) else {
                 return Err(LaunchError::Unavailable(
                     "Codex is not installed on this computer".into(),
                 ));

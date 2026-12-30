@@ -97,6 +97,7 @@ impl LocalInjector {
                 CodexConfig {
                     home: home.clone(),
                     sqlite_home: sqlite_home.clone(),
+                    startup_executable: None,
                     executable: None,
                     ipc_socket: home.join("ipc/ipc.sock"),
                 },

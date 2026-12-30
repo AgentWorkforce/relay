@@ -68,7 +68,7 @@ pub fn capability(
     }
     match source {
         "codex" => {
-            if config.codex.executable.is_none() {
+            if config.codex.executable().is_none() {
                 return unsupported("Install Codex to edit this session title.");
             }
             // In the one shared Codex home that holds the thread.

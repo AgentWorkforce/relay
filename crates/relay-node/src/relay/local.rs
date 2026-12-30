@@ -1399,6 +1399,7 @@ fn verified_fleet_codex_binding(
             ipc_socket: home.join("ipc/ipc.sock"),
             home,
             sqlite_home,
+            startup_executable: None,
             executable: Some(executable.clone()),
         },
     })
@@ -2331,6 +2332,7 @@ impl Injector for LocalInjector {
                 CodexConfig {
                     home: home.clone(),
                     sqlite_home: sqlite_home.clone(),
+                    startup_executable: None,
                     executable: None,
                     ipc_socket: home.join("ipc/ipc.sock"),
                 }
@@ -3018,6 +3020,7 @@ mod tests {
             codex: CodexConfig {
                 home: home.join(".codex"),
                 sqlite_home: home.join(".codex"),
+                startup_executable: None,
                 executable: None,
                 ipc_socket: home.join("ipc.sock"),
             },
@@ -3092,6 +3095,7 @@ mod tests {
         let original_config = CodexConfig {
             home: original.clone(),
             sqlite_home: world._temp.path().join("original-sqlite"),
+            startup_executable: None,
             executable: None,
             ipc_socket: original.join("unused.sock"),
         };
@@ -3180,6 +3184,7 @@ mod tests {
             CodexConfig {
                 home: home.clone(),
                 sqlite_home: home.join("sqlite"),
+                startup_executable: None,
                 executable: None,
                 ipc_socket: home.join("ipc.sock"),
             }

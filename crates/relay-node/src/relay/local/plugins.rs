@@ -300,15 +300,16 @@ pub fn plugins_with_options(
         stop_hook_inbox.clone(),
         Some(config.app_data_dir.clone()),
     ));
+    let hook_codex = local.codex.clone();
     let stop_hook_settings = Arc::new(
-        codex::stop_hook::CodexStopHookSettings::new(
+        codex::stop_hook::CodexStopHookSettings::with_cli_lookup(
             local.codex.home.clone(),
             codex::stop_hook::CodexStopHookSettings::command_for_build(
                 &hook_program,
                 &build,
                 &relay_send_socket,
             ),
-            local.codex.executable.clone(),
+            move || hook_codex.executable().map(Path::to_path_buf),
             stop_hook_inbox.clone(),
         )
         .with_mcp_server(crate::relay::hosted_mcp::server_for(config))
@@ -323,9 +324,16 @@ pub fn plugins_with_options(
     );
     if !development {
         let stop_hook_settings = stop_hook_settings.clone();
+        let discovery = local.codex.startup_executable.clone();
         let _ = std::thread::Builder::new()
             .name("codex-stop-hook".into())
-            .spawn(move || stop_hook_settings.refresh());
+            .spawn(move || {
+                let pending = discovery.filter(|probe| probe.get().is_none());
+                stop_hook_settings.refresh();
+                if pending.is_some_and(|probe| probe.wait().is_some()) {
+                    stop_hook_settings.refresh();
+                }
+            });
     } else {
         stop_hook_settings.reconcile_probe_alias();
     }
@@ -366,6 +374,7 @@ pub fn plugins_with_options(
     let harnesses = crate::relay::harness::HarnessContext {
         environment: agent_environment.clone(),
         antigravity: Some(local.antigravity.clone()),
+        codex: Some(local.codex.clone()),
         opencode_owner_socket: Some(relay_send_socket.clone()),
         ..crate::relay::harness::HarnessContext::system(
             client_env,
