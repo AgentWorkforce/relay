@@ -145,6 +145,7 @@ pub fn reach(kind: SessionKind) -> Reach {
         SessionKind::Hermes => {
             Unavailable("Hermes relay sessions are per sender, not a person's sessions")
         }
+        SessionKind::Aside => Unavailable("Aside runs no turn-end hook Agent Relay can use"),
         SessionKind::Droid => Unavailable(
             "Factory Droid sessions are Relay-owned JSON-RPC sessions with no turn-end hook",
         ),
@@ -153,7 +154,7 @@ pub fn reach(kind: SessionKind) -> Reach {
 
 /// Every session kind, for [`reach_report`]. [`reach`] matches each one by
 /// name, so a new kind cannot be added without deciding its reach.
-pub const KINDS: [SessionKind; 18] = [
+pub const KINDS: [SessionKind; 19] = [
     SessionKind::ClaudeTerminal,
     SessionKind::ClaudeCloud,
     SessionKind::Codex,
@@ -171,6 +172,7 @@ pub const KINDS: [SessionKind; 18] = [
     SessionKind::Hermes,
     SessionKind::Droid,
     SessionKind::Antigravity,
+    SessionKind::Aside,
     SessionKind::External,
 ];
 

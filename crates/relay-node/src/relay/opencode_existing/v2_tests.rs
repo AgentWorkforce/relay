@@ -453,8 +453,62 @@ fn the_transcript_reads_oldest_first_with_parents_and_step_finishes() {
 }
 
 #[test]
+fn a_successful_retry_is_the_turns_reply_not_the_failed_attempt() {
+    let retried = json!({"data": [
+        {"id": "msg_idle", "type": "idle", "outcome": "succeeded", "time": {"created": 4}},
+        {"id": "msg_retry", "type": "assistant", "time": {"created": 3, "completed": 3},
+         "finish": "stop", "content": [{"type": "text", "text": "retried successfully"}]},
+        {"id": "msg_failed", "type": "assistant", "time": {"created": 2, "completed": 2},
+         "error": {"name": "ProviderError", "data": {"message": "stream reset"}}, "content": []},
+        {"id": "msg_u", "type": "user", "text": "hello", "time": {"created": 1}},
+    ]});
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/ses_exact/message?order=desc&limit=200",
+        200,
+        retried,
+    )]);
+    let body = ask(&server, "GET", "/session/ses_exact/message", None).body;
+    let messages: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        crate::relay::harness::opencode::first_response(&body),
+        Ok(true)
+    );
+    assert_eq!(
+        super::super::completion(&body, "ses_exact", "msg_u"),
+        Some(Ok("opencode:msg_retry".into()))
+    );
+    assert_eq!(
+        OpenCodeInjector::answer_for_user(&messages, "ses_exact", "msg_u").as_deref(),
+        Some("retried successfully")
+    );
+}
+
+#[test]
+fn an_errored_attempt_without_an_idle_marker_is_still_pending() {
+    let pending = json!({"data": [
+        {"id": "msg_failed", "type": "assistant", "time": {"created": 2, "completed": 2},
+         "error": {"name": "ProviderError", "data": {"message": "stream reset"}}, "content": []},
+        {"id": "msg_u", "type": "user", "text": "hello", "time": {"created": 1}},
+    ]});
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/ses_exact/message?order=desc&limit=200",
+        200,
+        pending,
+    )]);
+    let body = ask(&server, "GET", "/session/ses_exact/message", None).body;
+    assert_eq!(
+        crate::relay::harness::opencode::first_response(&body),
+        Ok(false)
+    );
+    assert_eq!(super::super::completion(&body, "ses_exact", "msg_u"), None);
+}
+
+#[test]
 fn a_failed_first_reply_is_an_error_in_opencode_1s_shape() {
     let failed = json!({"data": [
+        {"id": "msg_idle", "type": "idle", "outcome": "failed", "time": {"created": 3}},
         {"id": "msg_a", "type": "assistant", "time": {"created": 2},
          "error": {"name": "ProviderError", "data": {"message": "no credits"}}, "content": []},
         {"id": "msg_u", "type": "user", "text": "hello", "time": {"created": 1}},
@@ -474,6 +528,81 @@ fn a_failed_first_reply_is_an_error_in_opencode_1s_shape() {
         super::super::completion(&body, "ses_exact", "msg_u"),
         Some(Err(super::super::Failure::ProviderRefused))
     );
+}
+
+#[test]
+fn the_last_failed_attempt_is_reported_only_for_its_own_turn() {
+    let failed = json!({"data": [
+        {"id": "msg_idle2", "type": "idle", "outcome": "failed", "time": {"created": 7}},
+        {"id": "msg_last", "type": "assistant", "time": {"created": 6, "completed": 6},
+         "error": {"name": "ProviderError", "data": {"message": "retry exhausted"}}, "content": []},
+        {"id": "msg_failed", "type": "assistant", "time": {"created": 5, "completed": 5},
+         "error": {"name": "ProviderError", "data": {"message": "stream reset"}}, "content": []},
+        {"id": "msg_u2", "type": "user", "text": "second", "time": {"created": 4}},
+        {"id": "msg_idle1", "type": "idle", "outcome": "succeeded", "time": {"created": 3}},
+        {"id": "msg_first", "type": "assistant", "time": {"created": 2, "completed": 2},
+         "finish": "stop", "content": [{"type": "text", "text": "first response"}]},
+        {"id": "msg_u1", "type": "user", "text": "first", "time": {"created": 1}},
+    ]});
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/ses_exact/message?order=desc&limit=200",
+        200,
+        failed,
+    )]);
+    let body = ask(&server, "GET", "/session/ses_exact/message", None).body;
+    let messages: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        super::super::completion(&body, "ses_exact", "msg_u1"),
+        Some(Ok("opencode:msg_first".into()))
+    );
+    assert_eq!(
+        super::super::completion(&body, "ses_exact", "msg_u2"),
+        Some(Err(super::super::Failure::ProviderRefused))
+    );
+    let errors: Vec<_> = messages
+        .iter()
+        .filter(|message| !message["info"]["error"].is_null())
+        .collect();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["info"]["id"], "msg_last");
+    assert_eq!(errors[0]["info"]["parentID"], "msg_u2");
+}
+
+#[test]
+fn an_interrupted_turn_ends_with_its_aborted_attempt() {
+    // OpenCode 2 settles the open assistant as aborted, in its own
+    // `{type, message}` error shape, and then writes the idle marker.
+    let interrupted = json!({"data": [
+        {"id": "msg_idle", "type": "idle", "outcome": "interrupted", "time": {"created": 4}},
+        {"id": "msg_cut", "type": "assistant", "time": {"created": 3, "completed": 4},
+         "finish": "error", "error": {"type": "aborted", "message": "Step interrupted"},
+         "content": [{"type": "text", "text": "partial"}]},
+        {"id": "msg_failed", "type": "assistant", "time": {"created": 2, "completed": 2},
+         "finish": "error", "error": {"type": "provider", "message": "stream reset"},
+         "content": []},
+        {"id": "msg_u", "type": "user", "text": "hello", "time": {"created": 1}},
+    ]});
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/ses_exact/message?order=desc&limit=200",
+        200,
+        interrupted,
+    )]);
+    let body = ask(&server, "GET", "/session/ses_exact/message", None).body;
+    let messages: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        super::super::completion(&body, "ses_exact", "msg_u"),
+        Some(Err(super::super::Failure::ProviderRefused))
+    );
+    let assistants: Vec<_> = messages
+        .iter()
+        .filter(|message| message["info"]["role"] == "assistant")
+        .collect();
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(assistants[0]["info"]["id"], "msg_cut");
+    assert_eq!(assistants[0]["info"]["error"]["type"], "aborted");
+    assert_eq!(assistants[0]["parts"][0]["text"], "partial");
 }
 
 #[test]

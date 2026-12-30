@@ -38,7 +38,6 @@ use crate::relay::connect_presence::RosterEntry;
 use crate::relay::daemon::Core;
 use crate::relay::links::Endpoint;
 use crate::relay::peer::current_uid;
-use crate::relay::process::ProcessInfo;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::sdk_gaps;
 use crate::relay::sessions::{CallerMiss, DiscoveredSession, UnreadableSessionFile};
@@ -59,6 +58,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod aside;
 mod caller;
 pub(crate) use caller::WAIT as CALLER_CONTEST_WAIT;
 pub mod channels;
@@ -70,16 +70,21 @@ pub(crate) mod fetch;
 mod hints;
 mod hooks;
 mod http;
+mod input;
 mod mobile_handoff;
 mod mobile_handoff_permission;
 mod mobile_handoff_result;
+mod native_dispatch;
+pub use native_dispatch::VerifiedNativeSend;
 pub(crate) mod owner_question;
 mod question;
 mod send_files;
+mod send_token;
 pub(crate) mod send_trace;
 mod session_routes;
 mod settings;
 mod socket_path;
+pub use aside::ASIDE_SESSION_HEADER;
 pub(crate) use caller::caller_session;
 use connect_send::ConnectSendKey;
 pub use hints::shell_quote;
@@ -91,6 +96,7 @@ pub use hints::{fetch_hint, reply_hint, reply_hint_with_token};
 use http::connection;
 pub use http::payload;
 use send_files::{requested_files, upload_files};
+pub(crate) use send_token::with_send_token;
 pub use session_routes::SESSION_ROUTES;
 pub(crate) use socket_path::is_development;
 #[cfg(test)]
@@ -533,6 +539,9 @@ impl Outbound {
                 "The temporary relay is stopping; retry the command.",
             )
         })?;
+        if let Some(claimed) = request.header(ASIDE_SESSION_HEADER) {
+            return self.aside_route(pid, uid, request, claimed).await;
+        }
         // Boxed: every route's state lives on the heap, so a caller (a
         // connection task, a test driving many requests) holds only a
         // pointer instead of the largest route's whole state machine.
@@ -673,10 +682,11 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
+        if let Some(claimed) = aside::claimed() {
+            return self.aside_caller(pid, claimed).await;
+        }
         let give_up = tokio::time::Instant::now() + caller::WAIT;
-        let has_token = SEND_TOKEN
-            .try_with(|token| token.is_some())
-            .unwrap_or(false);
+        let has_token = send_token::carried().is_some();
         let original = if has_token {
             let directory = self.core.plugins.sessions.clone();
             tokio::task::spawn_blocking(move || directory.caller_process(pid))
@@ -735,35 +745,6 @@ impl Outbound {
                 Err(OutboundError::not_a_session())
             }
         }
-    }
-
-    /// The session a send token names (`relay::session_tokens`), for a
-    /// caller the kernel leaves unattributed: only on a send route that
-    /// carried one (`SEND_TOKEN`), only while `session_send_tokens` is on,
-    /// only for the registration the token was minted for, and only when
-    /// that session is one the caller's own host process holds
-    /// (`SessionDirectory::caller_among_held`). Anything else names nobody.
-    async fn token_caller(&self, original: Option<ProcessInfo>) -> Option<DiscoveredSession> {
-        let original = original?;
-        let token = SEND_TOKEN.try_with(Clone::clone).ok().flatten()?;
-        if !crate::relay::session_tokens::well_formed(&token)
-            || !self.core.store.read(|store| store.session_send_tokens_on())
-        {
-            return None;
-        }
-        let (target, agent_id) = self.core.session_tokens.target_of(&token)?;
-        let current = self
-            .core
-            .store
-            .read(|store| store.registration_for(&target).map(|r| r.agent_id.clone()));
-        if current.as_deref() != Some(agent_id.as_str()) {
-            return None;
-        }
-        let directory = self.core.plugins.sessions.clone();
-        tokio::task::spawn_blocking(move || directory.caller_among_held(original, &target))
-            .await
-            .ok()
-            .flatten()
     }
 
     async fn connect_join(
@@ -1922,22 +1903,7 @@ impl Outbound {
         uid: u32,
     ) -> Result<(DiscoveredSession, Registration, Secret), OutboundError> {
         let session = self.identify(pid, uid).await?;
-        let registration = self
-            .core
-            .once_spawns_save(|store| store.registration_for(&session.target).cloned())
-            .await
-            .ok_or_else(|| OutboundError::not_registered())?;
-        let (registration, token) =
-            self.core
-                .agent_credential(&registration.name)
-                .ok_or_else(|| {
-                    OutboundError::new(
-                        403,
-                        "not_a_relay_session",
-                        format!("@{} has no token in this app.", registration.name),
-                    )
-                })?;
-        Ok((session, registration, token))
+        self.authorize_registered_session(session).await
     }
 
     fn admit(&self, session_key: &str) -> Result<(), OutboundError> {
@@ -1970,73 +1936,26 @@ impl Outbound {
         request: &Map<String, Value>,
         idempotency_key: Option<String>,
     ) -> Result<Value, OutboundError> {
-        if request.contains_key("from") {
-            return Err(OutboundError::new(
-                400,
-                "sender_not_allowed",
-                "The sender is the calling session; do not name one.",
-            ));
-        }
-        let recipient_error = || {
-            OutboundError::new(
-                400,
-                "invalid_recipient",
-                "Name exactly one destination: \"to\" (agent name), \"address\" (agent@machine), or \"channel\".",
-            )
-        };
-        let by_address = request.contains_key("address");
-        let by_name = request.contains_key("to");
-        let by_channel = request.contains_key("channel");
-        if usize::from(by_address) + usize::from(by_name) + usize::from(by_channel) != 1 {
-            return Err(recipient_error());
-        }
-        let channel = if by_channel {
-            let raw = request["channel"]
-                .as_str()
-                .map(str::trim)
-                .map(|value| value.strip_prefix('#').unwrap_or(value))
-                .filter(|value| {
-                    !value.is_empty()
-                        && !value.starts_with('#')
-                        && value.chars().count() <= 200
-                        && !value
-                            .chars()
-                            .any(|character| character.is_whitespace() || character.is_control())
-                })
-                .ok_or_else(recipient_error)?;
-            Some(raw.to_string())
-        } else {
-            None
-        };
-        let endpoint = if by_channel {
-            None
-        } else {
-            let raw = request[if by_address { "address" } else { "to" }]
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(recipient_error)?;
-            let endpoint = Endpoint::parse(raw).map_err(|error| {
-                let code = if by_address {
-                    "invalid_address"
-                } else {
-                    "invalid_recipient"
-                };
-                OutboundError::new(400, code, error.to_string())
-            })?;
-            if by_address && !endpoint.is_address() {
-                return Err(OutboundError::new(
-                    400,
-                    "invalid_address",
-                    "An address must be of the form \"agent@machine\".",
-                ));
-            }
-            Some(endpoint)
-        };
-        let text = request
-            .get("text")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| OutboundError::new(400, "invalid_text", "The message has no text."))?;
+        self.send_with_caller(
+            native_dispatch::Caller::Process { pid, uid },
+            request,
+            idempotency_key,
+        )
+        .await
+    }
+
+    async fn send_with_caller(
+        &self,
+        caller: native_dispatch::Caller,
+        request: &Map<String, Value>,
+        idempotency_key: Option<String>,
+    ) -> Result<Value, OutboundError> {
+        caller.validate_request(request, idempotency_key.as_deref())?;
+        let input::SendInput {
+            channel,
+            endpoint,
+            text,
+        } = input::SendInput::parse(request)?;
         match (&channel, &endpoint) {
             (Some(channel), _) => send_trace::recipient(&format!("#{channel}")),
             (None, Some(endpoint)) => send_trace::recipient(endpoint.value()),
@@ -2051,7 +1970,9 @@ impl Outbound {
                 "An owner approval goes on a direct message or channel post, not a reply.",
             ));
         }
-        let (session, registration, token) = self.authorize_sender(pid, uid).await?;
+        let (session, registration, token) = caller
+            .authorize(self, request, idempotency_key.as_deref())
+            .await?;
         if channel.is_some() && request.contains_key("reply_to") {
             return Err(OutboundError::new(
                 400,
@@ -2059,31 +1980,7 @@ impl Outbound {
                 "A channel post cannot carry \"reply_to\"; reply in its thread with \"thread_id\".",
             ));
         }
-        let reply_to = match request.get("reply_to") {
-            None => None,
-            Some(value) => {
-                let parent = value
-                    .as_str()
-                    .filter(|p| !p.is_empty() && p.chars().count() <= 200)
-                    .ok_or_else(|| {
-                        OutboundError::new(
-                            400,
-                            "invalid_reply_target",
-                            "The reply parent is invalid.",
-                        )
-                    })?;
-                // One read authorizes the parent and yields its route, so a
-                // parent pruned meanwhile cannot pass unchecked (relay#2331).
-                let Some(route) = self.core.reply_route(&registration.name, parent) else {
-                    return Err(OutboundError::new(
-                        403,
-                        "reply_target_not_allowed",
-                        "This message was not delivered to the calling session.",
-                    ));
-                };
-                Some((parent.to_string(), route))
-            }
-        };
+        let reply_to = self.reply_parent(&session, &registration, request).await?;
         // relay#2331: a reply goes beneath its parent, wherever that is, and
         // Relaycast's reply call carries no recipient. The requested
         // recipient is checked against the recorded parent below, before
@@ -2167,6 +2064,14 @@ impl Outbound {
                             "That reply parent is in a channel thread others read, so the reply would not go only to that address. Answer in the thread with \"channel\" and \"thread_id\" or the sender's name, or send a new message without \"reply_to\".",
                         )
                     }
+                    // A verified native call is direct text only: never a
+                    // reply into a channel thread others read.
+                    ReplyBinding::Thread if caller.direct_only() => {
+                        return refuse(
+                            "reply_target_not_direct",
+                            "That reply parent is in a channel thread, and this native transport sends only direct messages. Send a new message without \"reply_to\".",
+                        )
+                    }
                     ReplyBinding::Thread => false,
                     ReplyBinding::DirectCandidate { peer_id, channel } => {
                         use crate::relay::spawn::drive::PairConversation;
@@ -2243,6 +2148,9 @@ impl Outbound {
                                 if index == 0 {
                                     // This session's sender, under the lock
                                     // already held.
+                                    caller.recheck(
+                                        self, request, idempotency_key.as_deref(), &session, &registration,
+                                    )?;
                                     if registration.gate.is_some()
                                         && self
                                             .core
@@ -2269,6 +2177,9 @@ impl Outbound {
                                 else {
                                     continue;
                                 };
+                                caller.recheck(
+                                    self, request, idempotency_key.as_deref(), &session, &registration,
+                                )?;
                                 if self.core.renew_gate_locked(&other.name, Some(&stale)).await
                                     != crate::relay::agents::Renewal::Renewed
                                 {
@@ -2325,19 +2236,30 @@ impl Outbound {
         // Every file is uploaded before anything is claimed or sent: a file
         // that cannot be sent leaves no half-sent message and no lost
         // automatic answer behind.
+        caller.recheck(
+            self,
+            request,
+            idempotency_key.as_deref(),
+            &session,
+            &registration,
+        )?;
         let confine = (session.directory.clone(), &self.core.config);
         send_trace::mark(send_trace::Stage::Uploading);
         let attached = upload_files(&registration.base_url, &token, paths, confine).await?;
         let attachments: Vec<String> = attached.iter().map(|a| a.file_id.clone()).collect();
-        if let Some(endpoint) = &endpoint {
-            self.core
-                .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
-                .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))?;
-        }
+        caller.recheck(
+            self,
+            request,
+            idempotency_key.as_deref(),
+            &session,
+            &registration,
+        )?;
+        let mut claim =
+            self.claim_for_send(&registration, endpoint.as_ref(), reply_to.as_deref())?;
         let base = &registration.base_url;
         let (channel, endpoint, reply_to, attachments, registration) =
             (&channel, &endpoint, &reply_to, &attachments, &registration);
-        let owner_approval = &owner_approval;
+        let (owner_approval, single_attempt) = (&owner_approval, caller.direct_only());
         let send = |key: Option<String>, token: Secret| async move {
             // A delegate's owner approval goes to Relaycast beside the text,
             // exactly as the session gave it (`relay::delegation`).
@@ -2359,7 +2281,7 @@ impl Outbound {
                 )
                 .await;
                 return match (sent, channel) {
-                    (Err(error), Some(channel)) if channels::not_a_member(&error) => {
+                    (Err(error), Some(channel)) if channels::may_join(&error) => {
                         client::join_channel(base, &token, channel).await?;
                         self.leave_as_forwarder(registration, channel).await;
                         client::send_with_owner_approval(
@@ -2381,24 +2303,25 @@ impl Outbound {
                     .await
             } else {
                 let endpoint = endpoint.as_ref().expect("a direct-message endpoint");
-                match (reply_to, attachments.is_empty()) {
-                    (Some(parent), _) => client::reply(base, &token, parent, text, key).await,
-                    (None, true) => client::send_dm(base, &token, endpoint, text, key).await,
-                    (None, false) => {
-                        client::send_dm_with_attachments(
-                            base,
-                            &token,
-                            endpoint,
-                            text,
-                            attachments,
-                            key,
-                        )
-                        .await
-                    }
+                let reply_to = reply_to.as_deref();
+                let token = &token;
+                // Authority is rechecked before every attempt, so the SDK
+                // may not repeat a verified native send by itself.
+                if single_attempt {
+                    return client::send_direct_once(base, token, endpoint, reply_to, text, key)
+                        .await;
                 }
+                client::send_direct(base, token, endpoint, reply_to, text, attachments, key).await
             }
         };
         send_trace::mark(send_trace::Stage::Writing);
+        caller.recheck_before_send(
+            self,
+            request,
+            idempotency_key.as_deref(),
+            (&session, registration),
+            &mut claim,
+        )?;
         let mut first = send(idempotency_key.clone(), token.clone()).await;
         // relaygate refused the gate agent's token (it expired): nothing was
         // sent, so it registers again, once, under the lock held above, and
@@ -2407,14 +2330,30 @@ impl Outbound {
             && first
                 .as_ref()
                 .is_err_and(crate::relay::sdk_gaps::is_gate_unauthenticated)
-            && self
+        {
+            caller.recheck_before_send(
+                self,
+                request,
+                idempotency_key.as_deref(),
+                (&session, registration),
+                &mut claim,
+            )?;
+            if self
                 .core
                 .renew_gate_locked(&registration.name, Some(&token))
                 .await
                 == crate::relay::agents::Renewal::Renewed
-        {
-            token = gate_token()?;
-            first = send(idempotency_key.clone(), token.clone()).await;
+            {
+                token = gate_token()?;
+                caller.recheck_before_send(
+                    self,
+                    request,
+                    idempotency_key.as_deref(),
+                    (&session, registration),
+                    &mut claim,
+                )?;
+                first = send(idempotency_key.clone(), token.clone()).await;
+            }
         }
         let sent = match first {
             // An unkeyed first attempt stays on Relaycast's fast path. A
@@ -2426,6 +2365,13 @@ impl Outbound {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let key = format!("probe-send-v1-{}", crate::relay::store::random_uuid());
                 send_trace::retry_key(&key);
+                caller.recheck_before_send(
+                    self,
+                    request,
+                    idempotency_key.as_deref(),
+                    (&session, registration),
+                    &mut claim,
+                )?;
                 send(Some(key), token.clone()).await
             }
             result => result,
@@ -2939,19 +2885,6 @@ impl Outbound {
         self.admit(&session.target.key())?;
         self.setup.handle(&session, route, request).await
     }
-}
-
-tokio::task_local! {
-    /// The send token a send route's request carried, for `identify`.
-    static SEND_TOKEN: Option<String>;
-}
-
-/// Runs `body` with `token` as the send token `identify` may use.
-pub(crate) async fn with_send_token<T>(
-    token: Option<String>,
-    body: impl std::future::Future<Output = T>,
-) -> T {
-    SEND_TOKEN.scope(token, body).await
 }
 
 /// Reads one HTTP/1.1 request; `None` when the peer closed without one (a

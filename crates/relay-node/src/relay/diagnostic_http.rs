@@ -61,6 +61,55 @@ impl HttpClient {
         )
         .await
     }
+    /// [`HttpClient::post`] in exactly one attempt: the SDK repeats a keyed
+    /// POST after a 5xx or an admission denial, with nothing able to stop
+    /// it between attempts. A caller whose authority must be checked before
+    /// every attempt sends this way and decides on any repeat itself.
+    pub async fn post_once(
+        &self,
+        path: &str,
+        body: &Value,
+        options: RequestOptions,
+    ) -> relaycast::Result<Value> {
+        let url = format!("{}{}", self.inner.base_url(), path);
+        super::request_log::observe(
+            "POST",
+            &url,
+            body.clone(),
+            self.credential.expose(),
+            async {
+                let transport = super::sdk_http::guarded_transport(
+                    &ClientOptions::new(self.inner.api_key()).with_base_url(self.inner.base_url()),
+                )?;
+                let mut request = transport
+                    .post(&url)
+                    .bearer_auth(self.inner.api_key())
+                    .header("X-Relaycast-Origin-Client", self.inner.origin_client())
+                    .header("X-Relaycast-Origin-Version", self.inner.origin_version())
+                    .json(body);
+                if let Some(key) = &options.idempotency_key {
+                    request = request.header("Idempotency-Key", key);
+                }
+                for (name, value) in options.headers.iter().flatten() {
+                    request = request.header(name.as_str(), value.as_str());
+                }
+                let response = request.send().await?;
+                let status = response.status().as_u16();
+                let header = |name: &str| {
+                    let value = response.headers().get(name)?.to_str().ok()?.trim();
+                    (!value.is_empty()).then(|| value.to_string())
+                };
+                let request_id = header("x-request-id").or_else(|| header("x-correlation-id"));
+                let retry_after_ms = header("retry-after")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|seconds| seconds.saturating_mul(1_000));
+                let bytes = response.bytes().await?;
+                envelope(status, &bytes, request_id, retry_after_ms)
+                    .map_err(|error| self.broker_error(error))
+            },
+        )
+        .await
+    }
     /// `error` as read from a Control broker ([`super::node_credential::broker_error`])
     /// when this client carries a node-scoped credential; as it is otherwise.
     fn broker_error(&self, error: relaycast::RelayError) -> relaycast::RelayError {
@@ -132,6 +181,61 @@ impl HttpClient {
         )
         .await
     }
+}
+
+/// A Relaycast `{ok, data, error}` answer read as the SDK reads one, for a
+/// single attempt (`attempts: 1`).
+fn envelope(
+    status: u16,
+    bytes: &[u8],
+    request_id: Option<String>,
+    retry_after_ms: Option<u64>,
+) -> relaycast::Result<Value> {
+    use relaycast::RelayError;
+    if status == 204 {
+        return Ok(Value::Null);
+    }
+    let api = |code: String, message: String, details: Option<Value>| RelayError::Api {
+        code,
+        message,
+        status,
+        request_id: request_id.clone(),
+        attempts: 1,
+        retry_after_ms,
+        details,
+    };
+    let body: Value = match serde_json::from_slice(bytes) {
+        Ok(body) => body,
+        Err(error) if (400..=599).contains(&status) => {
+            let excerpt: String = String::from_utf8_lossy(bytes)
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(512)
+                .collect();
+            return Err(api(
+                "invalid_response_body".into(),
+                format!("Server returned a non-JSON {status} response: {error}; body: {excerpt}"),
+                None,
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if body["ok"].as_bool() != Some(true) {
+        let text = |field: &str, fallback: &str| {
+            body["error"][field]
+                .as_str()
+                .unwrap_or(fallback)
+                .to_string()
+        };
+        let (code, message) = (
+            text("code", "unknown_error"),
+            text("message", "Unknown error"),
+        );
+        return Err(api(code, message, Some(body)));
+    }
+    body.get("data")
+        .cloned()
+        .ok_or_else(|| RelayError::InvalidResponse("Response missing data field".into()))
 }
 
 #[cfg(test)]

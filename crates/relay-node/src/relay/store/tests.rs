@@ -1,5 +1,6 @@
 use super::*;
 use crate::relay::delivery::policy::Delivery;
+use crate::relay::links::Endpoint;
 use serde_json::json;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -534,6 +535,7 @@ fn upload_keys_match_the_uploaders_session_keys() {
         Some(format!("antigravity:{THREAD}"))
     );
     for kind in [
+        SessionKind::Aside,
         SessionKind::OpenClaw,
         SessionKind::Hermes,
         SessionKind::Pi,
@@ -1078,6 +1080,66 @@ fn the_old_name_claims_answers_the_rename_moved() {
     assert_eq!(owner, "a-new");
     assert!(store.reply_routes_for(&owner).contains("m1"));
     assert!(store.claim_socket_reply(&owner, &Endpoint::Name("alice".into()), Some("m1")));
+}
+
+/// A refused send undoes only its own claim: never a claim it found, never
+/// one a later send relies on, and an answer written meanwhile stays queued.
+#[test]
+fn a_refused_send_restores_only_its_own_claim() {
+    let mut agent = registration("agent", target("session"));
+    agent.agent_id = "a1".into();
+    agent.reply_with_final_answer = Some(true);
+    let alice = Endpoint::Name("alice".into());
+    let mut store = Store::default();
+    store.record_reply_opportunity(&delivery("m1", "dm"), &agent, true, PREFIX);
+    let before = store.replies.clone();
+
+    let claim = store.claim_socket_reply_held("a1", &alice, None).unwrap();
+    assert!(store.release_socket_claim(&claim));
+    assert_eq!(
+        store.replies, before,
+        "the queued answer is the fallback again"
+    );
+    assert!(
+        !store.release_socket_claim(&claim),
+        "a claim is undone once"
+    );
+
+    // A later send reached the same answer: it stays claimed for that send.
+    let claim = store.claim_socket_reply_held("a1", &alice, None).unwrap();
+    assert!(store
+        .claim_socket_reply_held("a1", &alice, Some("m1"))
+        .is_none());
+    assert!(!store.release_socket_claim(&claim));
+    assert_eq!(store.replies.as_ref().unwrap()[0].claimed, Some(true));
+    // A claim it found is never its own.
+    assert!(store.claim_socket_reply_held("a1", &alice, None).is_none());
+
+    // Recorded before its answer was written: undone, nothing is left.
+    let mut store = Store {
+        registrations: vec![agent.clone()],
+        ..Store::default()
+    };
+    let claim = store
+        .claim_socket_reply_held("a1", &alice, Some("m2"))
+        .unwrap();
+    assert!(store.release_socket_claim(&claim));
+    assert_eq!(store.replies, None);
+    // Written while claimed: undone, the written answer is queued again.
+    let claim = store
+        .claim_socket_reply_held("a1", &alice, Some("m2"))
+        .unwrap();
+    store.record_reply_opportunity(&delivery("m2", "dm"), &agent, true, PREFIX);
+    assert!(store.release_socket_claim(&claim));
+    let mut written = Store::default();
+    written.record_reply_opportunity(&delivery("m2", "dm"), &agent, true, PREFIX);
+    assert_eq!(store.replies, written.replies);
+    // A kept claim is never undone.
+    let claim = store
+        .claim_socket_reply_held("a1", &alice, Some("m2"))
+        .unwrap();
+    store.keep_socket_claim(&claim);
+    assert!(!store.release_socket_claim(&claim));
 }
 
 // testRepeatedPlainSendsDoNotClaimOlderTurns.

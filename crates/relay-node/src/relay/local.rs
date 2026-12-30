@@ -121,6 +121,8 @@ pub struct LocalConfig {
     pub cursor: CursorConfig,
     pub copilot: crate::relay::copilot::CopilotConfig,
     pub antigravity: crate::relay::antigravity::AntigravityConfig,
+    /// Aside's state, CLI and daemon, and this core's delivery journal for it.
+    pub aside: crate::relay::aside::AsideConfig,
     /// What the build knows about sessions beyond this computer's discovery.
     pub sources: crate::relay::session_sources::SessionSources,
     /// The person's local OpenClaw Gateway and this core's state for it;
@@ -183,6 +185,7 @@ impl LocalConfig {
             cursor: CursorConfig::from_env(env, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(env, home),
             antigravity: crate::relay::antigravity::AntigravityConfig::from_env(env, home),
+            aside: crate::relay::aside::AsideConfig::from_env(env, home),
             sources: Default::default(),
             openclaw: None,
             hermes: None,
@@ -777,11 +780,7 @@ impl LocalSessions {
             if let Some(file) = claude.unreadable.iter().find(|f| own && f.pid == current) {
                 return Err(CallerMiss::Unreadable(file.clone()));
             }
-            if own && lock_held::unattributed_runtime(table, current, stop_at_grok_leaders) {
-                crate::relay::diagnostics::attribution_refused(
-                    pid,
-                    "caller_walk_unattributed_runtime",
-                );
+            if own && lock_held::shared_runtime(table, pid, current, stop_at_grok_leaders) {
                 return Err(CallerMiss::Unattributed);
             }
             // The nearest OpenCode process must vouch for the shell's
@@ -1617,6 +1616,9 @@ impl LocalInjector {
                     .is_some_and(|session| session.can_reply())
             }
             SessionKind::External | SessionKind::ClaudeCloud | SessionKind::Copilot => false,
+            // An Aside chat's own shell is sandboxed away from the socket;
+            // its final answer is read back instead (`final_answer`).
+            SessionKind::Aside => false,
             SessionKind::Antigravity => crate::relay::antigravity::session(
                 &self.config.antigravity,
                 &*self.table,
@@ -2535,6 +2537,7 @@ impl Injector for LocalInjector {
             SessionKind::Copilot => {
                 crate::relay::copilot::final_answer(&self.config.copilot, &target.id, message_ref)
             }
+            SessionKind::Aside => self.aside_answer(target, message_ref),
             SessionKind::Antigravity => crate::relay::antigravity::final_answer(
                 &self.config.antigravity,
                 &target.id,
@@ -2547,36 +2550,8 @@ impl Injector for LocalInjector {
             SessionKind::ClaudeTerminal => {
                 claude::final_answer(&self.config.claude, &*self.table, &target.id, message_ref)
             }
-            // Muse answers the courier that delivered the message; its reply,
-            // or its final text, is read from its session log. A Paseo serve
-            // keeps that log in its own store. Remember the store while the
-            // process is open. After it exits, a remembered log is the only
-            // one read, including when its turn has not ended yet.
             SessionKind::MuseOpen if self.config.muse_open => {
-                let open = crate::relay::muse::open_session(
-                    &self.config.muse,
-                    &*self.table,
-                    self.config.uid,
-                    &target.id,
-                );
-                if let (Some(journal), Some(open)) = (&self.config.existing_muse_journal, &open) {
-                    crate::relay::muse::remember_store(journal, &target.id, &open.store);
-                }
-                let store = match open {
-                    Some(open) => open.store,
-                    None => self
-                        .config
-                        .existing_muse_journal
-                        .as_deref()
-                        .and_then(|journal| {
-                            crate::relay::muse::remembered_store(journal, &target.id)
-                        })
-                        .filter(|store| {
-                            crate::relay::muse::session_log(store, &target.id).is_some()
-                        })
-                        .unwrap_or_else(|| self.config.muse.clone()),
-                };
-                crate::relay::muse::final_answer(&store, &target.id, message_ref)
+                self.muse_answer(target, message_ref)
             }
             _ => None,
         }
@@ -2651,11 +2626,13 @@ impl Injector for LocalInjector {
     }
 }
 
+mod aside;
 mod connect_codex;
 mod gateways;
 mod grok_caller;
 mod held_sessions;
 mod lock_held;
+mod muse_answer;
 mod nearest;
 mod notice_observe;
 #[cfg(test)]
@@ -2679,6 +2656,7 @@ mod runtime_registration;
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
+    mod aside;
     mod automatic_admission;
     mod codex_homes;
     mod pi_caller;
@@ -3045,6 +3023,7 @@ mod tests {
             opencode_open_journal: None,
             devin: DevinConfig::from_env(&|_| None, home),
             cursor: CursorConfig::from_env(&|_| None, home),
+            aside: crate::relay::aside::AsideConfig::from_env(&|_| None, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(&|_| None, home),
             antigravity: crate::relay::antigravity::AntigravityConfig::from_env(&|_| None, home),
             sources: Default::default(),

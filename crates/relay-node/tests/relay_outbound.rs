@@ -8015,6 +8015,196 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
     h.stop().await;
 }
 
+// The bridge Aside's daemon starts names the chat it acts for in a header; the
+// claim counts only when the directory verifies it and the chat is registered,
+// and only on three routes.
+#[tokio::test]
+async fn an_aside_bridge_acts_only_as_a_verified_registered_chat() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    const OTHER: &str = "zowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let row = |id: &str| {
+        let mut row = session(SessionKind::Aside, id, "/unused");
+        row.directory = None;
+        row
+    };
+    let bridge = 4900;
+    h.sessions.0.lock().unwrap().push(row(CHAT));
+    h.sessions
+        .call_from_host(bridge, vec![row(CHAT), row(OTHER)]);
+    let call = |pid: i32, method: &'static str, path: &'static str, claim: Option<&str>| {
+        let mut request = Request {
+            method: method.into(),
+            path: path.into(),
+            ..Request::default()
+        };
+        if path == "/send" {
+            request.query = vec![("to".into(), "alice".into())];
+            request.body = b"hello".to_vec();
+            request
+                .headers
+                .insert("content-type".into(), "text/plain".into());
+        }
+        if let Some(claim) = claim {
+            request
+                .headers
+                .insert("x-relay-aside-session".into(), claim.into());
+        }
+        let outbound = &h.outbound;
+        let uid = agent_relay_node::relay::peer::current_uid();
+        async move { outbound.handle(pid, uid, &request).await }
+    };
+
+    // Verified, and not on the relay: the person has not turned it on.
+    let refused = call(bridge, "GET", "/whoami", Some(CHAT))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (403, "not_a_relay_session")
+    );
+
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    let who = call(bridge, "GET", "/whoami", Some(CHAT)).await.unwrap();
+    assert_eq!(who["name"], "trip");
+    assert_eq!(who["session_id"], CHAT);
+    assert!(call(bridge, "GET", "/agents", Some(CHAT)).await.is_ok());
+    let sent = call(bridge, "POST", "/send", Some(CHAT)).await.unwrap();
+    assert_eq!(sent["from"], "trip");
+
+    let before = h.fake.calls("POST", "/v1/dm").len();
+    // No claim, another chat of the same daemon, or one it does not run.
+    for (claim, code) in [
+        (None, "not_a_relay_session"),
+        (Some(OTHER), "not_a_relay_session"),
+        (Some("nope-nope"), "aside_session_not_verified"),
+        (Some(""), "aside_session_not_verified"),
+    ] {
+        let refused = call(bridge, "POST", "/send", claim).await.unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code.as_str()),
+            (403, code),
+            "{claim:?}"
+        );
+    }
+    // A process elsewhere, and a registered Codex session that makes a claim.
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    for pid in [4901, IN_CODEX] {
+        let refused = call(pid, "POST", "/send", Some(CHAT)).await.unwrap_err();
+        assert_eq!(refused.code, "aside_session_not_verified");
+    }
+    for (method, path) in [
+        ("POST", "/register"),
+        ("DELETE", "/register"),
+        ("GET", "/messages"),
+        ("POST", "/owner/questions"),
+        ("POST", "/setup/auto-activate"),
+    ] {
+        let refused = call(bridge, method, path, Some(CHAT)).await.unwrap_err();
+        assert_eq!(refused.code, "aside_route_not_allowed", "{path}");
+    }
+    assert_eq!(h.fake.calls("POST", "/v1/dm").len(), before);
+    h.stop().await;
+}
+
+// The bridge may answer while the message's turn still runs, before delivery is
+// confirmed; that answer replaces the automatic one.
+#[tokio::test]
+async fn an_aside_bridge_reply_is_allowed_mid_turn_and_replaces_the_automatic_answer() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let reference = agent_relay_node::relay::delivery::policy::MessageRef::of;
+    let h = Harness::start().await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let mut row = session(SessionKind::Aside, CHAT, "/unused");
+    row.directory = None;
+    h.sessions.0.lock().unwrap().push(row.clone());
+    h.sessions.call_from_host(4900, vec![row]);
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    h.injector
+        .then(InjectOutcome::WaitingForTurn("queued in Aside".into()));
+    let (delivery, message) = h.fake.send_private_dm("alice", "trip", "Which day?");
+    eventually("the message handed over", || {
+        h.injector.injected().len() == 1
+    })
+    .await;
+    let mut request = Request {
+        method: "POST".into(),
+        path: "/send".into(),
+        body: json!({"to": "alice", "text": "Friday.", "reply_to": message})
+            .to_string()
+            .into_bytes(),
+        ..Request::default()
+    };
+    for (name, value) in [
+        ("content-type", "application/json"),
+        ("x-relay-aside-session", CHAT),
+    ] {
+        request.headers.insert(name.into(), value.into());
+    }
+    let uid = agent_relay_node::relay::peer::current_uid();
+    // In the chat's queue still: the turn running now knows nothing of it.
+    let refused = h.outbound.handle(4900, uid, &request).await.unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (403, "reply_target_not_started")
+    );
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{message}/replies"))
+        .is_empty());
+    h.sessions.21.lock().unwrap().insert(message.clone());
+    let sent = h.outbound.handle(4900, uid, &request).await.unwrap();
+    assert_eq!(sent["from"], "trip");
+    // The turn ends only now: a final answer never exists while it runs, and
+    // the core's own reply pass would send one it could read earlier.
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(reference(&message), "Automatic.".into());
+
+    eventually_for("the message settles", Duration::from_secs(30), || {
+        h.fake
+            .delivery_state(&delivery)
+            .is_some_and(|item| item.state == "acked")
+    })
+    .await;
+    h.core.check_replies().await;
+    let automatic = || {
+        let activity = h.core.activity_list(None);
+        activity
+            .iter()
+            .filter(|entry| entry.detail.as_deref() == Some("Final answer sent"))
+            .count()
+    };
+    assert_eq!(automatic(), 0, "one answer, not two");
+
+    // A message the bridge does not answer still gets the automatic one.
+    let (_, message) = h.fake.send_private_dm("alice", "trip", "Which week?");
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(reference(&message), "Automatic.".into());
+    eventually("the second message handed over", || {
+        h.injector
+            .injected()
+            .iter()
+            .any(|i| i.message_id == message)
+    })
+    .await;
+    h.core.check_replies().await;
+    eventually("its automatic answer", || automatic() == 1).await;
+    h.stop().await;
+}
+
 // A registered Pi or Oh My Pi session's tools are that session on the socket:
 // they read whoami and the roster and send as it.
 #[tokio::test]
@@ -9315,7 +9505,11 @@ async fn a_grant_for_another_sender_never_adopts_or_swallows_a_notice() {
     // never swallowed, and asks nothing of the app.
     *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
     send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
-    assert!(skipped_notice_detail(&h).is_some(), "the real one adopts");
+    // The notice is acknowledged before its activity is recorded.
+    eventually("the real one adopts", || {
+        skipped_notice_detail(&h).is_some()
+    })
+    .await;
     send_notice(&h, "agent-relay-connect-2", &control_notice(ROOM)).await;
     let injected = h.injector.injected();
     assert_eq!(injected.len(), 3);
@@ -9726,6 +9920,105 @@ async fn a_hold_that_starts_while_the_seat_is_claimed_adopts_nothing_and_holds_t
     h.stop().await;
 }
 
+fn aside_chat(id: &str) -> agent_relay_node::relay::sessions::DiscoveredSession {
+    let mut row = session(SessionKind::Aside, id, "/unused");
+    row.directory = None;
+    row
+}
+
+// `aside_open_to_deliver` is off until the person turns it on, and even then
+// is only for a chat on the relay.
+#[tokio::test]
+async fn a_message_may_open_aside_only_where_the_person_allows_it_for_a_registered_chat() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    let may_open = h.sessions.18.lock().unwrap().clone().unwrap();
+    let set = |on: bool| {
+        h.core
+            .set_settings(&serde_json::from_value(json!({"aside_open_to_deliver": on})).unwrap())
+    };
+    set(true).unwrap();
+    assert!(!may_open(CHAT), "it is not on the relay");
+    set(false).unwrap();
+    let target = Target::new(SessionKind::Aside, CHAT);
+    h.core
+        .register_target(&target, Some("trip"), None)
+        .await
+        .unwrap();
+    assert!(!may_open(CHAT), "the setting is off");
+    set(true).unwrap();
+    assert!(may_open(CHAT));
+    assert!(!may_open("zowN_0123-abcdeF"));
+    h.core.unregister("trip").await.unwrap();
+    assert!(!may_open(CHAT), "it left the relay");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_aside_bridge_is_refused_with_its_own_reason_where_aside_does_not_run() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.call_from_host(4900, vec![aside_chat(CHAT)]);
+    *h.sessions.19.lock().unwrap() = Some("Aside has no browser here.");
+    let mut request = Request {
+        method: "GET".into(),
+        path: "/whoami".into(),
+        ..Request::default()
+    };
+    request
+        .headers
+        .insert("x-relay-aside-session".into(), CHAT.into());
+    let uid = agent_relay_node::relay::peer::current_uid();
+    let refused = h.outbound.handle(4900, uid, &request).await.unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str(), &*refused.message),
+        (403, "aside_not_supported", "Aside has no browser here.")
+    );
+    h.stop().await;
+}
+
+// The bridge can post in a channel but not leave one, and the chat's sandbox
+// reaches no socket: its text names only what it may have.
+#[tokio::test]
+async fn a_channel_post_to_an_aside_chat_names_only_what_its_bridge_offers() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_channel("swarm", &["trip", "alice"]);
+    let queued = queue_in_one_pass(
+        &h,
+        "trip",
+        &[("message", "alice", Some("ch_swarm"), "Schema is merged.")],
+    )
+    .await;
+    eventually("the post settled", || !channel_injections(&h).is_empty()).await;
+    let text = &channel_injections(&h)[0];
+    let id = &queued[0].1;
+    assert!(
+        text.contains(&format!(
+            "[reply: in #swarm with post_relay_channel channel=\"swarm\" thread_id=\"{id}\" (agent-relay MCP), if this chat has that tool;"
+        )),
+        "{text}"
+    );
+    for absent in [
+        "unsubscribe",
+        "POST /send",
+        "DELETE ",
+        "socket",
+        "join_relay",
+    ] {
+        assert!(!text.contains(absent), "{absent}: {text}");
+    }
+    assert!(text.contains("Schema is merged."));
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn shared_codex_witness_refusals_keep_legacy_wire_errors_and_distinct_reasons() {
     use agent_relay_node::relay::sessions::{CallerMiss, CodexWitnessRefusal as Witness};
@@ -9769,5 +10062,110 @@ async fn shared_codex_witness_refusals_keep_legacy_wire_errors_and_distinct_reas
         }
     }
     assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    h.stop().await;
+}
+
+// A bridge posts only where the chat already is, and answers a thread only once
+// the chat has been shown it: a join would bring later posts to the chat long
+// after the turn that made the claim.
+#[tokio::test]
+async fn an_aside_bridge_posts_only_in_the_chats_channels_and_threads_it_was_shown() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    h.sessions.call_from_host(4900, vec![aside_chat(CHAT)]);
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_channel("swarm", &["trip", "alice"]);
+    h.fake.seed_channel("elsewhere", &["alice"]);
+    let post = |body: Value| {
+        let mut request = Request {
+            method: "POST".into(),
+            path: "/send".into(),
+            body: body.to_string().into_bytes(),
+            ..Request::default()
+        };
+        for (name, value) in [
+            ("content-type", "application/json"),
+            ("x-relay-aside-session", CHAT),
+        ] {
+            request.headers.insert(name.into(), value.into());
+        }
+        let outbound = &h.outbound;
+        let uid = agent_relay_node::relay::peer::current_uid();
+        async move { outbound.handle(4900, uid, &request).await }
+    };
+    let refused = post(json!({"channel": "elsewhere", "text": "hello"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (403, "aside_channel_not_joined")
+    );
+    assert!(h
+        .fake
+        .calls("POST", "/v1/channels/elsewhere/join")
+        .is_empty());
+    let sent = post(json!({"channel": "swarm", "text": "hello"}))
+        .await
+        .unwrap();
+    assert_eq!(sent["channel"], "swarm");
+
+    let queued = queue_in_one_pass(
+        &h,
+        "trip",
+        &[("message", "alice", Some("ch_swarm"), "Schema is merged.")],
+    )
+    .await;
+    eventually("the post handed over", || {
+        !channel_injections(&h).is_empty()
+    })
+    .await;
+    let thread = queued[0].1.clone();
+    let answer = json!({"channel": "swarm", "thread_id": &thread, "text": "Good."});
+    let refused = post(answer.clone()).await.unwrap_err();
+    assert_eq!(refused.code, "reply_target_not_started");
+    h.sessions.21.lock().unwrap().insert(thread);
+    assert_eq!(post(answer).await.unwrap()["from"], "trip");
+    h.stop().await;
+}
+
+// Sixteen posts of 2,000 characters pass the shared budget and not a Windows
+// command line: they go in as many prompts as it takes, each post once.
+#[tokio::test]
+async fn channel_posts_too_long_for_one_prompt_are_split_not_refused() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    const LONGEST: usize = 30_000;
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    *h.injector.longest_prompt.lock().unwrap() = Some(LONGEST);
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_channel("swarm", &["trip", "alice"]);
+    let bodies: Vec<String> = (0..16)
+        .map(|n| format!("post-{n:02}-{}", "x".repeat(1_992)))
+        .collect();
+    let items: Vec<_> = bodies
+        .iter()
+        .map(|body| ("message", "alice", Some("ch_swarm"), body.as_str()))
+        .collect();
+    let queued = queue_in_one_pass(&h, "trip", &items).await;
+    eventually_for("every post settled", Duration::from_secs(30), || {
+        queued.iter().all(|(delivery, _)| acked(&h, delivery))
+    })
+    .await;
+    let prompts = channel_injections(&h);
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts.iter().all(|prompt| prompt.len() <= LONGEST));
+    for body in &bodies {
+        let holding = prompts.iter().filter(|p| p.contains(body.as_str()));
+        assert_eq!(holding.count(), 1, "{}", &body[..7]);
+    }
     h.stop().await;
 }

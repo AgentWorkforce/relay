@@ -27,11 +27,7 @@ impl Core {
         self.store
             .update(|store| {
                 if answers_off {
-                    for reply in store.replies.iter_mut().flatten() {
-                        if reply.agent_id == agent_id {
-                            reply.claimed = Some(true);
-                        }
-                    }
+                    store.retire_automatic_answers(&agent_id);
                 }
                 store.update(registration);
             })
