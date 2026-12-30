@@ -47,8 +47,9 @@ pub const DEFAULTED: &str = "Managed by your organization.";
 /// The person-only settings the workspace policy names (its allowlist's
 /// person-only column): an operator value that widens one needs the
 /// computer's enrollment consent and a `consent` entry.
-pub const PERSON_ONLY: [&str; 11] = [
+pub const PERSON_ONLY: [&str; 12] = [
     "accept_spawns",
+    crate::relay::store_settings::ASIDE_OPEN_TO_DELIVER,
     crate::relay::delegation::SETTING,
     "spawn_allow_teammates",
     crate::relay::delegation::SPAWN_SETTING,
@@ -668,6 +669,21 @@ mod tests {
         assert_eq!(state.mismatched, vec!["accept_spawns"]);
         assert!(state.locked.is_empty());
         assert_eq!(managed.state(&values).locked, vec!["accept_spawns"]);
+    }
+
+    /// Opening the person's signed-in browser is theirs to allow.
+    #[test]
+    fn a_policy_cannot_let_messages_open_aside_on_an_unmanaged_computer() {
+        let values = map(json!({"aside_open_to_deliver": false}));
+        let mut on = policy(json!({"locked": {"aside_open_to_deliver": true}}));
+        assert_eq!(on.state(&values).mismatched, vec!["aside_open_to_deliver"]);
+        assert!(plan(&on, &values, &BTreeMap::new()).0.is_empty());
+        on.managed = true;
+        assert!(plan(&on, &values, &BTreeMap::new()).0.is_empty());
+        on.consent.insert("aside_open_to_deliver".into());
+        assert_eq!(on.state(&values).locked, vec!["aside_open_to_deliver"]);
+        let off = policy(json!({"locked": {"aside_open_to_deliver": false}}));
+        assert_eq!(off.state(&values).locked, vec!["aside_open_to_deliver"]);
     }
 
     #[test]

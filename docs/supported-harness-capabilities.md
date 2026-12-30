@@ -146,6 +146,20 @@ See [Copilot desktop and VS Code](harnesses/copilot-vscode.md) for setup.
 | Questions        | 🟡 [Not yet proven in a live session](harnesses/antigravity.md) | ❌ The app may not run the hook this needs |
 | Focus session    | 🟡 Terminal, only when the CLI process holds one conversation   | ❌                                         |
 
+## Aside
+
+Chats you started in the Aside browser, on macOS and Windows. Aside has no browser for Linux, so there is nothing to reach there. The Windows route has not been run against a real Aside install.
+
+| Capability       | Support | Details                                                                           |
+| ---------------- | ------- | --------------------------------------------------------------------------------- |
+| Messaging        | ✅      | Aside's own command-line tool queues the message, which starts a turn in the chat |
+| Live work status | ✅      | The chat's newest turn in Aside's own record, while Aside is open                 |
+| Approval waits   | ❌      |                                                                                   |
+| Questions        | ❌      | The chat asks in the browser                                                      |
+| Focus session    | ❌      | No verified way to bring a chat's tab to the front                                |
+
+A chat joins only when you turn it on, because a message makes it act in your signed-in browser. Messages for a closed Aside wait until you open it, unless you let a message open it on that computer. See [Aside chats](harnesses/aside.md).
+
 ## OpenClaw and Hermes
 
 Both have the same ratings.

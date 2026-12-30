@@ -94,34 +94,6 @@ impl Target {
         }
     }
 
-    /// Whether `id` has the exact shape its kind uses: a UUID for Codex and
-    /// Claude Code, a tagged `session_…`/`cse_…` id for the Claude app.
-    pub fn is_valid(&self) -> bool {
-        match self.kind {
-            // Only an installed, trusted extension can own a routable external target.
-            SessionKind::External => crate::relay::harness::extension::owner(self).is_some(),
-            SessionKind::Pi
-            | SessionKind::Omp
-            | SessionKind::Codex
-            | SessionKind::ClaudeTerminal => is_uuid(&self.id),
-            SessionKind::ClaudeCloud => is_claude_session_id(&self.id),
-            SessionKind::Grok | SessionKind::GrokOpen | SessionKind::MuseOpen => is_uuid(&self.id),
-            SessionKind::OpenCode | SessionKind::OpenCodeOpen => {
-                self.id.strip_prefix("ses_").is_some_and(|body| {
-                    (4..=128).contains(&body.len())
-                        && body.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                })
-            }
-            SessionKind::Devin => crate::relay::devin::is_session_id(&self.id),
-            SessionKind::Copilot | SessionKind::Droid | SessionKind::Antigravity => {
-                is_uuid(&self.id)
-            }
-            SessionKind::CursorCli => crate::relay::cursor_cli::is_session_id(&self.id),
-            SessionKind::OpenClaw => crate::relay::openclaw::is_agent_id(&self.id),
-            SessionKind::Hermes => crate::relay::hermes::is_profile(&self.id),
-        }
-    }
-
     /// `kind:id`.
     pub fn key(&self) -> String {
         format!("{}:{}", self.kind.as_str(), self.id)

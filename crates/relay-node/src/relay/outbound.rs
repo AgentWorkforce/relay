@@ -38,7 +38,6 @@ use crate::relay::connect_presence::RosterEntry;
 use crate::relay::daemon::Core;
 use crate::relay::links::Endpoint;
 use crate::relay::peer::current_uid;
-use crate::relay::process::ProcessInfo;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::sdk_gaps;
 use crate::relay::sessions::{CallerMiss, DiscoveredSession, UnreadableSessionFile};
@@ -59,6 +58,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod aside;
 mod caller;
 pub(crate) use caller::WAIT as CALLER_CONTEST_WAIT;
 pub mod channels;
@@ -79,10 +79,12 @@ pub use native_dispatch::VerifiedNativeSend;
 pub(crate) mod owner_question;
 mod question;
 mod send_files;
+mod send_token;
 pub(crate) mod send_trace;
 mod session_routes;
 mod settings;
 mod socket_path;
+pub use aside::ASIDE_SESSION_HEADER;
 pub(crate) use caller::caller_session;
 use connect_send::ConnectSendKey;
 pub use hints::shell_quote;
@@ -94,6 +96,7 @@ pub use hints::{fetch_hint, reply_hint, reply_hint_with_token};
 use http::connection;
 pub use http::payload;
 use send_files::{requested_files, upload_files};
+pub(crate) use send_token::with_send_token;
 pub use session_routes::SESSION_ROUTES;
 pub(crate) use socket_path::is_development;
 #[cfg(test)]
@@ -536,6 +539,9 @@ impl Outbound {
                 "The temporary relay is stopping; retry the command.",
             )
         })?;
+        if let Some(claimed) = request.header(ASIDE_SESSION_HEADER) {
+            return self.aside_route(pid, uid, request, claimed).await;
+        }
         // Boxed: every route's state lives on the heap, so a caller (a
         // connection task, a test driving many requests) holds only a
         // pointer instead of the largest route's whole state machine.
@@ -676,10 +682,11 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
+        if let Some(claimed) = aside::claimed() {
+            return self.aside_caller(pid, claimed).await;
+        }
         let give_up = tokio::time::Instant::now() + caller::WAIT;
-        let has_token = SEND_TOKEN
-            .try_with(|token| token.is_some())
-            .unwrap_or(false);
+        let has_token = send_token::carried().is_some();
         let original = if has_token {
             let directory = self.core.plugins.sessions.clone();
             tokio::task::spawn_blocking(move || directory.caller_process(pid))
@@ -738,35 +745,6 @@ impl Outbound {
                 Err(OutboundError::not_a_session())
             }
         }
-    }
-
-    /// The session a send token names (`relay::session_tokens`), for a
-    /// caller the kernel leaves unattributed: only on a send route that
-    /// carried one (`SEND_TOKEN`), only while `session_send_tokens` is on,
-    /// only for the registration the token was minted for, and only when
-    /// that session is one the caller's own host process holds
-    /// (`SessionDirectory::caller_among_held`). Anything else names nobody.
-    async fn token_caller(&self, original: Option<ProcessInfo>) -> Option<DiscoveredSession> {
-        let original = original?;
-        let token = SEND_TOKEN.try_with(Clone::clone).ok().flatten()?;
-        if !crate::relay::session_tokens::well_formed(&token)
-            || !self.core.store.read(|store| store.session_send_tokens_on())
-        {
-            return None;
-        }
-        let (target, agent_id) = self.core.session_tokens.target_of(&token)?;
-        let current = self
-            .core
-            .store
-            .read(|store| store.registration_for(&target).map(|r| r.agent_id.clone()));
-        if current.as_deref() != Some(agent_id.as_str()) {
-            return None;
-        }
-        let directory = self.core.plugins.sessions.clone();
-        tokio::task::spawn_blocking(move || directory.caller_among_held(original, &target))
-            .await
-            .ok()
-            .flatten()
     }
 
     async fn connect_join(
@@ -2002,31 +1980,7 @@ impl Outbound {
                 "A channel post cannot carry \"reply_to\"; reply in its thread with \"thread_id\".",
             ));
         }
-        let reply_to = match request.get("reply_to") {
-            None => None,
-            Some(value) => {
-                let parent = value
-                    .as_str()
-                    .filter(|p| !p.is_empty() && p.chars().count() <= 200)
-                    .ok_or_else(|| {
-                        OutboundError::new(
-                            400,
-                            "invalid_reply_target",
-                            "The reply parent is invalid.",
-                        )
-                    })?;
-                // One read authorizes the parent and yields its route, so a
-                // parent pruned meanwhile cannot pass unchecked (relay#2331).
-                let Some(route) = self.core.reply_route(&registration.name, parent) else {
-                    return Err(OutboundError::new(
-                        403,
-                        "reply_target_not_allowed",
-                        "This message was not delivered to the calling session.",
-                    ));
-                };
-                Some((parent.to_string(), route))
-            }
-        };
+        let reply_to = self.reply_parent(&session, &registration, request).await?;
         // relay#2331: a reply goes beneath its parent, wherever that is, and
         // Relaycast's reply call carries no recipient. The requested
         // recipient is checked against the recorded parent below, before
@@ -2327,7 +2281,7 @@ impl Outbound {
                 )
                 .await;
                 return match (sent, channel) {
-                    (Err(error), Some(channel)) if channels::not_a_member(&error) => {
+                    (Err(error), Some(channel)) if channels::may_join(&error) => {
                         client::join_channel(base, &token, channel).await?;
                         self.leave_as_forwarder(registration, channel).await;
                         client::send_with_owner_approval(
@@ -2931,19 +2885,6 @@ impl Outbound {
         self.admit(&session.target.key())?;
         self.setup.handle(&session, route, request).await
     }
-}
-
-tokio::task_local! {
-    /// The send token a send route's request carried, for `identify`.
-    static SEND_TOKEN: Option<String>;
-}
-
-/// Runs `body` with `token` as the send token `identify` may use.
-pub(crate) async fn with_send_token<T>(
-    token: Option<String>,
-    body: impl std::future::Future<Output = T>,
-) -> T {
-    SEND_TOKEN.scope(token, body).await
 }
 
 /// Reads one HTTP/1.1 request; `None` when the peer closed without one (a
