@@ -28,6 +28,13 @@ impl Outbound {
                 "This core does not provide the managed Copilot MCP transport.",
             ));
         }
+        if request.path == "/claude-chat/mcp" {
+            return Err(OutboundError::new(
+                409,
+                "claude_chat_native_unavailable",
+                "This core does not provide the managed Claude Chat MCP transport.",
+            ));
+        }
         if request.path == "/devin/acp" {
             return Err(OutboundError::new(
                 409,
@@ -58,3 +65,6 @@ impl Outbound {
 
 #[cfg(test)]
 mod devin_acp_tests;
+
+#[cfg(test)]
+mod claude_chat_mcp_tests;
