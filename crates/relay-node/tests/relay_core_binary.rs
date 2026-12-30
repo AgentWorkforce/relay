@@ -231,6 +231,138 @@ fn the_released_core_has_relay_cli() {
     ));
 }
 
+/// One native Copilot hook run through the `acme` profile build's alias,
+/// in a home of its own.
+#[cfg(unix)]
+fn run_copilot_profile_hook(home: &std::path::Path, event: &str) -> std::process::Output {
+    run_copilot_hook(home, "agent-relay-probe-acme", event)
+}
+
+/// One native Copilot hook run as `name`, which names its build.
+#[cfg(unix)]
+fn run_copilot_hook(home: &std::path::Path, name: &str, event: &str) -> std::process::Output {
+    use std::io::Write;
+
+    let alias = home.join(name);
+    if std::fs::symlink_metadata(&alias).is_err() {
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_agent-relay-node"), &alias).unwrap();
+    }
+    let input: &[u8] = if event == "before" {
+        br#"{"sessionId":"fixture-chat","toolName":"agentrelay-list_relay_agents","toolArgs":{}}"#
+    } else {
+        br#"{"sessionId":"fixture-chat"}"#
+    };
+    let mut child = Command::new(alias)
+        .args(["copilot-hook", "--event", event])
+        .env_clear()
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Agent Relay's own socket and pointer in `home`, to show a profile
+/// build's hook never asks it.
+#[cfg(unix)]
+fn stock_listener(home: &std::path::Path) -> std::os::unix::net::UnixListener {
+    let socket = home.join("stock.sock");
+    let production = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    production.set_nonblocking(true).unwrap();
+    let pointers = home.join(".agentworkforce/desktop");
+    std::fs::create_dir_all(&pointers).unwrap();
+    std::fs::write(
+        pointers.join("relay-socket"),
+        format!("{}\n", socket.display()),
+    )
+    .unwrap();
+    production
+}
+
+const COPILOT_PROFILE_NOT_RUNNING: &str = "[Agent Relay] The Agent Relay app for this Copilot setup is not running, so this chat is not connected to Agent Relay. Open the app to connect this chat. (Build: acme)\n";
+
+/// A profile build that is not running (no pointer and no socket of its
+/// own): its hooks stay quiet and successful, never ask Agent Relay, and
+/// say how to recover once, when the chat starts.
+#[cfg(unix)]
+#[test]
+fn copilot_profile_that_is_not_running_reports_recovery_without_contacting_production() {
+    let home = tempfile::tempdir().unwrap();
+    let production = stock_listener(home.path());
+
+    for (event, stderr) in [("start", COPILOT_PROFILE_NOT_RUNNING), ("before", "")] {
+        let output = run_copilot_profile_hook(home.path(), event);
+        assert_eq!(output.status.code(), Some(0), "{event}");
+        assert_eq!(output.stdout, b"", "{event}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), stderr, "{event}");
+    }
+    assert_eq!(
+        production.accept().err().map(|err| err.kind()),
+        Some(std::io::ErrorKind::WouldBlock),
+        "a profile that is not running must not contact production"
+    );
+
+    // Agent Relay's own hook stays silent when Agent Relay is not running.
+    let home = tempfile::tempdir().unwrap();
+    let output = run_copilot_hook(home.path(), "agent-relay-probe", "start");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+/// A profile build that is running without its pointer: its hook asks the
+/// build's own default socket, and still never Agent Relay's.
+#[cfg(unix)]
+#[test]
+fn copilot_profile_hook_without_a_pointer_asks_its_own_default_socket() {
+    use agent_relay_node::relay::{app_store, outbound, peer};
+
+    let home = tempfile::tempdir().unwrap();
+    let production = stock_listener(home.path());
+    let env = |key: &str| (key == "TMPDIR").then(|| home.path().display().to_string());
+    let data = app_store::default_data_dir(&env, home.path())
+        .parent()
+        .unwrap()
+        .join("com.agentrelay.desktop.acme");
+    let socket = outbound::default_socket(&env, &data, peer::current_uid());
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let profile = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    profile.set_nonblocking(true).unwrap();
+    // Hang up on the first caller, so the hook is released at once.
+    let asked = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + WAIT;
+        while std::time::Instant::now() < until {
+            if profile.accept().is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+
+    let output = run_copilot_profile_hook(home.path(), "start");
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        asked.join().unwrap(),
+        "the profile's own socket was not asked"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains(COPILOT_PROFILE_NOT_RUNNING.trim_end()),
+        "{stderr}"
+    );
+    assert_eq!(
+        production.accept().err().map(|err| err.kind()),
+        Some(std::io::ErrorKind::WouldBlock),
+        "a missing profile pointer must not contact production"
+    );
+}
+
 /// Run through a profile build's alias link, with no `--socket`, a bare
 /// session command asks that build's socket (named by the link's name,
 /// which Linux's `current_exe` resolves away) and, with that build not
