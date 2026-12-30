@@ -33,14 +33,15 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: '1'
   AGENT_RELAY_TELEMETRY_DISABLED: 1
-  # Debug builds without debuginfo: nothing here reads it (a failed test still
-  # names its file and line), and the one large crate compiles and links faster.
-  CARGO_PROFILE_DEV_DEBUG: '0'
 
 defaults:
   run:
     working-directory: crates/relay-node
 
+# Jobs that make debug builds set CARGO_PROFILE_DEV_DEBUG=0: nothing here reads
+# debuginfo (a failed test still names its file and line), and the one large
+# crate compiles and links faster without it. It is set per job because it is
+# part of the Rust cache key, and the release artifact's cache comes from main.
 jobs:
   rust-oleum:
     name: Rust-Oleum source quality
@@ -69,6 +70,8 @@ jobs:
     name: Bridge contract drift
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -154,6 +157,8 @@ jobs:
     # self-hosted runner until it dropped off.
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -174,6 +179,8 @@ jobs:
     # self-hosted runner until it dropped off.
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -193,6 +200,8 @@ jobs:
     # brokers, and nothing from relayhistory.
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -224,6 +233,8 @@ jobs:
     name: Linux x64 library unit tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -241,6 +252,8 @@ jobs:
     name: macOS arm64 integration tests
     runs-on: macos-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -259,6 +272,8 @@ jobs:
     name: macOS arm64 unit tests
     runs-on: macos-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -275,6 +290,8 @@ jobs:
     name: Live Pi, Oh My Pi and Claude mobile harnesses
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -310,6 +327,8 @@ jobs:
     name: Windows x64 build
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - name: Allow long paths
         shell: pwsh
