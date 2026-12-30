@@ -208,6 +208,90 @@ fn present(directory: &Path) -> std::collections::HashSet<String> {
         .collect()
 }
 
+fn copy_native_choice(
+    entry_path: &Path,
+    to: &Path,
+    file: &str,
+    uid: u32,
+) -> std::io::Result<()> {
+    let Some(stem) = file.strip_suffix(".native-choice") else {
+        return Ok(());
+    };
+    if stem.len() == 64
+        && fs::symlink_metadata(to.join(file)).is_err()
+        && private(entry_path, uid, false)
+    {
+        atomic_write(&to.join(file), &fs::read(entry_path)?)?;
+    }
+    Ok(())
+}
+
+fn is_message_stem(stem: &str) -> bool {
+    stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn classify_queued_entry(
+    entry_path: &Path,
+    file: &str,
+    uid: u32,
+    session_id: &str,
+    seen: &mut std::collections::HashSet<String>,
+) -> std::io::Result<Option<(Option<u64>, String, Delivery)>> {
+    let Some(stem) = file.strip_suffix(".json").filter(|s| is_message_stem(s)) else {
+        return Ok(None);
+    };
+    let Some(record) = read::<Delivery>(entry_path, uid) else {
+        return Ok(None);
+    };
+    if record.session_id != session_id || key(&record.message_id) != stem || record.state == "moved"
+    {
+        return Ok(None);
+    }
+    let unfinished = match record.state.as_str() {
+        "pending" | "claimed" => true,
+        "recorded" => record.answer.is_none(),
+        _ => false,
+    };
+    if seen.contains(stem) {
+        // A newer copy exists: this one is stale, whatever its state.
+        let mut stale = record;
+        stale.state = "moved".into();
+        atomic_write(entry_path, &serde_json::to_vec(&stale)?)?;
+        return Ok(None);
+    }
+    if unfinished {
+        return Ok(Some((record.sequence, stem.to_string(), record)));
+    }
+    // Finished here; it stays, and older copies are stale.
+    seen.insert(stem.to_string());
+    Ok(None)
+}
+
+fn move_one_record(
+    from: &Path,
+    to: &Path,
+    uid: u32,
+    stem: String,
+    mut record: Delivery,
+    seen: &mut std::collections::HashSet<String>,
+) -> std::io::Result<()> {
+    let file = format!("{stem}.json");
+    if fs::symlink_metadata(to.join(&file)).is_err() {
+        let sequence = next_sequence(to, uid)
+            .ok_or_else(|| std::io::Error::other("no arrival sequence in the new directory"))?;
+        let moved = Delivery {
+            sequence: Some(sequence),
+            ..read::<Delivery>(&from.join(&file), uid)
+                .ok_or_else(|| std::io::Error::other("unreadable queued record"))?
+        };
+        atomic_write(&to.join(&file), &serde_json::to_vec(&moved)?)?;
+    }
+    record.state = "moved".into();
+    atomic_write(&from.join(&file), &serde_json::to_vec(&record)?)?;
+    seen.insert(stem);
+    Ok(())
+}
+
 /// Brings `from`'s unfinished messages to `to`, where the new extension
 /// reads them, unless `to` has them already, then marks the old copies
 /// `moved`, which no extension reads: a `pending` one was never handed to Pi,
@@ -230,72 +314,30 @@ fn move_queued(
     let mut queued = Vec::new();
     for entry in fs::read_dir(from)?.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
-        if let Some(stem) = file.strip_suffix(".native-choice") {
-            if stem.len() == 64
-                && fs::symlink_metadata(to.join(&file)).is_err()
-                && private(&entry.path(), uid, false)
-            {
-                atomic_write(&to.join(&file), &fs::read(entry.path())?)?;
-            }
+        if file.ends_with(".native-choice") {
+            copy_native_choice(&entry.path(), to, &file, uid)?;
             continue;
         }
-        let Some(stem) = file.strip_suffix(".json") else {
-            continue;
-        };
-        if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let Some(record) = read::<Delivery>(&entry.path(), uid) else {
-            continue;
-        };
-        if record.session_id != registration.target.id
-            || key(&record.message_id) != stem
-            || record.state == "moved"
+        if let Some(item) =
+            classify_queued_entry(&entry.path(), &file, uid, &registration.target.id, seen)?
         {
-            continue;
-        }
-        let unfinished = match record.state.as_str() {
-            "pending" | "claimed" => true,
-            "recorded" => record.answer.is_none(),
-            _ => false,
-        };
-        if seen.contains(stem) {
-            // A newer copy exists: this one is stale, whatever its state.
-            let mut stale = record;
-            stale.state = "moved".into();
-            atomic_write(&entry.path(), &serde_json::to_vec(&stale)?)?;
-        } else if unfinished {
-            queued.push((record.sequence, stem.to_string(), record));
-        } else {
-            // Finished here; it stays, and older copies are stale.
-            seen.insert(stem.to_string());
+            queued.push(item);
         }
     }
     // In arrival order, as the extension reads its inbox: records from
     // before sequences existed first.
     queued.sort_by(|a, b| (a.0.is_some(), a.0, &a.1).cmp(&(b.0.is_some(), b.0, &b.1)));
-    for (_, stem, mut record) in queued {
-        let file = format!("{stem}.json");
-        if fs::symlink_metadata(to.join(&file)).is_err() {
-            let sequence = next_sequence(to, uid)
-                .ok_or_else(|| std::io::Error::other("no arrival sequence in the new directory"))?;
-            let moved = Delivery {
-                sequence: Some(sequence),
-                ..read::<Delivery>(&from.join(&file), uid)
-                    .ok_or_else(|| std::io::Error::other("unreadable queued record"))?
-            };
-            atomic_write(&to.join(&file), &serde_json::to_vec(&moved)?)?;
-        }
-        record.state = "moved".into();
-        atomic_write(&from.join(&file), &serde_json::to_vec(&record)?)?;
-        seen.insert(stem);
+    for (_, stem, record) in queued {
+        move_one_record(from, to, uid, stem, record, seen)?;
     }
     Ok(())
 }
 
 // File modes; Pi is off on Windows (`PiConfig`).
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
+    use crate::relay::delivery::policy::MessageRef;
     use super::*;
     use crate::relay::peer::current_uid;
     use crate::relay::process::{FakeProcess, FakeProcesses};

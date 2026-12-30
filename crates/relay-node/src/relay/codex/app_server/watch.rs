@@ -23,28 +23,25 @@
 //! subscribed while it is loaded, so a new turn's first command is never
 //! missed. It forgets a chat once Codex unloads, closes or archives it.
 
-use super::Client;
-use crate::relay::codex::runner::{CodexRunner, ProxyStream, SystemRunner};
+use crate::relay::codex::runner::SystemRunner;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, ErrorKind};
+#[cfg(test)]
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) mod answer;
+mod command;
+mod connection;
 
-/// How long the handshake and the first listing may take.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long one read waits before the loop checks its retries and target.
-const READ_SLICE: Duration = Duration::from_millis(250);
-/// The waits before reconnecting after the proxy failed, longest last.
-const RECONNECT: [Duration; 4] = [
-    Duration::from_secs(1),
-    Duration::from_secs(5),
-    Duration::from_secs(15),
-    Duration::from_secs(30),
-];
+pub use command::{is_call_id, runs_command, Spawned};
+use command::{thread_id, START_SKEW_MS};
+#[cfg(test)]
+use connection::connect;
+use connection::run;
+
 /// A chat can turn active before Codex has written its rollout, and a resume
 /// then fails ("no rollout found"): the waits before trying again.
 const RESUME_RETRY: [Duration; 5] = [
@@ -57,9 +54,6 @@ const RESUME_RETRY: [Duration; 5] = [
 /// How long [`vouch`] waits for a just-started command's announcement, which
 /// can reach the watcher a moment after the command itself starts.
 pub const ANNOUNCE_WAIT: Duration = Duration::from_millis(1500);
-/// How far apart the process's kernel start time and the announced start may
-/// be. Linux reads its boot time in whole seconds, so this allows for that.
-const START_SKEW_MS: i64 = 3_000;
 /// The most commands remembered; the oldest go first past it, so a missed
 /// completion cannot grow the table without bound.
 const MAX_RUNNING: usize = 4096;
@@ -80,18 +74,6 @@ struct Announced {
     bound: Option<(i32, u64)>,
     /// When the watcher heard of it, to drop the oldest first.
     heard: Instant,
-}
-
-/// The caller's ancestor directly under the app-server, as the kernel shows
-/// it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Spawned {
-    pub pid: i32,
-    /// The kernel's start value (`ProcessInfo::start`).
-    pub start: u64,
-    /// The same, in milliseconds since the epoch.
-    pub start_ms: i64,
-    pub argv: Vec<String>,
 }
 
 /// What the watcher knows from one connection to the app-server.
@@ -339,51 +321,6 @@ impl Watch {
     }
 }
 
-/// Whether a process running `argv` is the command Codex announced as
-/// `announced`. Codex runs a command as `<shell> -lc <script>`; the process
-/// is that shell (which may show `-c` for `-lc`), or, when the shell replaced
-/// itself with a lone simple command, that command's own words.
-pub fn runs_command(announced: &[String], argv: &[String]) -> bool {
-    if announced.is_empty() || argv.is_empty() {
-        return false;
-    }
-    if announced == argv {
-        return true;
-    }
-    let [shell, flag, script] = announced else {
-        return false;
-    };
-    if !matches!(flag.as_str(), "-c" | "-lc") {
-        return false;
-    }
-    let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
-    let as_shell = argv.len() >= 3
-        && name(&argv[0]) == name(shell)
-        && matches!(argv[argv.len() - 2].as_str(), "-c" | "-lc")
-        && argv[argv.len() - 1] == *script;
-    #[cfg(target_os = "macos")]
-    if name(shell) == "zsh" && super::matches_retained_zsh_script(script, argv) {
-        return true;
-    }
-    as_shell || shell_words::split(script).is_ok_and(|words| words == argv)
-}
-
-fn thread_id(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::to_lowercase)
-        .filter(|id| crate::relay::store::is_uuid(id))
-}
-
-/// A tool call id as Codex writes one: short, and nothing but letters,
-/// digits, `-` and `_`.
-pub fn is_call_id(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
 /// The watcher shared by every caller lookup in this process.
 struct Shared {
     /// What the current connection knows; `None` while disconnected.
@@ -587,131 +524,6 @@ pub(crate) fn seed_turn(thread: &str, call: &str, argv: &[&str], started_ms: i64
         .as_mut()
     {
         watch.running.get_mut(call).unwrap().turn = Some(turn.to_string());
-    }
-}
-
-fn run(shared: &Shared, runner: &dyn CodexRunner, trusted: &dyn Fn(&Path) -> bool) {
-    let mut failures = 0usize;
-    loop {
-        let outcome = connect(shared, runner, trusted, &mut failures);
-        *shared.watch.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        shared
-            .answers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .disconnect();
-        shared.changed.notify_all();
-        let retarget = matches!(&outcome, Err(error) if error.kind() == ErrorKind::Interrupted);
-        if let Err(error) = outcome {
-            if failures == 0 && !retarget {
-                crate::relay::diagnostics::write(format_args!(
-                    "codex command watch disconnected: {:?}",
-                    error.kind()
-                ));
-            }
-        }
-        if retarget {
-            failures = 0;
-            continue;
-        }
-        std::thread::sleep(RECONNECT[failures.min(RECONNECT.len() - 1)]);
-        failures += 1;
-    }
-}
-
-/// Launches the proxy for the current target and watches over it. A target
-/// whose executable is no longer a trusted Codex is cleared, not launched:
-/// discovery sets it again once a trusted app-server is found.
-fn connect(
-    shared: &Shared,
-    runner: &dyn CodexRunner,
-    trusted: &dyn Fn(&Path) -> bool,
-    failures: &mut usize,
-) -> io::Result<()> {
-    let Some(target) = current_target(shared) else {
-        return Err(io::Error::new(ErrorKind::NotFound, "no Codex to ask"));
-    };
-    if !trusted(&target.executable) {
-        let mut current = shared.target.lock().unwrap_or_else(|e| e.into_inner());
-        if current.as_ref() == Some(&target) {
-            *current = None;
-        }
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "the shared app-server's Codex is no longer trusted",
-        ));
-    }
-    runner
-        .proxy_in_home(&target.executable, &target.home, &target.sqlite_home)
-        .and_then(|mut stream| watch_until_closed(shared, stream.as_mut(), &target, failures))
-}
-
-/// Watches over one proxy connection until it fails, or until the target
-/// changes (`Interrupted`, so the caller reconnects at once).
-fn watch_until_closed(
-    shared: &Shared,
-    stream: &mut dyn ProxyStream,
-    target: &Target,
-    failures: &mut usize,
-) -> io::Result<()> {
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut client = Client::open(stream, deadline)?;
-    let loaded: Vec<String> = client.loaded(deadline)?.into_iter().collect();
-    let mut watch = Watch::new();
-    for request in watch.on_loaded(&loaded) {
-        client.send(&request, deadline)?;
-    }
-    *shared.watch.lock().unwrap_or_else(|e| e.into_inner()) = Some(watch);
-    *failures = 0;
-    crate::relay::diagnostics::write(format_args!(
-        "codex command watch connected: {} loaded chats",
-        loaded.len()
-    ));
-    loop {
-        if current_target(shared).as_ref() != Some(target) {
-            return Err(io::Error::new(
-                ErrorKind::Interrupted,
-                "the shared app-server changed",
-            ));
-        }
-        match client.read(Instant::now() + READ_SLICE) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::TimedOut => {}
-            Err(error) => return Err(error),
-        }
-        let messages: Vec<Value> = client
-            .responses
-            .drain(..)
-            .chain(client.notifications.drain(..))
-            .collect();
-        {
-            let mut answers = shared.answers.lock().unwrap_or_else(|e| e.into_inner());
-            for message in &messages {
-                answers.observe(message);
-            }
-        }
-        // Server requests (approvals) are never this watcher's to answer.
-        client.requests.clear();
-        let now = Instant::now();
-        let outgoing = {
-            let mut guard = shared.watch.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(watch) = guard.as_mut() else {
-                return Err(io::Error::other("the watch was reset"));
-            };
-            let mut outgoing: Vec<Value> = messages
-                .iter()
-                .flat_map(|message| watch.on_message(message, now))
-                .collect();
-            outgoing.extend(watch.due(now));
-            outgoing
-        };
-        if !messages.is_empty() {
-            shared.changed.notify_all();
-        }
-        let send_by = Instant::now() + Duration::from_secs(5);
-        for request in outgoing {
-            client.send(&request, send_by)?;
-        }
     }
 }
 

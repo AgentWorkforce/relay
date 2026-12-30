@@ -5,7 +5,7 @@ use super::app_server::TurnError;
 use super::router::T3Handoff;
 use super::runner::{RunOutcome, SystemRunner};
 use super::{processes, CodexConfig, CodexProcessSession};
-use crate::relay::process::{codex_runtime_proofs, file_birth_ns, ProcessTable, StartClock};
+use crate::relay::process::{codex_runtime_proofs, file_birth_ns, CodexRuntimeProof, ProcessTable, StartClock};
 use crate::relay::store::is_uuid;
 use crate::relay::t3_code::{self, Backend};
 use rusqlite::{params, Connection, OpenFlags};
@@ -55,115 +55,26 @@ pub(super) fn threads(
     }
     let scan = table;
     let table = table.uncached().unwrap_or(table);
-    let mut backends = BTreeMap::<i32, (Backend, BTreeSet<i32>)>::new();
-    for pid in scan.all_pids() {
-        let Some(process) = scan.process(pid).filter(|p| p.uid == uid) else {
-            continue;
-        };
-        if !scan
-            .executable(pid)
-            .is_some_and(|exe| table.is_trusted_codex(&exe))
-            || !processes::is_stdio_app_server(&scan.arguments(pid))
-        {
-            continue;
-        }
-        match t3_code::windows_backend_for_agent(table, uid, pid, &|_| false) {
-            Ok(backend) => {
-                if table.process(pid) == Some(process) && !table.zombie(pid) {
-                    backends
-                        .entry(backend.process.pid)
-                        .or_insert_with(|| (backend, BTreeSet::new()))
-                        .1
-                        .insert(pid);
-                } else {
-                    t3_code::rejected("codex", pid, "agent incarnation changed or exited");
-                }
-            }
-            Err(reason) => t3_code::rejected("codex", pid, reason),
-        }
-    }
-
+    let backends = discover_backends(scan, table, uid);
     let mut proofs = None;
     let mut found = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut ambiguous = BTreeSet::new();
+    let check = BindingCheck {
+        config,
+        table,
+        uid,
+        held,
+    };
     for (backend, servers) in backends.into_values() {
-        // Provider instances can each have their own Codex homes. There
-        // must be one unambiguous local profile for this backend.
-        if servers.len() != 1
-            || !servers
-                .iter()
-                .all(|pid| profile_matches(config, table, *pid))
-        {
-            t3_code::rejected(
-                "codex",
-                backend.process.pid,
-                "ambiguous app-server or profile mismatch",
-            );
-            continue;
-        }
-        let Some(database) = database(table, &backend) else {
-            t3_code::rejected("codex", backend.process.pid, "no unique live catalog file");
+        let Some((host, bindings)) = backend_bindings(config, table, ids, backend, &servers) else {
             continue;
         };
-        let Some(base) = database.parent().and_then(Path::parent) else {
-            continue;
-        };
-        let Some(bindings) = bindings(&database, ids) else {
-            t3_code::rejected(
-                "codex",
-                backend.process.pid,
-                "catalog unavailable or unsupported schema",
-            );
-            continue;
-        };
-        let host = Host {
-            backend,
-            base: base.to_owned(),
-        };
-        if !host.current_runtime(table) {
-            t3_code::rejected(
-                "codex",
-                host.backend.process.pid,
-                "backend runtime or listener proof mismatch",
-            );
-            continue;
-        }
         for (native, id, active) in bindings {
             if !seen.insert(native.clone()) {
                 ambiguous.insert(native.clone());
             }
-            // A tool spawned by Codex may appear as a caller-authorizing
-            // process for this thread. Only the app-server holds its lock.
-            let mut writers = held
-                .iter()
-                .filter(|holder| holder.thread == native && !holder.authorizes_callers);
-            let first = writers.next();
-            if first.is_some_and(|holder| !servers.contains(&holder.pid))
-                || writers.any(|holder| !servers.contains(&holder.pid))
-            {
-                t3_code::rejected(
-                    "codex",
-                    host.backend.process.pid,
-                    "thread writer belongs to another process",
-                );
-                continue;
-            }
-            if (active || first.is_some())
-                && !proofs
-                    .get_or_insert_with(|| codex_runtime_proofs(table, uid, &config.home))
-                    .iter()
-                    .any(|proof| {
-                        proof.thread() == native
-                            && servers.contains(&proof.process_id())
-                            && proof.current(table, uid, &config.home)
-                    })
-            {
-                t3_code::rejected(
-                    "codex",
-                    host.backend.process.pid,
-                    "active thread lacks current app-server proof",
-                );
+            if !check.is_proven(&host, &servers, &native, active, &mut proofs) {
                 continue;
             }
             found.insert(
@@ -177,6 +88,141 @@ pub(super) fn threads(
     }
     found.retain(|id, _| !ambiguous.contains(id));
     found
+}
+
+fn discover_backends(
+    scan: &dyn ProcessTable,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> BTreeMap<i32, (Backend, BTreeSet<i32>)> {
+    let mut backends = BTreeMap::<i32, (Backend, BTreeSet<i32>)>::new();
+    for pid in scan.all_pids() {
+        let Some(process) = scan.process(pid).filter(|p| p.uid == uid) else {
+            continue;
+        };
+        if !scan
+            .executable(pid)
+            .is_some_and(|exe| table.is_trusted_codex(&exe))
+            || !processes::is_stdio_app_server(&scan.arguments(pid))
+        {
+            continue;
+        }
+        match t3_code::windows_backend_for_agent(table, uid, pid, &|_| false) {
+            Ok(backend) if table.process(pid) == Some(process) && !table.zombie(pid) => {
+                backends
+                    .entry(backend.process.pid)
+                    .or_insert_with(|| (backend, BTreeSet::new()))
+                    .1
+                    .insert(pid);
+            }
+            Ok(_) => t3_code::rejected("codex", pid, "agent incarnation changed or exited"),
+            Err(reason) => t3_code::rejected("codex", pid, reason),
+        }
+    }
+    backends
+}
+
+fn backend_bindings(
+    config: &CodexConfig,
+    table: &dyn ProcessTable,
+    ids: &BTreeSet<String>,
+    backend: Backend,
+    servers: &BTreeSet<i32>,
+) -> Option<(Host, Vec<(String, String, bool)>)> {
+    // Provider instances can each have their own Codex homes. There
+    // must be one unambiguous local profile for this backend.
+    if servers.len() != 1
+        || !servers
+            .iter()
+            .all(|pid| profile_matches(config, table, *pid))
+    {
+        t3_code::rejected(
+            "codex",
+            backend.process.pid,
+            "ambiguous app-server or profile mismatch",
+        );
+        return None;
+    }
+    let Some(database) = database(table, &backend) else {
+        t3_code::rejected("codex", backend.process.pid, "no unique live catalog file");
+        return None;
+    };
+    let base = database.parent().and_then(Path::parent)?;
+    let Some(bindings) = bindings(&database, ids) else {
+        t3_code::rejected(
+            "codex",
+            backend.process.pid,
+            "catalog unavailable or unsupported schema",
+        );
+        return None;
+    };
+    let host = Host {
+        backend,
+        base: base.to_owned(),
+    };
+    if !host.current_runtime(table) {
+        t3_code::rejected(
+            "codex",
+            host.backend.process.pid,
+            "backend runtime or listener proof mismatch",
+        );
+        return None;
+    }
+    Some((host, bindings))
+}
+
+struct BindingCheck<'a> {
+    config: &'a CodexConfig,
+    table: &'a dyn ProcessTable,
+    uid: u32,
+    held: &'a [CodexProcessSession],
+}
+
+impl BindingCheck<'_> {
+    fn is_proven(
+        &self,
+        host: &Host,
+        servers: &BTreeSet<i32>,
+        native: &str,
+        active: bool,
+        proofs: &mut Option<Vec<CodexRuntimeProof>>,
+    ) -> bool {
+        // A tool spawned by Codex may appear as a caller-authorizing
+        // process for this thread. Only the app-server holds its lock.
+        let mut writers = self
+            .held
+            .iter()
+            .filter(|holder| holder.thread == native && !holder.authorizes_callers);
+        let first = writers.next();
+        if first.is_some_and(|holder| !servers.contains(&holder.pid))
+            || writers.any(|holder| !servers.contains(&holder.pid))
+        {
+            t3_code::rejected(
+                "codex",
+                host.backend.process.pid,
+                "thread writer belongs to another process",
+            );
+            return false;
+        }
+        if (active || first.is_some())
+            && !proofs
+                .get_or_insert_with(|| codex_runtime_proofs(self.table, self.uid, &self.config.home))
+                .iter()
+                .any(|proof| {
+                    proof.thread() == native
+                        && servers.contains(&proof.process_id())
+                        && proof.current(self.table, self.uid, &self.config.home)
+                })
+        {
+            t3_code::rejected(
+                "codex",
+                host.backend.process.pid,
+                "active thread lacks current app-server proof",
+            );
+            return false;
+        }
+        true
+    }
 }
 
 /// A profile override applies to the process that T3 launched. Neither a

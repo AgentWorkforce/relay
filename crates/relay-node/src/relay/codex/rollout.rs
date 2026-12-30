@@ -6,14 +6,16 @@
 //! reads it to stay out of a busy thread, to settle a handoff (a message is
 //! delivered once its turn is recorded) and to find the final answer.
 
+mod files;
 mod input_receipt;
+pub(crate) use files::{durable_history, DurableHistory};
+pub use files::rollout_path;
 pub(crate) use input_receipt::consumed_input;
 
-use super::threads;
 use super::CodexConfig;
 use crate::relay::delivery::policy::MessageRef;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,33 +264,7 @@ impl RolloutSummary {
                 self.finish(turn, TurnOutcome::Aborted { reason });
             }
             Some("item_completed") if payload["item"]["type"] == "UserMessage" => {
-                let item = &payload["item"];
-                if let Some(client) = item["client_id"].as_str() {
-                    self.turn_by_client_message
-                        .insert(client.to_string(), turn.clone());
-                }
-                let reference = item["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|content| content["text"].as_str())
-                    .map(without_t3_tool_notice)
-                    .find_map(MessageRef::in_text);
-                // Only the message that started the turn says the turn was not
-                // a hidden one; steering into a hidden turn keeps its match.
-                if self.active_turn.as_deref() == Some(turn.as_str()) && !self.active_under_way {
-                    self.active_shows_message = true;
-                    self.give_back_hidden(&turn, reference.as_deref());
-                }
-                if let Some(reference) = reference {
-                    // Its history item came first: a message steered into a
-                    // turn already under way (as `codex queue` delivers one
-                    // mid-turn) is written before its UserMessage. It is
-                    // recorded now, so it no longer waits in the history.
-                    self.hidden_refs.retain(|waiting| *waiting != reference);
-                    self.relay_turns.insert(turn.clone());
-                    self.turn_by_message_ref.insert(reference, turn);
-                }
+                self.consume_user_message(turn, &payload["item"]);
             }
             // A message Agent Relay's Stop hook handed over as a turn ended
             // (`codex::stop_hook`): Codex continues that same turn with it.
@@ -310,6 +286,35 @@ impl RolloutSummary {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn consume_user_message(&mut self, turn: String, item: &Value) {
+        if let Some(client) = item["client_id"].as_str() {
+            self.turn_by_client_message
+                .insert(client.to_string(), turn.clone());
+        }
+        let reference = item["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|content| content["text"].as_str())
+            .map(without_t3_tool_notice)
+            .find_map(MessageRef::in_text);
+        // Only the message that started the turn says the turn was not
+        // a hidden one; steering into a hidden turn keeps its match.
+        if self.active_turn.as_deref() == Some(turn.as_str()) && !self.active_under_way {
+            self.active_shows_message = true;
+            self.give_back_hidden(&turn, reference.as_deref());
+        }
+        if let Some(reference) = reference {
+            // Its history item came first: a message steered into a
+            // turn already under way (as `codex queue` delivers one
+            // mid-turn) is written before its UserMessage. It is
+            // recorded now, so it no longer waits in the history.
+            self.hidden_refs.retain(|waiting| *waiting != reference);
+            self.relay_turns.insert(turn.clone());
+            self.turn_by_message_ref.insert(reference, turn);
         }
     }
 
@@ -408,151 +413,6 @@ impl RolloutSummary {
     }
 }
 
-/// Where Codex keeps `thread`'s rollout: the thread row's `rollout_path`,
-/// else the one `sessions/**/rollout-*-<thread>.jsonl` under Codex home
-/// (builds whose state database has no rollout column).
-pub fn rollout_path(config: &CodexConfig, thread: &str) -> Option<PathBuf> {
-    if !crate::relay::store::is_uuid(thread) {
-        return None;
-    }
-    if let Some(path) = threads::rollout_column(config, thread) {
-        return Some(PathBuf::from(path));
-    }
-    let suffix = format!("-{}.jsonl", thread.to_lowercase());
-    find_rollout(&config.home.join("sessions"), &suffix, 0)
-}
-
-/// What Codex's durable stores establish about writer locks without open
-/// rollouts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DurableHistory {
-    /// Every lock is absent from every inspectable Codex store. This does not
-    /// distinguish a never-written chat from deleted history and is not proof
-    /// that its runtime shutdown completed.
-    Absent,
-    /// At least one lock has a database row or rollout.
-    Recorded,
-    /// Some required store could not be inspected.
-    Uninspectable,
-}
-
-/// A writer lock can precede a chat's first turn, while deletion can remove all
-/// three durable records. This scan reports that store state only: it cannot
-/// observe whether deletion submitted and completed the chat runtime's
-/// shutdown. Any unreadable state is unknown.
-pub(crate) fn durable_history(config: &CodexConfig, threads: &BTreeSet<String>) -> DurableHistory {
-    if threads.is_empty()
-        || threads
-            .iter()
-            .any(|thread| !crate::relay::store::is_uuid(thread))
-    {
-        return DurableHistory::Uninspectable;
-    }
-    match threads::none_recorded(config, threads) {
-        Some(true) => {}
-        Some(false) => return DurableHistory::Recorded,
-        None => return DurableHistory::Uninspectable,
-    }
-    let suffixes: BTreeSet<String> = threads
-        .iter()
-        .map(|thread| format!("-{}", thread.to_lowercase()))
-        .collect();
-    for (directory, max_depth, missing_ok) in [
-        (config.home.join("sessions"), SESSION_DEPTH, false),
-        (config.home.join("archived_sessions"), 0, true),
-    ] {
-        match no_rollout(&directory, &suffixes, 0, max_depth, missing_ok) {
-            Some(true) => {}
-            Some(false) => return DurableHistory::Recorded,
-            None => return DurableHistory::Uninspectable,
-        }
-    }
-    DurableHistory::Absent
-}
-
-/// A complete scan of Codex's session tree. Unlike `find_rollout`, this
-/// distinguishes no match from a directory that could not be inspected. The
-/// archive collection is optional until Codex first archives a session, but an
-/// existing collection must be completely readable.
-fn no_rollout(
-    directory: &Path,
-    suffixes: &BTreeSet<String>,
-    depth: usize,
-    max_depth: usize,
-    missing_root_ok: bool,
-) -> Option<bool> {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error)
-            if depth == 0 && missing_root_ok && error.kind() == std::io::ErrorKind::NotFound =>
-        {
-            return match std::fs::symlink_metadata(directory) {
-                Err(metadata) if metadata.kind() == std::io::ErrorKind::NotFound => Some(true),
-                _ => None,
-            };
-        }
-        Err(_) => return None,
-    };
-    for entry in entries {
-        let entry = entry.ok()?;
-        let kind = entry.file_type().ok()?;
-        if kind.is_file() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("rollout-") {
-                let lower = name.to_lowercase();
-                let plain = lower.strip_suffix(".zst").unwrap_or(&lower);
-                if plain
-                    .strip_suffix(".jsonl")
-                    .is_some_and(|stem| suffixes.iter().any(|suffix| stem.ends_with(suffix)))
-                {
-                    return Some(false);
-                }
-            }
-        } else if kind.is_dir() {
-            if depth >= max_depth {
-                return None;
-            }
-            if !no_rollout(&entry.path(), suffixes, depth + 1, max_depth, false)? {
-                return Some(false);
-            }
-        } else {
-            // A symlink or an unknown entry could hide another rollout.
-            return None;
-        }
-    }
-    Some(true)
-}
-
-/// Codex files rollouts as `sessions/<year>/<month>/<day>/`.
-const SESSION_DEPTH: usize = 4;
-
-fn find_rollout(directory: &Path, suffix: &str, depth: usize) -> Option<PathBuf> {
-    if depth > SESSION_DEPTH {
-        return None;
-    }
-    let entries = std::fs::read_dir(directory).ok()?;
-    let mut directories = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if kind.is_file() && name.starts_with("rollout-") && name.to_lowercase().ends_with(suffix) {
-            return Some(entry.path());
-        }
-        if kind.is_dir() {
-            directories.push(entry.path());
-        }
-    }
-    directories.sort();
-    directories
-        .iter()
-        .rev()
-        .find_map(|child| find_rollout(child, suffix, depth + 1))
-}
-
 /// Whether a message carrying `message_ref` is recorded as a turn of
 /// `thread`.
 pub fn recorded(config: &CodexConfig, thread: &str, message_ref: &str) -> bool {
@@ -616,6 +476,7 @@ mod tests {
     use crate::relay::codex::compact::PEER_AUTHORITY_NOTE;
     use crate::relay::delivery::final_answer::capped;
     use crate::relay::delivery::policy::AUTOMATED_NOTICE_PREFIX;
+    use std::collections::BTreeSet;
 
     const FIXTURE: &str = include_str!("../../../tests/fixtures/codex/rollout.jsonl");
     const REF: &str = "123456abcdef";
