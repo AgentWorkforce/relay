@@ -11,7 +11,11 @@ import {
   runHostedCommand,
   startHostedJournalDaemon,
 } from './cloud-worker-hosted-process.js';
-import { prepareWorkerAuthoredRuntime } from './cloud-worker-authored-runtime.js';
+import {
+  prepareWorkerAuthoredRuntime,
+  restoreWorkerSurface,
+  UNRECORDED_SURFACE_VERSION,
+} from './cloud-worker-authored-runtime.js';
 import { resolveAgentRelayCliChildCommand } from './agent-relay-cli-reentry.js';
 import {
   cliLoginHome,
@@ -35,6 +39,8 @@ type Receipt = {
   answer?: { waitId: string; answer: boolean; answeredBy: string };
   repositoryRemote?: string;
   pendingRepositoryRemote?: string;
+  /** Surface the worker linked into this run; a resume needs the same one. */
+  surfaceVersion?: string;
   loginFiles?: Array<{ credentialId: string; cli: string; name: string }>;
   loginWriteBackFailed?: string[];
   runtimeStopped?: boolean;
@@ -219,6 +225,12 @@ export function createHostedAssignmentRunner(
         )
           throw new Error('hosted_receipt_invalid');
         if (parsed.cleanupPending !== undefined && typeof parsed.cleanupPending !== 'boolean')
+          throw new Error('hosted_receipt_invalid');
+        if (
+          parsed.surfaceVersion !== undefined &&
+          (typeof parsed.surfaceVersion !== 'string' ||
+            !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(parsed.surfaceVersion))
+        )
           throw new Error('hosted_receipt_invalid');
         if (parsed.runtimeStopped !== undefined && typeof parsed.runtimeStopped !== 'boolean')
           throw new Error('hosted_receipt_invalid');
@@ -418,7 +430,17 @@ export function createHostedAssignmentRunner(
         await privateFile(receiptPath, JSON.stringify({ identity, phase: 'prepared' } satisfies Receipt));
       const flowPath = path.join(root, payload.fileType === 'ts' ? 'workflow.flow.ts' : 'workflow.yaml');
       await privateFile(flowPath, payload.workflow);
-      if (payload.fileType === 'ts') await prepareWorkerAuthoredRuntime(flowPath);
+      let surfaceVersion = receipt?.surfaceVersion;
+      if (payload.fileType === 'ts') {
+        if (state.engineRunId)
+          await restoreWorkerSurface(flowPath, surfaceVersion ?? UNRECORDED_SURFACE_VERSION);
+        const linked = await prepareWorkerAuthoredRuntime(flowPath);
+        if (linked && linked !== surfaceVersion) {
+          surfaceVersion = linked;
+          receipt = { ...(receipt ?? { identity, phase: 'prepared' }), surfaceVersion };
+          await privateFile(receiptPath, JSON.stringify(receipt));
+        }
+      }
       const dataDir = path.join(root, 'journal');
       let repositoryRemote = receipt?.repositoryRemote;
       let materialized: MaterializedCliCredentials | null = null;
@@ -691,6 +713,7 @@ export function createHostedAssignmentRunner(
             phase: 'running',
             answer: state.answer,
             repositoryRemote,
+            surfaceVersion,
             loginFiles,
           } satisfies Receipt)
         );
@@ -726,6 +749,7 @@ export function createHostedAssignmentRunner(
           loginFiles,
           answer: state.answer,
           repositoryRemote,
+          surfaceVersion,
           runtimeStopped,
           cleanupPending: true,
         };

@@ -184,15 +184,13 @@ describe('package=main publish dependency chain', () => {
     expect(waitStep?.run).toContain('if [ "$attempt" -lt 60 ]');
   });
 
-  it('pins @relayflows/sdk optional @agent-relay peers during version bump', () => {
+  it('bumps internal @agent-relay ranges without writing npm overrides', () => {
     const versionStep = loadPublishWorkflow().jobs.build?.steps?.find(
       (step) => step.name === 'Version all packages'
     );
     const run = versionStep?.run ?? '';
 
-    expect(run).toContain("rootPkg.overrides['@relayflows/sdk']");
-    expect(run).toContain("'@agent-relay/sdk': version");
-    expect(run).not.toContain("'@agent-relay/harness-driver': version");
+    expect(run).not.toContain('overrides');
     expect(run).toContain("dep === '@agent-relay/harness-driver' || dep.startsWith('@agent-relay/broker-')");
     expect(run).toContain('!isFrozenRelease(dep)');
 
