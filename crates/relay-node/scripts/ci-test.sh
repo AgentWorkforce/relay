@@ -76,7 +76,23 @@ case "$mode" in
     fi
     ;;
   rest)
-    cargo test --locked ${features[@]+"${features[@]}"} --bins --examples --test '*' -- --test-threads=4
+    # Every integration test by name, so the library's unit tests are not
+    # built and run again here. Without the default features, the ones that
+    # need a production binary are left out, as `cargo test` leaves them out.
+    needs_none='true'
+    case " ${features[*]-} " in
+      *' --no-default-features '*) needs_none='(.["required-features"] // []) == []' ;;
+    esac
+    tests=()
+    while IFS= read -r name; do
+      tests+=(--test "$name")
+    done < <(cargo metadata --locked --no-deps --format-version 1 |
+      jq -r ".packages[].targets[] | select(.kind == [\"test\"]) | select($needs_none) | .name")
+    if [ "${#tests[@]}" -eq 0 ]; then
+      echo "::error::Found no integration tests to run."
+      exit 1
+    fi
+    cargo test --locked ${features[@]+"${features[@]}"} --bins --examples "${tests[@]}" -- --test-threads=4
     cargo test --locked ${features[@]+"${features[@]}"} --doc
     ;;
   *)
