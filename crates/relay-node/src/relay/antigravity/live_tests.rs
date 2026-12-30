@@ -892,4 +892,4 @@ fn told_apart(live: &Live, runtime: i32, count: usize, meanwhile: &mut dyn FnMut
 }
 
 #[cfg(target_os = "macos")]
-mod app;
+mod app_tests;

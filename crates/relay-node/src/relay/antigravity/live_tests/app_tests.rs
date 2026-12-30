@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! AGY_APP_LIVE=1 cargo test --manifest-path crates/relay-node/Cargo.toml --lib \
-//!   antigravity::live_tests::app -- --ignored --nocapture
+//!   antigravity::live_tests::app_tests -- --ignored --nocapture
 //! ```
 //!
 //! It prints a prompt for a person to send in a new chat of the app: only the
