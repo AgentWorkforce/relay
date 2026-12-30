@@ -88,8 +88,9 @@ What a person sees: Antigravity's permission prompt shows the longer command,
 and it adds a note to the result that a hook changed `CommandLine`. Antigravity
 checks permission rules against each program in the changed command. So the
 ticket is presented by the name the command uses, when that is the managed
-helper by absolute path, `~/` path or a name in `~/.local/bin`, and a rule that
-allows that program covers both. Otherwise, or with a rule for one exact
+helper by absolute path, `~/` path or, where the command starts with it, a name
+in `~/.local/bin`, and a rule that allows that program covers both. A name later
+in the command may depend on a `PATH` the command sets first. Otherwise, or with a rule for one exact
 command, Antigravity may ask again. Rules that deny still apply.
 
 ### Evidence and limits

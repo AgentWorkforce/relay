@@ -178,8 +178,9 @@ fn helper_in(config: &AntigravityConfig, command: &str) -> Option<String> {
     let words = shell_words::split(command).ok()?;
     words
         .into_iter()
-        .filter(|word| word.contains("agent-relay"))
-        .find_map(|word| {
+        .enumerate()
+        .filter(|(_, word)| word.contains("agent-relay"))
+        .find_map(|(index, word)| {
             if let Some(rest) = word.strip_prefix("~/") {
                 return (plain(rest) && is_helper(&config.home.join(rest))).then_some(word);
             }
@@ -191,6 +192,10 @@ fn helper_in(config: &AntigravityConfig, command: &str) -> Option<String> {
             }
             // A bare name is found on the shell's PATH, where Agent Relay
             // puts it. Whatever runs has to be the helper to be answered.
+            // What comes before the name may be what puts it there.
+            if index > 0 {
+                return None;
+            }
             let installed = config.home.join(".local/bin").join(&word);
             (plain(&word) && !word.contains('/') && is_helper(&installed)).then_some(word)
         })

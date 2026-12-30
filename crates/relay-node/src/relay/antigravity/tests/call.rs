@@ -585,6 +585,15 @@ fn a_ticket_is_presented_by_the_name_the_command_uses() {
             "agent-relay-probe-app whoami".into(),
             "agent-relay-probe-app",
         ),
+        // Only the command itself may put the name on the PATH.
+        (
+            "export PATH=\"$HOME/.local/bin:$PATH\"; agent-relay-probe-app whoami".into(),
+            helper.as_str(),
+        ),
+        (
+            "PATH=~/.local/bin agent-relay-probe-app whoami".into(),
+            helper.as_str(),
+        ),
         // Not the helper, or not to be found.
         ("agent-relay-other whoami".into(), helper.as_str()),
         ("agent-relay-probe whoami".into(), helper.as_str()),
