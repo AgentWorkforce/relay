@@ -171,6 +171,22 @@ const BACKUP_SUFFIX: &str = ".relay-desktop-backup";
 /// the file once nothing else is in it.
 const CONFIG_CREATED: &str = "codex-config-created";
 
+/// Selects the CLI for disk trust and refreshes any matching live app-server.
+#[derive(Clone, Copy)]
+pub(crate) struct HookRuntime {
+    pub(crate) select_cli: fn(Option<&Path>) -> Option<PathBuf>,
+    pub(crate) refresh_live: fn(&Path, &str) -> Result<(), String>,
+}
+
+impl Default for HookRuntime {
+    fn default() -> Self {
+        Self {
+            select_cli: trust::codex_for_hooks,
+            refresh_live: trust::live::refresh,
+        }
+    }
+}
+
 /// Adds, trusts and removes the hook in a Codex home.
 pub struct CodexStopHookSettings {
     /// `~/.codex`.
@@ -214,27 +230,35 @@ impl CodexStopHookSettings {
         codex: Option<PathBuf>,
         inbox: std::sync::Arc<StopHookInbox>,
     ) -> CodexStopHookSettings {
-        Self::with_cli_lookup(codex_home, command, move || codex.clone(), inbox)
+        Self::with_cli_lookup(
+            codex_home,
+            command,
+            move || codex.clone(),
+            inbox,
+            HookRuntime::default(),
+        )
     }
 
     pub(crate) fn with_cli_lookup(
         codex_home: PathBuf,
         command: String,
-        codex: impl Fn() -> Option<PathBuf> + Send + Sync + Clone + 'static,
+        installed: impl Fn() -> Option<PathBuf> + Send + Sync + Clone + 'static,
         inbox: std::sync::Arc<StopHookInbox>,
+        runtime: HookRuntime,
     ) -> Self {
-        let untrust_codex = codex.clone();
+        let select = move || (runtime.select_cli)(installed().as_deref());
+        let select_for_untrust = select.clone();
         CodexStopHookSettings {
             codex_home,
             command,
             mcp_server: crate::relay::hosted_mcp::MCP.into(),
             inbox,
             trust: std::sync::Arc::new(move |home, command| {
-                trust::with_app_server(home, command, codex().as_deref())
+                trust::with_app_server(home, command, select().as_deref())
             }),
-            live_refresh: std::sync::Arc::new(trust::live::refresh),
+            live_refresh: std::sync::Arc::new(runtime.refresh_live),
             untrust: std::sync::Arc::new(move |home, command, edit| {
-                trust::untrust_with_app_server(home, command, untrust_codex().as_deref(), edit)
+                trust::untrust_with_app_server(home, command, select_for_untrust().as_deref(), edit)
             }),
             sandbox: None,
             state_dir: None,

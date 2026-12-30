@@ -81,6 +81,7 @@ pub fn plugins_with_options(
         install_unasked,
         sources,
         local_config,
+        Default::default(),
     )
 }
 
@@ -91,6 +92,7 @@ fn assemble_plugins(
     install_unasked: bool,
     sources: crate::relay::session_sources::SessionSources,
     load_local: impl FnOnce(&Config, &Path, &dyn Fn(&str) -> Option<String>) -> LocalConfig,
+    hook_runtime: codex::stop_hook::HookRuntime,
 ) -> Plugins {
     let build = outbound::Build::of(&config.app_data_dir);
     let development = build.is_development();
@@ -329,6 +331,7 @@ fn assemble_plugins(
             ),
             move || hook_codex.executable().map(Path::to_path_buf),
             stop_hook_inbox.clone(),
+            hook_runtime,
         )
         .with_mcp_server(crate::relay::hosted_mcp::server_for(config))
         .with_sandbox_rules(codex::stop_hook::SandboxRules {
@@ -724,7 +727,15 @@ mod tests {
         use std::time::Instant;
 
         let home = tempfile::tempdir().unwrap();
-        let config = config(home.path());
+        let mut config = config(home.path());
+        // Keep local config loading from probing installed Codex candidates.
+        config.env.insert(
+            "RELAY_DESKTOP_CODEX".into(),
+            home.path()
+                .join("absent-codex")
+                .to_string_lossy()
+                .into_owned(),
+        );
         let codex_home = home.path().join(".codex");
         std::fs::create_dir(&codex_home).unwrap();
 
@@ -738,11 +749,6 @@ mod tests {
             {"type": "command", "command": hook_command}
         ]}]}});
         std::fs::write(codex_home.join("hooks.json"), hooks.to_string()).unwrap();
-        // Force the initial pass to finish without invoking any host Codex.
-        // The hook remains wanted but won't report ready until a retry.
-        let rules = codex_home.join("rules");
-        std::fs::write(&rules, "blocks rules directory creation").unwrap();
-
         let cli = home.path().join("late-codex");
         let listed = json!({"id": 2, "result": {"data": [{"hooks": [
             {"eventName": "stop", "command": hook_command, "trustStatus": "trusted"},
@@ -751,7 +757,7 @@ mod tests {
         std::fs::write(
             &cli,
             format!(
-                "#!/bin/sh\nread -r init\ncat <<'JSON'\n{{\"id\":1,\"result\":{{}}}}\nJSON\nread -r initialized\nread -r list\ncat <<'JSON'\n{listed}\nJSON\n"
+                "#!/bin/sh\nset -eu\nread -r init\nprintf '%s\\n' '{{\"id\":1,\"result\":{{}}}}'\nread -r initialized\nread -r list\nprintf '%s\\n' \"$list\" > \"$CODEX_HOME/hooks-list-request.json\"\n/bin/cat <<'JSON'\n{listed}\nJSON\n"
             ),
         )
         .unwrap();
@@ -766,9 +772,13 @@ mod tests {
             Default::default(),
             |config, home, env| {
                 let mut local = local_config(config, home, env);
-                local.codex.executable = None;
                 local.codex.startup_executable = Some(discovery.clone());
                 local
+            },
+            // Exercise disk trust through the published CLI only.
+            codex::stop_hook::HookRuntime {
+                select_cli: |installed| installed.map(Path::to_path_buf),
+                refresh_live: |_, _| Ok(()),
             },
         );
         let key = codex::stop_hook::SETTING;
@@ -788,9 +798,14 @@ mod tests {
             }
         };
         wait_for(false);
-        std::fs::remove_file(rules).unwrap();
+        let request = codex_home.join("hooks-list-request.json");
+        assert!(!request.exists());
         discovery.set(Some(cli)).unwrap();
         wait_for(true);
+        let request: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(request).unwrap()).unwrap();
+        assert_eq!(request["method"], "hooks/list");
+        assert_eq!(request["params"]["cwds"], json!([codex_home]));
     }
 
     #[test]
