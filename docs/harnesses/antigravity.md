@@ -100,7 +100,8 @@ command, Antigravity may ask again. Rules that deny still apply.
   seconds. Every one was named as its own chat. Without tickets the overlapping
   ones were all refused
   (`chats_of_one_agy_running_one_command_together_are_told_apart_by_tickets`).
-- The desktop app and Linux have not had that run.
+- The same run passed on 2026-12-30 in the desktop app 2.43.0 on macOS, and on
+  Linux x64 with agy 1.6.6. The desktop app on Linux has not had it.
 - Windows gets no tickets. Antigravity runs a command there in `cmd` or in
   PowerShell and does not tell the hook which, and a line for one breaks the
   person's command in the other. Chats that overlap there stay refused.
