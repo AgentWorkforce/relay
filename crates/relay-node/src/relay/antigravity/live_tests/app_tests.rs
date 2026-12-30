@@ -93,6 +93,8 @@ fn runtime(live: &Live) -> i32 {
 fn starter(live: &Live, dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("prompt"), whoami_prompt(live)).unwrap();
+    // From a chat that could not start others, in a run before.
+    let _ = std::fs::remove_file(dir.join("unable"));
     let script = dir.join("start-test-chats");
     if script.exists() {
         return script;
