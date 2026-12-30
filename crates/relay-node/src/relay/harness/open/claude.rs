@@ -1,0 +1,421 @@
+//! Opening a Claude session (`OpenFacet`). Behaviour verified against
+//! Claude.app 5.1231.2 and its bundled CLI 2.1.321 (relay-app
+//! `session-navigation`, native N1–N6):
+//!
+//! - `claude://code/continue?session=<local id>` focuses a non-archived
+//!   Claude.app record and is a silent no-op on an archived one, so it is
+//!   offered only for a record found unarchived;
+//! - `claude://resume?session=<CLI uuid>` revives the record holding that
+//!   session in place, or imports its transcript as a new record;
+//! - `claude --resume <uuid>`, run in the session's own folder, resumes it
+//!   in a terminal.
+//!
+//! A Claude Code session is held by exactly one process, so neither a link
+//! nor a resume is offered while it runs here: the person goes to it. A
+//! claude.ai/code session runs in the cloud and only its web page opens it.
+
+use super::{
+    encode_component, executable_argv, in_use, OpenFacet, OpenPlan, OpenSession, ResumeCommand,
+    Route,
+};
+use crate::relay::claude::ClaudeConfig;
+use crate::relay::contract::agents::SessionOpenReason;
+use crate::relay::harness::claude::DESCRIPTOR;
+use crate::relay::harness::HarnessContext;
+use crate::relay::process::ProcessTable;
+use crate::relay::store::{is_uuid, SessionKind, Target};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Claude's facet: its config folders and the process table its registry
+/// is checked against.
+pub(crate) struct ClaudeOpen {
+    pub claude: ClaudeConfig,
+    pub table: Arc<dyn ProcessTable>,
+}
+
+/// Claude's facet on `cx` (`Registration::opens`).
+pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn OpenFacet> {
+    Arc::new(ClaudeOpen {
+        claude: ClaudeConfig::from_env(&|key| cx.var(key), &cx.home),
+        table: cx.table.clone(),
+    })
+}
+
+impl OpenFacet for ClaudeOpen {
+    fn handles(&self, target: &Target) -> bool {
+        matches!(
+            target.kind,
+            SessionKind::ClaudeTerminal | SessionKind::ClaudeCloud
+        )
+    }
+
+    fn plan(&self, session: &OpenSession<'_>) -> OpenPlan {
+        let target = session.target;
+        if target.kind == SessionKind::ClaudeCloud {
+            return self.plan_app_chat(session);
+        }
+        if !is_uuid(&target.id) {
+            return OpenPlan::refused(
+                SessionOpenReason::Unknown,
+                "This Claude Code session has no valid id.",
+            );
+        }
+        let transcript =
+            crate::relay::claude::transcript::path(&self.claude, self.table.as_ref(), &target.id);
+        // Held by a process now, by discovery or Claude Code's own registry.
+        if session.running || transcript.as_ref().is_some_and(|(_, live)| live.is_some()) {
+            return OpenPlan {
+                app: Some(in_use(DESCRIPTOR.label)),
+                terminal: Some(in_use(DESCRIPTOR.label)),
+                web: None,
+            };
+        }
+        let desktop = self.desktop_record(&target.id);
+        if desktop.is_none() && transcript.is_none() {
+            return OpenPlan {
+                app: Some(Route::refused(
+                    SessionOpenReason::Ended,
+                    "Claude no longer has this session's transcript.",
+                )),
+                terminal: Some(Route::refused(
+                    SessionOpenReason::Ended,
+                    "Claude no longer has this session's transcript.",
+                )),
+                web: None,
+            };
+        }
+        let app = match &desktop {
+            Some(local) => continue_link(local),
+            None => resume_link(&target.id),
+        };
+        // Discovery's folder, else the one the transcript recorded.
+        let recorded = transcript.as_ref().and_then(|(path, _)| recorded_cwd(path));
+        let directory = session.directory.or(recorded.as_deref());
+        let terminal = match directory.filter(|d| Path::new(d).is_absolute()) {
+            Some(directory) => Route::Available(self.resume_command(&target.id, directory)),
+            None => Route::refused(
+                SessionOpenReason::Unknown,
+                "Claude resumes a session only in its own folder, which Agent Relay does not know.",
+            ),
+        };
+        OpenPlan {
+            app: Some(app),
+            terminal: Some(terminal),
+            web: None,
+        }
+    }
+}
+
+impl ClaudeOpen {
+    /// A Claude.app chat or a claude.ai/code session (`claude-cloud`).
+    fn plan_app_chat(&self, session: &OpenSession<'_>) -> OpenPlan {
+        let id = &session.target.id;
+        if session.host == Some(crate::relay::claude_web::HOST) {
+            let remote = "This session runs on claude.ai, not on this computer.";
+            return OpenPlan {
+                app: Some(Route::refused(SessionOpenReason::Remote, remote)),
+                terminal: Some(Route::refused(SessionOpenReason::Remote, remote)),
+                web: Some(Route::Available(format!(
+                    "https://claude.ai/code/{}",
+                    encode_component(id)
+                ))),
+            };
+        }
+        OpenPlan {
+            // No verified link reopens a Claude.app chat by this id: the
+            // focus plan reaches one that runs.
+            app: Some(Route::refused(
+                SessionOpenReason::Unknown,
+                "Claude has no verified link that reopens this chat. Open it from Claude's sidebar.",
+            )),
+            terminal: Some(Route::refused(
+                SessionOpenReason::NoResume,
+                "Claude app chats have no command that resumes them in a terminal.",
+            )),
+            web: None,
+        }
+    }
+
+    /// The local id of the unarchived Claude.app record holding this CLI
+    /// session, when there is one.
+    fn desktop_record(&self, cli_id: &str) -> Option<String> {
+        let root = self
+            .claude
+            .app_sessions
+            .as_deref()
+            .and_then(Path::parent)?
+            .join("claude-code-sessions");
+        crate::relay::harness::claude::runtimes::desktop_id(&root, cli_id)
+    }
+
+    fn resume_command(&self, id: &str, directory: &str) -> ResumeCommand {
+        let mut env = BTreeMap::new();
+        // `~/.claude` is the default; a config folder elsewhere is named.
+        if self.claude.home.file_name().is_some_and(|n| n != ".claude") {
+            if let Some(home) = self.claude.home.to_str() {
+                env.insert("CLAUDE_CONFIG_DIR".to_string(), home.to_string());
+            }
+        }
+        ResumeCommand {
+            argv: vec![
+                executable_argv(self.claude.executable.as_deref(), "claude"),
+                "--resume".into(),
+                id.into(),
+            ],
+            directory: Some(PathBuf::from(directory)),
+            env,
+        }
+    }
+}
+
+/// How much of a transcript's head is read for its folder.
+const HEAD: u64 = 64 * 1024;
+
+/// The `cwd` the first record of a transcript that has one names (fixture
+/// `transcript-first-message-line.json`); queue records before it have none.
+fn recorded_cwd(transcript: &Path) -> Option<String> {
+    use std::io::{BufRead, Read};
+    let file = std::fs::File::open(transcript).ok()?;
+    std::io::BufReader::new(file.take(HEAD))
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .find_map(|record| record["cwd"].as_str().map(str::to_string))
+        .filter(|cwd| !cwd.chars().any(char::is_control))
+}
+
+fn continue_link(local_id: &str) -> Route<String> {
+    Route::Available(format!(
+        "claude://code/continue?session={}",
+        encode_component(local_id)
+    ))
+}
+
+fn resume_link(cli_id: &str) -> Route<String> {
+    Route::Available(format!(
+        "claude://resume?session={}",
+        encode_component(cli_id)
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay::claude::ClaudeConfig;
+    use crate::relay::contract::agents::SessionOpenReason as R;
+    use crate::relay::process::FakeProcesses;
+
+    const ID: &str = "0b5a3c1e-1111-4222-8333-444455556666";
+
+    struct World {
+        _home: tempfile::TempDir,
+        adapter: ClaudeOpen,
+        claude_home: PathBuf,
+        app_root: PathBuf,
+    }
+
+    fn world() -> World {
+        let home = tempfile::tempdir().unwrap();
+        let claude_home = home.path().join(".claude");
+        let app = home.path().join("Claude");
+        std::fs::create_dir_all(claude_home.join("projects")).unwrap();
+        let mut claude = ClaudeConfig::resolve(
+            &|key| (key == "RELAY_DESKTOP_CLAUDE").then(|| "/nonexistent/claude".to_string()),
+            home.path(),
+            &[],
+        );
+        claude.home = claude_home.clone();
+        claude.executable = Some(PathBuf::from("/opt/bin/claude"));
+        claude.app_sessions = Some(app.join("local-agent-mode-sessions"));
+        let adapter = ClaudeOpen {
+            claude,
+            table: Arc::new(FakeProcesses::default()),
+        };
+        World {
+            app_root: app.join("claude-code-sessions"),
+            claude_home,
+            adapter,
+            _home: home,
+        }
+    }
+
+    fn transcript(world: &World) {
+        let folder = world.claude_home.join("projects").join("-work");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{ID}.jsonl")), "{}\n").unwrap();
+    }
+
+    /// Shaped like the fixture `desktop-session-local.json`.
+    fn desktop_record(world: &World, archived: bool) {
+        let account = world.app_root.join("org").join("account");
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::write(
+            account.join("local_abc-123.json"),
+            serde_json::json!({
+                "sessionId": "local_abc-123",
+                "cliSessionId": ID,
+                "isArchived": archived,
+                "cwd": "/work"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn plan(world: &World, target: &Target, running: bool, host: Option<&str>) -> OpenPlan {
+        world.adapter.plan(&OpenSession {
+            target,
+            directory: Some("/work"),
+            running,
+            holder: None,
+            host,
+        })
+    }
+
+    fn reason<T>(route: &Option<Route<T>>) -> Option<R> {
+        match route {
+            Some(Route::Unavailable(refusal)) => Some(refusal.reason),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_stopped_terminal_session_resumes_in_its_folder_or_imports_into_the_app() {
+        let world = world();
+        transcript(&world);
+        let target = Target::new(SessionKind::ClaudeTerminal, ID);
+        let plan = plan(&world, &target, false, None);
+        assert_eq!(
+            plan.app,
+            Some(Route::Available(format!("claude://resume?session={ID}")))
+        );
+        assert_eq!(
+            plan.terminal,
+            Some(Route::Available(ResumeCommand {
+                argv: vec!["/opt/bin/claude".into(), "--resume".into(), ID.into()],
+                directory: Some(PathBuf::from("/work")),
+                env: BTreeMap::new(),
+            }))
+        );
+    }
+
+    #[test]
+    fn an_unarchived_desktop_record_is_focused_by_its_local_id() {
+        let world = world();
+        desktop_record(&world, false);
+        let target = Target::new(SessionKind::ClaudeTerminal, ID);
+        assert_eq!(
+            plan(&world, &target, false, None).app,
+            Some(Route::Available(
+                "claude://code/continue?session=local_abc-123".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_archived_record_is_revived_by_resume_not_continue() {
+        let world = world();
+        desktop_record(&world, true);
+        transcript(&world);
+        let target = Target::new(SessionKind::ClaudeTerminal, ID);
+        assert_eq!(
+            plan(&world, &target, false, None).app,
+            Some(Route::Available(format!("claude://resume?session={ID}")))
+        );
+    }
+
+    #[test]
+    fn a_running_session_is_in_use_and_a_vanished_one_ended() {
+        let world = world();
+        transcript(&world);
+        let target = Target::new(SessionKind::ClaudeTerminal, ID);
+        let running = plan(&world, &target, true, None);
+        assert_eq!(reason(&running.app), Some(R::InUse));
+        assert_eq!(reason(&running.terminal), Some(R::InUse));
+        let other = Target::new(
+            SessionKind::ClaudeTerminal,
+            "9b5a3c1e-1111-4222-8333-444455556666",
+        );
+        let gone = plan(&world, &other, false, None);
+        assert_eq!(reason(&gone.app), Some(R::Ended));
+        assert_eq!(reason(&gone.terminal), Some(R::Ended));
+    }
+
+    #[test]
+    fn a_session_without_a_known_folder_does_not_guess_one() {
+        let world = world();
+        transcript(&world);
+        let target = Target::new(SessionKind::ClaudeTerminal, ID);
+        let plan = world.adapter.plan(&OpenSession {
+            target: &target,
+            directory: None,
+            running: false,
+            holder: None,
+            host: None,
+        });
+        assert_eq!(reason(&plan.terminal), Some(R::Unknown));
+    }
+
+    #[test]
+    fn a_session_discovery_lost_resumes_in_the_folder_its_transcript_recorded() {
+        let world = world();
+        let folder = world.claude_home.join("projects").join("-work");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join(format!("{ID}.jsonl")),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type": "queue-operation", "sessionId": ID}),
+                serde_json::json!({"type": "user", "sessionId": ID,
+                                   "cwd": "/Users/example/code/project"})
+            ),
+        )
+        .unwrap();
+        let target = Target::new(SessionKind::ClaudeTerminal, ID);
+        let plan = world.adapter.plan(&OpenSession {
+            target: &target,
+            directory: None,
+            running: false,
+            holder: None,
+            host: None,
+        });
+        match plan.terminal {
+            Some(Route::Available(command)) => assert_eq!(
+                command.directory,
+                Some(PathBuf::from("/Users/example/code/project"))
+            ),
+            other => panic!("expected a resume, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_claude_web_session_is_remote_with_its_page() {
+        let world = world();
+        let target = Target::new(SessionKind::ClaudeCloud, "session_01AbCdEfGhIjKlMn");
+        let plan = plan(&world, &target, false, Some(crate::relay::claude_web::HOST));
+        assert_eq!(reason(&plan.app), Some(R::Remote));
+        assert_eq!(reason(&plan.terminal), Some(R::Remote));
+        assert_eq!(
+            plan.web,
+            Some(Route::Available(
+                "https://claude.ai/code/session_01AbCdEfGhIjKlMn".into()
+            ))
+        );
+        let app_chat = self::plan(&world, &target, false, None);
+        assert_eq!(reason(&app_chat.terminal), Some(R::NoResume));
+        assert_eq!(app_chat.web, None);
+    }
+
+    #[test]
+    fn a_config_folder_elsewhere_is_named_to_the_resumed_process() {
+        let mut world = world();
+        world.adapter.claude.home = PathBuf::from("/accounts/work-claude");
+        let command = world.adapter.resume_command(ID, "/work");
+        assert_eq!(
+            command.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/accounts/work-claude")
+        );
+    }
+}

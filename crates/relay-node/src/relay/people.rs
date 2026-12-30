@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 mod clients;
-mod roster_metadata;
+pub(crate) mod roster_metadata;
 use roster_metadata::{describe, provider_of, REMOTE_SESSION_KINDS};
 
 /// An opaque, stable join key for a person on the roster.

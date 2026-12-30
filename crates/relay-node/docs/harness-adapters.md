@@ -93,6 +93,29 @@ Call `sessions.navigation` with `{"target":<target from sessions.list>}` on a co
 
 Request a fresh plan at click time. Refuse changes in the target, runtime, process or location. Never use a focus failure to trigger a resume, spawn or takeover. This operation is independent of Relay App's existing `sessions.open_plan` extension. The native UI still owns execution.
 
+## Opening a session in its harness
+
+`sessions.open_options` with `{"source","session_id"}` returns the ways a session opens in its own harness, so an app can draw "Open in Claude", "Open in Codex" or "Open in the terminal" for every session, and say why a way is unavailable instead of hiding it. It is read-only like `sessions.navigation`, and the native app acts.
+
+Each harness answers through its open facet (`harness::open::OpenFacet`). The facet lives in the harness's own module under [`harness/open/`](../src/relay/harness/open.rs) (`open::codex`, `open::claude`), is built on the computer's `HarnessContext` like the adapter, and is named on the harness's `BUILTINS` line with `Registration::opens`. Given what discovery knows of the session (`OpenSession`: target, folder, whether it runs, holder, host), the facet returns an `OpenPlan` of plain data and never touches the OS:
+
+* `app`: a deep link into the harness's desktop app;
+* `terminal`: the resume command, as `argv` (the executable's absolute path first), working folder and only the harness home variables;
+* `web`: the page of a cloud session.
+
+Each is `None` when the harness has no such way, or a `Route` that is available or refused with a reason. The core adds the rest without naming a harness. A `focus` option comes from the focus plan of a running session. It refuses `terminal` with `not_installed` when the adapter's `detect()`, as spawning reports it, reads `Installed::No`; `Installed::Unusable` describes limits on headless spawning, which a person's own terminal does not have. Labels come from the `Descriptor` (`Open in Codex`). A catalog that keeps nothing to resume names a static facet instead, such as `open::NoResume` for Hermes and OpenClaw. Linked extensions have no open facet yet.
+
+| Harness | App link | Terminal | Refuses |
+|---|---|---|---|
+| Claude (verified on Claude.app 5.1231.2, CLI 2.1.321) | `claude://code/continue?session=<local id>` for an unarchived Claude.app record, else `claude://resume?session=<uuid>` | `claude --resume <uuid>` in the session's folder | `in_use` while a process holds it, `ended` without a transcript, `remote` with the claude.ai page for a web session, `no_resume` for a Claude app chat |
+| Codex (verified on desktop 26.1103.60933, CLI 0.167.0) | `codex://threads/<uuid>` | `codex resume <uuid>` with `CODEX_HOME` set to the shared home holding it | `in_use` while it runs, `ended` when archived or deleted, `unknown` when no catalog can be read |
+| OpenCode (verified on 2.2.6) | none | `opencode -s <id>` in its folder, only once its database confirms a top-level, unarchived session (`-s` creates a missing one) | `in_use`, `ended`, `no_resume` for a subagent session, `unknown` without the database |
+| Grok (no version verified) | none | `grok --resume <uuid>` in its folder, only when Grok's store holds its `summary.json` | `in_use`, `no_resume` for a subagent session, `ended`, `unknown` without a folder |
+| Devin | none | none | `remote` for Devin Cloud, `no_resume` locally |
+| Hermes, OpenClaw | none | none | `no_resume` |
+
+Capy, Cursor Cloud and Replicas sessions read `remote`. A session this computer does not hold, which the workspace roster places on another desktop, reads `other_computer` with that computer named in `detail`. Every other session reads `unknown`. Recheck at click time: a link or command is a point-in-time hint, and a session may have started running since.
+
 ## Existing external mechanisms
 
 The earlier linked example and optional reports are retained for compatibility. Extending or distributing third-party plugins is deferred. Neither mechanism grants access to built-in navigation.

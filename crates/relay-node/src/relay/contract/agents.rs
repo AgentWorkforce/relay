@@ -482,3 +482,9 @@ mod session_titles;
 pub use session_titles::{
     SessionTitleCapability, SessionTitleIdentity, SessionTitleSetParams, SessionTitleUpdated,
 };
+
+mod session_open;
+pub use session_open::{
+    SessionOpenKind, SessionOpenOption, SessionOpenOptions, SessionOpenParams, SessionOpenReason,
+    SessionResumeCommand,
+};

@@ -24,6 +24,7 @@ public enum CoreMethod {
     public static let daemonShutdown = "daemon.shutdown"
     public static let sessionsList = "sessions.list"
     public static let sessionsNavigation = "sessions.navigation"
+    public static let sessionsOpenOptions = "sessions.open_options"
     public static let sessionsTitleCapability = "sessions.title.capability"
     public static let sessionsTitleSet = "sessions.title.set"
     public static let sessionsManagedLaunch = "sessions.managed.launch"
@@ -4391,6 +4392,206 @@ public struct SessionNavigationParams: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public enum SessionOpenKind: RawRepresentable, Codable, CaseIterable, Hashable, Sendable {
+    /// Bring the running session to the front. The plan itself comes from
+    /// `sessions.navigation`, asked again at click time.
+    case focus
+    /// A deep link into the harness's own desktop app.
+    case app
+    /// Resume the session in a new terminal.
+    case terminal
+    /// The session's page on the web, for a cloud session.
+    case web
+    /// A value this build does not know, as the core sent it.
+    case unknown(String)
+
+    public static let allCases: [SessionOpenKind] = [.focus, .app, .terminal, .web]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "focus": self = .focus
+        case "app": self = .app
+        case "terminal": self = .terminal
+        case "web": self = .web
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .focus: return "focus"
+        case .app: return "app"
+        case .terminal: return "terminal"
+        case .web: return "web"
+        case .unknown(let value): return value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// One way to open a session.
+public struct SessionOpenOption: Codable, Equatable, Hashable, Sendable {
+    public let available: Bool
+    /// For `terminal`: the command that resumes the session.
+    public let command: SessionResumeCommand?
+    /// A sentence to show with an unavailable option: for `other_computer`,
+    /// it names that computer.
+    public let detail: String?
+    public let kind: SessionOpenKind
+    /// What its button says, such as `Open in Codex`.
+    public let label: String
+    /// Why it is not available; `null` when it is.
+    public let reason: SessionOpenReason?
+    /// For `app` and `web`: the link to open. For `focus`: the app link the
+    /// focus plan uses, when it is one.
+    public let url: String?
+
+    public init(available: Bool, command: SessionResumeCommand? = nil, detail: String? = nil, kind: SessionOpenKind, label: String, reason: SessionOpenReason? = nil, url: String? = nil) {
+        self.available = available
+        self.command = command
+        self.detail = detail
+        self.kind = kind
+        self.label = label
+        self.reason = reason
+        self.url = url
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case available
+        case command
+        case detail
+        case kind
+        case label
+        case reason
+        case url
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.available = try c.decode(Bool.self, forKey: .available)
+        self.command = try c.decodeIfPresent(SessionResumeCommand.self, forKey: .command)
+        self.detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        self.kind = try c.decode(SessionOpenKind.self, forKey: .kind)
+        self.label = try c.decode(String.self, forKey: .label)
+        self.reason = try c.decodeIfPresent(SessionOpenReason.self, forKey: .reason)
+        self.url = try c.decodeIfPresent(String.self, forKey: .url)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.available, forKey: .available)
+        try c.encodeIfPresent(self.command, forKey: .command)
+        try c.encodeIfPresent(self.detail, forKey: .detail)
+        try c.encode(self.kind, forKey: .kind)
+        try c.encode(self.label, forKey: .label)
+        try c.encodeIfPresent(self.reason, forKey: .reason)
+        try c.encodeIfPresent(self.url, forKey: .url)
+    }
+}
+
+/// `sessions.open_options`'s result.
+public struct SessionOpenOptions: Codable, Equatable, Hashable, Sendable {
+    /// What holds the session's transcript, where its harness says
+    /// (`sessions.list`'s `holder`).
+    public let holder: SessionHolder?
+    /// One entry per way the session's harness can open it, available or
+    /// not, in the order an app offers them. A way its harness does not have
+    /// at all (an app link for Grok) is left out.
+    public let options: [SessionOpenOption]
+    /// Whether discovery found the session running on this computer now;
+    /// `null` when it is not this computer's to say (a cloud session, one on
+    /// another computer).
+    public let running: Bool?
+
+    public init(holder: SessionHolder? = nil, options: [SessionOpenOption], running: Bool? = nil) {
+        self.holder = holder
+        self.options = options
+        self.running = running
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case holder
+        case options
+        case running
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.holder = try c.decodeIfPresent(SessionHolder.self, forKey: .holder)
+        self.options = try c.decode([SessionOpenOption].self, forKey: .options)
+        self.running = try c.decodeIfPresent(Bool.self, forKey: .running)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.holder, forKey: .holder)
+        try c.encode(self.options, forKey: .options)
+        try c.encode(self.running, forKey: .running)
+    }
+}
+
+/// A session by its catalog identity, as `sessions.title.capability` takes
+/// it: its source (`claude`, `codex`, `capy`) and its session id. No
+/// client-supplied path, command or URL.
+public struct SessionOpenParams: Codable, Equatable, Hashable, Sendable {
+    public let sessionId: String
+    public let source: String
+
+    public init(sessionId: String, source: String) {
+        self.sessionId = sessionId
+        self.source = source
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.source = try c.decode(String.self, forKey: .source)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.sessionId, forKey: .sessionId)
+        try c.encode(self.source, forKey: .source)
+    }
+}
+
+public enum SessionOpenReason: String, Codable, CaseIterable, Hashable, Sendable {
+    /// A cloud session (Claude on the web, Devin Cloud, Cursor Cloud, Capy,
+    /// Replicas): only its web page, when it has one, can open it.
+    case remote
+    /// It runs on another computer on the relay, which `detail` names.
+    case otherComputer = "other_computer"
+    /// The harness is not installed, or not usable, here.
+    case notInstalled = "not_installed"
+    /// The harness records nothing that can bring the session back.
+    case noResume = "no_resume"
+    /// The session was deleted, or archived where it cannot be resumed.
+    case ended
+    /// Something on this computer holds the session now, and a second
+    /// client would compete with it: focus it instead.
+    case inUse = "in_use"
+    /// Not enough evidence to say. Relay refuses rather than guesses.
+    case unknown
+
+    /// A value this build does not know reads as `unknown`.
+    public init(from decoder: Decoder) throws {
+        self = SessionOpenReason(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
 /// A session's registration, as `sessions.list` reports it.
 public struct SessionRegistration: Codable, Equatable, Hashable, Sendable {
     public let addedBySession: Bool
@@ -4447,6 +4648,44 @@ public struct SessionRegistration: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.name, forKey: .name)
         try c.encode(self.push, forKey: .push)
         try c.encodeIfPresent(self.spawn, forKey: .spawn)
+    }
+}
+
+/// A command line that resumes a session, as plain data: the app picks the
+/// terminal and starts it there.
+public struct SessionResumeCommand: Codable, Equatable, Hashable, Sendable {
+    /// The executable's absolute path, then its arguments.
+    public let argv: [String]
+    /// The folder to start it in, when the harness needs one.
+    public let directory: String?
+    /// Variables to set for it, beyond the app's own environment: only the
+    /// harness's home (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`).
+    public let env: [String: String]?
+
+    public init(argv: [String], directory: String? = nil, env: [String: String]? = nil) {
+        self.argv = argv
+        self.directory = directory
+        self.env = env
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case argv
+        case directory
+        case env
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.argv = try c.decode([String].self, forKey: .argv)
+        self.directory = try c.decodeIfPresent(String.self, forKey: .directory)
+        self.env = try c.decodeIfPresent([String: String].self, forKey: .env)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.argv, forKey: .argv)
+        try c.encode(self.directory, forKey: .directory)
+        try c.encodeIfPresent(self.env, forKey: .env)
     }
 }
 
@@ -7561,6 +7800,12 @@ extension CoreClient {
     @discardableResult
     public func sessionsNavigation(_ params: SessionNavigationParams) async throws -> SessionNavigation {
         try await call(CoreMethod.sessionsNavigation, params)
+    }
+
+    /// `sessions.open_options`.
+    @discardableResult
+    public func sessionsOpenOptions(_ params: SessionOpenParams) async throws -> SessionOpenOptions {
+        try await call(CoreMethod.sessionsOpenOptions, params)
     }
 
     /// `sessions.title.capability`.

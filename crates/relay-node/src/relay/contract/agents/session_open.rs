@@ -1,0 +1,109 @@
+//! `sessions.open_options`: the ways a session can be opened in its own
+//! harness, or why it cannot be. Read-only data: Relay never focuses a
+//! window, opens a link or starts a command to answer it; the native apps do
+//! that, and recheck the session first.
+
+use super::SessionHolder;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// A session by its catalog identity, as `sessions.title.capability` takes
+/// it: its source (`claude`, `codex`, `capy`) and its session id. No
+/// client-supplied path, command or URL.
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionOpenParams {
+    pub source: String,
+    pub session_id: String,
+}
+
+/// `sessions.open_options`'s result.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema, Serialize)]
+pub struct SessionOpenOptions {
+    /// One entry per way the session's harness can open it, available or
+    /// not, in the order an app offers them. A way its harness does not have
+    /// at all (an app link for Grok) is left out.
+    pub options: Vec<SessionOpenOption>,
+    /// Whether discovery found the session running on this computer now;
+    /// `null` when it is not this computer's to say (a cloud session, one on
+    /// another computer).
+    pub running: Option<bool>,
+    /// What holds the session's transcript, where its harness says
+    /// (`sessions.list`'s `holder`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<SessionHolder>,
+}
+
+/// One way to open a session.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema, Serialize)]
+pub struct SessionOpenOption {
+    pub kind: SessionOpenKind,
+    /// What its button says, such as `Open in Codex`.
+    pub label: String,
+    pub available: bool,
+    /// Why it is not available; `null` when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<SessionOpenReason>,
+    /// A sentence to show with an unavailable option: for `other_computer`,
+    /// it names that computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// For `app` and `web`: the link to open. For `focus`: the app link the
+    /// focus plan uses, when it is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// For `terminal`: the command that resumes the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<SessionResumeCommand>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOpenKind {
+    /// Bring the running session to the front. The plan itself comes from
+    /// `sessions.navigation`, asked again at click time.
+    Focus,
+    /// A deep link into the harness's own desktop app.
+    App,
+    /// Resume the session in a new terminal.
+    Terminal,
+    /// The session's page on the web, for a cloud session.
+    Web,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[schemars(extend("x-fallback" = "unknown"))]
+pub enum SessionOpenReason {
+    /// A cloud session (Claude on the web, Devin Cloud, Cursor Cloud, Capy,
+    /// Replicas): only its web page, when it has one, can open it.
+    Remote,
+    /// It runs on another computer on the relay, which `detail` names.
+    OtherComputer,
+    /// The harness is not installed, or not usable, here.
+    NotInstalled,
+    /// The harness records nothing that can bring the session back.
+    NoResume,
+    /// The session was deleted, or archived where it cannot be resumed.
+    Ended,
+    /// Something on this computer holds the session now, and a second
+    /// client would compete with it: focus it instead.
+    InUse,
+    /// Not enough evidence to say. Relay refuses rather than guesses.
+    Unknown,
+}
+
+/// A command line that resumes a session, as plain data: the app picks the
+/// terminal and starts it there.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema, Serialize)]
+pub struct SessionResumeCommand {
+    /// The executable's absolute path, then its arguments.
+    pub argv: Vec<String>,
+    /// The folder to start it in, when the harness needs one.
+    pub directory: Option<String>,
+    /// Variables to set for it, beyond the app's own environment: only the
+    /// harness's home (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}

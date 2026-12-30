@@ -179,7 +179,7 @@ pub(super) fn navigate(local: &LocalSessions, target: &Target) -> SessionNavigat
 
 /// Claude's Desktop id is different from the CLI id. Match the unarchived
 /// metadata across accounts and refuse conflicting or malformed identities.
-fn desktop_id(root: &Path, id: &str) -> Option<String> {
+pub(crate) fn desktop_id(root: &Path, id: &str) -> Option<String> {
     fn entries(dir: &Path) -> Option<Vec<std::path::PathBuf>> {
         if !dir.symlink_metadata().ok()?.is_dir() {
             return None;
