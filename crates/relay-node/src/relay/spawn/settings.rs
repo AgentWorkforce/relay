@@ -25,6 +25,7 @@ macro_rules! put_back {
     }};
 }
 
+mod flags;
 pub mod harnesses;
 pub use harnesses::HarnessSettings;
 mod store_ops;

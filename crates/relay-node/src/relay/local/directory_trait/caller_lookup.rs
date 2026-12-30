@@ -17,6 +17,7 @@ fn fallback_title(kind: SessionKind) -> &'static str {
         SessionKind::CursorCli => "Cursor CLI session",
         SessionKind::Copilot => "Copilot chat",
         SessionKind::Antigravity => "Antigravity session",
+        SessionKind::Aside => "Aside chat",
         SessionKind::OpenClaw => "OpenClaw agent",
         SessionKind::Hermes => "Hermes",
         SessionKind::Pi => "Pi session",
@@ -55,6 +56,7 @@ impl LocalSessions {
             | SessionKind::Devin
             | SessionKind::Copilot
             | SessionKind::Antigravity
+            | SessionKind::Aside
             | SessionKind::CursorCli
             | SessionKind::Pi
             | SessionKind::Omp => self.secondary_caller_row(&target),
@@ -161,6 +163,7 @@ impl LocalSessions {
                 self.config.uid,
                 &target.id,
             ),
+            SessionKind::Aside => self.aside_session(&target.id),
             SessionKind::CursorCli => crate::relay::cursor_cli::session(
                 &self.config.cursor,
                 &*self.table,
@@ -320,7 +323,11 @@ impl LocalSessions {
             | SessionKind::Grok
             | SessionKind::OpenCode
             | SessionKind::OpenClaw
-            | SessionKind::Hermes => false,
+            | SessionKind::Hermes
+            // An Aside chat never joins by itself: a message there acts
+            // with that chat's signed-in browser, so only the person
+            // puts one on the relay (`relay::aside`).
+            | SessionKind::Aside => false,
         }
     }
 

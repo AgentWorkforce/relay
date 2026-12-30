@@ -87,6 +87,9 @@ impl LocalInjector {
                     .is_some_and(|session| session.can_reply())
             }
             SessionKind::External | SessionKind::ClaudeCloud | SessionKind::Copilot => false,
+            // An Aside chat's own shell is sandboxed away from the socket;
+            // its final answer is read back instead (`final_answer`).
+            SessionKind::Aside => false,
             SessionKind::Antigravity => crate::relay::antigravity::session(
                 &self.config.antigravity,
                 &*self.table,
@@ -408,6 +411,7 @@ impl LocalInjector {
             SessionKind::Copilot => {
                 crate::relay::copilot::final_answer(&self.config.copilot, &target.id, message_ref)
             }
+            SessionKind::Aside => self.aside_answer(target, message_ref),
             SessionKind::Antigravity => crate::relay::antigravity::final_answer(
                 &self.config.antigravity,
                 &target.id,

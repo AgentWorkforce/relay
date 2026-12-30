@@ -1,7 +1,7 @@
 //! Core process table trait, open-file metadata types, and start-time epoch
 //! conversion.
 
-use super::{file_birth_ns, trusted_claude_process, trusted_grok_executable};
+use super::{file_birth_ns, trusted_claude_process, trusted_grok_executable, StartClock};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -15,52 +15,6 @@ pub struct ProcessInfo {
     /// `/proc/<pid>/stat`), microseconds since the Unix epoch on macOS. Two
     /// reads of one pid with the same value are the same process.
     pub start: u64,
-}
-
-/// What a process start time counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartClock {
-    /// Linux: clock ticks since boot. Claude Code records the same number.
-    Ticks,
-    /// macOS: microseconds since the epoch. Claude Code records a UTC
-    /// `ctime`-style string with whole seconds.
-    Micros,
-    /// Windows: microseconds since the epoch, from the process's creation
-    /// time. What Claude Code records there is matched in each form it
-    /// could take (see `windows_start_matches`).
-    Windows,
-}
-
-/// When `process` started, in milliseconds since the epoch. Linux counts
-/// clock ticks since boot, read against the boot time in `/proc/stat`;
-/// `None` where that cannot be read.
-pub(crate) fn start_epoch_ms(clock: StartClock, process: &ProcessInfo) -> Option<i64> {
-    match clock {
-        StartClock::Micros | StartClock::Windows => i64::try_from(process.start / 1_000).ok(),
-        StartClock::Ticks => linux_boot_ms_and_tick_rate().and_then(|(boot_ms, ticks)| {
-            let since_boot = i64::try_from(process.start.checked_mul(1_000)? / ticks).ok()?;
-            boot_ms.checked_add(since_boot)
-        }),
-    }
-}
-
-/// The boot time in milliseconds since the epoch, on Linux. Its process
-/// start times count `USER_HZ` ticks, which Linux fixes at 100 a second.
-#[cfg(target_os = "linux")]
-fn linux_boot_ms_and_tick_rate() -> Option<(i64, u64)> {
-    let stat = std::fs::read_to_string("/proc/stat").ok()?;
-    let boot: i64 = stat
-        .lines()
-        .find_map(|line| line.strip_prefix("btime "))?
-        .trim()
-        .parse()
-        .ok()?;
-    Some((boot.saturating_mul(1_000), 100))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn linux_boot_ms_and_tick_rate() -> Option<(i64, u64)> {
-    None
 }
 
 pub trait ProcessTable: Send + Sync {
@@ -134,6 +88,12 @@ pub trait ProcessTable: Send + Sync {
     /// owned by root or this user and writable by no one else; on Windows in
     /// Antigravity's install folder and Authenticode-signed by Google LLC.
     fn is_trusted_antigravity(&self, _pid: i32, _executable: &Path) -> bool {
+        false
+    }
+    /// Aside's own daemon, checked against its live process: on macOS validly
+    /// signed by Aside's developer (team `8CPD4K4TBB`) as its daemon.
+    /// Nowhere else, unless a table says.
+    fn is_trusted_aside_daemon(&self, _pid: i32, _executable: &Path) -> bool {
         false
     }
     /// The install folder (`Antigravity.app`, `/opt/Antigravity`,
@@ -239,6 +199,12 @@ pub trait ProcessTable: Send + Sync {
     /// credentialed loopback route.
     fn owns_tcp_listener(&self, _pid: i32, _host: &str, _port: u16) -> bool {
         false
+    }
+    /// The process holding the TCP listener at `host`:`port`.
+    fn tcp_listener(&self, host: &str, port: u16) -> Option<i32> {
+        self.all_pids()
+            .into_iter()
+            .find(|pid| self.owns_tcp_listener(*pid, host, port))
     }
     /// Whether the process is attached to a terminal. Pipe-driven agent
     /// commands also publish session records, but they are not interactive

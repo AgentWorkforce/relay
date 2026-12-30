@@ -7,7 +7,7 @@
 //! in, `NoInjector` leaves every delivery waiting in Relaycast's queue.
 
 use crate::relay::outbound;
-use crate::relay::store::{Registration, Target};
+use crate::relay::store::{Registration, SessionKind, Target};
 use std::path::PathBuf;
 
 /// Original provider stores captured from the route that took the input.
@@ -471,6 +471,12 @@ pub trait Injector: Send + Sync + 'static {
     /// otherwise.
     fn host_note(&self, _target: &Target) -> Option<String> {
         None
+    }
+
+    /// Whether `text` is short enough to hand to `target` as one prompt. A
+    /// channel's posts are split into prompts that are.
+    fn prompt_fits(&self, target: &Target, text: &str) -> bool {
+        target.kind != SessionKind::Aside || crate::relay::aside::Platform::HERE.fits(text)
     }
 
     /// What a session's own input route (the Claude plugin's user turn)

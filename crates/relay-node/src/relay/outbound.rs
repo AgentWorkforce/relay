@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod aside;
 mod caller;
 pub(crate) use caller::WAIT as CALLER_CONTEST_WAIT;
 pub mod channels;
@@ -74,11 +75,13 @@ mod router;
 mod send;
 mod send_files;
 mod send_reply;
+mod send_token;
 pub(crate) mod send_trace;
 mod session_routes;
 mod settings;
 mod socket;
 mod socket_path;
+pub use aside::ASIDE_SESSION_HEADER;
 pub(crate) use caller::caller_session;
 pub use error::OutboundError;
 pub use hints::shell_quote;
@@ -88,7 +91,7 @@ pub(crate) use hints::{
 };
 pub use hints::{fetch_hint, reply_hint, reply_hint_with_token};
 pub use http::payload;
-pub(crate) use identity::with_send_token;
+pub(crate) use send_token::with_send_token;
 pub use session_routes::SESSION_ROUTES;
 #[cfg(test)]
 use socket::http_response;
@@ -353,6 +356,9 @@ impl Outbound {
                 "The temporary relay is stopping; retry the command.",
             )
         })?;
+        if let Some(claimed) = request.header(ASIDE_SESSION_HEADER) {
+            return self.aside_route(pid, uid, request, claimed).await;
+        }
         // Boxed: every route's state lives on the heap, so a caller (a
         // connection task, a test driving many requests) holds only a
         // pointer instead of the largest route's whole state machine.

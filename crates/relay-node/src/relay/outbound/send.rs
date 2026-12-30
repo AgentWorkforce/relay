@@ -166,12 +166,15 @@ impl Outbound {
         let (session, registration, initial_token) = caller
             .authorize(self, request, idempotency_key.as_deref())
             .await?;
-        let reply_to = self.resolve_reply_to(
-            request,
-            &registration,
-            parsed.channel.is_some(),
-            !parsed.paths.is_empty(),
-        )?;
+        let reply_to = self
+            .resolve_reply_to(
+                &session,
+                request,
+                &registration,
+                parsed.channel.is_some(),
+                !parsed.paths.is_empty(),
+            )
+            .await?;
         self.admit(&session.target.key())?;
         // A gate agent's token is read again under its renewal lock, held
         // through the uploads and the send: a renewal revokes the token it
@@ -426,7 +429,7 @@ impl Outbound {
         )
         .await;
         match (sent, channel_name) {
-            (Err(error), Some(channel)) if super::channels::not_a_member(&error) => {
+            (Err(error), Some(channel)) if super::channels::may_join(&error) => {
                 client::join_channel(base, &token, channel).await?;
                 self.leave_as_forwarder(dispatch.registration, channel)
                     .await;

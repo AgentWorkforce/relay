@@ -10,7 +10,7 @@
 use crate::relay::process::ProcessTable;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -206,23 +206,38 @@ pub fn run(mut command: Command, timeout: Duration) -> Result<Ran, RunError> {
         .spawn()
         .map_err(|_| RunError::Missing)?;
     let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            _ => break None,
-        }
-    };
-    let Some(status) = status else {
-        stop(&mut child);
-        return Err(RunError::TimedOut);
-    };
+    let status = finish(&mut child, timeout)?;
     Ok(Ran {
         success: status.success(),
         stdout: stdout.join().unwrap_or_default(),
         stderr: stderr.join().unwrap_or_default(),
     })
+}
+
+/// Runs `command` as [`run`] does and drops what it prints. This never waits
+/// for a program the command leaves running, which [`run`] does for as long
+/// as that program holds the command's output open.
+pub fn run_unread(mut command: Command, timeout: Duration) -> Result<(), RunError> {
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| RunError::Missing)?;
+    finish(&mut child, timeout).map(drop)
+}
+
+/// Waits for `child` to end, or stops it at `timeout`.
+fn finish(child: &mut Child, timeout: Duration) -> Result<ExitStatus, RunError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => break,
+        }
+    }
+    stop(child);
+    Err(RunError::TimedOut)
 }
 
 /// How far `openclaw mcp login` got.

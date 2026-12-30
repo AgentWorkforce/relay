@@ -121,9 +121,8 @@ impl Core {
         let prepared = self
             .build_delivery_text(registration, delivery, base, token)
             .await;
-        if prepared.manual || prepared.source == session_text::InputSource::Owner {
-            self.authorize_dm_reply(registration, delivery);
-        }
+        let commanded = prepared.manual || prepared.source == session_text::InputSource::Owner;
+        self.authorize_replies(registration, delivery, commanded);
         // Whether this injection's outcome is journalled is decided before it
         // starts, so a hold lifted meanwhile cannot drop the marker of a
         // message injected under it.

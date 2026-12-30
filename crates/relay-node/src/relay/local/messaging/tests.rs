@@ -73,6 +73,7 @@ fn registry_covers_every_session_kind_with_expected_runtime_order() {
             "droid",
             "copilot",
             "antigravity",
+            "aside",
             "pi",
             "omp",
             "grok",
@@ -97,6 +98,7 @@ fn registry_covers_every_session_kind_with_expected_runtime_order() {
         SessionKind::Droid,
         SessionKind::Copilot,
         SessionKind::Antigravity,
+        SessionKind::Aside,
         SessionKind::Pi,
         SessionKind::Omp,
         SessionKind::Grok,
@@ -656,6 +658,7 @@ fn kind_catalogs_route_exact_sessions_without_granting_control_or_inventing_work
         CursorCli,
         Copilot,
         Antigravity,
+        Aside,
         OpenClaw,
         Hermes,
     ] {

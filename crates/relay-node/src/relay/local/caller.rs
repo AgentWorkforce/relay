@@ -334,11 +334,7 @@ impl LocalSessions {
         if let Some(file) = frame.claude.unreadable.iter().find(|f| f.pid == current) {
             return Some(Err(CallerMiss::Unreadable(file.clone())));
         }
-        if lock_held::unattributed_runtime(table, current, frame.stop_at_grok_leaders) {
-            crate::relay::diagnostics::attribution_refused(
-                frame.pid,
-                "caller_walk_unattributed_runtime",
-            );
+        if lock_held::shared_runtime(table, frame.pid, current, frame.stop_at_grok_leaders) {
             return Some(Err(CallerMiss::Unattributed));
         }
         self.walk_non_claude_ancestor(frame, process)

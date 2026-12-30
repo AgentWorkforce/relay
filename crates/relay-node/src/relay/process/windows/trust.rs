@@ -163,3 +163,11 @@ pub(super) fn is_trusted_antigravity_bundle(bundle: &Path) -> bool {
         .any(|root| crate::relay::antigravity::proof::windows_key(root) == key)
         && std::fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir())
 }
+
+pub(super) fn is_trusted_aside_daemon(
+    system: &SystemProcesses,
+    pid: i32,
+    executable: &Path,
+) -> bool {
+    runs(system, pid, executable) && system.windows_signatures.trusted_aside(executable)
+}

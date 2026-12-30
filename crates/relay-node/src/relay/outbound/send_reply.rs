@@ -40,8 +40,9 @@ fn pair_conversation_result(seen: PairConversation) -> Result<bool, OutboundErro
 }
 
 impl Outbound {
-    pub(super) fn resolve_reply_to(
+    pub(super) async fn resolve_reply_to(
         &self,
+        session: &DiscoveredSession,
         request: &Map<String, Value>,
         registration: &Registration,
         has_channel: bool,
@@ -54,23 +55,8 @@ impl Outbound {
                 "A channel post cannot carry \"reply_to\"; reply in its thread with \"thread_id\".",
             ));
         }
-        let Some(value) = request.get("reply_to") else {
+        let Some(reply_to) = self.reply_parent(session, registration, request).await? else {
             return Ok(None);
-        };
-        let parent = value
-            .as_str()
-            .filter(|p| !p.is_empty() && p.chars().count() <= 200)
-            .ok_or_else(|| {
-                OutboundError::new(400, "invalid_reply_target", "The reply parent is invalid.")
-            })?;
-        // One read authorizes the parent and yields its route, so a parent
-        // pruned meanwhile cannot pass unchecked (relay#2331).
-        let Some(route) = self.core.reply_route(&registration.name, parent) else {
-            return Err(OutboundError::new(
-                403,
-                "reply_target_not_allowed",
-                "This message was not delivered to the calling session.",
-            ));
         };
         // relay#2331: a reply goes beneath its parent, wherever that is, and
         // Relaycast's reply call carries no recipient. The requested
@@ -86,7 +72,7 @@ impl Outbound {
                 "Files cannot be attached to a reply; send them in a message without \"reply_to\".",
             ));
         }
-        Ok(Some((parent.to_string(), route)))
+        Ok(Some(reply_to))
     }
 
     pub(super) async fn verify_reply_binding(

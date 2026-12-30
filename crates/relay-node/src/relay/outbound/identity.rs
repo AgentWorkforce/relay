@@ -15,10 +15,11 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
+        if let Some(claimed) = super::aside::claimed() {
+            return self.aside_caller(pid, claimed).await;
+        }
         let give_up = tokio::time::Instant::now() + caller::WAIT;
-        let has_token = SEND_TOKEN
-            .try_with(|token| token.is_some())
-            .unwrap_or(false);
+        let has_token = super::send_token::carried().is_some();
         let original = if has_token {
             let directory = self.core.plugins.sessions.clone();
             tokio::task::spawn_blocking(move || directory.caller_process(pid))
@@ -93,35 +94,6 @@ impl Outbound {
             })
     }
 
-    /// The session a send token names (`relay::session_tokens`), for a
-    /// caller the kernel leaves unattributed: only on a send route that
-    /// carried one (`SEND_TOKEN`), only while `session_send_tokens` is on,
-    /// only for the registration the token was minted for, and only when
-    /// that session is one the caller's own host process holds
-    /// (`SessionDirectory::caller_among_held`). Anything else names nobody.
-    async fn token_caller(&self, original: Option<ProcessInfo>) -> Option<DiscoveredSession> {
-        let original = original?;
-        let token = SEND_TOKEN.try_with(Clone::clone).ok().flatten()?;
-        if !crate::relay::session_tokens::well_formed(&token)
-            || !self.core.store.read(|store| store.session_send_tokens_on())
-        {
-            return None;
-        }
-        let (target, agent_id) = self.core.session_tokens.target_of(&token)?;
-        let current = self
-            .core
-            .store
-            .read(|store| store.registration_for(&target).map(|r| r.agent_id.clone()));
-        if current.as_deref() != Some(agent_id.as_str()) {
-            return None;
-        }
-        let directory = self.core.plugins.sessions.clone();
-        tokio::task::spawn_blocking(move || directory.caller_among_held(original, &target))
-            .await
-            .ok()
-            .flatten()
-    }
-
     /// The caller's session, its registration and the token it acts with.
     pub(super) async fn authorize(
         &self,
@@ -157,17 +129,4 @@ impl Outbound {
         recent.push_back(now);
         Ok(())
     }
-}
-
-tokio::task_local! {
-    /// The send token a send route's request carried, for `identify`.
-    static SEND_TOKEN: Option<String>;
-}
-
-/// Runs `body` with `token` as the send token `identify` may use.
-pub(crate) async fn with_send_token<T>(
-    token: Option<String>,
-    body: impl std::future::Future<Output = T>,
-) -> T {
-    SEND_TOKEN.scope(token, body).await
 }

@@ -25,8 +25,11 @@ pub(super) fn put_back_harness(store: &mut Store, write: &StoreWrite, id: Harnes
     false
 }
 
-fn apply_store_flags(store: &mut Store, flags: [Option<bool>; 11]) {
-    let [allow, auto, show, general, mobile_handoff, native_continuation, teammate_input, connect, pi_auto, opencode_auto, send_tokens] =
+fn apply_store_flags(
+    store: &mut Store,
+    flags: [Option<bool>; crate::relay::store_settings::STORE_SETTINGS.len()],
+) {
+    let [allow, auto, show, general, mobile_handoff, native_continuation, teammate_input, connect, pi_auto, opencode_auto, send_tokens, open_aside] =
         flags;
     store.allow_self_registration = allow.or(store.allow_self_registration);
     store.auto_activate = auto.or(store.auto_activate);
@@ -39,42 +42,7 @@ fn apply_store_flags(store: &mut Store, flags: [Option<bool>; 11]) {
     store.extras.pi_auto_activate = pi_auto.or(store.extras.pi_auto_activate);
     store.extras.opencode_auto_activate = opencode_auto.or(store.extras.opencode_auto_activate);
     store.extras.session_send_tokens = send_tokens.or(store.extras.session_send_tokens);
-}
-
-fn restore_store_flags(store: &mut Store, write: &StoreWrite, flags: [bool; 11]) -> (bool, bool) {
-    let [allow, auto, show, general, mobile_handoff, native_continuation, teammate_input, connect, pi_auto, opencode_auto, send_tokens] =
-        flags;
-    if allow {
-        put_back!(store, write, allow_self_registration);
-    }
-    if auto {
-        put_back!(store, write, auto_activate);
-    }
-    if show {
-        put_back!(store, write, show_relay_messages);
-    }
-    if general {
-        put_back!(store, write, extras.auto_join_general);
-    }
-    if teammate_input {
-        put_back!(store, write, extras.teammate_native_input);
-    }
-    if connect {
-        put_back!(store, write, extras.connect_detected_tools);
-    }
-    if pi_auto {
-        put_back!(store, write, extras.pi_auto_activate);
-    }
-    if opencode_auto {
-        put_back!(store, write, extras.opencode_auto_activate);
-    }
-    if send_tokens {
-        put_back!(store, write, extras.session_send_tokens);
-    }
-    (
-        mobile_handoff && put_back!(store, write, mobile_claude_handoff),
-        native_continuation && put_back!(store, write, mobile_native_continuation),
-    )
+    store.extras.aside_open_to_deliver = open_aside.or(store.extras.aside_open_to_deliver);
 }
 
 impl Core {
@@ -219,7 +187,7 @@ impl Core {
         let (handoff, continuation, spawning) = self
             .store
             .update(|store| {
-                let (handoff, continuation) = restore_store_flags(store, write, flags);
+                let (handoff, continuation) = super::flags::put_back(store, write, flags);
                 let spawning = spawn.restore(store, write);
                 if spawning && (spawn.share_usage.is_some() || spawn.accept.is_some()) {
                     self.clear_subscription_usage();

@@ -247,7 +247,7 @@ pub fn valid_declaration(value: &str) -> bool {
 }
 
 /// A value placed inside a quoted tool argument: one line, no quotes.
-fn argument(value: &str) -> String {
+pub(crate) fn argument(value: &str) -> String {
     one_line(value).replace('"', "'")
 }
 

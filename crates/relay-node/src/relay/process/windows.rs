@@ -54,8 +54,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, FILETIME, HANDLE, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
@@ -64,6 +63,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+mod listeners;
 
 /// `OpenProcess`'s error for a process this one may not open.
 const ERROR_ACCESS_DENIED: i32 = windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32;
@@ -486,6 +487,13 @@ impl ProcessTable for SystemProcesses {
         trust::is_trusted_antigravity_cli(self, pid, executable)
     }
 
+    /// The running image of `pid`, Authenticode-signed by Aside's developer.
+    /// The signature does not name the program, so `relay::aside` also asks
+    /// that it hold the address Aside's daemon answers on.
+    fn is_trusted_aside_daemon(&self, pid: i32, executable: &Path) -> bool {
+        trust::is_trusted_aside_daemon(self, pid, executable)
+    }
+
     fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
         trust::is_trusted_antigravity_bundle(bundle)
     }
@@ -542,65 +550,15 @@ impl ProcessTable for SystemProcesses {
         self.facts(pid, |facts| facts.cwd.clone()).flatten()
     }
 
+    /// One read of the listener table, not one for each process.
+    fn tcp_listener(&self, host: &str, port: u16) -> Option<i32> {
+        listeners::owners(host, port)
+            .into_iter()
+            .find_map(|pid| i32::try_from(pid).ok())
+    }
+
     fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {
-        let Ok(pid) = u32::try_from(pid) else {
-            return false;
-        };
-        // GetExtendedTcpTable is queried with OWNER_PID_LISTENER, so every
-        // returned row is a listener. Do not re-filter dwState: Windows 11
-        // can return zero or unrelated states even in this listener-only
-        // table. Ownership and the exact loopback endpoint still must match.
-        // The table keeps ports in network byte order in the low 16 bits.
-        let port_of = |raw: u32| u16::from_be((raw & 0xffff) as u16);
-        match host {
-            "127.0.0.1" => {
-                let Some(buffer) = listener_table(2) else {
-                    return false;
-                };
-                let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
-                // SAFETY: a table GetExtendedTcpTable wrote; the row count
-                // is bounded by the buffer.
-                let rows = unsafe {
-                    let table = buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
-                    let room = (buffer.len() * 8).saturating_sub(std::mem::size_of::<u32>())
-                        / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
-                    let count = ((*table).dwNumEntries as usize).min(room);
-                    std::slice::from_raw_parts(
-                        std::ptr::addr_of!((*table).table).cast::<MIB_TCPROW_OWNER_PID>(),
-                        count,
-                    )
-                };
-                rows.iter().any(|row| {
-                    row.dwOwningPid == pid
-                        && row.dwLocalAddr == loopback
-                        && port_of(row.dwLocalPort) == port
-                })
-            }
-            "::1" => {
-                let Some(buffer) = listener_table(23) else {
-                    return false;
-                };
-                let mut loopback = [0u8; 16];
-                loopback[15] = 1;
-                // SAFETY: as above, for the IPv6 table.
-                let rows = unsafe {
-                    let table = buffer.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID;
-                    let room = (buffer.len() * 8).saturating_sub(std::mem::size_of::<u32>())
-                        / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
-                    let count = ((*table).dwNumEntries as usize).min(room);
-                    std::slice::from_raw_parts(
-                        std::ptr::addr_of!((*table).table).cast::<MIB_TCP6ROW_OWNER_PID>(),
-                        count,
-                    )
-                };
-                rows.iter().any(|row| {
-                    row.dwOwningPid == pid
-                        && row.ucLocalAddr == loopback
-                        && port_of(row.dwLocalPort) == port
-                })
-            }
-            _ => false,
-        }
+        u32::try_from(pid).is_ok_and(|pid| listeners::owners(host, port).contains(&pid))
     }
 
     /// Any running process. Windows cannot tell from outside whether another
@@ -661,6 +619,7 @@ mod tests {
             let listener = TcpListener::bind((host, 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
             assert!(table.owns_tcp_listener(pid, host, port), "{host}:{port}");
+            assert_eq!(table.tcp_listener(host, port), Some(pid));
             assert!(!table.owns_tcp_listener(0, host, port));
             let client = TcpStream::connect((host, port)).unwrap();
             let (accepted, _) = listener.accept().unwrap();

@@ -124,6 +124,8 @@ pub struct LocalConfig {
     pub cursor: CursorConfig,
     pub copilot: crate::relay::copilot::CopilotConfig,
     pub antigravity: crate::relay::antigravity::AntigravityConfig,
+    /// Aside's state, CLI and daemon, and this core's delivery journal for it.
+    pub aside: crate::relay::aside::AsideConfig,
     /// What the build knows about sessions beyond this computer's discovery.
     pub sources: crate::relay::session_sources::SessionSources,
     /// The person's local OpenClaw Gateway and this core's state for it;
@@ -186,6 +188,7 @@ impl LocalConfig {
             cursor: CursorConfig::from_env(env, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(env, home),
             antigravity: crate::relay::antigravity::AntigravityConfig::from_env(env, home),
+            aside: crate::relay::aside::AsideConfig::from_env(env, home),
             sources: Default::default(),
             openclaw: None,
             hermes: None,
@@ -317,6 +320,7 @@ impl LocalInjector {
     }
 }
 
+mod aside;
 mod connect_codex;
 mod gateways;
 mod grok_caller;
@@ -345,6 +349,7 @@ mod runtime_registration;
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
+    mod aside;
     mod automatic_admission;
     mod codex_homes;
     mod pi_caller;
@@ -711,6 +716,7 @@ mod tests {
             opencode_open_journal: None,
             devin: DevinConfig::from_env(&|_| None, home),
             cursor: CursorConfig::from_env(&|_| None, home),
+            aside: crate::relay::aside::AsideConfig::from_env(&|_| None, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(&|_| None, home),
             antigravity: crate::relay::antigravity::AntigravityConfig::from_env(&|_| None, home),
             sources: Default::default(),

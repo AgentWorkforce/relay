@@ -89,17 +89,18 @@ impl Registration {
 static BUILTINS: &[Registration] = &[
     Registration::new(codex::SESSIONS, Some(codex::BUILTIN), [1, 1, 2]),
     Registration::new(claude::SESSIONS, Some(claude::BUILTIN), [2, 2, 1]),
-    Registration::new(&adapters::OPENCODE, Some(opencode::BUILTIN), [7, 6, 10]),
-    Registration::new(&adapters::GROK, Some(grok::BUILTIN), [4, 3, 9]),
-    Registration::new(&adapters::MUSE, Some(muse::BUILTIN), [5, 4, 11]),
+    Registration::new(&adapters::OPENCODE, Some(opencode::BUILTIN), [7, 6, 11]),
+    Registration::new(&adapters::GROK, Some(grok::BUILTIN), [4, 3, 10]),
+    Registration::new(&adapters::MUSE, Some(muse::BUILTIN), [5, 4, 12]),
     Registration::new(&adapters::DEVIN, Some(devin::BUILTIN), [8, 7, 3]),
     Registration::new(&adapters::DROID, Some(droid::BUILTIN), [9, 12, 5]),
     Registration::new(&adapters::ANTIGRAVITY, Some(agy::BUILTIN), [12, 13, 7]),
     Registration::new(&adapters::CURSOR, None, [10, 8, 4]),
     Registration::new(&adapters::COPILOT, None, [11, 9, 6]),
-    Registration::new(&adapters::PI, None, [6, 5, 8]),
-    Registration::new(&adapters::OPENCLAW, None, [13, 10, 12]),
-    Registration::new(&adapters::HERMES, None, [14, 11, 13]),
+    Registration::new(&adapters::PI, None, [6, 5, 9]),
+    Registration::new(&adapters::ASIDE, None, [13, 14, 8]),
+    Registration::new(&adapters::OPENCLAW, None, [14, 10, 13]),
+    Registration::new(&adapters::HERMES, None, [15, 11, 14]),
 ];
 
 fn builtins() -> impl Iterator<Item = &'static Builtin> {

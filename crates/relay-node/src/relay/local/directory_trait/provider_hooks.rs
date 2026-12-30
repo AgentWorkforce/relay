@@ -223,6 +223,7 @@ impl LocalSessions {
                     .cloned(),
             );
         }
+        present.extend(self.aside_present(targets));
         present
     }
 
@@ -243,6 +244,7 @@ impl LocalSessions {
         );
         let opencode = of_kind(&[SessionKind::OpenCode, SessionKind::OpenCodeOpen]);
         let opencode = crate::relay::opencode::archived_ids(&self.config.opencode, opencode);
+        let aside = self.aside_archived(targets);
         // A Claude app session's archive is learned from the send it
         // refuses; the other kinds have no archive.
         targets
@@ -250,6 +252,7 @@ impl LocalSessions {
             .filter(|target| match target.kind {
                 SessionKind::Codex => codex.contains(&target.id),
                 SessionKind::OpenCode | SessionKind::OpenCodeOpen => opencode.contains(&target.id),
+                SessionKind::Aside => aside.contains(target.id.as_str()),
                 _ => false,
             })
             .cloned()

@@ -82,7 +82,6 @@ rust_roots = ["src"]
 "src/relay/process/windows.rs::Owned::open" = 1
 "src/relay/process/windows.rs::SystemProcesses::all_pids" = 1
 "src/relay/process/windows.rs::SystemProcesses::executable" = 1
-"src/relay/process/windows.rs::SystemProcesses::owns_tcp_listener" = 2
 "src/relay/process/windows.rs::SystemProcesses::zombie" = 1
 "src/relay/process/windows.rs::command_line_arguments" = 6
 "src/relay/process/windows.rs::creation_micros_on" = 1

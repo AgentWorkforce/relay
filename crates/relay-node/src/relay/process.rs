@@ -32,6 +32,7 @@ mod macos_signing;
 mod matching;
 mod rollout;
 mod snapshot;
+mod start_clock;
 mod table;
 
 #[cfg(test)]
@@ -67,8 +68,9 @@ use rollout::{
     RolloutProof,
 };
 pub use snapshot::ProcessSnapshot;
-pub(crate) use table::start_epoch_ms;
-pub use table::{OpenFilesError, OpenedFile, ProcessInfo, ProcessTable, StartClock};
+pub(crate) use start_clock::start_epoch_ms;
+pub use start_clock::StartClock;
+pub use table::{OpenFilesError, OpenedFile, ProcessInfo, ProcessTable};
 #[cfg(any(target_os = "macos", windows, test))]
 mod signature_cache;
 #[cfg(windows)]
@@ -135,6 +137,8 @@ pub struct SystemProcesses {
     antigravity_signatures: macos_signing::SignatureCache,
     #[cfg(target_os = "macos")]
     antigravity_cli_signatures: macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    aside_signatures: macos_signing::SignatureCache,
     #[cfg(windows)]
     windows: windows::Cache,
     #[cfg(windows)]
@@ -387,6 +391,10 @@ mod macos {
             self.antigravity_cli_signatures
                 .trusted_antigravity_cli(executable)
                 && macos_signing::trusted_antigravity_cli_process(pid)
+        }
+        fn is_trusted_aside_daemon(&self, pid: i32, executable: &Path) -> bool {
+            self.aside_signatures.trusted_aside(executable)
+                && macos_signing::trusted_aside_process(pid)
         }
         fn is_trusted_copilot_bundle(&self, bundle: &Path) -> bool {
             macos_signing::trusted_copilot_bundle(bundle)

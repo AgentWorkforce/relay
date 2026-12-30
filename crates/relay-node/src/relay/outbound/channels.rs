@@ -238,6 +238,7 @@ impl Outbound {
                 "No post in this thread of this channel was delivered to the calling session.",
             ));
         }
+        self.aside_was_shown(&session, &thread).await?;
         self.admit(&session.target.key())?;
         super::send_trace::mark(super::send_trace::Stage::Writing);
         let sent = client::reply(&registration.base_url, &token, &thread, &text, key).await;
@@ -427,7 +428,7 @@ impl Outbound {
     ) -> relaycast::Result<client::Sent> {
         let base = &current.base_url;
         match client::send_channel(base, token, channel, text, attachments, key.clone()).await {
-            Err(error) if not_a_member(&error) => {
+            Err(error) if may_join(&error) => {
                 client::join_channel(base, token, channel).await?;
                 self.leave_as_forwarder(current, channel).await;
                 client::send_channel(base, token, channel, text, attachments, key).await
@@ -437,7 +438,15 @@ impl Outbound {
     }
 }
 
-pub(super) fn not_a_member(error: &relaycast::RelayError) -> bool {
+/// Whether a post refused with `error` may join its channel and be sent again.
+/// Never for an Aside chat's bridge: another program its daemon starts can
+/// make the same claim (`relay::aside::bridge_session`), and a join would
+/// bring later posts to the chat long after that.
+pub(super) fn may_join(error: &relaycast::RelayError) -> bool {
+    not_a_member(error) && super::aside::claimed().is_none()
+}
+
+fn not_a_member(error: &relaycast::RelayError) -> bool {
     matches!(error, relaycast::RelayError::Api { status: 403, code, .. } if code == "not_channel_member")
 }
 

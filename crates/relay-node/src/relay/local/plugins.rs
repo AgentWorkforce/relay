@@ -128,12 +128,9 @@ pub fn plugins_with_options(
     // The journal is this route's dedupe record under app data, created on
     // the first delivery. A Paseo `muse serve` can be the only Muse store on
     // the machine, and a path here creates nothing until a message is sent.
-    local.existing_muse_journal = local.muse_open.then(|| {
-        config
-            .app_data_dir
-            .join("existing-muse-sessions")
-            .join("journal")
-    });
+    let journal = |route: &str| config.app_data_dir.join(route).join("journal");
+    local.existing_muse_journal = local.muse_open.then(|| journal("existing-muse-sessions"));
+    local.aside.journal = Some(journal("existing-aside-sessions"));
     // Actions (injection, launches, stops) read the kernel directly; scans
     // share one time-bounded snapshot over the same table.
     let table: Arc<dyn ProcessTable> = Arc::new(SystemProcesses::default());

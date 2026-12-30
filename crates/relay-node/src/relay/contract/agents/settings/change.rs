@@ -338,6 +338,15 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "bool")]
     pub session_send_tokens: Option<bool>,
+    /// Lets a waiting message open the Aside browser on this computer, or
+    /// stops it. Only the person turns it on.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub aside_open_to_deliver: Option<bool>,
     /// Turns the OpenClaw Gateway route on or off.
     #[serde(
         default,

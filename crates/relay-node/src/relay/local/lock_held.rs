@@ -121,9 +121,31 @@ pub(super) fn can_reply(config: &LocalConfig, table: &dyn ProcessTable, target: 
 /// Shared runtimes without a readable per-chat tag cannot name a socket caller.
 /// In particular, Copilot's MCP/tool process may not choose a held chat or borrow
 /// an enclosing session's inherited identity.
-pub(super) fn unattributed_runtime(table: &dyn ProcessTable, pid: i32, stop_at_grok: bool) -> bool {
+fn unattributed_runtime(table: &dyn ProcessTable, pid: i32, stop_at_grok: bool) -> bool {
     crate::relay::hook_agents::is_copilot_process(table, pid)
         || (stop_at_grok && crate::relay::existing_session::grok::is_leader(&table.arguments(pid)))
+}
+
+/// Whether the walk up from the caller `pid` ends at `current` because that
+/// process serves several chats and nothing says which one the caller is in.
+pub(super) fn shared_runtime(
+    table: &dyn ProcessTable,
+    pid: i32,
+    current: i32,
+    stop_at_grok: bool,
+) -> bool {
+    // Aside's daemon runs every chat of the person's, so nothing in the
+    // kernel says which one a process under it serves: it is no one chat,
+    // and never the person. Its bridge names its chat itself, so this is
+    // not logged as a refusal.
+    if crate::relay::aside::is_daemon(table, current) {
+        return true;
+    }
+    let unattributed = unattributed_runtime(table, current, stop_at_grok);
+    if unattributed {
+        crate::relay::diagnostics::attribution_refused(pid, "caller_walk_unattributed_runtime");
+    }
+    unattributed
 }
 
 #[cfg(all(test, unix))]

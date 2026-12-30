@@ -102,8 +102,8 @@ pub(crate) fn presentation_partitions() -> Vec<SessionPartition> {
 pub(crate) fn display_order(partition: SessionPartition) -> u8 {
     match partition {
         SessionPartition::All => 0,
-        SessionPartition::Extension(_) => 14,
-        SessionPartition::Reports => 15,
+        SessionPartition::Extension(_) => 15,
+        SessionPartition::Reports => 16,
         _ => super::BUILTINS
             .iter()
             .find(|r| r.sessions.partition() == partition)
@@ -237,6 +237,7 @@ mod tests {
                 CursorCli,
                 Copilot,
                 Antigravity,
+                Aside,
                 OpenClaw,
                 Hermes,
             ]
@@ -258,6 +259,7 @@ mod tests {
                 Hermes,
                 Droid,
                 Antigravity,
+                Aside,
             ]
         );
     }

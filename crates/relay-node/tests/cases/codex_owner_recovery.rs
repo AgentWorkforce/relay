@@ -193,7 +193,7 @@ async fn a_missing_claude_registration_recovers_after_following_clear() {
     harness.sessions.0.lock().unwrap()[1].target = new.clone();
     harness
         .sessions
-        .18
+        .20
         .lock()
         .unwrap()
         .push((old.clone(), new.clone(), 100));

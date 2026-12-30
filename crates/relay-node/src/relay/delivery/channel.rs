@@ -15,7 +15,7 @@ pub(super) mod pins;
 mod prompt;
 mod settle;
 
-use super::channel_text::{batch_delivery_id, batch_key, coalesced_text, fitting, thread_target};
+use super::channel_text::{batch_delivery_id, batch_key, fitting, thread_target};
 use super::policy::{decide_for_agent, is_channel_post, Decision, Delivery};
 use super::DeliveryState;
 use crate::relay::claude_delivery_policy::Decision as ClaudeConsent;
@@ -237,7 +237,7 @@ impl Core {
         if self.batch_held(registration, &batch) {
             return batch;
         }
-        let original = batch.clone();
+        let mut original = batch.clone();
         let channel_id = batch
             .first()
             .and_then(|p| p.channel_id.clone())
@@ -251,16 +251,19 @@ impl Core {
             return Vec::new();
         };
         let posts = self.with_files(batch, registration, token).await;
-        let lines = self
-            .channel_prompt_lines(registration, &channel, &posts)
-            .await;
+        let (posts, text) = self.fitted_prompt(registration, &channel, posts).await;
+        if posts.len() < original.len() {
+            // The others are still queued, for the next pass.
+            original.truncate(posts.len());
+            self.request_drain(&registration.name);
+        }
         let routes = self.new_routes(registration, &channel, &posts);
         let pin = Pin {
             agent_id: registration.agent_id.clone(),
             delivery_id: batch_delivery_id(&posts),
             key: batch_key(&posts),
             members: posts.iter().map(|p| p.id.clone()).collect(),
-            text: coalesced_text(&posts, &registration.name, &channel, &lines),
+            text,
             routes,
             reply_post: settle::automatic_answer_post(registration, &posts, true)
                 .map(pins::ReplyPost::from),
