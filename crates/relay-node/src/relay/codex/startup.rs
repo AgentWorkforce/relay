@@ -101,7 +101,7 @@ mod tests {
         let (entered, started) = mpsc::channel();
         // The directory read has no deadline. Release the fixture only after
         // startup has returned and a second probe has been refused.
-        let (release, stalled) = mpsc::channel();
+        let (release, stalled) = mpsc::channel::<()>();
         let (ready, startup_result) = mpsc::channel();
         let startup_home = home.path().to_owned();
         let startup = std::thread::spawn(move || {
