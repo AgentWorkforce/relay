@@ -5,7 +5,11 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Changed
+
+- test(relay-node): run the Antigravity live checks on Linux (#2607, khaliqgant, 2026-12-30)
 
 ## [18.27.0] - 2026-12-30
 
