@@ -23,9 +23,10 @@ fn identity(path: &Path) -> Option<Identity> {
 }
 
 /// Code-signature validation is slow; its result is kept while the path
-/// names the same unchanged file.
+/// names the same unchanged file, and a whole bundle's while every file in
+/// it is unchanged.
 #[derive(Default)]
-pub struct SignatureCache(super::signature_cache::Cache<Identity>);
+pub struct SignatureCache(super::signature_cache::Cache<Identity>, BundleCache);
 
 impl SignatureCache {
     pub(super) fn trusted(&self, path: &Path) -> bool {
@@ -86,6 +87,11 @@ impl SignatureCache {
             && self
                 .0
                 .trusted(path, identity, |p| verify_signature(p, GOOGLE))
+    }
+
+    /// The whole Antigravity app at `bundle`, its sealed resources included.
+    pub(super) fn trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        self.1.trusted(bundle, trusted_antigravity_bundle)
     }
 }
 
@@ -174,7 +180,7 @@ pub(super) fn trusted_antigravity_cli_process(pid: i32) -> bool {
     trusted_process(pid, GOOGLE_CLI)
 }
 
-pub(super) fn trusted_antigravity_bundle(bundle: &Path) -> bool {
+fn trusted_antigravity_bundle(bundle: &Path) -> bool {
     trusted_bundle(bundle, GOOGLE, "com.google.antigravity")
 }
 
@@ -312,13 +318,9 @@ fn seal(bundle: &Path) -> Option<Seal> {
 /// app of a few hundred megabytes. Its verdict is kept while the bundle's
 /// files stay as they were (`Seal`), and for no longer than a single file's.
 #[derive(Default)]
-pub struct BundleCache(super::signature_cache::Cache<Seal>);
+struct BundleCache(super::signature_cache::Cache<Seal>);
 
 impl BundleCache {
-    pub(super) fn trusted_antigravity(&self, bundle: &Path) -> bool {
-        self.trusted(bundle, trusted_antigravity_bundle)
-    }
-
     fn trusted(&self, bundle: &Path, verify: impl Fn(&Path) -> bool) -> bool {
         self.0.trusted(bundle, seal, &verify)
             // A bundle that cannot be sealed is verified each time, as before.
@@ -553,9 +555,9 @@ mod tests {
         };
         let verified = time(&|| trusted_antigravity_bundle(bundle));
         let sealed = time(&|| seal(bundle).is_some());
-        let cache = BundleCache::default();
-        assert!(cache.trusted_antigravity(bundle));
-        let kept = time(&|| cache.trusted_antigravity(bundle));
+        let cache = SignatureCache::default();
+        assert!(cache.trusted_antigravity_bundle(bundle));
+        let kept = time(&|| cache.trusted_antigravity_bundle(bundle));
         eprintln!("verify {verified:?}, seal {sealed:?}, kept verdict {kept:?}");
         assert!(kept < verified / 5);
     }

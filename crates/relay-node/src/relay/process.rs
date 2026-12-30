@@ -1134,8 +1134,6 @@ pub struct SystemProcesses {
     #[cfg(target_os = "macos")]
     antigravity_signatures: macos_signing::SignatureCache,
     #[cfg(target_os = "macos")]
-    antigravity_bundles: macos_signing::BundleCache,
-    #[cfg(target_os = "macos")]
     antigravity_cli_signatures: macos_signing::SignatureCache,
     #[cfg(target_os = "macos")]
     aside_signatures: macos_signing::SignatureCache,
@@ -1470,7 +1468,7 @@ mod macos {
                 && macos_signing::trusted_antigravity_process(pid)
         }
         fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
-            self.antigravity_bundles.trusted_antigravity(bundle)
+            self.antigravity_signatures.trusted_antigravity_bundle(bundle)
         }
         fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
             self.antigravity_cli_signatures
