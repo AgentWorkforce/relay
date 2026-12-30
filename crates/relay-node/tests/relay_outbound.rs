@@ -1143,6 +1143,10 @@ async fn an_idle_connect_inbox_backs_off_and_a_delivery_or_send_makes_it_fast_ag
     .await;
 
     tokio::time::sleep(Duration::from_secs(3)).await;
+    // Send just after an idle read: the next is 1 s away unless the send
+    // brings it forward.
+    let idle_reads = reads();
+    eventually("an idle Connect inbox read", || reads() > idle_reads).await;
     h.call_text(IN_CODEX, "POST", "/connect/send?to=connect-host", "Yes.")
         .await
         .unwrap();
