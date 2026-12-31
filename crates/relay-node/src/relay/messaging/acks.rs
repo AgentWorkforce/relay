@@ -84,7 +84,10 @@ impl Core {
 
     /// Whether `pending` holds a delivery no history read saw before.
     pub(super) fn new_person_deliveries(&self, pending: &[Delivery]) -> bool {
-        let mut state = self.messaging.lock().unwrap();
+        let mut state = self
+            .messaging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.seen_deliveries.len() >= DETAILS_KEPT {
             state.seen_deliveries.clear();
         }
@@ -104,7 +107,10 @@ impl Core {
         // identity must not have its queue drained or removed by this one.
         let worker = NEXT_WORKER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
-            let mut state = self.messaging.lock().unwrap();
+            let mut state = self
+                .messaging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((_, queued)) = state.settling.get_mut(&key) {
                 if !queued.iter().any(|r| r.message_id == read.message_id) {
                     queued.push(read);
@@ -118,7 +124,10 @@ impl Core {
             let mut next = Some(read);
             while let Some(read) = next.take() {
                 core.settle_with_retries(&read).await;
-                let mut state = core.messaging.lock().unwrap();
+                let mut state = core
+                    .messaging
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match state.settling.get_mut(&key) {
                     Some((owner, queued)) if *owner == worker && !queued.is_empty() => {
                         next = Some(queued.remove(0));

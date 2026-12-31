@@ -1,0 +1,49 @@
+{
+  "id": "compact_rwa6y53c9i7s",
+  "version": 1,
+  "type": "compacted",
+  "compactedAt": "2026-12-30T10:06:50.791Z",
+  "sourceTrajectories": [
+    "traj_aoka0abq2cow"
+  ],
+  "dateRange": {
+    "start": "2026-09-23T17:39:01.942Z",
+    "end": "2026-09-23T18:12:27.828Z"
+  },
+  "summary": {
+    "totalDecisions": 1,
+    "totalEvents": 1,
+    "uniqueAgents": [
+      "default"
+    ]
+  },
+  "decisionGroups": [
+    {
+      "category": "api",
+      "decisions": [
+        {
+          "question": "Keep #1741 CLI-only and render only validated structural failure fields",
+          "chosen": "Keep #1741 CLI-only and render only validated structural failure fields",
+          "reasoning": "The status API already returns the raw object, so presentation belongs in cloud status; allowlisting avoids exposing arbitrary provider or agent content.",
+          "fromTrajectory": "traj_aoka0abq2cow"
+        }
+      ]
+    }
+  ],
+  "keyLearnings": [],
+  "keyFindings": [],
+  "filesAffected": [
+    ".agentworkforce/trajectories/completed/2026-09/traj_aoka0abq2cow/summary.md",
+    ".agentworkforce/trajectories/completed/2026-09/traj_aoka0abq2cow/trajectory.json",
+    "CHANGELOG.md",
+    "packages/cli/src/cli/commands/cloud.test.ts",
+    "packages/cli/src/cli/commands/cloud.ts",
+    "tests/relayflows/cases/1741-cloud-status-failure-details/case.json",
+    "tests/relayflows/cases/1741-cloud-status-failure-details/run.mjs"
+  ],
+  "commits": [
+    "05badc8e751c10904b46a936f330affbc0c25d73",
+    "ca7e50c0b6ffd656b3e441997385a5eedf75d9ff",
+    "2f27a8c6672af5cb65bdf382ab6014ad5dfef202"
+  ]
+}

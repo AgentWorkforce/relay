@@ -1,0 +1,10 @@
+{
+  "number": 2615,
+  "title": "ci(relay-node): run unit and integration tests as parallel jobs to finish under 10 minutes",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-31T01:46:31Z",
+  "mergeCommit": "da601107ed9b0dc5302c4e752b84e95f7f12bc8f",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

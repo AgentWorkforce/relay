@@ -7,11 +7,35 @@
 //! shared app-server may hold several; a claimed thread still needs its lock.
 
 use crate::relay::process::{
-    codex_caller_thread, codex_locked_threads, codex_process_vouches_for_thread, is_codex_tui,
-    resume_argument, ProcessTable,
+    codex_caller_thread, codex_locked_threads, codex_process_vouches_for_reader,
+    codex_process_vouches_for_thread, resume_argument, scan_codex_locked_threads, ProcessTable,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+mod hosts;
+pub(super) use hosts::is_stdio_app_server;
+pub use hosts::{
+    app_server_login_problem, codex_app_executable, conductor_executable, drains_queue,
+    is_codex_app_codex, is_conductor_codex, is_paseo_codex, is_proxied_app_server,
+    is_terminal_codex, paseo_threads, running_app_server_executable, running_app_server_in,
+    running_executable,
+};
+#[cfg(test)]
+use hosts::{
+    is_orca_codex, is_windows_orca_codex, is_windows_orca_daemon_host, outer_app_bundle,
+    windows_codex_app_package, windows_local_app_data, ORCA_PROVIDER_EXEC,
+};
+
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(windows)]
+const POINTER_READER_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(windows)]
+static POINTER_READER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// A live process backing a Codex thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,10 +51,10 @@ pub struct CodexProcessSession {
 /// Trust verdicts for one pass: signature checks are slow and every Codex
 /// process normally runs the same executable.
 #[derive(Default)]
-struct Trust(HashMap<PathBuf, bool>);
+pub(super) struct Trust(HashMap<PathBuf, bool>);
 
 impl Trust {
-    fn trusted(&mut self, table: &dyn ProcessTable, executable: &Path) -> bool {
+    pub(super) fn trusted(&mut self, table: &dyn ProcessTable, executable: &Path) -> bool {
         if let Some(known) = self.0.get(executable) {
             return *known;
         }
@@ -46,56 +70,162 @@ pub fn process_sessions(
     uid: u32,
     threads: &BTreeSet<String>,
 ) -> Vec<CodexProcessSession> {
+    scan_sessions(table, uid, threads, None)
+}
+
+/// Status and focus need the writer in the selected home. A child tag or a
+/// matching thread ID from another store cannot establish that relationship.
+pub(crate) fn sessions_in_homes(
+    table: &dyn ProcessTable,
+    uid: u32,
+    homes: &HashMap<String, super::CodexConfig>,
+) -> Vec<CodexProcessSession> {
+    scan_sessions(table, uid, &homes.keys().cloned().collect(), Some(homes))
+}
+
+fn scan_sessions(
+    table: &dyn ProcessTable,
+    uid: u32,
+    threads: &BTreeSet<String>,
+    homes: Option<&HashMap<String, super::CodexConfig>>,
+) -> Vec<CodexProcessSession> {
     let mut found = Vec::new();
     if threads.is_empty() {
         return found;
     }
     let mut trust = Trust::default();
     for pid in table.all_pids() {
-        let Some(process) = table.process(pid).filter(|p| p.uid == uid) else {
-            continue;
-        };
-        let session = |thread: &str, authorizes_callers| CodexProcessSession {
-            thread: thread.to_string(),
-            pid,
-            start: process.start,
-            authorizes_callers,
-        };
-        if let Some(thread) = table
-            .environment_var(pid, "CODEX_THREAD_ID")
-            .map(|id| id.to_lowercase())
-            .filter(|id| threads.contains(id))
-        {
-            if codex_caller_thread(table, pid, uid).as_deref() == Some(thread.as_str()) {
-                found.push(session(&thread, true));
-                continue;
-            }
-        }
-        let Some(executable) = table.executable(pid) else {
-            continue;
-        };
-        if !trust.trusted(table, &executable) {
-            continue;
-        }
-        for thread in codex_locked_threads(table, pid).intersection(threads) {
-            found.push(session(thread, false));
-        }
-        // The same older Codex can still be an authorizing `resume`.
-        let arguments = table.arguments(pid);
-        if let Some(thread) = resume_argument(&arguments)
-            .map(str::to_lowercase)
-            .filter(|id| threads.contains(id))
-        {
-            found.push(session(&thread, true));
-        }
+        collect_pid_sessions(table, uid, pid, threads, homes, &mut trust, &mut found);
     }
     found
 }
 
-/// Whether a trusted live Codex of this user runs `resume <thread>` without
-/// holding that thread's writer lock (a Codex too old to hold one). Its
-/// commands cannot be identified on the relay-send socket, which needs the
-/// lock, so a pointer handed to it could never be read: it gets whole texts.
+fn collect_pid_sessions(
+    table: &dyn ProcessTable,
+    uid: u32,
+    pid: i32,
+    threads: &BTreeSet<String>,
+    homes: Option<&HashMap<String, super::CodexConfig>>,
+    trust: &mut Trust,
+    found: &mut Vec<CodexProcessSession>,
+) {
+    let Some(process) = table.process(pid).filter(|p| p.uid == uid) else {
+        return;
+    };
+    if homes.is_none() {
+        if let Some(session) = caller_session(table, uid, pid, process.start, threads) {
+            found.push(session);
+            return;
+        }
+    }
+    let Some(executable) = table.executable(pid) else {
+        return;
+    };
+    if !trust.trusted(table, &executable) {
+        return;
+    }
+    let Ok(files) = table.scan_open_files(pid) else {
+        return;
+    };
+    let (locked, outside) = partition_locks(&files, homes);
+    for thread in locked.intersection(threads) {
+        if !outside.contains(thread) {
+            found.push(CodexProcessSession {
+                thread: thread.to_string(),
+                pid,
+                start: process.start,
+                authorizes_callers: false,
+            });
+        }
+    }
+    // Never let an argv match override a writer in another home.
+    if homes.is_some() && !locked.is_empty() {
+        return;
+    }
+    if let Some(session) = resumed_session(table, pid, process.start, threads, homes, &locked) {
+        found.push(session);
+    }
+}
+
+fn caller_session(
+    table: &dyn ProcessTable,
+    uid: u32,
+    pid: i32,
+    start: u64,
+    threads: &BTreeSet<String>,
+) -> Option<CodexProcessSession> {
+    let thread = table
+        .environment_var(pid, "CODEX_THREAD_ID")?
+        .to_lowercase();
+    if !threads.contains(&thread) {
+        return None;
+    }
+    (codex_caller_thread(table, pid, uid).as_deref() == Some(thread.as_str())).then_some(
+        CodexProcessSession {
+            thread,
+            pid,
+            start,
+            authorizes_callers: true,
+        },
+    )
+}
+
+fn partition_locks(
+    files: &[PathBuf],
+    homes: Option<&HashMap<String, super::CodexConfig>>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut locked = BTreeSet::new();
+    let mut outside = BTreeSet::new();
+    for file in files {
+        let Some(thread) = crate::relay::process::codex_thread_of_lock(file) else {
+            continue;
+        };
+        if let Some(config) = homes.and_then(|h| h.get(&thread)) {
+            if !config
+                .home
+                .canonicalize()
+                .is_ok_and(|home| crate::relay::process::lock_in_home(file, &home))
+            {
+                outside.insert(thread.clone());
+            }
+        }
+        locked.insert(thread);
+    }
+    (locked, outside)
+}
+
+fn resumed_session(
+    table: &dyn ProcessTable,
+    pid: i32,
+    start: u64,
+    threads: &BTreeSet<String>,
+    homes: Option<&HashMap<String, super::CodexConfig>>,
+    locked: &BTreeSet<String>,
+) -> Option<CodexProcessSession> {
+    // A completed empty scan allows the legacy argv route. With locks,
+    // the resumed thread must be one the process actually vouches for.
+    let arguments = table.arguments(pid);
+    let thread = resume_argument(&arguments)?.to_lowercase();
+    if !threads.contains(&thread) {
+        return None;
+    }
+    let home_ok = homes.is_none_or(|homes| {
+        homes[&thread].home.canonicalize().is_ok_and(|home| {
+            super::stop_hook::trust::live::terminal_home_matches(table, pid, &home, None)
+        })
+    });
+    let lock_ok = locked.is_empty()
+        || (locked.contains(&thread) && codex_process_vouches_for_thread(table, pid, &thread));
+    (home_ok && lock_ok).then_some(CodexProcessSession {
+        thread,
+        pid,
+        start,
+        authorizes_callers: true,
+    })
+}
+
+/// Whether a trusted live Codex of this user runs `resume <thread>` and a
+/// completed scan finds no writer locks (a Codex too old to hold one).
 pub fn resumed_without_lock(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool {
     let thread = thread.to_lowercase();
     if !crate::relay::store::is_uuid(&thread) {
@@ -108,8 +238,93 @@ pub fn resumed_without_lock(table: &dyn ProcessTable, uid: u32, thread: &str) ->
             && table
                 .executable(pid)
                 .is_some_and(|exe| trust.trusted(table, &exe))
-            && !codex_process_vouches_for_thread(table, pid, &thread)
+            && scan_codex_locked_threads(table, pid).is_ok_and(|locked| locked.is_empty())
     })
+}
+
+/// Whether an owned, trusted Codex has positive proof for a read command
+/// from this thread. Queue eligibility can also come from legacy argv or
+/// a shared host that cannot yet vouch for the reader.
+pub(crate) fn has_pointer_reader(table: &Arc<dyn ProcessTable>, uid: u32, thread: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + POINTER_READER_BUDGET;
+        let table = Arc::clone(table);
+        let thread = thread.to_owned();
+        return pointer_reader_before(&POINTER_READER_ACTIVE, deadline, move |deadline| {
+            find_pointer_reader(table.as_ref(), uid, &thread, Some(deadline))
+        });
+    }
+    #[cfg(not(windows))]
+    find_pointer_reader(table.as_ref(), uid, thread, None)
+}
+
+fn find_pointer_reader(
+    table: &dyn ProcessTable,
+    uid: u32,
+    thread: &str,
+    deadline: Option<Instant>,
+) -> bool {
+    let thread = thread.to_lowercase();
+    if !crate::relay::store::is_uuid(&thread) {
+        return false;
+    }
+    let mut trust = Trust::default();
+    for pid in table.all_pids() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
+        let Some(process) = table.process(pid).filter(|process| process.uid == uid) else {
+            continue;
+        };
+        if table
+            .executable(pid)
+            .is_some_and(|exe| trust.trusted(table, &exe))
+            && !table.zombie(pid)
+            && codex_process_vouches_for_reader(table, pid, &thread, deadline)
+            && table.process(pid) == Some(process)
+        {
+            return deadline.is_none_or(|deadline| Instant::now() < deadline);
+        }
+    }
+    false
+}
+
+/// The proof can touch the filesystem as well as waiting for native handle
+/// scans. Let the handoff stop waiting even if one query is stuck. Allow
+/// only one such lookup at a time so a stuck query cannot pile up workers.
+#[cfg(any(windows, test))]
+fn pointer_reader_before(
+    active: &'static AtomicBool,
+    deadline: Instant,
+    lookup: impl FnOnce(Instant) -> bool + Send + 'static,
+) -> bool {
+    struct LookupSlot(&'static AtomicBool);
+    impl Drop for LookupSlot {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+
+    if Instant::now() >= deadline || active.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    let slot = LookupSlot(active);
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("codex-pointer-reader".into())
+        .spawn(move || {
+            let found = Instant::now() < deadline && lookup(deadline);
+            drop(slot);
+            let _ = send.send(found);
+        });
+    if worker.is_err() {
+        return false;
+    }
+    receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(false)
+        && Instant::now() < deadline
 }
 
 /// Whether a Codex that drains `codex queue` runs `thread` now: the
@@ -166,364 +381,6 @@ pub fn thread_is_live(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool 
         && !process_sessions(table, uid, &BTreeSet::from([thread])).is_empty()
 }
 
-/// Whether `pid` is a trusted Codex that runs queued messages for the
-/// threads it holds: the TUI, a Conductor or Paseo session's app-server, an
-/// Orca native Chat's app-server (macOS and Windows), or the Codex desktop
-/// app's own app-server.
-pub fn drains_queue(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
-    is_terminal_codex(table, pid)
-        || is_conductor_codex(table, uid, pid)
-        || is_paseo_codex(table, uid, pid)
-        || (cfg!(target_os = "macos") && is_orca_codex(table, uid, pid))
-        || (cfg!(windows)
-            && windows_local_app_data()
-                .is_some_and(|local| is_windows_orca_codex(table, uid, pid, &local)))
-        || is_codex_app_codex(table, uid, pid)
-}
-
-/// The helper Orca's native Chat starts its Codex under on macOS.
-const ORCA_PROVIDER_EXEC: &str = "/Applications/Orca.app/Contents/MacOS/orca-provider-exec";
-
-/// Whether `pid` is the trusted Codex app-server an Orca native Chat runs on
-/// macOS: a stdio `app-server` of this user's, started directly by this
-/// user's `orca-provider-exec` helper in `/Applications/Orca.app`. Like
-/// Conductor's, it runs a chat's queued messages once the chat is idle (Orca
-/// 1.4.310). Orca's terminal tabs run the TUI instead (`is_terminal_codex`).
-/// This is liveness for queue delivery only: it never authorizes a caller.
-/// Only `drains_queue` on macOS consults it.
-fn is_orca_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
-    is_orca_chat_codex(table, uid, pid, |parent| {
-        parent == Path::new(ORCA_PROVIDER_EXEC)
-    })
-}
-
-/// Whether `pid` is the trusted Codex app-server an Orca native Chat runs on
-/// Windows: a stdio `app-server` of this user's, started directly by this
-/// user's Orca daemon host (`is_windows_orca_daemon_host`). Orca 1.4.310
-/// runs each native chat's Codex under that daemon rather than a helper,
-/// and it runs a chat's queued messages once the chat is idle. This is
-/// liveness for queue delivery only: it never authorizes a caller. Only
-/// `drains_queue` on Windows consults it.
-fn is_windows_orca_codex(
-    table: &dyn ProcessTable,
-    uid: u32,
-    pid: i32,
-    local_app_data: &Path,
-) -> bool {
-    is_orca_chat_codex(table, uid, pid, |parent| {
-        is_windows_orca_daemon_host(parent, local_app_data)
-    })
-}
-
-/// The checks Orca's native Chat Codex passes on every platform: this user's
-/// trusted Codex stdio `app-server`, whose direct parent is this user's and
-/// runs an executable `trusted_parent` accepts, with both processes the same
-/// ones once the slow checks are done.
-fn is_orca_chat_codex(
-    table: &dyn ProcessTable,
-    uid: u32,
-    pid: i32,
-    trusted_parent: impl Fn(&Path) -> bool,
-) -> bool {
-    let Some(child) = table.process(pid).filter(|p| p.uid == uid && p.parent > 1) else {
-        return false;
-    };
-    let Some(parent) = table.process(child.parent).filter(|p| p.uid == uid) else {
-        return false;
-    };
-    table
-        .executable(child.parent)
-        .is_some_and(|exe| trusted_parent(&exe))
-        && is_stdio_app_server(&table.arguments(pid))
-        && table
-            .executable(pid)
-            .is_some_and(|exe| table.is_trusted_codex(&exe))
-        // Neither process was replaced while the slow checks ran, judged by
-        // the live table rather than a discovery snapshot's cached view.
-        && {
-            let fresh = table.uncached().unwrap_or(table);
-            fresh.process(child.parent) == Some(parent) && fresh.process(pid) == Some(child)
-        }
-}
-
-/// This user's `%LOCALAPPDATA%`, where Orca keeps its daemon host on
-/// Windows; none when unset or not an absolute path.
-fn windows_local_app_data() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-}
-
-/// Whether the Windows path `executable` is the Orca daemon host Orca
-/// installs for this user, compared as Windows compares paths:
-/// `<local_app_data>\Orca\daemon-host-profiles\<profile>\<version>\build-<id>\Orca.exe`,
-/// where `<profile>` is the 16 hex digits Orca derives from its user data
-/// folder, `<version>` the app version, and `<id>` the 12 random hex digits
-/// of that build. Orca copies its own signed app there and runs native chats
-/// under it. Any other folder (the temp folder, another user's profile, a
-/// `..` step or a name of another shape) is not the daemon host.
-fn is_windows_orca_daemon_host(executable: &Path, local_app_data: &Path) -> bool {
-    use crate::relay::antigravity::proof::windows_key;
-    let root = windows_key(local_app_data);
-    let key = windows_key(executable);
-    // An absolute Windows root, judged as Windows judges it on every
-    // platform (`Path::is_absolute` rejects `C:\` elsewhere), before
-    // `windows_key` trims a drive root's separator: a drive (`c:\`), a UNC
-    // share (`\\server\share`) or a verbatim path (`\\?\c:\`).
-    let raw = local_app_data.to_string_lossy().replace('/', "\\");
-    let root_is_absolute = match raw.as_bytes() {
-        [drive, b':', b'\\', ..] => drive.is_ascii_alphabetic(),
-        [b'\\', b'\\', ..] => true,
-        _ => false,
-    };
-    if root.is_empty() || !root_is_absolute {
-        return false;
-    }
-    let Some(rest) = key
-        .strip_prefix(&root)
-        .and_then(|rest| rest.strip_prefix(r"\orca\daemon-host-profiles\"))
-    else {
-        return false;
-    };
-    let hex = |text: &str, length: usize| {
-        text.len() == length && text.bytes().all(|byte| byte.is_ascii_hexdigit())
-    };
-    let version = |text: &str| {
-        let (release, prerelease) = match text.split_once('-') {
-            Some((release, prerelease)) => (release, Some(prerelease)),
-            None => (text, None),
-        };
-        let parts: Vec<&str> = release.split('.').collect();
-        (3..=4).contains(&parts.len())
-            && parts
-                .iter()
-                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-            && prerelease.is_none_or(|prerelease| {
-                !prerelease.is_empty()
-                    && prerelease
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
-            })
-    };
-    match rest.split('\\').collect::<Vec<_>>()[..] {
-        [profile, release, build, "orca.exe"] => {
-            hex(profile, 16)
-                && version(release)
-                && build.strip_prefix("build-").is_some_and(|id| hex(id, 12))
-        }
-        _ => false,
-    }
-}
-
-/// Whether `pid` is the Codex desktop app's own app-server (the ChatGPT
-/// desktop app, `com.openai.codex`): a trusted Codex `app-server` over stdio
-/// whose parent runs from the same app bundle as its executable. It holds
-/// every chat the app has open and, like Conductor's, runs a chat's queued
-/// messages as soon as the chat is idle, which the app shows as a turn
-/// (verified with the ChatGPT app 26.1120 and its Codex 0.171, and the
-/// Windows Codex app 26.1212). The app no longer runs the window router
-/// (`ipc`), so the queue is the route into its chats. On Windows, only the
-/// Codex MSIX package's own app-server and parent are recognised in the
-/// system-protected default install folder.
-pub fn is_codex_app_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
-    let Some(process) = table.process(pid).filter(|p| p.uid == uid) else {
-        return false;
-    };
-    let Some(executable) = table.executable(pid) else {
-        return false;
-    };
-    let bundle = outer_app_bundle(&executable);
-    let windows_package = windows_codex_app_package(&executable);
-    if bundle.is_none() && windows_package.is_none() {
-        return false;
-    }
-    if !is_stdio_app_server(&table.arguments(pid)) || !table.is_trusted_codex(&executable) {
-        return false;
-    }
-    table
-        .process(process.parent)
-        .filter(|parent| parent.uid == uid && process.parent > 1)
-        .and_then(|_| table.executable(process.parent))
-        .is_some_and(|parent| {
-            bundle
-                .as_ref()
-                .is_some_and(|bundle| outer_app_bundle(&parent).as_ref() == Some(bundle))
-                || windows_package.as_ref().is_some_and(|package| {
-                    parent
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                        .to_ascii_lowercase()
-                        == format!("{package}/app/chatgpt.exe")
-                })
-        })
-        && table.process(pid) == Some(process)
-}
-
-/// The executable of the Codex desktop app's app-server that holds
-/// `thread` (`is_codex_app_codex`): the `codex` to queue that thread's
-/// messages with, the same build as the one draining them.
-pub fn codex_app_executable(table: &dyn ProcessTable, uid: u32, thread: &str) -> Option<PathBuf> {
-    let thread = thread.to_lowercase();
-    if !crate::relay::store::is_uuid(&thread) {
-        return None;
-    }
-    process_sessions(table, uid, &BTreeSet::from([thread]))
-        .iter()
-        .filter(|session| !session.authorizes_callers)
-        .find(|session| is_codex_app_codex(table, uid, session.pid))
-        .and_then(|session| table.executable(session.pid))
-}
-
-/// Whether `arguments` start a Codex `app-server` that talks over stdio:
-/// no `--listen` address other than `stdio://`, and not its `proxy` or
-/// `daemon` commands.
-pub(super) fn is_stdio_app_server(arguments: &[String]) -> bool {
-    let Some(at) = arguments.iter().position(|a| a == "app-server") else {
-        return false;
-    };
-    if arguments
-        .get(at + 1)
-        .is_some_and(|next| next == "proxy" || next == "daemon")
-    {
-        return false;
-    }
-    arguments
-        .iter()
-        .enumerate()
-        .filter_map(|(at, argument)| match argument.strip_prefix("--listen=") {
-            Some(address) => Some(Some(address)),
-            None if argument == "--listen" => Some(arguments.get(at + 1).map(String::as_str)),
-            None => None,
-        })
-        .all(|address| address == Some("stdio://"))
-}
-
-/// The outermost macOS app bundle `path` lies in: the path up to its first
-/// component ending in `.app`.
-fn outer_app_bundle(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut bundle = PathBuf::new();
-    for component in path.components() {
-        bundle.push(component);
-        if let std::path::Component::Normal(name) = component {
-            if name.to_str().is_some_and(|name| name.ends_with(".app")) {
-                return (bundle != path).then_some(bundle);
-            }
-        }
-    }
-    None
-}
-
-/// The default protected MSIX folder containing the Windows Codex app's own
-/// app-server. A package-shaped path on another drive is not proof that
-/// Windows installed it there, so other volumes fail closed until their
-/// package identity can be verified. Both relative executable paths match.
-fn windows_codex_app_package(executable: &Path) -> Option<String> {
-    let path = executable
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    let (drive, rest) = path.split_once(":/program files/windowsapps/")?;
-    if drive != "c" {
-        return None;
-    }
-    let (package, relative) = rest.split_once('/')?;
-    if !package.starts_with("openai.codex_")
-        || !package.ends_with("__2p2nqsd0c76g0")
-        || relative != "app/resources/codex.exe"
-    {
-        return None;
-    }
-    Some(format!("{drive}:/program files/windowsapps/{package}"))
-}
-
-/// A trusted Codex app-server owned by Paseo. Paseo keeps one such server
-/// per active agent, and it consumes queued turns for the writer lock it
-/// holds just as Conductor's per-session app-server does.
-pub fn is_paseo_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
-    let Some(process) = table.process(pid).filter(|p| p.uid == uid) else {
-        return false;
-    };
-    table
-        .executable(pid)
-        .is_some_and(|exe| table.is_trusted_codex(&exe))
-        && table.arguments(pid).iter().any(|a| a == "app-server")
-        && crate::relay::paseo::under_daemon(table, uid, pid)
-        && table.process(pid) == Some(process)
-}
-
-/// Threads hosted by Paseo among a shared `process_sessions` scan. A
-/// non-authorizing entry is a writer lock found only after that process's
-/// Codex executable was trusted, so this classification does not repeat the
-/// slow executable and signature checks for every thread.
-pub fn paseo_threads(
-    table: &dyn ProcessTable,
-    uid: u32,
-    sessions: &[CodexProcessSession],
-) -> BTreeSet<String> {
-    sessions
-        .iter()
-        .filter(|session| {
-            !session.authorizes_callers
-                && table
-                    .process(session.pid)
-                    .is_some_and(|process| process.uid == uid && process.start == session.start)
-                && table
-                    .arguments(session.pid)
-                    .iter()
-                    .any(|argument| argument == "app-server")
-                && crate::relay::paseo::under_daemon(table, uid, session.pid)
-        })
-        .map(|session| session.thread.clone())
-        .collect()
-}
-
-/// The executable of the Conductor Codex app-server that holds `thread`,
-/// already verified as a trusted Codex: the `codex` to queue that thread's
-/// messages with. Conductor bundles its own Codex, which may be the only one
-/// installed, and that app-server is the one that drains the queue.
-pub fn conductor_executable(table: &dyn ProcessTable, uid: u32, thread: &str) -> Option<PathBuf> {
-    let thread = thread.to_lowercase();
-    if !crate::relay::store::is_uuid(&thread) {
-        return None;
-    }
-    process_sessions(table, uid, &BTreeSet::from([thread]))
-        .iter()
-        .filter(|session| !session.authorizes_callers)
-        .find(|session| is_conductor_codex(table, uid, session.pid))
-        .and_then(|session| table.executable(session.pid))
-}
-
-/// Whether `pid` is the trusted Codex app-server Conductor runs for one of
-/// its sessions: started over stdio by this user's Conductor sidecar, it
-/// holds that session's thread and, once a turn ends, runs the thread's
-/// queued messages as the TUI does. Conductor shows them in its chat.
-pub fn is_conductor_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
-    let Some(process) = table.process(pid).filter(|p| p.uid == uid) else {
-        return false;
-    };
-    let trusted = table
-        .executable(pid)
-        .is_some_and(|exe| table.is_trusted_codex(&exe));
-    if !trusted || !table.arguments(pid).iter().any(|a| a == "app-server") {
-        return false;
-    }
-    crate::relay::conductor::is_sidecar(table, uid, process.parent)
-        && table.process(pid) == Some(process)
-}
-
-/// Whether `pid` is a trusted Codex running interactively: the TUI that
-/// takes turns and drains `codex queue`, not its app-server, `exec` or
-/// `queue` commands, and not a command running below it.
-pub fn is_terminal_codex(table: &dyn ProcessTable, pid: i32) -> bool {
-    table
-        .executable(pid)
-        .is_some_and(|exe| table.is_trusted_codex(&exe))
-        && is_codex_tui(table, pid)
-}
-
 /// Whether a command run in `thread` now could be identified on the
 /// relay-send socket (`process::codex_caller_thread`): the same voucher as
 /// that socket, including a root CLI that also holds proven subagent locks,
@@ -562,7 +419,10 @@ pub fn reply_capable_threads<'a>(
         {
             continue;
         }
-        let found: Vec<String> = if codex_locked_threads(table, pid).is_empty() {
+        let Ok(locked) = scan_codex_locked_threads(table, pid) else {
+            continue;
+        };
+        let found: Vec<String> = if locked.is_empty() {
             resume_argument(&table.arguments(pid))
                 .map(str::to_lowercase)
                 .filter(|thread| pending.contains(thread))
@@ -570,7 +430,7 @@ pub fn reply_capable_threads<'a>(
                 .collect()
         } else {
             pending
-                .iter()
+                .intersection(&locked)
                 .filter(|thread| codex_process_vouches_for_thread(table, pid, thread))
                 .cloned()
                 .collect()
@@ -590,6 +450,11 @@ pub fn reply_capable_threads<'a>(
 /// ancestor can still identify its child from argv; a lock-backed Codex
 /// without that argv needs the probe client to preserve the environment.
 pub fn needs_probe_reply_client(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool {
+    // Windows always uses the probe for named pipes. Do not scan processes
+    // just to choose the reply command that Windows would use anyway.
+    if cfg!(windows) {
+        return true;
+    }
     let thread = thread.to_lowercase();
     if !crate::relay::store::is_uuid(&thread) {
         return false;
@@ -625,178 +490,19 @@ pub fn open_threads(table: &dyn ProcessTable, uid: u32) -> BTreeSet<String> {
         if !trust.trusted(table, &executable) {
             continue;
         }
-        open.extend(codex_locked_threads(table, pid));
-        if let Some(thread) = resume_argument(&table.arguments(pid))
-            .map(str::to_lowercase)
-            .filter(|id| crate::relay::store::is_uuid(id))
-        {
-            open.insert(thread);
+        let Ok(locked) = scan_codex_locked_threads(table, pid) else {
+            continue;
+        };
+        if locked.is_empty() {
+            open.extend(
+                resume_argument(&table.arguments(pid))
+                    .map(str::to_lowercase)
+                    .filter(|id| crate::relay::store::is_uuid(id)),
+            );
         }
+        open.extend(locked);
     }
     open
-}
-
-/// Whether `pid` is the Codex app-server daemon `codex app-server proxy`
-/// reaches: one listening on the default control socket (`unix://`, no
-/// path). An app-server on its own socket path, or over stdio (the Codex
-/// app's own, Conductor's, Paseo's), is not asked.
-pub fn is_proxied_app_server(table: &dyn ProcessTable, pid: i32) -> bool {
-    let arguments = table.arguments(pid);
-    arguments.iter().any(|a| a == "app-server")
-        && arguments
-            .iter()
-            .enumerate()
-            .filter_map(|(at, argument)| match argument.strip_prefix("--listen=") {
-                Some(address) => Some(address),
-                None if argument == "--listen" => arguments.get(at + 1).map(String::as_str),
-                None => None,
-            })
-            .any(|address| address == "unix://")
-}
-
-/// The executable of a trusted live Codex of this user to run `app-server
-/// proxy` with: the app-server daemon's own when it runs (its native
-/// binary speaks its proxy protocol), else any. `None` when no Codex runs,
-/// and so no app-server hosts a thread.
-pub fn running_executable(table: &dyn ProcessTable, uid: u32) -> Option<PathBuf> {
-    let mut trust = Trust::default();
-    let mut first = None;
-    for pid in table.all_pids() {
-        if table.process(pid).filter(|p| p.uid == uid).is_none() {
-            continue;
-        }
-        let Some(executable) = table.executable(pid) else {
-            continue;
-        };
-        if !trust.trusted(table, &executable) {
-            continue;
-        }
-        if table.arguments(pid).iter().any(|a| a == "app-server") {
-            return Some(executable);
-        }
-        first.get_or_insert(executable);
-    }
-    first
-}
-
-/// The executable of a trusted live app-server daemon of this user, when one
-/// is running: one `app-server proxy` reaches (`--listen unix://`). A
-/// terminal Codex is not one: its binary may be an older command-line
-/// install that cannot speak the managed daemon's protocol. Nor is a stdio
-/// or custom-socket app-server, which the proxy cannot reach.
-pub fn running_app_server_executable(table: &dyn ProcessTable, uid: u32) -> Option<PathBuf> {
-    let mut trust = Trust::default();
-    for pid in table.all_pids() {
-        if table.process(pid).filter(|p| p.uid == uid).is_none() {
-            continue;
-        }
-        let Some(executable) = table.executable(pid) else {
-            continue;
-        };
-        if trust.trusted(table, &executable) && is_proxied_app_server(table, pid) {
-            return Some(executable);
-        }
-    }
-    None
-}
-
-/// The home a Codex process runs in: its `CODEX_HOME`, else `implicit`
-/// (`~/.codex`). `None` when its environment cannot be read.
-fn process_home(table: &dyn ProcessTable, pid: i32, implicit: &Path) -> Option<PathBuf> {
-    if !table.environment_readable(pid) {
-        return None;
-    }
-    Some(
-        table
-            .environment_var(pid, "CODEX_HOME")
-            // As Codex reads it: untrimmed, empty meaning unset.
-            .filter(|home| !home.is_empty())
-            .map_or_else(|| implicit.to_path_buf(), PathBuf::from),
-    )
-}
-
-/// The trusted app-server daemons of this user `app-server proxy` reaches,
-/// with the home each runs in (`None`: environment unreadable).
-fn proxied_app_servers(
-    table: &dyn ProcessTable,
-    uid: u32,
-    implicit: &Path,
-) -> Vec<(i32, PathBuf, Option<PathBuf>)> {
-    let mut trust = Trust::default();
-    let mut found = Vec::new();
-    for pid in table.all_pids() {
-        if table.process(pid).filter(|p| p.uid == uid).is_none() {
-            continue;
-        }
-        let Some(executable) = table.executable(pid) else {
-            continue;
-        };
-        if trust.trusted(table, &executable) && is_proxied_app_server(table, pid) {
-            found.push((pid, executable, process_home(table, pid, implicit)));
-        }
-    }
-    found
-}
-
-/// The executable of the app-server daemon running in `home`, read from
-/// its environment (`CODEX_HOME`, else `implicit`): the one whose control
-/// socket `app-server proxy` reaches for that home. Another home's daemon
-/// may be another version, so it is not used.
-pub fn running_app_server_in(
-    table: &dyn ProcessTable,
-    uid: u32,
-    home: &Path,
-    implicit: &Path,
-) -> Option<PathBuf> {
-    proxied_app_servers(table, uid, implicit)
-        .into_iter()
-        .find(|(_, _, served)| {
-            served
-                .as_deref()
-                .is_some_and(|served| crate::relay::local::same_codex_home(served, home))
-        })
-        .map(|(_, executable, _)| executable)
-}
-
-/// Why a spawn that chose the login in `home` must not run on an app-server
-/// daemon already up there: one whose environment carries a login override
-/// (`OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`) would run the
-/// thread on that key instead, and one whose environment cannot be read may
-/// be such a daemon. `None` when no daemon runs there, or every one is clean.
-pub fn app_server_login_problem(
-    table: &dyn ProcessTable,
-    uid: u32,
-    home: &Path,
-    implicit: &Path,
-) -> Option<String> {
-    for (pid, _, served) in proxied_app_servers(table, uid, implicit) {
-        let Some(served) = served else {
-            return Some(format!(
-                "a Codex app-server is running whose environment Agent Relay cannot read, so it cannot tell whether it uses the login in {}. Stop Codex's app-server daemon (codex app-server daemon stop), then retry.",
-                home.display()
-            ));
-        };
-        if !crate::relay::local::same_codex_home(&served, home) {
-            continue;
-        }
-        let overrides: Vec<&str> = crate::relay::codex::runner::LOGIN_OVERRIDES
-            .iter()
-            .copied()
-            .filter(|key| {
-                table
-                    .environment_var(pid, key)
-                    .is_some_and(|value| !value.trim().is_empty())
-            })
-            .collect();
-        if !overrides.is_empty() {
-            return Some(format!(
-                "the Codex app-server already running in {} was started with {} set, so the thread would not use that login. Stop Codex's app-server daemon (codex app-server daemon stop), then retry.",
-                home.display(),
-                overrides.join(", ")
-            ));
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -811,6 +517,14 @@ pub(crate) mod tests {
 
     pub fn codex() -> PathBuf {
         PathBuf::from("/opt/codex/bin/codex")
+    }
+
+    pub fn writer(home: &Path, thread: &str) -> PathBuf {
+        let dir = home.join("thread-writer-locks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{thread}.lock"));
+        std::fs::write(&path, b"").unwrap();
+        path
     }
 
     pub fn lock(thread: &str) -> PathBuf {
@@ -975,10 +689,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// A table that counts trust checks.
+    /// A table that counts trust checks and open-file reads.
     struct Counting {
         inner: FakeProcesses,
         checks: Mutex<Vec<PathBuf>>,
+        file_reads: Mutex<Vec<i32>>,
+        deadlines: Mutex<Vec<(i32, Instant)>>,
     }
 
     impl ProcessTable for Counting {
@@ -999,7 +715,17 @@ pub(crate) mod tests {
             self.inner.command_line(pid)
         }
         fn open_files(&self, pid: i32) -> Vec<PathBuf> {
+            self.file_reads.lock().unwrap().push(pid);
             self.inner.open_files(pid)
+        }
+        fn scan_opened_files_before(
+            &self,
+            pid: i32,
+            deadline: Instant,
+        ) -> Result<Vec<crate::relay::process::OpenedFile>, crate::relay::process::OpenFilesError>
+        {
+            self.deadlines.lock().unwrap().push((pid, deadline));
+            self.inner.scan_opened_files_before(pid, deadline)
         }
         fn cwd(&self, pid: i32) -> Option<PathBuf> {
             self.inner.cwd(pid)
@@ -1016,6 +742,8 @@ pub(crate) mod tests {
         let table = Counting {
             inner: trusted_table(),
             checks: Mutex::default(),
+            file_reads: Mutex::default(),
+            deadlines: Mutex::default(),
         };
         table
             .inner
@@ -1928,6 +1656,85 @@ pub(crate) mod tests {
         assert!(!resumed_without_lock(&table, UID, "not-a-thread"));
     }
 
+    #[test]
+    fn pointer_reader_scans_share_one_deadline() {
+        use std::time::Duration;
+
+        let table = Counting {
+            inner: trusted_table(),
+            checks: Mutex::default(),
+            file_reads: Mutex::default(),
+            deadlines: Mutex::default(),
+        };
+        table
+            .inner
+            .insert(600, codex_process(10, &["codex", "resume", OTHER]));
+        table.inner.insert(
+            601,
+            FakeProcess {
+                open_files: vec![lock(SESSION)],
+                ..codex_process(11, &["codex"])
+            },
+        );
+        assert!(!find_pointer_reader(
+            &table,
+            UID,
+            SESSION,
+            Some(Instant::now())
+        ));
+        assert!(table.deadlines.lock().unwrap().is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(find_pointer_reader(&table, UID, SESSION, Some(deadline)));
+        assert_eq!(
+            *table.deadlines.lock().unwrap(),
+            [(600, deadline), (601, deadline)]
+        );
+    }
+
+    #[test]
+    fn a_stuck_pointer_reader_does_not_hold_up_delivery() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        static ACTIVE: AtomicBool = AtomicBool::new(false);
+        let (release, wait) = mpsc::channel();
+        let (started, worker_started) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        assert!(!pointer_reader_before(&ACTIVE, deadline, move |_| {
+            let _ = started.send(());
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            true
+        }));
+        worker_started.recv_timeout(Duration::from_secs(1)).unwrap();
+        // The stalled lookup still holds its slot. Another delivery can
+        // fall back to full text without starting a second lookup.
+        let next_deadline = Instant::now() + Duration::from_secs(5);
+        assert!(!pointer_reader_before(&ACTIVE, next_deadline, |_| true));
+        release.send(()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_probe_reply_client_requires_no_handle_scan() {
+        let table = Counting {
+            inner: trusted_table(),
+            checks: Mutex::default(),
+            file_reads: Mutex::default(),
+            deadlines: Mutex::default(),
+        };
+        table.inner.insert(
+            600,
+            FakeProcess {
+                open_files: vec![lock(SESSION)],
+                ..codex_process(11, &["codex", "resume", SESSION])
+            },
+        );
+        assert!(needs_probe_reply_client(&table, UID, SESSION));
+        assert!(table.file_reads.lock().unwrap().is_empty());
+        assert!(table.checks.lock().unwrap().is_empty());
+    }
+
     // Review (local.rs reply hint): only a Codex that can vouch for its
     // commands makes a reply command possible.
     #[test]
@@ -1944,11 +1751,10 @@ pub(crate) mod tests {
         assert!(reply_capable(&table, UID, SESSION));
         assert!(reply_capable(&table, UID, OTHER));
         assert!(needs_probe_reply_client(&table, UID, SESSION));
-        assert!(!needs_probe_reply_client(
-            &table,
-            UID,
-            "33333333-3333-4333-8333-333333333333"
-        ));
+        assert_eq!(
+            needs_probe_reply_client(&table, UID, "33333333-3333-4333-8333-333333333333"),
+            cfg!(windows)
+        );
         table.insert(600, codex_process(10, &["codex", "app-server"]));
         // A TUI holding just this thread's lock.
         table.insert(
@@ -1967,13 +1773,16 @@ pub(crate) mod tests {
                 ..codex_process(11, &["codex", "resume", SESSION])
             },
         );
-        assert!(!needs_probe_reply_client(&table, UID, SESSION));
+        assert_eq!(
+            needs_probe_reply_client(&table, UID, SESSION),
+            cfg!(windows)
+        );
         assert!(!reply_capable(&table, UID + 1, SESSION));
         assert!(!reply_capable(&table, UID, OTHER));
         // An older Codex without locks, resumed on the thread.
         table.insert(602, codex_process(12, &["codex", "resume", OTHER]));
         assert!(reply_capable(&table, UID, OTHER));
-        assert!(!needs_probe_reply_client(&table, UID, OTHER));
+        assert_eq!(needs_probe_reply_client(&table, UID, OTHER), cfg!(windows));
         // A resume whose process holds another thread's lock cannot vouch.
         table.insert(
             602,
@@ -1984,6 +1793,60 @@ pub(crate) mod tests {
         );
         assert!(!reply_capable(&table, UID, OTHER));
         assert!(!reply_capable(&table, UID, "not-a-thread"));
+    }
+
+    #[test]
+    fn legacy_resume_requires_a_completed_scan_without_writer_locks() {
+        use crate::relay::process::{OpenFilesError, ProcessSnapshot};
+        use std::sync::Arc;
+
+        let cases = [
+            ("timeout", Some(OpenFilesError::TimedOut), vec![], false),
+            ("saturation", Some(OpenFilesError::Saturated), vec![], false),
+            (
+                "unavailable",
+                Some(OpenFilesError::Unavailable),
+                vec![],
+                false,
+            ),
+            ("wrong lock", None, vec![lock(OTHER)], false),
+            ("completed empty scan", None, vec![], true),
+        ];
+        for (case, error, open_files, expected) in cases {
+            let table = Arc::new(trusted_table());
+            table.insert(
+                600,
+                FakeProcess {
+                    open_files,
+                    ..codex_process(10, &["codex", "resume", SESSION])
+                },
+            );
+            if let Some(error) = error {
+                table.open_files_errors.lock().unwrap().insert(600, error);
+            }
+            let paths_first = ProcessSnapshot::new(table.clone());
+            let inodes_first = ProcessSnapshot::new(table);
+            assert_eq!(inodes_first.scan_opened_files(600).err(), error, "{case}");
+            for snapshot in [paths_first, inodes_first] {
+                assert_eq!(
+                    scan_codex_locked_threads(&snapshot, 600).err(),
+                    error,
+                    "{case}"
+                );
+                assert_eq!(reply_capable(&snapshot, UID, SESSION), expected, "{case}");
+                assert_eq!(
+                    resumed_without_lock(&snapshot, UID, SESSION),
+                    expected,
+                    "{case}"
+                );
+                assert_eq!(thread_is_live(&snapshot, UID, SESSION), expected, "{case}");
+                assert_eq!(
+                    open_threads(&snapshot, UID).contains(SESSION),
+                    expected,
+                    "{case}"
+                );
+            }
+        }
     }
 
     // Review (process.rs:208): a command below an `exec` Codex is not an

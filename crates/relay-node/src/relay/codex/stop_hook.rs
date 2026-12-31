@@ -37,12 +37,15 @@
 //! app-server (`hooks/list`, `config/value/write`), and does the same in
 //! every other shared Codex home, each with its own inbox (`homes`).
 
-use serde_json::{json, Map, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod homes;
 mod inbox;
+mod install;
 mod rules;
 pub(crate) mod trust;
 
@@ -63,18 +66,44 @@ pub const HELD: &str = "Waiting — handed over when the Conductor chat's turn e
 /// The Codex hook events the hook runs for, as `hooks.json` names them.
 /// At SessionStart it gives the session its Agent Relay preamble
 /// (`hosted_mcp::codex_preamble`). At PreToolUse, it hands
-/// `request_user_input` to question escalation (`relay::question`) and gives
+/// Codex's question tools (`QUESTION_TOOLS`) to question escalation
+/// (`relay::question`) and gives
 /// Desktop the active chat's first Relay MCP `join_relay` call.
 const EVENTS: [&str; 4] = ["Stop", "PostToolUse", "SessionStart", QUESTION_EVENT];
 
 /// The event the question hook runs at, as `hooks.json` names it.
 pub const QUESTION_EVENT: &str = "PreToolUse";
 
-/// Codex's ask-the-user tool, checked as an exact name by question escalation. Codex
-/// 0.154 runs PreToolUse for every function tool, this one included, and a
-/// deny reaches the model as the tool's result instead of the dialog.
-pub const QUESTION_TOOL: &str = "request_user_input";
-pub const PRETOOL_MATCHER: &str = "^(request_user_input|mcp__agent[-_]relay__join_relay)$";
+/// Codex's ask-the-user tools, checked as exact names by question escalation.
+/// Codex 0.154 runs PreToolUse for every function tool, these included, and
+/// a deny reaches the model as the tool's result instead of the dialog.
+/// Codex 0.180 gives the model `request_user_input_async` in its place: it
+/// posts the question as an `agentMessage` item, returns `{"accepted":true}`
+/// at once and raises no `item/tool/requestUserInput`, so only this hook can
+/// hand its question to the owner's inbox.
+pub const QUESTION_TOOLS: [&str; 2] = ["request_user_input", "request_user_input_async"];
+/// The PreToolUse matcher's question part, covering both `QUESTION_TOOLS`.
+const QUESTION_MATCHER: &str = "request_user_input(_async)?";
+/// The PreToolUse matcher for the stock `agent-relay` MCP entry; a profile's
+/// entry gets its own (`CodexStopHookSettings::entry`).
+#[cfg(test)]
+const PRETOOL_MATCHER: &str = "^(request_user_input(_async)?|mcp__agent[-_]relay__join_relay)$";
+
+/// Whether this tool is the hosted join for this build's MCP entry. Codex can
+/// spell the hyphens in an MCP entry name as underscores in its tool names.
+pub fn is_join_tool(server: &str, tool: &str) -> bool {
+    let Some(name) = tool
+        .strip_prefix("mcp__")
+        .and_then(|tool| tool.strip_suffix("__join_relay"))
+    else {
+        return false;
+    };
+    name.len() == server.len()
+        && name
+            .bytes()
+            .zip(server.bytes())
+            .all(|(actual, expected)| actual == expected || (expected == b'-' && actual == b'_'))
+}
 
 /// How long Codex waits for the question hook, in seconds: past the hook
 /// client's own wait (`cli::codex_stop_hook`, 25 s), which is past the
@@ -150,6 +179,7 @@ pub struct CodexStopHookSettings {
     codex_home: PathBuf,
     /// The shell command the hook runs.
     command: String,
+    mcp_server: String,
     inbox: std::sync::Arc<StopHookInbox>,
     trust: Trust,
     /// Refreshes and verifies an already-running owner after disk approval.
@@ -178,7 +208,7 @@ pub struct CodexStopHookSettings {
 impl CodexStopHookSettings {
     /// `codex` is the Codex the core found (`CodexConfig::executable`),
     /// whose app-server trusts the hook when Conductor bundles none.
-    pub fn new(
+    pub(crate) fn new(
         codex_home: PathBuf,
         command: String,
         codex: Option<PathBuf>,
@@ -188,6 +218,7 @@ impl CodexStopHookSettings {
         CodexStopHookSettings {
             codex_home,
             command,
+            mcp_server: crate::relay::hosted_mcp::MCP.into(),
             inbox,
             trust: std::sync::Arc::new(move |home, command| {
                 trust::with_app_server(home, command, codex.as_deref())
@@ -205,6 +236,12 @@ impl CodexStopHookSettings {
         }
     }
 
+    /// Restricts hosted joins to the MCP entry written for this build.
+    pub(crate) fn with_mcp_server(mut self, server: String) -> Self {
+        self.mcp_server = server;
+        self
+    }
+
     /// Also writes [`SandboxRules`] while the hook is on.
     pub fn with_sandbox_rules(mut self, rules: SandboxRules) -> Self {
         self.sandbox = Some(rules);
@@ -212,7 +249,7 @@ impl CodexStopHookSettings {
     }
 
     /// Names the probe in the rules by `alias` when its path needs quoting.
-    pub fn with_probe_alias(
+    pub(crate) fn with_probe_alias(
         mut self,
         alias: std::sync::Arc<crate::relay::probe_alias::ProbeAlias>,
     ) -> Self {
@@ -268,422 +305,6 @@ impl CodexStopHookSettings {
     ) -> Self {
         self.untrust = std::sync::Arc::new(untrust);
         self
-    }
-
-    fn development(&self) -> bool {
-        self.command.trim_end().ends_with(" --dev")
-    }
-
-    /// The names the sandbox rules may have, in order: `agent-relay.rules`,
-    /// then `agent-relay-2.rules` and on when a file of the person's holds
-    /// the name (`agent-relay-dev…` for Agent Relay Dev). A profile build
-    /// has its own, `agent-relay.<id>.rules` then `agent-relay.<id>.2.rules`
-    /// and on: an id has no `.`, so no build's names are another's, and a
-    /// build rewrites or removes only rules files under its own names.
-    fn rules_files(&self) -> Vec<PathBuf> {
-        let (stem, separator) = match crate::relay::hook_owner::owner(&self.command).0 {
-            crate::relay::hook_owner::Owner::Development => ("agent-relay-dev".to_string(), '-'),
-            crate::relay::hook_owner::Owner::Profile(id) => (format!("agent-relay.{id}"), '.'),
-            _ => ("agent-relay".to_string(), '-'),
-        };
-        let folder = self.codex_home.join("rules");
-        std::iter::once(folder.join(format!("{stem}.rules")))
-            .chain((2..=RULES_NAMES).map(|n| folder.join(format!("{stem}{separator}{n}.rules"))))
-            .collect()
-    }
-
-    fn config_file(&self) -> PathBuf {
-        self.codex_home.join("config.toml")
-    }
-
-    fn config_marker(&self) -> Option<PathBuf> {
-        let name = if self.development() {
-            format!("{CONFIG_CREATED}.dev")
-        } else {
-            CONFIG_CREATED.to_string()
-        };
-        self.state_dir.as_ref().map(|dir| dir.join(name))
-    }
-
-    /// Writes the sandbox rules, unless they are already there as written.
-    /// A file of that name that is not Agent Relay's is left alone.
-    fn write_rules(&self) -> Result<(), String> {
-        let Some(rules) = &self.sandbox else {
-            return Ok(());
-        };
-        let rules = match &self.alias {
-            Some(alias) => SandboxRules {
-                probe: alias.acquire(crate::relay::probe_alias::User::Codex),
-                socket: rules.socket.clone(),
-            },
-            None => rules.clone(),
-        };
-        let text = rules.text();
-        // Agent Relay's own file, else the first free name: a file of the
-        // person's is never rewritten, and never leaves the hook on without
-        // the rules that let its replies out of the sandbox. Every other
-        // file of Agent Relay's (an older build's rules, which may allow
-        // more) goes.
-        let mut ours = Vec::new();
-        let mut current = None;
-        let mut free = None;
-        for path in self.rules_files() {
-            match std::fs::symlink_metadata(&path) {
-                // Free only when nothing is there at all: a link, dangling
-                // or not, is the person's and never replaced.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    free.get_or_insert(path);
-                    continue;
-                }
-                // Codex reads only a plain rules file, and Agent Relay
-                // writes nothing else.
-                Ok(metadata) if metadata.file_type().is_file() => {}
-                _ => continue,
-            }
-            match std::fs::read_to_string(&path) {
-                Ok(written) if written == text && current.is_none() => current = Some(path),
-                Ok(written) if written.starts_with(RULES_HEADER) => ours.push(path),
-                _ => {}
-            }
-        }
-        let path = match current {
-            Some(path) => path,
-            None => {
-                let path = match ours.first() {
-                    Some(_) => ours.remove(0),
-                    None => free.ok_or_else(|| {
-                        "~/.codex/rules has no free name for Agent Relay's sandbox rules."
-                            .to_string()
-                    })?,
-                };
-                crate::relay::claude_settings::write_keeping_file(
-                    &path,
-                    None,
-                    text.as_bytes(),
-                    BACKUP_SUFFIX,
-                    0o644,
-                )
-                .map_err(|_| "~/.codex/rules cannot be written.".to_string())?;
-                path
-            }
-        };
-        for stale in ours.into_iter().filter(|stale| *stale != path) {
-            match std::fs::remove_file(&stale) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err("~/.codex/rules has an older Agent Relay rules file that cannot be removed.".into());
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Removes Agent Relay's rules file, and the `rules` folder when that
-    /// leaves it empty.
-    ///
-    /// A rules file that cannot be removed is an error, so turning the hook
-    /// off can be tried again once the folder is writable.
-    fn remove_rules(&self) -> Result<(), String> {
-        let mut removed = false;
-        for path in self.rules_files() {
-            // Agent Relay writes a plain file; a link is the person's.
-            let ours = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
-                && std::fs::read_to_string(&path).is_ok_and(|text| text.starts_with(RULES_HEADER));
-            if !ours {
-                continue;
-            }
-            match std::fs::remove_file(&path) {
-                Ok(()) => removed = true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    return Err(format!("~/.codex/rules/{name} cannot be removed."));
-                }
-            }
-        }
-        if removed {
-            // Only an empty folder goes; anything else in it stays.
-            let _ = std::fs::remove_dir(self.codex_home.join("rules"));
-        }
-        Ok(())
-    }
-
-    /// Removes `config.toml` when trusting the hook created it and nothing
-    /// is in it now.
-    fn tidy_config(&self) {
-        let Some(marker) = self.config_marker() else {
-            return;
-        };
-        if !marker.exists() {
-            return;
-        }
-        let config = self.config_file();
-        match std::fs::read_to_string(&config) {
-            Ok(text) if text.trim().is_empty() => {
-                if std::fs::remove_file(&config).is_ok() {
-                    let _ = std::fs::remove_file(&marker);
-                }
-            }
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {}
-            // Gone already, or the person's own settings are in it now.
-            _ => {
-                let _ = std::fs::remove_file(&marker);
-            }
-        }
-    }
-
-    fn hooks_file(&self) -> PathBuf {
-        self.codex_home.join("hooks.json")
-    }
-
-    /// Whether Codex has a home here: only then is there a session this
-    /// hook could help.
-    pub fn applies(&self) -> bool {
-        self.codex_home.is_dir()
-    }
-
-    fn read(&self) -> Result<Value, String> {
-        match std::fs::read(self.hooks_file()) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| "~/.codex/hooks.json is not valid JSON.".to_string()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-            Err(_) => Err("~/.codex/hooks.json cannot be read.".into()),
-        }
-    }
-
-    /// Writes `value` atomically, keeping the file's mode. With `backup`,
-    /// the first time a copy of the file as the person had it goes beside
-    /// it, so taking the hook out can put that back byte for byte; a file
-    /// that already holds this hook is never the person's own copy.
-    fn write(&self, value: &Value, backup: bool) -> Result<(), String> {
-        let path = crate::relay::claude_settings::resolve_symlinks(&self.hooks_file());
-        let existing = std::fs::read(&path).ok().filter(|existing| {
-            backup
-                && serde_json::from_slice::<Value>(existing)
-                    .is_ok_and(|value| !self.holds_ours(&value))
-        });
-        let mut bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
-        bytes.push(b'\n');
-        write_hooks(&path, existing.as_deref(), &bytes)
-    }
-
-    /// Whether `value` holds this build's hook for any event.
-    fn holds_ours(&self, value: &Value) -> bool {
-        value["hooks"].as_object().is_some_and(|hooks| {
-            hooks.values().any(|groups| {
-                groups
-                    .as_array()
-                    .is_some_and(|groups| !self.our_commands(groups).is_empty())
-            })
-        })
-    }
-
-    /// `value` with this build's hooks taken out, and each event they
-    /// leave with no hooks; whether anything changed.
-    fn without_ours(&self, mut value: Value) -> (Value, bool) {
-        let mut changed = false;
-        if let Some(hooks) = value["hooks"].as_object_mut() {
-            for event in EVENTS {
-                let Some(groups) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
-                    continue;
-                };
-                if self.take_out(groups) {
-                    changed = true;
-                    // An event left with no hooks is as if it were absent.
-                    if groups.is_empty() {
-                        hooks.remove(event);
-                    }
-                }
-            }
-        }
-        (value, changed)
-    }
-
-    /// Whether `command` is this build's hook, in any version: Agent Relay,
-    /// Agent Relay Dev (`--dev`) and each profile build (`--profile=<id>
-    /// --socket <its session socket>`, matched by its id) have their own
-    /// (`hook_owner`). Every unmarked hook
-    /// is Agent Relay's slot, so one a profile build released before the
-    /// marker wrote is taken back by Agent Relay and never by a profile.
-    fn is_ours(&self, command: &str) -> bool {
-        crate::relay::hook_owner::same_build(command, &self.command, |body| {
-            body.contains(SUBCOMMAND)
-        })
-    }
-
-    fn our_commands<'a>(&self, groups: &'a [Value]) -> Vec<&'a str> {
-        groups
-            .iter()
-            .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-            .filter_map(|hook| hook["command"].as_str())
-            .filter(|command| self.is_ours(command))
-            .collect()
-    }
-
-    /// Removes this build's hooks from `groups`, and any group that held only
-    /// them; others' hooks stay where they are. Whether anything changed.
-    fn take_out(&self, groups: &mut Vec<Value>) -> bool {
-        let before = groups.clone();
-        for group in groups.iter_mut() {
-            if let Some(hooks) = group["hooks"].as_array_mut() {
-                hooks.retain(|hook| !hook["command"].as_str().is_some_and(|c| self.is_ours(c)));
-            }
-        }
-        groups.retain(|group| {
-            group["hooks"]
-                .as_array()
-                .is_none_or(|hooks| !hooks.is_empty())
-        });
-        *groups != before
-    }
-
-    /// The group the hook adds for `event`: its PreToolUse matcher covers the
-    /// question tool and the managed Relay MCP join, with a longer timeout.
-    fn entry(&self, event: &str) -> Value {
-        if event == QUESTION_EVENT {
-            return json!({"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command",
-                "command": self.command, "timeout": QUESTION_TIMEOUT_SECS}]});
-        }
-        json!({"hooks": [{"type": "command", "command": self.command, "timeout": HOOK_TIMEOUT_SECS}]})
-    }
-
-    /// Whether this build's hook is in the file, for either event: an
-    /// older copy for Stop alone is on, and brought up to date.
-    pub fn hook_enabled(&self) -> bool {
-        self.read().is_ok_and(|value| {
-            EVENTS.iter().any(|event| {
-                value["hooks"][*event]
-                    .as_array()
-                    .is_some_and(|groups| !self.our_commands(groups).is_empty())
-            })
-        })
-    }
-
-    /// Whether every event holds this build's current hook, once.
-    fn current(&self) -> bool {
-        self.read().is_ok_and(|value| {
-            EVENTS.iter().all(|event| {
-                value["hooks"][*event].as_array().is_some_and(|groups| {
-                    groups.contains(&self.entry(event)) && self.our_commands(groups).len() == 1
-                })
-            })
-        })
-    }
-
-    /// Adds the hook for each event as a group of its own, or brings an
-    /// older copy up to date, and trusts it.
-    fn install(&self) -> Result<(), String> {
-        let mut value = self.read()?;
-        if !value.is_object() {
-            return Err("~/.codex/hooks.json is not a JSON object.".into());
-        }
-        let hooks = value
-            .as_object_mut()
-            .expect("an object")
-            .entry("hooks")
-            .or_insert_with(|| json!({}));
-        let Some(hooks) = hooks.as_object_mut() else {
-            return Err("~/.codex/hooks.json has a `hooks` that is not an object.".into());
-        };
-        let mut changed = false;
-        for event in EVENTS {
-            let entry = self.entry(event);
-            let groups = hooks.entry(event).or_insert_with(|| json!([]));
-            let Some(groups) = groups.as_array_mut() else {
-                return Err(format!(
-                    "~/.codex/hooks.json has a `{event}` that is not a list."
-                ));
-            };
-            let current = groups.contains(&entry) && self.our_commands(groups).len() == 1;
-            if !current {
-                self.take_out(groups);
-                groups.push(entry);
-                changed = true;
-            }
-        }
-        if changed {
-            self.write(&value, true)?;
-        }
-        self.write_rules()?;
-        let config_existed = std::fs::symlink_metadata(self.config_file()).is_ok();
-        (self.trust)(&self.codex_home, &self.command)?;
-        if !config_existed && self.config_file().exists() {
-            if let Some(marker) = self.config_marker() {
-                if let Some(folder) = marker.parent() {
-                    let _ = crate::platform::fs::create_private_dir_all(folder);
-                }
-                let _ = std::fs::write(marker, b"");
-            }
-        }
-        (self.live_refresh)(&self.codex_home, &self.command)?;
-        Ok(())
-    }
-
-    /// Takes the hook out of `hooks.json`, its trust out of `config.toml`
-    /// and the sandbox rules out of `rules`, leaving the Codex home as it
-    /// was before the hook was added: a `hooks.json` the hook created is
-    /// removed once it holds nothing else, the person's own is put back
-    /// byte for byte when they have not changed it since, and only the
-    /// trust entries for this hook are taken out.
-    ///
-    /// A `hooks.json` that cannot be read or parsed is an error, not an
-    /// absent hook: the hook may still be in it, so nothing else is taken
-    /// out and the setting stays on for another try.
-    fn remove(&self) -> Result<(), String> {
-        if self.holds_ours(&self.read()?) {
-            (self.untrust)(&self.codex_home, &self.command, &mut || {
-                self.take_out_of_file()
-            })?;
-        }
-        self.remove_rules()?;
-        self.release_alias();
-        self.tidy_config();
-        Ok(())
-    }
-
-    /// Takes this build's hook out of `hooks.json`; see [`Self::remove`].
-    fn take_out_of_file(&self) -> Result<(), String> {
-        let (value, changed) = self.without_ours(self.read()?);
-        if !changed {
-            return Ok(());
-        }
-        let path = crate::relay::claude_settings::resolve_symlinks(&self.hooks_file());
-        let mut backup = path.clone().into_os_string();
-        backup.push(BACKUP_SUFFIX);
-        let backup = PathBuf::from(backup);
-        let mut keep_file = false;
-        if let Ok(original) = std::fs::read(&backup) {
-            match serde_json::from_slice::<Value>(&original) {
-                // The person's file as it was, unchanged since: it goes
-                // back exactly, and the copy is no longer needed.
-                Ok(saved)
-                    if !self.holds_ours(&saved)
-                        && without_empty(&saved) == without_empty(&value) =>
-                {
-                    write_hooks(&path, None, &original)?;
-                    let _ = std::fs::remove_file(&backup);
-                    return Ok(());
-                }
-                // An earlier build copied a file that already held this
-                // hook: the copy has nothing the file does not.
-                Ok(saved)
-                    if self.holds_ours(&saved) && self.without_ours(saved.clone()).0 == value =>
-                {
-                    let _ = std::fs::remove_file(&backup);
-                }
-                // The person changed the file since: theirs stays, and so
-                // does the copy.
-                _ => keep_file = true,
-            }
-        }
-        if !keep_file && is_empty_hooks(&value) {
-            return match std::fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(_) => Err("~/.codex/hooks.json cannot be removed.".into()),
-            };
-        }
-        self.write(&value, false)
     }
 
     /// At an Agent Relay Dev start, which skips [`Self::refresh`]: keeps the
@@ -1220,6 +841,50 @@ mod tests {
         for event in ["Stop", "PostToolUse", "SessionStart"] {
             assert!(value["hooks"].get(event).is_none(), "{event}");
         }
+    }
+
+    /// Codex 0.180 asks with `request_user_input_async`: an install whose
+    /// PreToolUse matcher names only `request_user_input` (as every build
+    /// before this one wrote it) is not current, and a refresh rewrites the
+    /// group with the matcher covering both and trusts it again, so the new
+    /// hash Codex computes for it is approved.
+    #[test]
+    fn an_install_matching_only_the_sync_question_tool_is_brought_up_to_date() {
+        assert_eq!(
+            PRETOOL_MATCHER,
+            "^(request_user_input(_async)?|mcp__agent[-_]relay__join_relay)$"
+        );
+        assert_eq!(
+            QUESTION_TOOLS,
+            ["request_user_input", "request_user_input_async"]
+        );
+        let home = tempfile::tempdir().unwrap();
+        let codex = home.path().join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        let entry = json!({"hooks": [{"type": "command", "command": ours(), "timeout": 10}]});
+        let old = json!({"matcher": "^(request_user_input|mcp__agent[-_]relay__join_relay)$",
+            "hooks": [{"type": "command", "command": ours(), "timeout": 30}]});
+        let earlier = json!({"hooks": {
+            "Stop": [entry], "PostToolUse": [entry], "SessionStart": [entry],
+            "PreToolUse": [old],
+        }});
+        std::fs::write(
+            codex.join("hooks.json"),
+            serde_json::to_vec_pretty(&earlier).unwrap(),
+        )
+        .unwrap();
+        let (settings, trusted, _inbox) = settings(home.path());
+        assert!(!settings.current(), "the sync-only matcher is not current");
+        settings.refresh();
+        let value: Value =
+            serde_json::from_slice(&std::fs::read(codex.join("hooks.json")).unwrap()).unwrap();
+        assert_eq!(
+            value["hooks"][QUESTION_EVENT],
+            json!([{"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command",
+                "command": ours(), "timeout": 30}]}])
+        );
+        assert_eq!(trusted.lock().unwrap().as_slice(), [ours()]);
+        assert!(settings.current());
     }
 
     /// The question hook waits longer than the hook client, which waits
@@ -1988,6 +1653,82 @@ mod tests {
         let value = json!({"hooks": {"Stop": hooks, "PostToolUse": hooks, "SessionStart": hooks,
             QUESTION_EVENT: questions}});
         std::fs::write(home.join(".codex/hooks.json"), value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn refresh_gives_stock_and_profile_joins_separate_hooks() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let commands = build_commands();
+        let stock = settings_for(home.path(), commands[0].clone());
+        let alpha = settings_for(home.path(), commands[2].clone())
+            .with_mcp_server("agent-relay-alpha".into());
+        write_every_event(home.path(), &[commands[0].clone(), commands[2].clone()]);
+
+        stock.install().unwrap();
+        alpha.install().unwrap();
+        assert!(stock.current());
+        assert!(alpha.current());
+        let value = alpha.read().unwrap();
+        let groups = value["hooks"][QUESTION_EVENT].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["matcher"], PRETOOL_MATCHER);
+        assert_eq!(
+            groups[1]["matcher"],
+            "^(request_user_input(_async)?|mcp__agent[-_]relay[-_]alpha__join_relay)$"
+        );
+        for (tool, stock, alpha) in [
+            ("mcp__agent_relay__join_relay", true, false),
+            ("mcp__agent-relay-alpha__join_relay", false, true),
+            ("mcp__agent_relay_alpha__join_relay", false, true),
+            ("mcp__agent_relay_alpha__send_relay_message", false, false),
+            ("mcp__agent_relay_sessions__join_relay", false, false),
+        ] {
+            assert_eq!(is_join_tool("agent-relay", tool), stock, "{tool}");
+            assert_eq!(is_join_tool("agent-relay-alpha", tool), alpha, "{tool}");
+        }
+    }
+
+    #[test]
+    fn refreshing_a_dotted_profile_replaces_its_old_join_matcher() {
+        use crate::relay::{daemon::Config, hosted_mcp, outbound::Build, paths::CorePaths};
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let config = Config {
+            home: home.into(),
+            app_data_dir: home.join("com.agentrelay.desktop.acme.eu"),
+            paths: CorePaths::for_socket(home.join("core.com.agentrelay.desktop.acme.eu.sock"))
+                .unwrap(),
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "test".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        let commands = build_commands();
+        let command = CodexStopHookSettings::command_for_build(
+            &home.join("probe"),
+            &Build::of(&config.app_data_dir),
+            Path::new("/run/agent-relay-acme/relay.sock"),
+        );
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        write_every_event(home, &[commands[0].clone(), command.clone()]);
+        let settings = settings_for(home, command).with_mcp_server(hosted_mcp::server_for(&config));
+
+        settings.refresh();
+
+        assert!(settings.current());
+        let hooks = settings.read().unwrap();
+        let groups = hooks["hooks"][QUESTION_EVENT].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["matcher"], PRETOOL_MATCHER);
+        // This is the name the Desktop MCP installer writes for acme.eu.
+        assert_eq!(
+            groups[1]["matcher"],
+            "^(request_user_input(_async)?|mcp__agent[-_]relay[-_]6a5e7a0e28ce__join_relay)$"
+        );
     }
 
     // Agent Relay, Agent Relay Dev and two profile builds share

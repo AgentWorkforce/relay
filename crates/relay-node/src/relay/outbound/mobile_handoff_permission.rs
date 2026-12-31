@@ -69,7 +69,11 @@ impl Outbound {
         request: &Request,
         stream: &mut CoreStream,
     ) -> Option<Result<Value, OutboundError>> {
-        if request.method == "GET" && request.path == super::mobile_handoff::WATCH {
+        // With an Aside claim, `handle` refuses it as any other route.
+        if request.method == "GET"
+            && request.path == super::mobile_handoff::WATCH
+            && request.header(super::ASIDE_SESSION_HEADER).is_none()
+        {
             self.mobile_handoff_watch(pid, uid, stream).await;
             return None;
         }

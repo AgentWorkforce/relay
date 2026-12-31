@@ -1,0 +1,10 @@
+{
+  "number": 2568,
+  "title": "fix(relay-node): start OpenCode spawns on nodes that launch OpenCode through a shim",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-25T14:53:54Z",
+  "mergeCommit": "82c8f5697a5b78d1605a7459c633842564d5ac90",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

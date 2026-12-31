@@ -33,8 +33,10 @@ pub(crate) const CREATE_BREAKAWAY_FROM_JOB: u32 =
 pub fn terminate(pid: u32) {
     #[cfg(unix)]
     {
-        // SAFETY: `kill` takes plain integers and touches no memory.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as libc::pid_t),
+            nix::sys::signal::Signal::SIGTERM,
+        );
     }
     #[cfg(windows)]
     windows::terminate(pid);
@@ -44,8 +46,10 @@ pub fn terminate(pid: u32) {
 pub fn kill(pid: u32) {
     #[cfg(unix)]
     {
-        // SAFETY: `kill` takes plain integers and touches no memory.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as libc::pid_t),
+            nix::sys::signal::Signal::SIGKILL,
+        );
     }
     #[cfg(windows)]
     windows::terminate(pid);
@@ -60,9 +64,10 @@ pub fn exists(pid: i32) -> bool {
     }
     #[cfg(unix)]
     {
-        // SAFETY: signal 0 checks for existence and delivers nothing.
-        let alive = unsafe { libc::kill(pid, 0) == 0 };
-        alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        matches!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Ok(()) | Err(nix::errno::Errno::EPERM)
+        )
     }
     #[cfg(windows)]
     {
@@ -218,8 +223,10 @@ impl Group {
     pub fn terminate(&self) {
         #[cfg(unix)]
         {
-            // SAFETY: signalling a process group this core created.
-            unsafe { libc::kill(-self.leader, libc::SIGTERM) };
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(-self.leader),
+                nix::sys::signal::Signal::SIGTERM,
+            );
         }
         #[cfg(windows)]
         self.job.terminate();
@@ -229,8 +236,10 @@ impl Group {
     pub fn kill(&self) {
         #[cfg(unix)]
         {
-            // SAFETY: as in `terminate`.
-            unsafe { libc::kill(-self.leader, libc::SIGKILL) };
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(-self.leader),
+                nix::sys::signal::Signal::SIGKILL,
+            );
         }
         #[cfg(windows)]
         self.job.terminate();

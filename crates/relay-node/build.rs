@@ -36,6 +36,23 @@ fn git_path(name: &str) -> Option<PathBuf> {
     Some(base.join(path))
 }
 
+/// 8 MB of stack for a Windows program's main thread, as on macOS and Linux;
+/// the default there is 1 MB. Without optimization the function clap derives to
+/// list every `RelayCommands` subcommand keeps each one on its stack: a frame of
+/// over 1 MB in one generated function, so there is no value here to box. Only
+/// the main thread reads the command line.
+fn main_stack() {
+    const BYTES: usize = 8 * 1024 * 1024;
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:{BYTES}");
+    } else {
+        println!("cargo:rustc-link-arg-bins=-Wl,--stack,{BYTES}");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=AGENT_RELAY_PROBE_VERSION");
     println!("cargo:rerun-if-env-changed=AGENT_RELAY_PROBE_BASE_VERSION");
@@ -46,6 +63,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build_site.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=build_version.rs");
+    main_stack();
     // The revision depends on HEAD and its ref, not the staging index.
     // Resolve through git so linked worktrees also track their own HEAD.
     if let Some(path) = git_path("HEAD") {

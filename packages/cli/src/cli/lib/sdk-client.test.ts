@@ -501,7 +501,7 @@ describe('sdk client option resolution', () => {
       workspaceKey: 'rk_live_fresh',
       env: { AGENT_RELAY_HOME: dir },
     });
-    writeProjectWorkspaceKey(projectDataDir(), 'rk_live_concurrent', {
+    writeProjectWorkspaceKey(projectDataDir(), 'rk_live_concurrent_pin', {
       workspaceId: 'rw_concurrent',
       enrolledNodeId: 'node_concurrent',
     });
@@ -515,7 +515,7 @@ describe('sdk client option resolution', () => {
       })
     ).toBe(false);
     expect(readProjectWorkspaceSession(projectDataDir())).toEqual({
-      workspaceKey: 'rk_live_concurrent',
+      workspaceKey: 'rk_live_concurrent_pin',
       workspaceId: 'rw_concurrent',
       enrolledNodeId: 'node_concurrent',
     });

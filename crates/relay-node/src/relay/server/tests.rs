@@ -3,6 +3,7 @@ use crate::relay::contract::{Availability, Done, Method, MethodSpec, NoParams};
 use crate::relay::daemon::{Config, MethodExtension, Plugins};
 use crate::relay::delivery::DeliveryTiming;
 use crate::relay::paths::CorePaths;
+use crate::relay::protocol::BRIDGE_VERSION;
 use crate::relay::push::PushTiming;
 use futures_util::future::BoxFuture;
 use serde_json::json;

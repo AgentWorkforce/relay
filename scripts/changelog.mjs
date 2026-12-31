@@ -25,6 +25,8 @@ const day = (timestamp) => timestamp.slice(0, 10);
 const descending = (a, b) => (a < b ? 1 : a > b ? -1 : 0);
 const prName = (entry) => `pr-${day(entry.mergedAt)}-${entry.number}.json`;
 const releaseName = (version) => `release-${version}.json`;
+// The frozen cutover notes already describe these pull requests.
+const legacyPullRequests = new Set(read('legacy-cutover').trim().split(/\s+/).filter(Boolean).map(Number));
 
 const github = (...args) =>
   execFileSync('gh', ['api', ...args], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
@@ -216,13 +218,20 @@ function formatBody(seed, entries) {
 
 function visibleEntries(entries) {
   return entries
-    .filter(({ visible }) => visible)
+    .filter(({ number, visible }) => visible && !legacyPullRequests.has(number))
     .sort((a, b) => descending(a.mergedAt, b.mergedAt) || b.number - a.number);
 }
 
 function renderChangelog() {
   const { entries, releases } = loadRecords();
-  const legacy = read('legacy.md');
+  const original = read('legacy.md');
+  const unreleasedAt = original.indexOf('## [Unreleased');
+  const releasesAt = original.indexOf('\n## [', unreleasedAt + 1) + 1;
+  if (unreleasedAt < 0 || releasesAt === 0) throw new Error('Missing sections in the legacy changelog');
+  // The original snapshot predates 18.22.0. Replace its pending section with the
+  // notes as they stood at cutover: the pending section, then 18.22.0.
+  const legacy =
+    original.slice(0, unreleasedAt) + read('legacy-cutover.md') + '\n' + original.slice(releasesAt);
   const pending = /^## \[Unreleased(?: - (Patch|Minor|Major))?\]\n\n([\s\S]*?)(?=^## \[|(?![\s\S]))/m.exec(
     legacy
   );

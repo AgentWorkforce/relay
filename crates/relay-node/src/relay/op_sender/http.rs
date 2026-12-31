@@ -159,7 +159,7 @@ impl Client {
         body: &impl serde::Serialize,
         expected: &[u16],
     ) -> Result<serde_json::Map<String, Value>, TransportError> {
-        let bytes = serde_json::to_vec(body).expect("request always serializes");
+        let bytes = serde_json::to_vec(body).map_err(|_| TransportError::Unavailable)?;
         self.post(path, &bytes, &[], expected)
     }
 }
@@ -344,6 +344,24 @@ pub enum SendError {
     Storage,
 }
 
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SendError::Unconfigured => "OP sending is not configured for this actor",
+            SendError::Proof(error) => return error.fmt(f),
+            SendError::Refused(refusal) => return write!(f, "the Engine refused: {refusal}"),
+            SendError::NotAccepted => "the message was not accepted; it may be sent again",
+            SendError::InDoubt => "whether the message was accepted is unknown",
+            SendError::OriginalUnavailable => "the original message was accepted, then deleted",
+            SendError::LifecyclePending => "an OP sender enrollment operation is pending",
+            SendError::Busy => "another call is working on this OP sender",
+            SendError::Storage => "OP sender state could not be read or made durable",
+        })
+    }
+}
+
+impl std::error::Error for SendError {}
+
 impl ProtectedSend {
     /// Freezes a send for `agent` (Core-local id) from its stored
     /// incarnation and key, under the actor's lock and after settling its
@@ -394,7 +412,7 @@ impl ProtectedSend {
         if key.public_key() != incarnation.runtime_public_key {
             return Err(SendError::Unconfigured);
         }
-        let bytes = serde_json::to_vec(body).expect("body always serializes");
+        let bytes = body.to_string().into_bytes();
         let intent = Intent::new(
             &incarnation.workspace_id,
             &incarnation.agent_id,

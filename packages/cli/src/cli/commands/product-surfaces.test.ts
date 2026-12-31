@@ -482,10 +482,10 @@ describe('process stderr redaction', () => {
     // would otherwise leak the secret, because it writes through the injected
     // sink and so bypasses commander's own redaction.
     const output = await runWithRealIo((io) => {
-      io.stderr('error: unknown option --api-key=rk_live_0123456789abcdef\n');
+      io.stderr('error: unknown option --api-key=rk_live_fixture_key_abcdef\n');
     });
 
-    expect(output).not.toContain('rk_live_0123456789abcdef');
+    expect(output).not.toContain('rk_live_fixture_key_abcdef');
     expect(output).toContain('rk_live_…cdef');
   });
 

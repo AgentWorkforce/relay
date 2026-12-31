@@ -212,6 +212,60 @@ pub fn parse_link(raw: &str) -> Result<DeepLink, LinkError> {
     parse_link_for(raw, built_in_url_scheme(), built_in_site_url())
 }
 
+fn parse_connect_link(site: &str, pairs: &[(String, String)]) -> Result<DeepLink, LinkError> {
+    let mut values: std::collections::HashMap<&str, &str> = Default::default();
+    for (key, value) in pairs {
+        let key = key.as_str();
+        if !["site", "account", "workspace"].contains(&key)
+            || values.insert(key, value.as_str()).is_some()
+        {
+            return Err(LinkError::NotALink);
+        }
+    }
+    let linked = values.get("site").ok_or(LinkError::NotALink)?;
+    this_site(site, linked)?;
+    let account = values
+        .get("account")
+        .filter(|v| valid_id(v))
+        .ok_or(LinkError::NotALink)?;
+    let workspace = values
+        .get("workspace")
+        .filter(|v| valid_id(v))
+        .ok_or(LinkError::NotALink)?;
+    Ok(DeepLink::Connect {
+        site_url: site.into(),
+        account_id: account.to_string(),
+        workspace_id: workspace.to_string(),
+    })
+}
+
+fn parse_message_link(site: &str, pairs: &[(String, String)]) -> Result<DeepLink, LinkError> {
+    let mut to = None;
+    let mut linked = None;
+    for (key, value) in pairs {
+        let slot = match key.as_str() {
+            "to" => &mut to,
+            // A dashboard's message link names its site as its connect link
+            // does, so a build for another site says so instead of messaging
+            // the wrong one.
+            "site" => &mut linked,
+            _ => return Err(LinkError::NotALink),
+        };
+        if slot.replace(value.as_str()).is_some() {
+            return Err(LinkError::NotALink);
+        }
+    }
+    if let Some(linked) = linked {
+        this_site(site, linked)?;
+    }
+    let to = to.ok_or(LinkError::NotALink)?;
+    let endpoint = Endpoint::parse(to).map_err(|_| LinkError::NotALink)?;
+    Ok(DeepLink::Message {
+        address: endpoint.is_address(),
+        endpoint: endpoint.value().into(),
+    })
+}
+
 /// [`parse_link`] for a build made with `scheme` for `site`.
 pub fn parse_link_for(raw: &str, scheme: &str, site: &str) -> Result<DeepLink, LinkError> {
     let url = Url::parse(raw).map_err(|_| LinkError::NotALink)?;
@@ -229,58 +283,8 @@ pub fn parse_link_for(raw: &str, scheme: &str, site: &str) -> Result<DeepLink, L
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     match url.host_str().ok_or(LinkError::NotALink)? {
-        "connect" => {
-            let mut values: std::collections::HashMap<&str, &str> = Default::default();
-            for (key, value) in &pairs {
-                let key = key.as_str();
-                if !["site", "account", "workspace"].contains(&key)
-                    || values.insert(key, value.as_str()).is_some()
-                {
-                    return Err(LinkError::NotALink);
-                }
-            }
-            let linked = values.get("site").ok_or(LinkError::NotALink)?;
-            this_site(site, linked)?;
-            let account = values
-                .get("account")
-                .filter(|v| valid_id(v))
-                .ok_or(LinkError::NotALink)?;
-            let workspace = values
-                .get("workspace")
-                .filter(|v| valid_id(v))
-                .ok_or(LinkError::NotALink)?;
-            Ok(DeepLink::Connect {
-                site_url: site.into(),
-                account_id: account.to_string(),
-                workspace_id: workspace.to_string(),
-            })
-        }
-        "message" => {
-            let mut to = None;
-            let mut linked = None;
-            for (key, value) in &pairs {
-                let slot = match key.as_str() {
-                    "to" => &mut to,
-                    // A dashboard's message link names its site as its
-                    // connect link does, so a build for another site says
-                    // so instead of messaging the wrong one.
-                    "site" => &mut linked,
-                    _ => return Err(LinkError::NotALink),
-                };
-                if slot.replace(value.as_str()).is_some() {
-                    return Err(LinkError::NotALink);
-                }
-            }
-            if let Some(linked) = linked {
-                this_site(site, linked)?;
-            }
-            let to = to.ok_or(LinkError::NotALink)?;
-            let endpoint = Endpoint::parse(to).map_err(|_| LinkError::NotALink)?;
-            Ok(DeepLink::Message {
-                address: endpoint.is_address(),
-                endpoint: endpoint.value().into(),
-            })
-        }
+        "connect" => parse_connect_link(site, &pairs),
+        "message" => parse_message_link(site, &pairs),
         _ => Err(LinkError::NotALink),
     }
 }

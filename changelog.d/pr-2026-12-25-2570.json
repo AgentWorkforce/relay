@@ -1,0 +1,10 @@
+{
+  "number": 2570,
+  "title": "fix(relay-node): send Codex 0.180's async questions to the owner's inbox",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-25T16:15:37Z",
+  "mergeCommit": "c8943f9857979a151201a5dfe9066a68bc1f9eee",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -26,5 +26,18 @@ options[{label, description}]}]`, `tool_use_id`). See
 `crates/relay-node/src/relay/fixtures/questions/codex-0.1{54,70,79}-*.json`.
 `permission_mode` is `default` even in Plan mode.
 
+Codex 0.180 offers `request_user_input_async` in place of `request_user_input`,
+in a thread Agent Relay starts over `codex app-server` too. Left to run, it posts
+the question as an `agentMessage` item (`delivery: "async"`,
+`questions[{title, options}]`), returns `{"accepted":true}` to the model at
+once and raises no `item/tool/requestUserInput`, so nothing but the hook can
+take the question; the answer is meant to arrive as the person's next message.
+The hook's matcher is `^(request_user_input(_async)?|mcp__agent[-_]relay__join_relay)$`.
+Its stdin (`tool_input.questions[{title, options[label]}]`) and Codex's honouring
+of the deny were captured live from an app-server thread; see
+`codex-0.180-pre-tool-use-request-user-input-async.json`. An install with the
+older matcher is rewritten on the next refresh and trusted again, since the
+change gives the group a new hash.
+
 The Codex desktop app runs on macOS and Windows only, so it has not been
 verified yet.

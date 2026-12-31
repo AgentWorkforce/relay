@@ -186,7 +186,7 @@ impl Core {
         );
         let result = match sdk_gaps::route_http(&route) {
             Ok(http) => sdk_gaps::get_agent(&http, &registration.name).await,
-            Err(error) => Err(error),
+            Err(error) => Err(*error),
         };
         self.observe_relaycast_result(&workspace, &result);
         Some(result)

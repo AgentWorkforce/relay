@@ -2,7 +2,7 @@
 
 `crates/relay-node` is the Agent Relay **core**: the native Rust daemon that
 discovers the coding-agent sessions running on a computer (Claude Code, Codex,
-Devin, OpenCode, Grok, Pi, Cursor CLI, OpenClaw, Hermes, Muse, …), puts them
+Devin, OpenCode, Grok, Pi, Cursor CLI, OpenClaw, Hermes, Muse, Aside, …), puts them
 on the relay, and injects Relay messages into them through each harness's own
 native route (hooks, app servers, plugins and sockets, not a PTY). It provides
 messaging and native agent spawning. It builds one binary, `agent-relay-node`,
@@ -19,6 +19,8 @@ with what they add through its plugins.
 
 - [`docs/relay-core.md`](docs/relay-core.md): the daemon, its bridge
   contract, delivery and the relay-send socket.
+- [`docs/observe.md`](docs/observe.md): `agent-relay-node observe`, for tools
+  that show sessions and what each is doing.
 
 For a headless server joining the same Cloud workspace as Desktop, use the
 [account-aware Linux service setup](../../docs/headless-server.md). The
