@@ -7,8 +7,8 @@ use crate::relay::process::FakeProcesses;
 use crate::relay::spawn::launch::{
     Launch, LaunchError, Launched, RegistrySpawner, Spawner, Started,
 };
-use crate::relay::store::{CloudWorkspace, Target};
-use crate::relay::workspace::Secret;
+use crate::relay::store::Target;
+use crate::relay::workspace::{Secret, Workspace};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -87,17 +87,16 @@ fn core(home: &Path, probe: Arc<OnceLock<Option<PathBuf>>>, other: bool) -> Arc<
         },
     );
     core.store
-        .update(|store| {
-            store.accept_spawns = Some(true);
-            store.cloud = Some(CloudWorkspace {
-                key: Secret::new("rk_fixture_only"),
-                // Nothing listens here; no real account, node or provider is used.
-                base_url: "http://127.0.0.1:9".into(),
-                ..Default::default()
-            });
-        })
+        .update(|store| store.accept_spawns = Some(true))
         .unwrap();
-    core.rediscover_workspace();
+    *core.workspace.lock().unwrap() = Some(Workspace {
+        key: Secret::new("rk_fixture_only"),
+        base_url: "http://127.0.0.1:9".into(),
+        workspace_id: None,
+        source: Default::default(),
+        control_url: None,
+        gate_url: None,
+    });
     core
 }
 
@@ -145,7 +144,19 @@ async fn publication_before_attachment_is_visible_to_initial_node_sync() {
     let probe = Arc::new(OnceLock::new());
     probe.set(Some(cli)).unwrap();
     let core = core(home.path(), probe, false);
-    core.sync_spawn_node().await;
     advertises_codex(&core).await;
     core.stop_spawn_node().await;
+}
+
+#[tokio::test]
+async fn late_publication_cannot_restart_a_stopped_core() {
+    let home = tempfile::tempdir().unwrap();
+    let probe = Arc::new(OnceLock::new());
+    let core = core(home.path(), probe.clone(), false);
+    core.stop().await;
+    let cli = home.path().join("codex");
+    executable(&cli);
+    probe.set(Some(cli)).unwrap();
+    core.sync_spawn_node().await;
+    assert!(core.spawn_node.lock().await.is_none());
 }

@@ -159,11 +159,12 @@ pub(super) fn build_stop_hook_settings(
         let _ = std::thread::Builder::new()
             .name("codex-stop-hook".into())
             .spawn(move || {
-                let pending = discovery.filter(|probe| probe.get().is_none());
-                stop_hook_settings.refresh();
-                if pending.is_some_and(|probe| probe.wait().is_some()) {
-                    stop_hook_settings.refresh();
+                if let Some(probe) = discovery {
+                    let _ = probe.wait();
                 }
+                // A completed None may still have Conductor's bundled CLI.
+                // Required startup work waits for serialization; it is never dropped.
+                stop_hook_settings.refresh();
             });
     } else {
         stop_hook_settings.reconcile_probe_alias();

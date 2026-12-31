@@ -174,7 +174,6 @@ const BACKUP_SUFFIX: &str = ".relay-desktop-backup";
 /// until trusting the hook created it, so taking the hook out again removes
 /// the file once nothing else is in it.
 const CONFIG_CREATED: &str = "codex-config-created";
-const BUSY: &str = "Codex setup is busy. Try again in a moment.";
 
 /// Selects the CLI for disk trust and refreshes any matching live app-server.
 #[derive(Clone, Copy)]
@@ -415,12 +414,12 @@ impl CodexStopHookSettings {
     /// is installed and trusted again in each, and taken out of one it was
     /// put in that is no longer shared.
     pub fn refresh(&self) {
-        if self.discovery_pending() {
-            return;
-        }
-        let Some(_mutation) = self.try_mutation() else {
-            return;
-        };
+        self.refresh_after(|| {});
+    }
+
+    fn refresh_after(&self, before_lock: impl FnOnce()) {
+        before_lock();
+        let _mutation = self.mutation.lock().unwrap_or_else(|err| err.into_inner());
         self.refresh_here();
         self.reconcile_other_homes(true);
     }
@@ -714,67 +713,48 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_off_is_refused_and_retry_removes_and_untrusts_the_hook() {
+    fn periodic_reclaim_does_not_wait_for_a_busy_hook_mutation() {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir(home.path().join(".codex")).unwrap();
-        let settings = full_settings(home.path());
-        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+        let (settings, _, _) = settings(home.path());
         std::thread::scope(|scope| {
             let held = settings.mutation.lock().unwrap();
-            let (send, recv) = std::sync::mpsc::channel();
-            let settings_ref = &settings;
-            let off =
-                scope.spawn(move || send.send(settings_ref.set(SETTING, &json!(false))).unwrap());
-            let attempt = recv.recv_timeout(std::time::Duration::from_secs(2));
             let (done, finished) = std::sync::mpsc::channel();
             let settings_ref = &settings;
             let maintenance = scope.spawn(move || {
-                settings_ref.refresh();
                 settings_ref.reclaim();
                 done.send(()).unwrap();
             });
             let progressed = finished.recv_timeout(std::time::Duration::from_secs(2));
             drop(held);
-            off.join().unwrap();
             maintenance.join().unwrap();
-            assert_eq!(attempt.unwrap(), Some(Err(BUSY.into())));
             assert!(
                 progressed.is_ok(),
-                "busy hook work must not block maintenance"
+                "busy hook work must not block periodic maintenance"
             );
         });
-        assert_eq!(settings.desired().load(), Some(true));
-        assert_eq!(settings.set(SETTING, &json!(false)), Some(Ok(())));
-        assert_eq!(settings.desired().load(), Some(false));
-        assert!(!settings.inbox.is_ready());
-        assert!(!home.path().join(".codex/hooks.json").exists());
-        let config =
-            std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap_or_default();
-        assert!(!config.contains("trusted_hash"));
     }
 
     #[test]
-    fn pending_discovery_never_reenters_cli_selection_for_hook_work() {
+    fn off_while_discovery_is_pending_is_saved_and_late_refresh_keeps_it_off() {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir(home.path().join(".codex")).unwrap();
         let pending = std::sync::Arc::new(std::sync::OnceLock::new());
-        let settings = CodexStopHookSettings::with_cli_lookup(
-            home.path().join(".codex"),
-            ours(),
-            || None,
-            std::sync::Arc::new(StopHookInbox::default()),
-            HookRuntime {
-                select_cli: |_| panic!("pending discovery must not repeat PATH or bundle lookup"),
-                refresh_live: |_, _| Ok(()),
-            },
-        )
-        .with_startup_discovery(Some(pending));
-        settings.refresh();
+        let (settings, trusted, inbox) = settings(home.path());
+        let settings = settings.with_state_dir(home.path().join("app-data"));
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+        let settings = settings.with_startup_discovery(Some(pending.clone()));
+        assert_eq!(settings.get()[SETTING], json!(true));
+        assert!(settings.default_on().is_empty());
         settings.reclaim();
-        assert_eq!(settings.set(SETTING, &json!(true)), Some(Err(BUSY.into())));
-        assert_eq!(settings.set(SETTING, &json!(false)), Some(Err(BUSY.into())));
-        assert_eq!(settings.desired().load(), None);
+        assert_eq!(settings.set(SETTING, &json!(false)), Some(Ok(())));
+        assert_eq!(settings.desired().load(), Some(false));
+        pending.set(None).unwrap();
+        settings.refresh();
+        assert_eq!(settings.get()[SETTING], json!(false));
         assert!(!home.path().join(".codex/hooks.json").exists());
+        assert!(!inbox.is_ready());
+        assert_eq!(trusted.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -802,8 +782,7 @@ mod tests {
             let (starting, started) = std::sync::mpsc::channel();
             let settings_ref = &settings;
             let refresh = scope.spawn(move || {
-                starting.send(()).unwrap();
-                settings_ref.refresh();
+                settings_ref.refresh_after(|| starting.send(()).unwrap());
             });
             let start = started.recv_timeout(deadline);
             let off_holds_lock = settings.mutation.try_lock().is_err();

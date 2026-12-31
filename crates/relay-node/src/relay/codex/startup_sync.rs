@@ -9,22 +9,32 @@ pub(crate) fn attach(config: &CodexConfig, core: &Arc<Core>) {
         return;
     };
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        core.hub.activity(
+            crate::relay::state::Level::Warning,
+            "Deferred Codex discovery cannot refresh spawning without an async runtime.",
+        );
         return;
     };
-    let core = Arc::downgrade(core);
+    let watcher = Arc::downgrade(core);
     // wait() also observes a publication that raced with attachment. No strong
     // Core reference is held while an uninterruptible filesystem probe waits.
-    let _ = std::thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name("codex-spawn-ready".into())
         .spawn(move || {
             if probe.wait().is_some() {
                 runtime.spawn(async move {
-                    if let Some(core) = core.upgrade() {
+                    if let Some(core) = watcher.upgrade() {
                         core.sync_spawn_node().await;
                     }
                 });
             }
         });
+    if started.is_err() {
+        core.hub.activity(
+            crate::relay::state::Level::Warning,
+            "Could not watch deferred Codex discovery to refresh spawning.",
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

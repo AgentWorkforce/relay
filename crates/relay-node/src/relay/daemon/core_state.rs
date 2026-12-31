@@ -268,6 +268,7 @@ impl Core {
 
     /// Stops every push channel and tells clients the daemon is going.
     pub async fn stop(&self) {
+        self.shutdown.send_replace(true);
         // Leased provider credentials never outlive the core.
         self.credential_leases.close();
         self.hub.shutting_down();

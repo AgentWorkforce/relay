@@ -407,86 +407,92 @@ mod tests {
         use std::sync::OnceLock;
         use std::time::Instant;
 
-        let home = tempfile::tempdir().unwrap();
-        let mut config = config(home.path()).unwrap();
-        // Keep local config loading from probing installed Codex candidates.
-        config.env.insert(
-            "RELAY_DESKTOP_CODEX".into(),
-            home.path()
-                .join("absent-codex")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        let codex_home = home.path().join(".codex");
-        std::fs::create_dir(&codex_home).unwrap();
+        static FALLBACK: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        for found_cli in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let mut config = config(home.path()).unwrap();
+            // Keep local config loading from probing installed Codex candidates.
+            config.env.insert(
+                "RELAY_DESKTOP_CODEX".into(),
+                home.path()
+                    .join("absent-codex")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            let codex_home = home.path().join(".codex");
+            std::fs::create_dir(&codex_home).unwrap();
 
-        let probe = std::env::current_exe().unwrap();
-        let hook_command = codex::stop_hook::CodexStopHookSettings::command_for_build(
-            &probe,
-            &outbound::Build::Production,
-            Path::new(""),
-        );
-        let hooks = json!({"hooks": {"Stop": [{"hooks": [
-            {"type": "command", "command": hook_command}
-        ]}]}});
-        std::fs::write(codex_home.join("hooks.json"), hooks.to_string()).unwrap();
-        let cli = home.path().join("late-codex");
-        let listed = json!({"id": 2, "result": {"data": [{"hooks": [
-            {"eventName": "stop", "command": hook_command, "trustStatus": "trusted"},
-            {"eventName": "postToolUse", "command": hook_command, "trustStatus": "trusted"}
-        ]}]}});
-        std::fs::write(
+            let probe = std::env::current_exe().unwrap();
+            let hook_command = codex::stop_hook::CodexStopHookSettings::command_for_build(
+                &probe,
+                &outbound::Build::Production,
+                Path::new(""),
+            );
+            let hooks = json!({"hooks": {"Stop": [{"hooks": [
+                {"type": "command", "command": hook_command}
+            ]}]}});
+            std::fs::write(codex_home.join("hooks.json"), hooks.to_string()).unwrap();
+            let cli = home.path().join("late-codex");
+            let listed = json!({"id": 2, "result": {"data": [{"hooks": [
+                {"eventName": "stop", "command": hook_command, "trustStatus": "trusted"},
+                {"eventName": "postToolUse", "command": hook_command, "trustStatus": "trusted"}
+            ]}]}});
+            std::fs::write(
             &cli,
             format!(
                 "#!/bin/sh\nset -eu\nread -r init\nprintf '%s\\n' '{{\"id\":1,\"result\":{{}}}}'\nread -r initialized\nread -r list\nprintf '%s\\n' \"$list\" > \"$CODEX_HOME/hooks-list-request.json\"\n/bin/cat <<'JSON'\n{listed}\nJSON\n"
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let discovery = Arc::new(OnceLock::new());
-        let plugins = assemble_plugins(
-            &config,
-            None,
-            None,
-            false,
-            Default::default(),
-            |config, home, env| {
-                let mut local = local_config(config, home, env);
-                local.codex.startup_executable = Some(discovery.clone());
-                local
-            },
-            // Exercise disk trust through the published CLI only.
-            codex::stop_hook::HookRuntime {
-                select_cli: |installed| installed.map(Path::to_path_buf),
-                refresh_live: |_, _| Ok(()),
-            },
-        );
-        let key = codex::stop_hook::SETTING;
-        let hook = plugins
-            .settings
-            .iter()
-            .find(|s| s.get().contains_key(key))
-            .unwrap();
-        let wait_for = |enabled| {
+            *FALLBACK.lock().unwrap() = Some(cli.clone());
+            let discovery = Arc::new(OnceLock::new());
+            let plugins = assemble_plugins(
+                &config,
+                None,
+                None,
+                false,
+                Default::default(),
+                |config, home, env| {
+                    let mut local = local_config(config, home, env);
+                    local.codex.startup_executable = Some(discovery.clone());
+                    local
+                },
+                // Exercise disk trust through the published CLI only.
+                codex::stop_hook::HookRuntime {
+                    select_cli: |installed| {
+                        installed
+                            .map(Path::to_path_buf)
+                            .or_else(|| FALLBACK.lock().unwrap().clone())
+                    },
+                    refresh_live: |_, _| Ok(()),
+                },
+            );
+            let key = codex::stop_hook::SETTING;
+            let hook = plugins
+                .settings
+                .iter()
+                .find(|s| s.get().contains_key(key))
+                .unwrap();
+            let request = codex_home.join("hooks-list-request.json");
+            assert!(!request.exists());
+            discovery.set(found_cli.then_some(cli)).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
-            while hook.get()[key] != json!(enabled) {
+            while !plugins.codex_stop_hook.as_ref().unwrap().is_ready() {
                 assert!(
                     Instant::now() < deadline,
-                    "Codex hook did not become {enabled}"
+                    "startup hook refresh was dropped"
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
-        };
-        wait_for(false);
-        let request = codex_home.join("hooks-list-request.json");
-        assert!(!request.exists());
-        discovery.set(Some(cli)).unwrap();
-        wait_for(true);
-        let request: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(request).unwrap()).unwrap();
-        assert_eq!(request["method"], "hooks/list");
-        assert_eq!(request["params"]["cwds"], json!([codex_home]));
+            assert_eq!(hook.get()[key], json!(true));
+            let request: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(request).unwrap()).unwrap();
+            assert_eq!(request["method"], "hooks/list");
+            assert_eq!(request["params"]["cwds"], json!([codex_home]));
+            *FALLBACK.lock().unwrap() = None;
+        }
     }
 
     #[test]

@@ -9,14 +9,12 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
         if self.applies() {
             // On only while it works: an entry Codex does not trust never
             // runs, so it reads as off and turning it on tries again.
-            let working = !self.discovery_pending()
-                && (self.inbox.is_ready() || !self.checked.load(Ordering::SeqCst));
+            let working = self.inbox.is_ready() || !self.checked.load(Ordering::SeqCst);
             values.insert(SETTING.into(), Value::Bool(self.hook_enabled() && working));
         } else if self.other_homes_apply() {
             // No default home, but another shared one: the choice, while
             // the hook works in one of them.
-            let working = !self.discovery_pending()
-                && (self.other_homes_ready() || !self.checked.load(Ordering::SeqCst));
+            let working = self.other_homes_ready() || !self.checked.load(Ordering::SeqCst);
             // Reading settings must not persist a legacy choice while a
             // refresh or an explicit setting change is writing it.
             let wanted = self.desired().load().unwrap_or_else(|| self.hook_enabled());
@@ -32,12 +30,7 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
         let Some(enabled) = value.as_bool() else {
             return Some(Err(format!("{SETTING} must be true or false.")));
         };
-        if self.discovery_pending() {
-            return Some(Err(BUSY.into()));
-        }
-        let Some(_mutation) = self.try_mutation() else {
-            return Some(Err(BUSY.into()));
-        };
+        let _mutation = self.mutation.lock().unwrap_or_else(|err| err.into_inner());
         // With no default home, only the other shared homes take the hook.
         let here = self.applies() || !self.other_homes_apply();
         let outcome = if !here {
@@ -79,6 +72,9 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
     }
 
     fn default_on(&self) -> Vec<&'static str> {
+        if self.discovery_pending() {
+            return Vec::new();
+        }
         // A choice already made is not a default to apply. With no default
         // home, a shared other home is where it would go.
         let offered = if self.applies() {
