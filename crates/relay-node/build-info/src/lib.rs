@@ -1,11 +1,11 @@
 //! The identity of this build: the stamped release, or a Git-identified
 //! development build, and the Git revision it was built from (`stamp.rs`).
 //!
-//! This crate is rebuilt for every release and every commit, so only an
-//! executable's own package depends on it. `agent-relay-node`'s library does
-//! not: it is told the identity at start-up
-//! (`agent_relay_node::build_info::stamp`), so its build output is reused
-//! from one version to the next.
+//! The default `production-binaries` feature makes this crate a dependency
+//! of the entire `agent-relay-node` package, including its library. Embedders
+//! that disable that feature can reuse the library across version changes
+//! by supplying their own identity at start-up via
+//! `agent_relay_node::build_info::stamp`.
 
 /// The stamped release (AGENT_RELAY_PROBE_VERSION), or a Git-identified
 /// development build. The internal Cargo package version is never presented
