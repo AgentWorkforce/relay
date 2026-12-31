@@ -1476,6 +1476,7 @@ describe('fleet command support', () => {
     );
     const ensureInput = ensureCloudFleetSandbox.mock.calls[0]?.[0] as Record<string, unknown>;
     const ensureOptions = ensureCloudFleetSandbox.mock.calls[0]?.[1];
+    ensureOptions?.onPreparationIdentity?.(String(ensureInput.sandboxId), false);
     ensureOptions?.onPreparationProgress?.({
       sandboxId: REPLAY_SANDBOX_ID,
       state: 'pending',
@@ -3862,6 +3863,10 @@ describe('fleet command support', () => {
     expect(ensureInput?.name).toBe(`fleet-sandbox-${ensureInput?.sandboxId?.slice('sbx_'.length)}`);
     expect(ensureInput?.preparationMode).toBe('async-v1');
     expect(ensureCloudFleetSandbox.mock.calls[0]?.[1]).toEqual({
+      signal: expect.any(AbortSignal),
+      preparationKey: expect.stringMatching(/^[a-f0-9]{64}$/),
+      explicitPreparationId: false,
+      onPreparationIdentity: expect.any(Function),
       onPreparationProgress: expect.any(Function),
     });
   });

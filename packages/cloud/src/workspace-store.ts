@@ -112,7 +112,7 @@ export function writeRelaycastCredential(
     }
     store.credentials ??= {};
     store.credentials[ref] = credential;
-    writeRelaycastCredentialAtomically(file, store);
+    writePrivateStateAtomically(file, store);
   });
 }
 
@@ -322,9 +322,9 @@ function inspectRelaycastCredentialLock(lock: string): {
   return { entries, ownerIsAlive: sawLiveOwner };
 }
 
-function writeRelaycastCredentialAtomically(
+function writePrivateStateAtomically(
   file: string,
-  store: { credentials: Record<string, RelaycastCredential> }
+  store: { credentials: Record<string, RelaycastCredential> } | PreparationRecord
 ): void {
   const temporary = `${file}.tmp.${process.pid}.${randomUUID()}`;
   let descriptor: number | undefined;
@@ -447,3 +447,61 @@ export function resolveActiveWorkspaceKey(env: NodeJS.ProcessEnv = process.env):
 }
 
 export const activeWorkspaceKey = resolveActiveWorkspaceKey;
+
+interface PreparationRecord {
+  fingerprint: string;
+  cloudWorkspaceId: string;
+  sandboxId: string;
+  pid?: number;
+}
+
+/** Serialize journal updates only. Never hold the filesystem lock during a network request. */
+export function claimPreparation(
+  fingerprint: string,
+  cloudWorkspaceId: string,
+  proposed: string,
+  explicit: boolean
+) {
+  const file = path.join(path.dirname(workspaceStorePath()), `sandbox-preparation-${fingerprint}.json`);
+  return withRelaycastCredentialLock(file, () => {
+    let previous: PreparationRecord | undefined;
+    try {
+      if (!fs.lstatSync(file).isFile()) throw new Error('Invalid sandbox preparation record.');
+      previous = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (
+        !previous ||
+        previous.fingerprint !== fingerprint ||
+        previous.cloudWorkspaceId !== cloudWorkspaceId ||
+        typeof previous.sandboxId !== 'string'
+      )
+        throw new Error('Invalid sandbox preparation record.');
+    } catch (error) {
+      if (!isNodeError(error) || error.code !== 'ENOENT') throw error;
+    }
+    // An unrelated, explicitly named sandbox never adopts or replaces a pending ID.
+    if (explicit && previous?.sandboxId !== proposed) return;
+    if (previous?.pid !== undefined) {
+      if (!Number.isSafeInteger(previous.pid) || previous.pid <= 0)
+        throw new Error('Invalid preparation owner.');
+      try {
+        process.kill(previous.pid, 0);
+        throw new Error('A matching sandbox preparation is still running.');
+      } catch (error) {
+        if (!isNodeError(error) || error.code !== 'ESRCH') throw error;
+      }
+    }
+    const sandboxId = previous?.sandboxId ?? proposed;
+    const record = { fingerprint, cloudWorkspaceId, sandboxId };
+    writePrivateStateAtomically(file, { ...record, pid: process.pid });
+    return {
+      sandboxId,
+      resume: previous !== undefined,
+      release(finished: boolean) {
+        withRelaycastCredentialLock(file, () => {
+          if (finished) fs.unlinkSync(file);
+          else writePrivateStateAtomically(file, record);
+        });
+      },
+    };
+  });
+}

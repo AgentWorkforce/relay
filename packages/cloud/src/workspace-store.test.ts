@@ -10,6 +10,7 @@ import * as windowsCredentialDirectory from './credential-directory-windows.js';
 
 import {
   type RelaycastCredential,
+  claimPreparation,
   readWorkspaceStore,
   readRelaycastCredential,
   relaycastCredentialRef,
@@ -409,5 +410,34 @@ describe('workspace store', () => {
   it('rejects reserved object-property workspace names', () => {
     expect(() => setWorkspaceKey('__proto__', 'rk_bad')).toThrow(/Invalid workspace name/);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+});
+
+describe('sandbox preparation records', () => {
+  it('excludes concurrent runs, recovers a dead owner and leaves unrelated explicit IDs alone', () => {
+    const original = 'sbx_123e4567-e89b-42d3-a456-426614174000';
+    const next = 'sbx_223e4567-e89b-42d3-a456-426614174000';
+    const key = 'a'.repeat(64);
+    const claim = (id: string, explicit = false) => claimPreparation(key, 'workspace', id, explicit);
+    expect(claim(original)).toMatchObject({ sandboxId: original, resume: false });
+    expect(() => claim(next)).toThrow('still running');
+    expect(claim(next, true)).toBeUndefined();
+
+    // A killed process never ran its finally block. Only ESRCH proves it is gone.
+    const kill = vi.spyOn(process, 'kill').mockImplementationOnce(() => {
+      throw Object.assign(new Error('no such process'), { code: 'ESRCH' });
+    });
+    try {
+      const resumed = claim(next);
+      expect(kill).toHaveBeenCalledWith(process.pid, 0);
+      expect(resumed).toMatchObject({ sandboxId: original, resume: true });
+      resumed?.release(false);
+    } finally {
+      kill.mockRestore();
+    }
+    const explicit = claim(original, true);
+    expect(explicit?.resume).toBe(true);
+    explicit?.release(true);
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
 });

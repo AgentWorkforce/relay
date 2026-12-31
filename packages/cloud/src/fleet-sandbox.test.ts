@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -84,6 +87,131 @@ describe('Cloud fleet sandbox client', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('reuses the stored ID on a status miss and clears it on a terminal response', async () => {
+    const home = fs.mkdtempSync(
+      path.join(process.platform === 'win32' ? os.homedir() : os.tmpdir(), 'relay-miss-')
+    );
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    const input = {
+      workspaceId: 'rw_abc',
+      name: SANDBOX_NAME,
+      sandboxId: SANDBOX_ID,
+      requiredCapability: 'spawn:codex',
+      forceProvision: true,
+      preparationMode: 'async-v1' as const,
+    };
+    const resolve = () => ({ response: Response.json({ cloudWorkspaceId: CLOUD_WORKSPACE_ID }), auth });
+    try {
+      mocks.authorizedApiFetch.mockImplementationOnce(resolve);
+      // Stop after publishing the record but before ensure reaches Cloud.
+      await expect(
+        ensureCloudFleetSandbox(input, {
+          preparationKey: 'same-task',
+          onPreparationIdentity: () => {
+            throw new Error('stopped');
+          },
+        })
+      ).rejects.toThrow('stopped');
+      mocks.authorizedApiFetch
+        .mockImplementationOnce(resolve)
+        .mockResolvedValueOnce({ response: Response.json({}, { status: 404 }), auth })
+        .mockResolvedValueOnce({
+          response: Response.json(preparationEnvelope('terminal', 'cleanup', 1)),
+          auth,
+        });
+      await expect(
+        ensureCloudFleetSandbox(
+          {
+            ...input,
+            sandboxId: SANDBOX_ID.replace('123e', '223e'),
+            name: SANDBOX_NAME.replace('123e', '223e'),
+          },
+          { preparationKey: 'same-task' }
+        )
+      ).rejects.toMatchObject({ sandboxAbsent: true, sandboxId: SANDBOX_ID });
+      const calls = mocks.authorizedApiFetch.mock.calls;
+      expect(calls[2][2].method).toBe('GET');
+      expect(calls[3][1]).toBe('/api/v1/fleet/nodes/sandbox/ensure');
+      expect(JSON.parse(calls[3][2].body)).toMatchObject({ sandboxId: SANDBOX_ID, name: SANDBOX_NAME });
+      expect(fs.readdirSync(home)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('reconciles an interrupted preparation by GET with the saved ID and retires it after readiness', async () => {
+    const dir = fs.mkdtempSync(
+      path.join(process.platform === 'win32' ? os.homedir() : os.tmpdir(), 'relay-resume-')
+    );
+    vi.stubEnv('AGENT_RELAY_HOME', dir);
+    const input = {
+      workspaceId: 'rw_abc',
+      name: SANDBOX_NAME,
+      sandboxId: SANDBOX_ID,
+      requiredCapability: 'spawn:codex',
+      forceProvision: true,
+      preparationMode: 'async-v1' as const,
+    };
+    const next = 'sbx_223e4567-e89b-42d3-a456-426614174000';
+    const retry = { ...input, sandboxId: next, name: SANDBOX_NAME.replace('123e', '223e') };
+    const options = {
+      preparationKey: 'same-task',
+      preparationPollIntervalMs: 1,
+      onPreparationIdentity: vi.fn(),
+    };
+    const resolve = () => ({ response: Response.json({ cloudWorkspaceId: CLOUD_WORKSPACE_ID }), auth });
+    const controller = new AbortController();
+    try {
+      mocks.authorizedApiFetch.mockImplementationOnce(resolve).mockResolvedValueOnce({
+        response: Response.json(preparationEnvelope('pending', 'creating', 1)),
+        auth,
+      });
+      await expect(
+        ensureCloudFleetSandbox(input, {
+          ...options,
+          signal: controller.signal,
+          onPreparationProgress: () => controller.abort(new Error('interrupted')),
+        })
+      ).rejects.toThrow('interrupted');
+      expect(fs.readdirSync(dir)).toHaveLength(1);
+      const [record] = fs.readdirSync(dir);
+      expect(JSON.parse(fs.readFileSync(path.join(dir, record), 'utf8'))).toMatchObject({
+        sandboxId: SANDBOX_ID,
+        cloudWorkspaceId: CLOUD_WORKSPACE_ID,
+      });
+      mocks.authorizedApiFetch.mockImplementationOnce(resolve).mockResolvedValueOnce({
+        response: Response.json(
+          preparationEnvelope('ready', 'broker_visible', 2, {
+            result: {
+              outcome: 'provisioned',
+              nodeId: 'node-async',
+              nodeName: SANDBOX_NAME,
+              sandboxId: SANDBOX_ID,
+              providerSandboxId: 'provider-async',
+              relayWorkspaceId: 'rw_abc',
+              relaycastTarget: RELAYCAST_TARGET,
+              relayfileMounted: true,
+              relayfileMountPath: '/workspace',
+              providerId: 'agent37',
+            },
+          })
+        ),
+        auth,
+      });
+      await expect(ensureCloudFleetSandbox(retry, options)).resolves.toMatchObject({ sandboxId: SANDBOX_ID });
+      expect(options.onPreparationIdentity).toHaveBeenLastCalledWith(SANDBOX_ID, true);
+      expect(mocks.authorizedApiFetch.mock.calls[3][1]).toBe(
+        `/api/v1/fleet/nodes/sandbox/${SANDBOX_ID}/preparation?workspaceId=${CLOUD_WORKSPACE_ID}`
+      );
+      expect(mocks.authorizedApiFetch.mock.calls[3][2].method).toBe('GET');
+      expect(fs.readdirSync(dir)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('attaches context once to the exact existing sandbox without choosing a checkout destination', async () => {
