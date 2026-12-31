@@ -142,6 +142,7 @@ pub(super) fn build_stop_hook_settings(
             stop_hook_inbox,
             ctx.hook_runtime,
         )
+        .with_startup_discovery(ctx.local.codex.startup_executable.clone())
         .with_mcp_server(crate::relay::hosted_mcp::server_for(ctx.config))
         .with_sandbox_rules(codex::stop_hook::SandboxRules {
             probe: ctx.probe.to_path_buf(),

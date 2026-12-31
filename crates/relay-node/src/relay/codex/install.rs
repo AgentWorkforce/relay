@@ -49,7 +49,6 @@ pub(super) fn newest_first(
     paths
 }
 
-/// `<root>/<version>/bin/codex` for every version directory under `root`.
 /// Each of `files` in every version directory under `root`: newest version
 /// first, and within a version in the order given.
 #[cfg(not(windows))]

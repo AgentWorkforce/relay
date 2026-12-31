@@ -234,6 +234,10 @@ impl CodexAdapter {
 }
 
 impl HarnessAdapter for CodexAdapter {
+    fn attach(&self, core: &Arc<crate::relay::daemon::Core>) {
+        crate::relay::codex::startup_sync::attach(&self.codex, core);
+    }
+
     fn descriptor(&self) -> &'static Descriptor {
         &DESCRIPTOR
     }

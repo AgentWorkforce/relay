@@ -279,6 +279,9 @@ impl HarnessContext {
 /// One harness. Facets are optional: a harness without one is known (its
 /// descriptor is published) but not offered for it.
 pub trait HarnessAdapter: Send + Sync {
+    /// Connects deferred availability to the core, without waiting for discovery.
+    fn attach(&self, _core: &std::sync::Arc<crate::relay::daemon::Core>) {}
+
     fn descriptor(&self) -> &'static Descriptor;
     /// Whether it is installed and usable here. Files and `PATH` only:
     /// whether it happens to be running must not change what is offered.

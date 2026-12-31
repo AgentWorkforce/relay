@@ -32,6 +32,7 @@ pub mod runner;
 pub mod stall;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod startup;
+pub(crate) mod startup_sync;
 pub mod stop_hook;
 mod t3;
 pub mod threads;

@@ -174,6 +174,7 @@ const BACKUP_SUFFIX: &str = ".relay-desktop-backup";
 /// until trusting the hook created it, so taking the hook out again removes
 /// the file once nothing else is in it.
 const CONFIG_CREATED: &str = "codex-config-created";
+const BUSY: &str = "Codex setup is busy. Try again in a moment.";
 
 /// Selects the CLI for disk trust and refreshes any matching live app-server.
 #[derive(Clone, Copy)]
@@ -216,6 +217,7 @@ pub struct CodexStopHookSettings {
     checked: AtomicBool,
     /// Serializes hook files, trust, readiness and the saved choice within this core.
     mutation: Mutex<()>,
+    startup_discovery: Option<std::sync::Arc<std::sync::OnceLock<Option<PathBuf>>>>,
     /// Whether taking the hook out lets the probe's link go: only the
     /// default home's settings do, as another home's rules name the same
     /// link while the default home's hook is on (`homes`).
@@ -269,8 +271,31 @@ impl CodexStopHookSettings {
             alias: None,
             checked: AtomicBool::new(false),
             mutation: Mutex::new(()),
+            startup_discovery: None,
             owns_alias: true,
             others: None,
+        }
+    }
+
+    pub(crate) fn with_startup_discovery(
+        mut self,
+        discovery: Option<std::sync::Arc<std::sync::OnceLock<Option<PathBuf>>>>,
+    ) -> Self {
+        self.startup_discovery = discovery;
+        self
+    }
+
+    fn discovery_pending(&self) -> bool {
+        self.startup_discovery
+            .as_ref()
+            .is_some_and(|probe| probe.get().is_none())
+    }
+
+    fn try_mutation(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.mutation.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }
 
@@ -390,7 +415,12 @@ impl CodexStopHookSettings {
     /// is installed and trusted again in each, and taken out of one it was
     /// put in that is no longer shared.
     pub fn refresh(&self) {
-        let _mutation = self.mutation.lock().unwrap_or_else(|err| err.into_inner());
+        if self.discovery_pending() {
+            return;
+        }
+        let Some(_mutation) = self.try_mutation() else {
+            return;
+        };
         self.refresh_here();
         self.reconcile_other_homes(true);
     }
@@ -407,6 +437,7 @@ impl CodexStopHookSettings {
     }
 }
 
+/// Shell quoting on Unix; Windows paths cannot contain a double quote.
 #[cfg(unix)]
 fn quoted_program(executable: &Path) -> String {
     crate::relay::outbound::shell_quote(&executable.to_string_lossy())
@@ -680,6 +711,114 @@ mod tests {
         }
         files.sort();
         files
+    }
+
+    #[test]
+    fn a_busy_off_is_refused_and_retry_removes_and_untrusts_the_hook() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        let settings = full_settings(home.path());
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+        std::thread::scope(|scope| {
+            let held = settings.mutation.lock().unwrap();
+            let (send, recv) = std::sync::mpsc::channel();
+            let settings_ref = &settings;
+            let off =
+                scope.spawn(move || send.send(settings_ref.set(SETTING, &json!(false))).unwrap());
+            let attempt = recv.recv_timeout(std::time::Duration::from_secs(2));
+            let (done, finished) = std::sync::mpsc::channel();
+            let settings_ref = &settings;
+            let maintenance = scope.spawn(move || {
+                settings_ref.refresh();
+                settings_ref.reclaim();
+                done.send(()).unwrap();
+            });
+            let progressed = finished.recv_timeout(std::time::Duration::from_secs(2));
+            drop(held);
+            off.join().unwrap();
+            maintenance.join().unwrap();
+            assert_eq!(attempt.unwrap(), Some(Err(BUSY.into())));
+            assert!(
+                progressed.is_ok(),
+                "busy hook work must not block maintenance"
+            );
+        });
+        assert_eq!(settings.desired().load(), Some(true));
+        assert_eq!(settings.set(SETTING, &json!(false)), Some(Ok(())));
+        assert_eq!(settings.desired().load(), Some(false));
+        assert!(!settings.inbox.is_ready());
+        assert!(!home.path().join(".codex/hooks.json").exists());
+        let config =
+            std::fs::read_to_string(home.path().join(".codex/config.toml")).unwrap_or_default();
+        assert!(!config.contains("trusted_hash"));
+    }
+
+    #[test]
+    fn pending_discovery_never_reenters_cli_selection_for_hook_work() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        let pending = std::sync::Arc::new(std::sync::OnceLock::new());
+        let settings = CodexStopHookSettings::with_cli_lookup(
+            home.path().join(".codex"),
+            ours(),
+            || None,
+            std::sync::Arc::new(StopHookInbox::default()),
+            HookRuntime {
+                select_cli: |_| panic!("pending discovery must not repeat PATH or bundle lookup"),
+                refresh_live: |_, _| Ok(()),
+            },
+        )
+        .with_startup_discovery(Some(pending));
+        settings.refresh();
+        settings.reclaim();
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Err(BUSY.into())));
+        assert_eq!(settings.set(SETTING, &json!(false)), Some(Err(BUSY.into())));
+        assert_eq!(settings.desired().load(), None);
+        assert!(!home.path().join(".codex/hooks.json").exists());
+    }
+
+    #[test]
+    fn a_refresh_overlapping_off_leaves_the_hook_off() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join(".codex");
+        std::fs::create_dir(&codex_home).unwrap();
+        let deadline = std::time::Duration::from_secs(5);
+        let (entered, removing) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        let (settings, trusted, inbox) = settings(home.path());
+        let settings = settings
+            .with_state_dir(home.path().join("app-data"))
+            .with_untrust(move |_, _, edit| {
+                entered.send(()).unwrap();
+                blocked.lock().unwrap().recv_timeout(deadline).unwrap();
+                edit()
+            });
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+
+        std::thread::scope(|scope| {
+            let off = scope.spawn(|| settings.set(SETTING, &json!(false)));
+            removing.recv_timeout(deadline).unwrap();
+            let (starting, started) = std::sync::mpsc::channel();
+            let settings_ref = &settings;
+            let refresh = scope.spawn(move || {
+                starting.send(()).unwrap();
+                settings_ref.refresh();
+            });
+            let start = started.recv_timeout(deadline);
+            let off_holds_lock = settings.mutation.try_lock().is_err();
+            release.send(()).unwrap();
+            start.unwrap();
+            assert!(off_holds_lock);
+            assert_eq!(off.join().unwrap(), Some(Ok(())));
+            refresh.join().unwrap();
+        });
+
+        assert_eq!(settings.desired().load(), Some(false));
+        assert_eq!(settings.get()[SETTING], json!(false));
+        assert!(!codex_home.join("hooks.json").exists());
+        assert!(!inbox.is_ready());
+        assert_eq!(trusted.lock().unwrap().len(), 1);
     }
 
     // The relay init end-to-end run on 2026-10-29: --uninstall left an empty
