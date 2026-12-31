@@ -143,6 +143,7 @@ fn record(config: &OpenCodeConfig, id: &str) -> Record {
     let Some(database) = crate::relay::opencode::open_database(config) else {
         return Record::Unreadable;
     };
+    let mut absent = false;
     for table in ["session", "session_v2"] {
         let sql = format!("SELECT parent_id, time_archived, directory FROM {table} WHERE id = ?1");
         let Ok(mut statement) = database.prepare(&sql) else {
@@ -155,18 +156,26 @@ fn record(config: &OpenCodeConfig, id: &str) -> Record {
                 row.get::<_, Option<String>>(2)?,
             ))
         });
-        return match row {
-            Ok((Some(_), _, _)) => Record::Child,
-            Ok((None, Some(_), _)) => Record::Archived,
-            Ok((None, None, directory)) => Record::TopLevel { directory },
-            Err(rusqlite::Error::QueryReturnedNoRows) => Record::Missing,
-            Err(_) => Record::Unreadable,
-        };
+        match row {
+            Ok((Some(_), _, _)) => return Record::Child,
+            Ok((None, Some(_), _)) => return Record::Archived,
+            Ok((None, None, directory)) => return Record::TopLevel { directory },
+            // An upgraded store keeps `session` beside `session_v2`: a miss
+            // in one is not a miss in both.
+            Err(rusqlite::Error::QueryReturnedNoRows) => absent = true,
+            Err(_) => return Record::Unreadable,
+        }
     }
-    Record::Unreadable
+    if absent {
+        Record::Missing
+    } else {
+        Record::Unreadable
+    }
 }
 
 #[cfg(test)]
+// Fixtures use Unix absolute folders.
+#[cfg(unix)]
 mod tests {
     use super::*;
 
@@ -251,6 +260,32 @@ mod tests {
         }
         let default = OpenCodeConfig::from_env(&|_| None, home.path());
         assert_eq!(facet(home.path(), default).data_home_env(), BTreeMap::new());
+    }
+
+    #[test]
+    fn an_upgraded_store_finds_a_session_only_session_v2_holds() {
+        let (_home, config) = database("session", &[("ses_older00000000000000000000", None, None)]);
+        let db = rusqlite::Connection::open(config.data_dir.join("opencode.db")).unwrap();
+        db.execute_batch(
+            "create table session_v2 (id text primary key, parent_id text, directory text, \
+             title text, time_updated integer, time_archived integer)",
+        )
+        .unwrap();
+        db.execute(
+            "insert into session_v2 (id, directory) values (?1, '/Users/example/v2')",
+            [ID],
+        )
+        .unwrap();
+        assert_eq!(
+            record(&config, ID),
+            Record::TopLevel {
+                directory: Some("/Users/example/v2".into())
+            }
+        );
+        assert_eq!(
+            record(&config, "ses_gone000000000000000000000"),
+            Record::Missing
+        );
     }
 
     #[test]

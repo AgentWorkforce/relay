@@ -5,7 +5,8 @@
 
 use super::discovered_sessions;
 use crate::relay::contract::agents::{
-    SessionNavigationAction, SessionSurfaceReason, SessionSurfaces, SessionSurfacesParams,
+    SessionNavigation, SessionNavigationAction, SessionSurfaceReason, SessionSurfaces,
+    SessionSurfacesParams,
 };
 use crate::relay::daemon::Core;
 use crate::relay::harness::surface::{self, Focus, SurfaceSession};
@@ -129,9 +130,39 @@ async fn focus(core: &Arc<Core>, target: &Target, row: Option<&DiscoveredSession
     if !target.is_valid() {
         return Focus::NotRunning;
     }
+    // The checks `sessions.navigation` makes, before and after its lookup, so
+    // the surface agrees with what a click on it will get.
+    let visible = || {
+        discovered_sessions(core)
+            .iter()
+            .filter(|s| s.target == *target)
+            .count()
+            == 1
+            && !core.store.read(|store| {
+                store
+                    .registrations
+                    .iter()
+                    .any(|r| r.target == *target && r.archived_at.is_some())
+            })
+    };
+    if !visible() {
+        return if row.live {
+            Focus::Unavailable
+        } else {
+            Focus::NotRunning
+        };
+    }
     let directory = core.plugins.sessions.clone();
     let requested = target.clone();
-    let plan = tokio::task::spawn_blocking(move || directory.navigation(&requested)).await;
+    let plan = tokio::task::spawn_blocking(move || directory.navigation(&requested))
+        .await
+        .map(|plan| {
+            if visible() {
+                plan
+            } else {
+                SessionNavigation::unavailable()
+            }
+        });
     match plan.map(|plan| (plan.action, plan.url)) {
         Ok((SessionNavigationAction::FocusTerminal, _)) => Focus::Available { url: None },
         Ok((SessionNavigationAction::OpenLink, url)) => Focus::Available { url },

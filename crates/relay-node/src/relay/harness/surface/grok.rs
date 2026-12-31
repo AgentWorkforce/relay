@@ -138,8 +138,11 @@ fn record(config: &GrokConfig, cwd: &str, id: &str) -> Record {
         return Record::Missing;
     }
     let summary = config.session_dir(cwd, id).join("summary.json");
-    let Ok(metadata) = summary.symlink_metadata() else {
-        return Record::Missing;
+    let metadata = match summary.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Record::Missing,
+        // Not readable is not gone: a folder Relay may not open.
+        Err(_) => return Record::Unreadable,
     };
     if !metadata.is_file() || metadata.len() > SUMMARY_LIMIT {
         return Record::Unreadable;
@@ -167,6 +170,8 @@ fn record(config: &GrokConfig, cwd: &str, id: &str) -> Record {
 }
 
 #[cfg(test)]
+// Fixtures use Unix absolute folders.
+#[cfg(unix)]
 mod tests {
     use super::*;
 

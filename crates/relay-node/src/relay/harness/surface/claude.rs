@@ -113,6 +113,12 @@ impl SurfaceFacet for ClaudeSurface {
             .and_then(|(path, _)| config_home(path))
             .unwrap_or_else(|| self.claude.home.clone());
         let terminal = match directory.filter(|d| Path::new(d).is_absolute()) {
+            // `claude --resume` loads only a stored transcript; a Claude.app
+            // record alone keeps its app link but nothing to resume.
+            _ if transcript.is_none() => Route::refused(
+                SessionSurfaceReason::Ended,
+                "Claude no longer has this session's transcript.",
+            ),
             Some(directory) => Route::Available(self.resume_command(&target.id, directory, &login)),
             None => Route::refused(
                 SessionSurfaceReason::Unknown,
@@ -228,6 +234,8 @@ fn resume_link(cli_id: &str) -> Route<String> {
 }
 
 #[cfg(test)]
+// Fixtures use Unix absolute folders.
+#[cfg(unix)]
 mod tests {
     use super::*;
     use crate::relay::claude::ClaudeConfig;
@@ -340,6 +348,11 @@ mod tests {
             Some(Route::Available(
                 "claude://code/continue?session=local_abc-123".into()
             ))
+        );
+        // Without a transcript there is nothing for `claude --resume`.
+        assert_eq!(
+            reason(&plan(&world, &target, false, None).terminal),
+            Some(R::Ended)
         );
     }
 

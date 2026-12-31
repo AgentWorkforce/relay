@@ -102,8 +102,10 @@ pub struct SessionResumeCommand {
     pub argv: Vec<String>,
     /// The folder to start it in, when the harness needs one.
     pub directory: Option<String>,
-    /// Variables to set for it, beyond the app's own environment: only the
-    /// harness's home (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`).
+    /// Variables to set for it, beyond the app's own environment: only those
+    /// that pick the harness's home and store (`CLAUDE_CONFIG_DIR`,
+    /// `CODEX_HOME`, `CODEX_SQLITE_HOME`, `GROK_HOME`, OpenCode's
+    /// `XDG_DATA_HOME`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
 }

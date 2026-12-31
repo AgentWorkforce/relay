@@ -29,7 +29,7 @@ use std::sync::Arc;
 /// Where a thread's catalog row is.
 #[derive(Debug, PartialEq, Eq)]
 enum Found {
-    Unarchived(PathBuf),
+    Unarchived(PathBuf, PathBuf),
     Archived,
     Missing,
     Unreadable,
@@ -73,8 +73,8 @@ impl SurfaceFacet for CodexSurface {
             };
         }
         let configs = self.homes.shared_configs(&self.codex);
-        let home = match find(&configs, id) {
-            Found::Unarchived(home) => home,
+        let (home, sqlite_home) = match find(&configs, id) {
+            Found::Unarchived(home, sqlite_home) => (home, sqlite_home),
             Found::Archived => {
                 return both(
                     SessionSurfaceReason::Ended,
@@ -101,9 +101,13 @@ impl SurfaceFacet for CodexSurface {
                 )
             }
         };
+        // Both the home and its catalog's folder, so an app that inherits
+        // another home's `CODEX_SQLITE_HOME` still reads the catalog checked.
         let mut env = BTreeMap::new();
-        if let Some(home) = home.to_str() {
-            env.insert("CODEX_HOME".to_string(), home.to_string());
+        for (key, path) in [("CODEX_HOME", &home), ("CODEX_SQLITE_HOME", &sqlite_home)] {
+            if let Some(path) = path.to_str() {
+                env.insert(key.to_string(), path.to_string());
+            }
         }
         SurfacePlan {
             app: Some(Route::Available(format!(
@@ -145,7 +149,7 @@ fn find(configs: &[(PathBuf, CodexConfig)], id: &str) -> Found {
     for (home, config) in configs {
         match threads::contains_unarchived(config, id) {
             Some(true) => {
-                unarchived.push(home.clone());
+                unarchived.push((home.clone(), config.sqlite_home.clone()));
                 continue;
             }
             Some(false) => {}
@@ -162,7 +166,10 @@ fn find(configs: &[(PathBuf, CodexConfig)], id: &str) -> Found {
     }
     match unarchived.len() {
         0 => {}
-        1 => return Found::Unarchived(unarchived.remove(0)),
+        1 => {
+            let (home, sqlite_home) = unarchived.remove(0);
+            return Found::Unarchived(home, sqlite_home);
+        }
         _ => return Found::Ambiguous,
     }
     if archived {
@@ -207,7 +214,11 @@ mod tests {
     fn an_unarchived_thread_is_found_in_its_home() {
         let (home, config) = catalog(&[(ID, 0)]);
         let path = home.path().to_path_buf();
-        assert_eq!(find(&[(path.clone(), config)], ID), Found::Unarchived(path));
+        let sqlite = config.sqlite_home.clone();
+        assert_eq!(
+            find(&[(path.clone(), config)], ID),
+            Found::Unarchived(path, sqlite)
+        );
     }
 
     #[test]
@@ -225,13 +236,14 @@ mod tests {
     fn a_thread_in_a_second_home_wins_over_an_archived_row_in_the_first() {
         let (one, first) = catalog(&[(ID, 1)]);
         let (two, second) = catalog(&[(ID, 0)]);
+        let sqlite = second.sqlite_home.clone();
         let configs = [
             (one.path().to_path_buf(), first),
             (two.path().to_path_buf(), second),
         ];
         assert_eq!(
             find(&configs, ID),
-            Found::Unarchived(two.path().to_path_buf())
+            Found::Unarchived(two.path().to_path_buf(), sqlite)
         );
     }
 

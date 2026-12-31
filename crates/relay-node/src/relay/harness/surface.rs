@@ -27,7 +27,7 @@ use crate::relay::contract::agents::{
 };
 use crate::relay::store::{SessionKind, Target};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What the core knows of the session it is asked about.
 #[derive(Clone, Copy, Debug)]
@@ -261,6 +261,23 @@ pub fn surfaces(
     }
     if let Some(route) = answer.plan.terminal {
         let base = option(SessionSurfaceKind::Terminal, TERMINAL_LABEL);
+        // A command is offered only with its executable's absolute path: a
+        // bare name would depend on whatever `PATH` the app's terminal has.
+        let route = match route {
+            Route::Available(command)
+                if !command
+                    .argv
+                    .first()
+                    .is_some_and(|exe| Path::new(exe).is_absolute()) =>
+            {
+                let name = answer.descriptor.map_or("this harness", |d| d.label);
+                Route::refused(
+                    SessionSurfaceReason::NotInstalled,
+                    format!("Agent Relay could not find {name}'s command on this computer."),
+                )
+            }
+            route => route,
+        };
         surfaces.push(match (route, &not_installed) {
             (Route::Available(_), Some(refusal)) => refuse(base, refusal),
             (Route::Available(command), None) => SessionSurface {
@@ -343,6 +360,11 @@ fn result(session: &SurfaceSession<'_>, surfaces: Vec<SessionSurface>) -> Sessio
     let remote = surfaces
         .iter()
         .any(|surface| surface.reason == Some(SessionSurfaceReason::Remote));
+    let mut surfaces = surfaces;
+    if remote {
+        // Nor is there a window of it here to bring forward.
+        surfaces.retain(|surface| surface.kind != SessionSurfaceKind::Focus);
+    }
     SessionSurfaces {
         surfaces,
         running: (!remote).then_some(session.running),
@@ -579,7 +601,11 @@ mod tests {
                 web: Some(Route::Available("https://claude.ai/code/x".into())),
             },
         };
-        let out = surfaces(&session(&target, true), Some(answer), Focus::NotRunning);
+        let out = surfaces(&session(&target, true), Some(answer), Focus::Unavailable);
+        assert!(out
+            .surfaces
+            .iter()
+            .all(|s| s.kind != SessionSurfaceKind::Focus));
         assert_eq!(out.running, None);
         assert_eq!(out.holder, None);
         assert!(out
@@ -588,5 +614,27 @@ mod tests {
             .any(|s| s.kind == SessionSurfaceKind::Web && s.available));
         let local = surfaces(&session(&target, true), None, Focus::NotRunning);
         assert_eq!(local.running, Some(true));
+    }
+
+    #[test]
+    fn a_command_without_an_absolute_executable_is_not_offered() {
+        let target = Target::new(SessionKind::Codex, "t");
+        let mut bare = command();
+        bare.argv[0] = "codex".into();
+        let answer = Answer {
+            descriptor: Some(&crate::relay::harness::codex::DESCRIPTOR),
+            installed: Some(Installed::Unusable("headless".into())),
+            plan: SurfacePlan {
+                terminal: Some(Route::Available(bare)),
+                ..SurfacePlan::default()
+            },
+        };
+        let out = surfaces(&session(&target, false), Some(answer), Focus::NotRunning);
+        assert!(!out.surfaces[0].available);
+        assert_eq!(
+            out.surfaces[0].reason,
+            Some(SessionSurfaceReason::NotInstalled)
+        );
+        assert_eq!(out.surfaces[0].command, None);
     }
 }
