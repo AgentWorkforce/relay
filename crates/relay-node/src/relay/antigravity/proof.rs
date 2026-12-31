@@ -345,8 +345,9 @@ fn table_id(table: &dyn ProcessTable) -> usize {
 /// waited 4 seconds for its name and blocked other chats' commands until then.
 /// The seal is about the files on disk, not about a pid, and a change to them
 /// during the lookup means no more than one just after it. The rest of the
-/// proof, the live process's own signature included, is still read every time,
-/// and the next lookup verifies the seal anew.
+/// proof, the live process's own signature included, is still read every time.
+/// The next lookup asks the table again, which on macOS verifies the seal anew
+/// only once a file of the bundle has changed or its verdict has aged out.
 ///
 /// `table` is borrowed throughout, so no other can take its address.
 pub(crate) fn lookup<T>(table: &dyn ProcessTable, look: impl FnOnce() -> T) -> T {
