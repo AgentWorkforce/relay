@@ -30,6 +30,10 @@ mod macos_listener;
 #[cfg(target_os = "macos")]
 mod macos_signing;
 mod matching;
+mod unix_sockets;
+pub use unix_sockets::UnixSocketPaths;
+#[cfg(target_os = "macos")]
+mod macos_sockets;
 mod rollout;
 mod snapshot;
 mod start_clock;
@@ -71,7 +75,7 @@ use rollout::{
 pub use snapshot::ProcessSnapshot;
 pub(crate) use start_clock::start_epoch_ms;
 pub use start_clock::StartClock;
-pub use table::{OpenFilesError, OpenedFile, ProcessInfo, ProcessTable};
+pub use table::{OpenFilesError, OpenedFile, ProcessInfo, ProcessTable, SystemProcesses};
 pub(crate) use watch::ProcessWatch;
 #[cfg(any(target_os = "macos", windows, test))]
 mod signature_cache;
@@ -80,32 +84,6 @@ mod windows_signing;
 
 /// How far up a process tree a caller is followed.
 pub const MAX_ANCESTRY: usize = 64;
-
-/// Filesystem paths from Unix stream descriptors of one process.
-#[derive(Clone, Debug, Default)]
-pub struct UnixSocketPaths {
-    pub listening: Vec<PathBuf>,
-    pub connected_to: Vec<PathBuf>,
-}
-
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-#[test]
-fn unix_socket_paths_report_the_listener_and_the_connected_peer() {
-    use std::os::unix::net::{UnixListener, UnixStream};
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().canonicalize().unwrap().join("daemon.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    let client = UnixStream::connect(&path).unwrap();
-    let _server = listener.accept().unwrap();
-    let table = SystemProcesses::default();
-    let pid = std::process::id() as i32;
-    let paths = table.unix_socket_paths(pid);
-    assert!(paths.listening.contains(&path), "{paths:?}");
-    assert!(paths.connected_to.contains(&path), "{paths:?}");
-    drop(client);
-    assert!(!table.unix_socket_paths(pid).connected_to.contains(&path));
-}
 
 #[cfg(target_os = "linux")]
 fn linux_rollout_birth_ns(path: &Path) -> Option<i128> {
@@ -150,29 +128,6 @@ fn birth_of_proc_fd(proc_fd: &Path) -> Option<i128> {
     Some(stat.stx_btime.tv_sec as i128 * 1_000_000_000 + stat.stx_btime.tv_nsec as i128)
 }
 
-/// This computer's processes.
-#[derive(Default)]
-pub struct SystemProcesses {
-    #[cfg(target_os = "macos")]
-    signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    cursor_signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    vscode_signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    copilot_signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    antigravity_signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    antigravity_cli_signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    aside_signatures: macos_signing::SignatureCache,
-    #[cfg(windows)]
-    windows: windows::Cache,
-    #[cfg(windows)]
-    windows_signatures: windows_signing::SignatureCache,
-}
-
 #[cfg(target_os = "linux")]
 mod linux;
 
@@ -183,53 +138,12 @@ mod windows;
 mod macos {
     mod terminal;
     use super::macos_listener::{
-        fd_list_count, i32_at, macos_listener, unix_address, VnodeFdInfoWithPath, PROC_ALL_PIDS,
-        PROC_PIDFDSOCKETINFO, PROC_PIDFDVNODEPATHINFO, PROC_PIDVNODEPATHINFO, SOCKET_INFO_SIZE,
-        SOCKINFO_UN, SOI_KIND, SOI_OPTIONS, TCP_STATE, UNIX_LOCAL_ADDRESS, UNIX_PEER_ADDRESS,
+        fd_list_count, macos_listener, VnodeFdInfoWithPath, PROC_ALL_PIDS, PROC_PIDFDSOCKETINFO,
+        PROC_PIDFDVNODEPATHINFO, PROC_PIDVNODEPATHINFO, SOCKET_INFO_SIZE, TCP_STATE,
     };
     use super::*;
     use std::ffi::{c_int, c_void};
     use std::mem::{size_of, zeroed};
-
-    fn visit_socket_fds(pid: i32, mut visit: impl FnMut(&[u8]) -> bool) -> bool {
-        let bytes =
-            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-        if bytes <= 0 {
-            return false;
-        }
-        let count = bytes as usize / size_of::<libc::proc_fdinfo>() + 16;
-        let mut descriptors: Vec<libc::proc_fdinfo> =
-            (0..count).map(|_| unsafe { zeroed() }).collect();
-        let read = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDLISTFDS,
-                0,
-                descriptors.as_mut_ptr().cast(),
-                (count * size_of::<libc::proc_fdinfo>()) as c_int,
-            )
-        };
-        if read <= 0 {
-            return false;
-        }
-        descriptors.truncate(read as usize / size_of::<libc::proc_fdinfo>());
-        descriptors
-            .iter()
-            .filter(|descriptor| descriptor.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
-            .any(|descriptor| {
-                let mut info = [0u8; SOCKET_INFO_SIZE];
-                let read = unsafe {
-                    libc::proc_pidfdinfo(
-                        pid,
-                        descriptor.proc_fd,
-                        PROC_PIDFDSOCKETINFO,
-                        info.as_mut_ptr().cast(),
-                        info.len() as c_int,
-                    )
-                };
-                read > 0 && visit(&info[..read as usize])
-            })
-    }
 
     fn path_of(info: &libc::vnode_info_path) -> Option<PathBuf> {
         // SAFETY: `vip_path` is MAXPATHLEN bytes laid out contiguously.
@@ -563,33 +477,49 @@ mod macos {
         }
 
         fn unix_socket_paths(&self, pid: i32) -> UnixSocketPaths {
-            let Some(process) = self.process(pid) else {
-                return UnixSocketPaths::default();
-            };
-            let mut paths = UnixSocketPaths::default();
-            visit_socket_fds(pid, |info| {
-                if i32_at(info, SOI_KIND) == Some(SOCKINFO_UN) {
-                    if info.get(SOI_OPTIONS..SOI_OPTIONS + 2).is_some_and(|bytes| {
-                        i16::from_ne_bytes([bytes[0], bytes[1]]) & libc::SO_ACCEPTCONN as i16 != 0
-                    }) {
-                        paths
-                            .listening
-                            .extend(unix_address(info, UNIX_LOCAL_ADDRESS));
-                    }
-                    paths
-                        .connected_to
-                        .extend(unix_address(info, UNIX_PEER_ADDRESS));
-                }
-                false
-            });
-            if self.process(pid) != Some(process) {
-                return UnixSocketPaths::default();
-            }
-            paths
+            super::macos_sockets::paths(self, pid)
         }
 
         fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {
-            visit_socket_fds(pid, |info| macos_listener(info, host, port))
+            let bytes = unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
+            };
+            if bytes <= 0 {
+                return false;
+            }
+            let count = bytes as usize / size_of::<libc::proc_fdinfo>() + 16;
+            let mut descriptors: Vec<libc::proc_fdinfo> =
+                (0..count).map(|_| unsafe { zeroed() }).collect();
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    descriptors.as_mut_ptr().cast(),
+                    (count * size_of::<libc::proc_fdinfo>()) as c_int,
+                )
+            };
+            if read <= 0 {
+                return false;
+            }
+            descriptors.truncate(read as usize / size_of::<libc::proc_fdinfo>());
+            descriptors
+                .iter()
+                .filter(|descriptor| descriptor.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+                .any(|descriptor| {
+                    let mut info = [0u8; SOCKET_INFO_SIZE];
+                    let read = unsafe {
+                        libc::proc_pidfdinfo(
+                            pid,
+                            descriptor.proc_fd,
+                            PROC_PIDFDSOCKETINFO,
+                            info.as_mut_ptr().cast(),
+                            info.len() as c_int,
+                        )
+                    };
+                    read > TCP_STATE as c_int + 4
+                        && macos_listener(&info[..read as usize], host, port)
+                })
         }
 
         fn has_terminal(&self, pid: i32) -> bool {

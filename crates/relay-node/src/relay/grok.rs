@@ -471,6 +471,28 @@ mod windows_tests {
     }
 }
 
+pub(crate) fn is_unified_client(table: &dyn ProcessTable, pid: i32) -> bool {
+    table
+        .executable(pid)
+        .is_some_and(|path| crate::relay::process::unified_grok_version(&path).is_some())
+}
+
+pub(crate) fn unified_delivery_block(
+    config: &GrokConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    session_id: &str,
+    socket: &Path,
+) -> bool {
+    active_sessions(config, table, uid)
+        .into_iter()
+        .any(|client| {
+            client.session_id == session_id
+                && is_unified_client(table, client.pid)
+                && attached_leader_socket(table, client.pid).as_deref() != Some(socket)
+        })
+}
+
 // Its fixtures assume Grok runs here, as it does only on Unix.
 #[cfg(test)]
 #[cfg(unix)]
@@ -628,6 +650,47 @@ mod tests {
         assert!(!found[0].live);
         // A session already listed from its binding is not listed twice.
         assert!(discover(&config(temp.path()), &table, 501, true, &|id| id == SESSION).is_empty());
+    }
+
+    #[test]
+    fn unified_installer_sessions_are_discovered_without_guessing_a_leader() {
+        let temp = tempfile::tempdir().unwrap();
+        registry(
+            temp.path(),
+            serde_json::json!([
+                {"session_id": SESSION, "pid": 100, "cwd": "/w/api"}
+            ]),
+        );
+        let table = FakeProcesses::default();
+        for version in ["2.0.25", "2.0.31"] {
+            table.insert(
+                100,
+                FakeProcess {
+                    uid: 501,
+                    executable: Some(
+                        format!("/home/me/.grok/downloads/agent-host-{version}-linux-x86_64")
+                            .into(),
+                    ),
+                    arguments: vec!["grok".into(), "--leader".into()],
+                    ..FakeProcess::default()
+                },
+            );
+            let found = discover(&config(temp.path()), &table, 501, true, &|_| false);
+            assert_eq!(found.len(), 1, "{version}");
+            assert_eq!(found[0].target, Target::new(SessionKind::GrokOpen, SESSION));
+            // A leader flag or another live leader is not proof of this route.
+            assert!(!found[0].live, "{version}");
+            assert!(discover(&config(temp.path()), &table, 502, true, &|_| false).is_empty());
+        }
+        table.insert(
+            100,
+            FakeProcess {
+                uid: 501,
+                executable: Some("/tmp/agent-host-2.0.31-linux-x86_64".into()),
+                ..FakeProcess::default()
+            },
+        );
+        assert!(discover(&config(temp.path()), &table, 501, true, &|_| false).is_empty());
     }
 
     #[test]
@@ -1325,26 +1388,4 @@ mod tests {
             text
         );
     }
-}
-
-pub(crate) fn is_unified_client(table: &dyn ProcessTable, pid: i32) -> bool {
-    table
-        .executable(pid)
-        .is_some_and(|path| crate::relay::process::unified_grok_version(&path).is_some())
-}
-
-pub(crate) fn unified_delivery_block(
-    config: &GrokConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-    session_id: &str,
-    socket: &Path,
-) -> bool {
-    active_sessions(config, table, uid)
-        .into_iter()
-        .any(|client| {
-            client.session_id == session_id
-                && is_unified_client(table, client.pid)
-                && attached_leader_socket(table, client.pid).as_deref() != Some(socket)
-        })
 }

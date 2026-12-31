@@ -48,7 +48,7 @@ pub(crate) fn preferred_leader_socket(table: &dyn ProcessTable, pid: i32) -> Opt
 
 /// Whether a leader of `uid` is serving the socket `pid` is attached to.
 /// A `--no-leader` client, or a client whose socket no leader has, is not.
-fn client_reaches_leader(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
+pub(super) fn client_reaches_leader(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
     let Some(socket) = attached_leader_socket(table, pid) else {
         return false;
     };

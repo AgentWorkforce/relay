@@ -193,15 +193,15 @@ pub trait ProcessTable: Send + Sync {
         Ok(files)
     }
     fn cwd(&self, pid: i32) -> Option<PathBuf>;
-    /// Whether the kernel reports a listening TCP socket on this exact
-    /// process. Provider adapters use this in addition to argv and
-    /// authentication so a stale or port-stealing process cannot inherit a
-    /// credentialed loopback route.
     /// The listen addresses and connected peer addresses reported by the kernel.
     fn unix_socket_paths(&self, _pid: i32) -> super::UnixSocketPaths {
         super::UnixSocketPaths::default()
     }
 
+    /// Whether the kernel reports a listening TCP socket on this exact
+    /// process. Provider adapters use this in addition to argv and
+    /// authentication so a stale or port-stealing process cannot inherit a
+    /// credentialed loopback route.
     fn owns_tcp_listener(&self, _pid: i32, _host: &str, _port: u16) -> bool {
         false
     }
@@ -237,4 +237,27 @@ pub enum OpenFilesError {
     TimedOut,
     Saturated,
     Unavailable,
+}
+
+/// This computer's processes.
+#[derive(Default)]
+pub struct SystemProcesses {
+    #[cfg(target_os = "macos")]
+    pub(super) signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) cursor_signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) vscode_signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) copilot_signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) antigravity_signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) antigravity_cli_signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) aside_signatures: super::macos_signing::SignatureCache,
+    #[cfg(windows)]
+    pub(super) windows: super::windows::Cache,
+    #[cfg(windows)]
+    pub(super) windows_signatures: super::windows_signing::SignatureCache,
 }

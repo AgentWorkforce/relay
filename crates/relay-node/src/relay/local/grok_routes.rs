@@ -463,7 +463,7 @@ impl LocalInjector {
             .stored_grok_directory(target)
             .is_some_and(|cwd| self.grok_session_open(&target.id, Some(&cwd)));
         match self.rebind_open_grok(target) {
-            Ok(Some(_)) => {
+            Ok(Some(binding)) => {
                 if crate::relay::grok::unified_delivery_block(
                     &self.config.grok,
                     &*self.table,

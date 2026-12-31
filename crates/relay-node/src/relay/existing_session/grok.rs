@@ -347,6 +347,7 @@ impl GrokAdapter {
 mod tests {
     use super::*;
     use crate::relay::process::{FakeProcess, FakeProcesses};
+    use std::collections::HashMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};

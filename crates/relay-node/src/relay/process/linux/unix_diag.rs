@@ -1,9 +1,13 @@
 //! Linux's SOCK_DIAG asks for the address and connected peer of a socket
 //! inode. procfs supplies the inodes actually held by the target process.
 use super::UnixSocketPaths;
+use nix::sys::socket::{
+    self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType,
+};
+use nix::sys::time::TimeVal;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -66,50 +70,36 @@ pub(super) fn socket_paths(fd_dir: &Path) -> UnixSocketPaths {
     paths
 }
 
-fn diag_socket() -> Option<OwnedFd> {
-    // SAFETY: socket returns a uniquely owned descriptor on success.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            libc::NETLINK_SOCK_DIAG,
-        )
-    };
-    if fd < 0 {
-        return None;
+struct DiagSocket(RawFd);
+
+impl Drop for DiagSocket {
+    fn drop(&mut self) {
+        let _ = nix::unistd::close(self.0);
     }
-    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
-    let timeout = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 25_000,
-    };
-    let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-    // This is a kernel-only connection, with a receive timeout if a query
-    // loses its reply. No packet is sent to a userspace recipient.
-    let status = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&timeout as *const libc::timeval).cast(),
-            std::mem::size_of_val(&timeout) as libc::socklen_t,
-        )
-    };
-    if status != 0 {
-        return None;
-    }
-    let status = unsafe {
-        libc::connect(
-            fd,
-            (&address as *const libc::sockaddr_nl).cast(),
-            std::mem::size_of_val(&address) as libc::socklen_t,
-        )
-    };
-    (status == 0).then_some(socket)
 }
 
-fn query(socket: &OwnedFd, inode: u32) -> Option<UnixSocket> {
+fn diag_socket() -> Option<DiagSocket> {
+    let socket = DiagSocket(
+        socket::socket(
+            AddressFamily::Netlink,
+            SockType::Raw,
+            SockFlag::SOCK_CLOEXEC,
+            SockProtocol::NetlinkSockDiag,
+        )
+        .ok()?,
+    );
+    socket::setsockopt(
+        socket.0,
+        socket::sockopt::ReceiveTimeout,
+        &TimeVal::new(0, 25_000),
+    )
+    .ok()?;
+    // Connect only to the kernel, never a userspace recipient.
+    socket::connect(socket.0, &NetlinkAddr::new(0, 0)).ok()?;
+    Some(socket)
+}
+
+fn query(socket: &DiagSocket, inode: u32) -> Option<UnixSocket> {
     // nlmsghdr (16 bytes), then unix_diag_req (24 bytes).
     let mut request = [0u8; 40];
     request[..4].copy_from_slice(&40u32.to_ne_bytes());
@@ -117,31 +107,20 @@ fn query(socket: &OwnedFd, inode: u32) -> Option<UnixSocket> {
     request[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
     request[8..12].copy_from_slice(&inode.to_ne_bytes());
     request[16] = libc::AF_UNIX as u8;
-    request[20..24].copy_from_slice(&u32::MAX.to_ne_bytes()); // all states
+    request[20..24].copy_from_slice(&u32::MAX.to_ne_bytes());
     request[24..28].copy_from_slice(&inode.to_ne_bytes());
     request[28..32].copy_from_slice(&UDIAG_SHOW_NAME_AND_PEER.to_ne_bytes());
-    request[32..].fill(0xff); // any socket cookie
-    let fd = socket.as_raw_fd();
-    let sent = unsafe { libc::send(fd, request.as_ptr().cast(), request.len(), 0) };
-    if sent != request.len() as isize {
+    request[32..].fill(0xff);
+    let sent = socket::send(socket.0, &request, MsgFlags::empty()).ok()?;
+    if sent != request.len() {
         return None;
     }
     let mut reply = [0u8; 1024];
-    let mut sender: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    let mut sender_len = std::mem::size_of_val(&sender) as libc::socklen_t;
-    let read = unsafe {
-        libc::recvfrom(
-            fd,
-            reply.as_mut_ptr().cast(),
-            reply.len(),
-            0,
-            (&mut sender as *mut libc::sockaddr_nl).cast(),
-            &mut sender_len,
-        )
-    };
-    let reply = reply.get(..usize::try_from(read).ok()?)?;
-    (sender.nl_pid == 0).then_some(())?;
-    decode(reply, inode)
+    let (read, sender) = socket::recvfrom::<NetlinkAddr>(socket.0, &mut reply).ok()?;
+    if sender?.pid() != 0 {
+        return None;
+    }
+    decode(reply.get(..read)?, inode)
 }
 
 fn decode(reply: &[u8], inode: u32) -> Option<UnixSocket> {
@@ -159,7 +138,11 @@ fn decode(reply: &[u8], inode: u32) -> Option<UnixSocket> {
         listening: *reply.get(18)? == TCP_LISTEN,
         ..UnixSocket::default()
     };
-    let mut attrs = reply.get(32..)?; // past nlmsghdr and unix_diag_msg
+    decode_attributes(reply.get(32..)?, &mut socket)?;
+    Some(socket)
+}
+
+fn decode_attributes(mut attrs: &[u8], socket: &mut UnixSocket) -> Option<()> {
     while !attrs.is_empty() {
         let len = u16::from_ne_bytes(attrs.get(..2)?.try_into().ok()?) as usize;
         let kind = u16::from_ne_bytes(attrs.get(2..4)?.try_into().ok()?);
@@ -174,5 +157,5 @@ fn decode(reply: &[u8], inode: u32) -> Option<UnixSocket> {
         }
         attrs = attrs.get((len + 3) & !3..)?;
     }
-    Some(socket)
+    Some(())
 }

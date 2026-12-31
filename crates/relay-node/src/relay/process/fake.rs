@@ -392,11 +392,7 @@ impl ProcessTable for FakeProcesses {
         self.with(pid, |p| p.cwd.clone()).flatten()
     }
     fn unix_socket_paths(&self, pid: i32) -> super::UnixSocketPaths {
-        self.processes
-            .lock()
-            .unwrap()
-            .get(&pid)
-            .map(|process| process.unix_sockets.clone())
+        self.with(pid, |process| process.unix_sockets.clone())
             .unwrap_or_default()
     }
 
