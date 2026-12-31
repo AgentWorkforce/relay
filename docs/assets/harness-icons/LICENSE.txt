@@ -1,0 +1,53 @@
+Harness icons used in the README. Each logo is drawn on a solid tile so it
+stays visible on light and dark backgrounds. The logos are trademarks of their
+owners, used only to identify each integration. No endorsement is implied.
+
+Adapted from the Agent Relay desktop app: some marks are recolored to white.
+The app's notices for its icons follow.
+
+Codex and Claude: Cloud public/onboarding-icons (LobeHub icons).
+Grok, Cursor, OpenCode, OpenAI, and Claude Code:
+https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg/icons
+
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+GitHub Copilot icon (copilot.svg): official Copilot_Icon_Black.svg,
+GitHub Brand Toolkit logo archive: https://brand.github.com/GitHub_Logos.zip
+Guidance: https://brand.github.com/brand-identity/copilot
+Copyright GitHub, Inc. All rights reserved. GitHub Copilot is a trademark of GitHub, Inc.
+Used to identify the GitHub Copilot integration; no endorsement is implied.
+
+The desktop app records no separate license for the icons below. They are
+their owners' marks. Do not assume the MIT License above covers them.
+
+- Devin (devin.svg): Cognition's logo, from https://devin.ai/favicon.svg
+- Muse (muse.svg): the Meta mark, which Meta uses for Muse Code
+- Pi (pi.svg): the Pi project's block mark
+- Antigravity (antigravity.svg): Google's Antigravity logo
+- Hermes (hermes.svg): the Hermes Agent logo
+- OpenClaw (openclaw.svg): the OpenClaw logo
+
+VS Code icon (vscode.svg): the vscode-24 mark from GitHub Octicons
+(https://github.com/primer/octicons), recolored to white. MIT License,
+Copyright (c) 2026 GitHub Inc., on the same MIT terms as above. Visual Studio
+Code is a trademark of Microsoft.

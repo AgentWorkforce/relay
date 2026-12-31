@@ -1,0 +1,10 @@
+{
+  "number": 2431,
+  "title": "fix(cloud): preserve escaped quotes in workflow paths and PR text",
+  "author": "DivyamTalwar",
+  "mergedAt": "2026-12-18T10:09:00Z",
+  "mergeCommit": "baf8e7051aa41950b92deeeed0c7ffb81fafee70",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

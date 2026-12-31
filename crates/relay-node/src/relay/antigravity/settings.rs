@@ -1,5 +1,6 @@
 //! Managed `"agent-relay"` entry in Antigravity's global
 //! `~/.gemini/config/hooks.json`, preserving every user-configured hook.
+use super::call::{self, CALL_FLAG};
 use super::proof::{self, Platform, PLATFORM};
 use super::AntigravityConfig;
 use serde_json::{json, Map, Value};
@@ -17,6 +18,38 @@ const EVENTS: &[(&str, &str, u64)] = &[
     ("PostInvocation", "post", 10),
     ("Stop", "stop", 10),
 ];
+
+/// The question hook: `PreToolUse` for Antigravity's `ask_question` alone,
+/// a tool event, so a group with a `matcher` (a regular expression on the
+/// tool's name). Its timeout, in seconds, outlasts the hook client's wait
+/// (`cli::antigravity_hook::QUESTION_WAIT`).
+pub const QUESTION_EVENT: &str = "PreToolUse";
+pub const QUESTION_FLAG: &str = "question";
+const QUESTION_MATCHER: &str = "^ask_question$";
+const QUESTION_TIMEOUT_SECS: u64 = 30;
+
+/// The call hook: `PreToolUse` for `run_command`, which gives a command that
+/// calls Agent Relay its ticket (`super::call`).
+const CALL_MATCHER: &str = "^run_command$";
+const CALL_TIMEOUT_SECS: u64 = 10;
+
+/// `entry` with the `PreToolUse` groups of the question hook, its command
+/// `question`, and the call hook, its command `call`. Windows gets no tickets,
+/// so no call hook either.
+fn with_tool_hooks(mut entry: Value, question: String, call: String) -> Value {
+    let group = |matcher: &str, command: String, timeout: u64| {
+        json!({"matcher": matcher, "hooks": [{"type": "command",
+            "command": command, "timeout": timeout}]})
+    };
+    let mut groups = vec![group(QUESTION_MATCHER, question, QUESTION_TIMEOUT_SECS)];
+    if PLATFORM != Platform::Windows {
+        groups.push(group(CALL_MATCHER, call, CALL_TIMEOUT_SECS));
+    }
+    if let Some(map) = entry.as_object_mut() {
+        map.insert(QUESTION_EVENT.into(), json!(groups));
+    }
+    entry
+}
 
 pub struct AntigravitySettings {
     config: AntigravityConfig,
@@ -212,7 +245,11 @@ impl crate::relay::agents::SettingsExtension for AntigravitySettings {
 }
 
 fn managed_entry(executable: &Path) -> Value {
-    managed_entry_with_dev(executable, false, 10)
+    with_tool_hooks(
+        managed_entry_with_dev(executable, false, 10),
+        hook_command(PLATFORM, executable, QUESTION_FLAG, false),
+        hook_command(PLATFORM, executable, CALL_FLAG, false),
+    )
 }
 
 fn managed_for(config: &AntigravityConfig) -> Value {
@@ -230,7 +267,11 @@ fn managed_entry_for(executable: &Path, build: &crate::relay::outbound::Build) -
             json!([{"type": "command", "command": hook_command_for(PLATFORM, executable, flag, build), "timeout": timeout}]),
         );
     }
-    Value::Object(entry)
+    with_tool_hooks(
+        Value::Object(entry),
+        hook_command_for(PLATFORM, executable, QUESTION_FLAG, build),
+        hook_command_for(PLATFORM, executable, CALL_FLAG, build),
+    )
 }
 
 fn managed_entry_with_dev(executable: &Path, legacy_dev: bool, stop_timeout: u64) -> Value {
@@ -327,15 +368,28 @@ fn installed_entry(config: &AntigravityConfig) -> io::Result<Option<Value>> {
     let Some(entry) = root.remove(HOOK_KEY) else {
         return Ok(None);
     };
-    if entry == managed_for(config) {
+    if is_entry(&entry, managed_for(config)) {
         return Ok(Some(entry));
     }
     let Some(helper) = managed_helper(&entry).filter(|p| helper_usable(PLATFORM, p)) else {
         return Ok(None);
     };
     let installed = same_helper_file(&helper, &config.helper())
-        && entry == managed_entry_for(&helper, &config.build());
+        && is_entry(&entry, managed_entry_for(&helper, &config.build()));
     Ok(installed.then_some(entry))
+}
+
+/// Whether `entry` is the `managed` one, or that as builds before the call hook
+/// wrote it. Its other hooks work the same, so an update must not turn them
+/// off until the entry is written again.
+fn is_entry(entry: &Value, mut managed: Value) -> bool {
+    if *entry == managed {
+        return true;
+    }
+    if let Some(groups) = managed[QUESTION_EVENT].as_array_mut() {
+        groups.truncate(1);
+    }
+    *entry == managed
 }
 
 fn managed_helper(entry: &Value) -> Option<PathBuf> {
@@ -354,10 +408,16 @@ fn helper_of(platform: Platform, command: &str) -> Option<PathBuf> {
 /// The managed command Antigravity runs for `flag` (`start`, `pre`, `post`
 /// or `stop`), when the managed entry is installed for this core's helper.
 pub(super) fn installed_command(config: &AntigravityConfig, flag: &str) -> Option<String> {
-    let (event, _, _) = EVENTS.iter().find(|(_, f, _)| *f == flag)?;
-    installed_entry(config).ok()??[*event][0]["command"]
-        .as_str()
-        .map(str::to_owned)
+    let entry = installed_entry(config).ok()??;
+    let command = if flag == QUESTION_FLAG {
+        &entry[QUESTION_EVENT][0]["hooks"][0]["command"]
+    } else if flag == CALL_FLAG {
+        &entry[QUESTION_EVENT][1]["hooks"][0]["command"]
+    } else {
+        let (event, _, _) = EVENTS.iter().find(|(_, f, _)| *f == flag)?;
+        &entry[*event][0]["command"]
+    };
+    command.as_str().map(str::to_owned)
 }
 
 fn same_helper_file(left: &Path, right: &Path) -> bool {
@@ -381,6 +441,38 @@ fn document(config: &AntigravityConfig) -> io::Result<Option<Value>> {
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(io::Error::other)
+}
+
+/// The ticket the managed helper process `pid` presents, when that is what it
+/// was started to do (`antigravity-call --ticket=<id>`).
+pub(super) fn ticket_of_helper(
+    config: &AntigravityConfig,
+    table: &dyn crate::relay::process::ProcessTable,
+    pid: i32,
+) -> Option<String> {
+    let helper = config.helper();
+    let exe = table.executable(pid)?;
+    if !helper_usable(PLATFORM, &helper)
+        || !same_helper_file(&exe, &helper)
+        || !table.is_trusted_antigravity_helper(pid, &exe)
+    {
+        return None;
+    }
+    let args = table.arguments(pid);
+    let build = build_argument(config);
+    let (ticket, rest) = args.get(2..)?.split_first()?;
+    (args[1] == call::SUBCOMMAND && rest.iter().eq(build.iter()))
+        .then(|| call::ticket_argument(ticket).map(str::to_owned))
+        .flatten()
+}
+
+/// How a managed command names the core's build, if it must.
+pub(super) fn build_argument(config: &AntigravityConfig) -> Option<String> {
+    match config.build() {
+        crate::relay::outbound::Build::Production => None,
+        crate::relay::outbound::Build::Development => Some("--dev".to_owned()),
+        crate::relay::outbound::Build::Profile(id) => Some(format!("--profile={id}")),
+    }
 }
 
 /// Confirm the peer calling `/antigravity/hook` is the managed helper running
@@ -407,12 +499,6 @@ pub(super) fn caller_is_hook(
         "--event".to_owned(),
         event.to_owned(),
     ];
-    match config.build() {
-        crate::relay::outbound::Build::Production => {}
-        crate::relay::outbound::Build::Development => expected.push("--dev".to_owned()),
-        crate::relay::outbound::Build::Profile(id) => {
-            expected.push(format!("--profile={id}"));
-        }
-    }
+    expected.extend(build_argument(config));
     args.len() == expected.len() + 1 && args[1..] == expected[..]
 }

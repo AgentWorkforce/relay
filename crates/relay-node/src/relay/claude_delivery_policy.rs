@@ -15,48 +15,22 @@
 //! it is lifted. The rule is the account's, kept in memory and given again
 //! on every policy apply (`Core::apply_settings_policy`).
 
-use crate::platform::fs as private_fs;
-use crate::relay::contract::claude_delivery::{
-    ClaudeDeliverySession, ClaudeDeliveryStatus, ClaudeHeldDelivery, ClaudeSender,
-};
-use crate::relay::delivery::policy::{with_attachments, Delivery};
+use crate::relay::delivery::policy::Delivery;
 use crate::relay::store::{Registration, SessionKind};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
-use std::io::Write;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const FILE: &str = "claude-delivery-policy.json";
-const KEPT_DECISIONS: usize = 1_000;
-const KEPT_HELD: usize = 1_000;
+mod decision;
+mod storage;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Held {
-    id: String,
-    agent: String,
-    session_id: String,
-    sender: String,
-    sender_name: String,
-    text: String,
-    held_at_ms: i64,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct Saved {
-    workspace: Option<String>,
-    restricted: bool,
-    ask_first_sessions: BTreeSet<String>,
-    allowed_senders: BTreeMap<String, String>,
-    held: BTreeMap<String, Held>,
-    approved: BTreeSet<String>,
-    dismissed: BTreeSet<String>,
-    consumed: BTreeMap<String, PriorOutcome>,
-    decision_agents: BTreeMap<String, String>,
-}
+use storage::{
+    held_entry, load_saved, remove_delivery_id, save_saved, trim, trim_decision_agents, trim_held,
+    Saved, FILE, KEPT_DECISIONS,
+};
+#[cfg(test)]
+use storage::{Held, KEPT_HELD};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "reason", rename_all = "snake_case")]
@@ -96,28 +70,39 @@ pub struct ClaudeDeliveryPolicy {
     /// The organization's admins, by name and address, while it holds every
     /// other sender's messages; `None` when it does not.
     organization: Mutex<Option<BTreeSet<String>>>,
+    /// Counts changes to the organization's hold and the saved policy, so a
+    /// delivery decided before a blocking step can tell it still stands.
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Each (organization holds, person restricts) state after a change, for
     /// tests of the order changes are made in.
     #[cfg(test)]
     pub(crate) states: Mutex<Vec<(bool, bool)>>,
 }
 
+/// [`ClaudeDeliveryPolicy::hold_epoch`]: the policy as it stood once.
+#[derive(Clone, Debug)]
+pub struct HoldEpoch {
+    seen: u64,
+    counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl HoldEpoch {
+    /// Whether neither the organization's hold nor the saved policy has
+    /// changed since: a change of either may hold what was let through.
+    pub fn unchanged(&self) -> bool {
+        self.counter.load(std::sync::atomic::Ordering::SeqCst) == self.seen
+    }
+}
+
 impl ClaudeDeliveryPolicy {
     pub fn open(app_data_dir: &Path) -> Self {
         let path = app_data_dir.join(FILE);
-        let fail_closed = || Saved {
-            restricted: true,
-            ..Saved::default()
-        };
-        let saved = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| fail_closed()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Saved::default(),
-            Err(_) => fail_closed(),
-        };
+        let saved = load_saved(&path);
         Self {
             path,
             saved: Mutex::new(saved),
             organization: Mutex::new(None),
+            epoch: Default::default(),
             #[cfg(test)]
             states: Mutex::new(Vec::new()),
         }
@@ -139,6 +124,7 @@ impl ClaudeDeliveryPolicy {
         }
         *current = admins;
         drop(current);
+        self.bump();
         #[cfg(test)]
         self.note_state();
         true
@@ -176,31 +162,24 @@ impl ClaudeDeliveryPolicy {
     }
 
     fn save(&self, saved: &Saved) -> Result<(), String> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or("The policy path has no directory.")?;
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        private_fs::set_mode(parent, 0o700).map_err(|e| e.to_string())?;
-        let temporary = self.path.with_extension("json.new");
-        let bytes = serde_json::to_vec(saved).map_err(|e| e.to_string())?;
-        let mut file = private_fs::private(
-            fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true),
-        )
-        .open(&temporary)
-        .map_err(|e| e.to_string())?;
-        file.write_all(&bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        // Closed before the rename, so no handle of this core outlives it.
-        drop(file);
-        fs::rename(&temporary, &self.path).map_err(|e| e.to_string())?;
-        private_fs::set_mode(&self.path, 0o600).map_err(|e| e.to_string())
+        save_saved(&self.path, saved)
+    }
+
+    fn bump(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The policy as it stands now, to check later that nothing changed: a
+    /// hold that began in between holds what was decided before it.
+    pub fn hold_epoch(&self) -> HoldEpoch {
+        HoldEpoch {
+            seen: self.epoch.load(std::sync::atomic::Ordering::SeqCst),
+            counter: self.epoch.clone(),
+        }
     }
 
     fn change<T>(&self, body: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
+        self.bump();
         let mut saved = self.saved.lock().unwrap_or_else(|p| p.into_inner());
         let before = saved.clone();
         let answer = body(&mut saved);
@@ -209,14 +188,6 @@ impl ClaudeDeliveryPolicy {
             return Err(error);
         }
         Ok(answer)
-    }
-
-    fn sender(delivery: &Delivery) -> (String, String) {
-        let name = delivery
-            .sender
-            .clone()
-            .unwrap_or_else(|| "Unknown sender".into());
-        (delivery.sender_address.clone().unwrap_or_default(), name)
     }
 
     /// Selects the current Relaycast workspace without ever persisting its
@@ -248,121 +219,15 @@ impl ClaudeDeliveryPolicy {
         Ok(true)
     }
 
-    pub fn decide(&self, registration: &Registration, delivery: &Delivery) -> Decision {
-        let organization = self.organization();
-        self.decide_under(organization, registration, delivery)
-    }
-
-    /// The organization's admins while it holds, `None` when it does not.
-    fn organization(&self) -> Option<BTreeSet<String>> {
-        self.organization
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    }
-
-    /// [`Self::decide`] while the organization holds messages: `None` when
-    /// it does not, else what the policy decides for `delivery` into
-    /// `registration` under that one reading of the hold. A reply that
-    /// answers a pending request on the person's behalf (a workspace
-    /// leader's) is acted on only when this is `None` or
-    /// [`Decision::Deliver`], so the hold and that answer read one rule.
-    pub fn organization_decision(
-        &self,
-        registration: &Registration,
-        delivery: &Delivery,
-    ) -> Option<Decision> {
-        let organization = self.organization()?;
-        Some(self.decide_under(Some(organization), registration, delivery))
-    }
-
-    /// Whether the organization, while it holds messages, counts `name`
-    /// among its admins: `None` when it does not hold. Its admins are
-    /// listed by name and address; a name alone is matched here, so an
-    /// admin listed only by address is not.
-    pub fn organization_admin_name(&self, name: &str) -> Option<bool> {
-        self.organization()
-            .map(|admins| !name.is_empty() && admins.contains(name))
-    }
-
-    fn decide_under(
-        &self,
-        organization: Option<BTreeSet<String>>,
-        registration: &Registration,
-        delivery: &Delivery,
-    ) -> Decision {
-        let saved = self.saved.lock().unwrap_or_else(|p| p.into_inner());
-        // A dismissal, and an injection already made, stand in every
-        // harness, even after the organization lifts the rule that held the
-        // message: neither is undone or repeated.
-        if saved.dismissed.contains(&delivery.id) {
-            return Decision::Dismiss;
-        }
-        if let Some(outcome) = saved.consumed.get(&delivery.id) {
-            return Decision::Handled(outcome.clone());
-        }
-        if saved.approved.contains(&delivery.id) {
-            return Decision::Deliver;
-        }
-        if registration.target.kind != SessionKind::ClaudeTerminal && organization.is_none() {
-            return Decision::Deliver;
-        }
-        if let Some(admins) = organization {
-            // Only an authenticated address proves who sent it.
-            let Some(address) = delivery.sender_address.as_deref() else {
-                return Decision::ReadQueue;
-            };
-            let admin = admins.contains(address)
-                || delivery
-                    .sender
-                    .as_deref()
-                    .is_some_and(|name| admins.contains(name));
-            // The person's own exceptions wait while the organization holds.
-            return if admin {
-                Decision::Deliver
-            } else {
-                Decision::Hold
-            };
-        }
-        let asks_first = saved.ask_first_sessions.contains(&registration.target.id);
-        let sender_restricted = saved.restricted;
-        if (asks_first || sender_restricted) && delivery.sender_address.is_none() {
-            return Decision::ReadQueue;
-        }
-        let allowed = delivery
-            .sender_address
-            .as_deref()
-            .is_some_and(|sender| saved.allowed_senders.contains_key(sender));
-        if asks_first || (sender_restricted && !allowed) {
-            Decision::Hold
-        } else {
-            Decision::Deliver
-        }
-    }
-
     /// Remembers a newly held item. `false` means it was already shown.
     pub fn hold(&self, registration: &Registration, delivery: &Delivery) -> Result<bool, String> {
-        let (sender, sender_name) = Self::sender(delivery);
+        let entry = held_entry(registration, delivery);
         let mut saved = self.saved.lock().unwrap_or_else(|p| p.into_inner());
         if saved.held.contains_key(&delivery.id) {
             return Ok(false);
         }
         let before = saved.clone();
-        saved.held.insert(
-            delivery.id.clone(),
-            Held {
-                id: delivery.id.clone(),
-                agent: registration.name.clone(),
-                session_id: registration.target.id.clone(),
-                sender,
-                sender_name,
-                text: with_attachments(
-                    delivery.text.clone().unwrap_or_default(),
-                    &delivery.attachments,
-                ),
-                held_at_ms: crate::relay::state::now_ms(),
-            },
-        );
+        saved.held.insert(delivery.id.clone(), entry);
         trim_held(&mut saved.held);
         if let Err(error) = self.save(&saved) {
             *saved = before;
@@ -418,13 +283,7 @@ impl ClaudeDeliveryPolicy {
     }
 
     pub fn finish(&self, id: &str) {
-        let _ = self.change(|saved| {
-            saved.held.remove(id);
-            saved.approved.remove(id);
-            saved.dismissed.remove(id);
-            saved.consumed.remove(id);
-            saved.decision_agents.remove(id);
-        });
+        let _ = self.change(|saved| remove_delivery_id(saved, id));
     }
 
     /// Removes approval state belonging to an agent that no longer exists.
@@ -448,11 +307,7 @@ impl ClaudeDeliveryPolicy {
         }
         let before = saved.clone();
         for id in ids {
-            saved.held.remove(&id);
-            saved.approved.remove(&id);
-            saved.dismissed.remove(&id);
-            saved.consumed.remove(&id);
-            saved.decision_agents.remove(&id);
+            remove_delivery_id(&mut saved, &id);
         }
         if let Err(error) = self.save(&saved) {
             *saved = before;
@@ -495,11 +350,7 @@ impl ClaudeDeliveryPolicy {
         let before = saved.clone();
         let mut changed = false;
         for id in missing {
-            changed |= saved.held.remove(&id).is_some();
-            changed |= saved.approved.remove(&id);
-            changed |= saved.dismissed.remove(&id);
-            changed |= saved.consumed.remove(&id).is_some();
-            changed |= saved.decision_agents.remove(&id).is_some();
+            changed |= remove_delivery_id(&mut saved, &id);
         }
         if !changed {
             return Ok(false);
@@ -542,75 +393,6 @@ impl ClaudeDeliveryPolicy {
             }
         })
     }
-
-    pub fn status(&self, registrations: &[Registration]) -> ClaudeDeliveryStatus {
-        let saved = self.saved.lock().unwrap_or_else(|p| p.into_inner());
-        let mut sessions: Vec<_> = registrations
-            .iter()
-            .filter(|r| r.target.kind == SessionKind::ClaudeTerminal)
-            .map(|r| ClaudeDeliverySession {
-                id: r.target.id.clone(),
-                agent: r.name.clone(),
-                title: r.title.clone(),
-                direct: !saved.ask_first_sessions.contains(&r.target.id),
-            })
-            .collect();
-        sessions.sort_by(|a, b| a.title.cmp(&b.title).then(a.agent.cmp(&b.agent)));
-        ClaudeDeliveryStatus {
-            restricted: saved.restricted,
-            sessions,
-            allowed_senders: saved
-                .allowed_senders
-                .iter()
-                .map(|(address, name)| ClaudeSender {
-                    address: address.clone(),
-                    name: name.clone(),
-                })
-                .collect(),
-            held: saved
-                .held
-                .values()
-                .map(|held| ClaudeHeldDelivery {
-                    id: held.id.clone(),
-                    agent: held.agent.clone(),
-                    session_id: held.session_id.clone(),
-                    sender: held.sender.clone(),
-                    sender_name: held.sender_name.clone(),
-                    text: held.text.clone(),
-                    held_at_ms: held.held_at_ms,
-                })
-                .collect(),
-            organization_hold: self.organization_holds(),
-        }
-    }
-}
-
-fn trim(values: &mut BTreeSet<String>) {
-    while values.len() > KEPT_DECISIONS {
-        if let Some(first) = values.first().cloned() {
-            values.remove(&first);
-        }
-    }
-}
-
-fn trim_decision_agents(saved: &mut Saved) {
-    saved.decision_agents.retain(|id, _| {
-        saved.approved.contains(id)
-            || saved.dismissed.contains(id)
-            || saved.consumed.contains_key(id)
-    });
-}
-
-fn trim_held(values: &mut BTreeMap<String, Held>) {
-    while values.len() > KEPT_HELD {
-        let oldest = values
-            .values()
-            .min_by(|a, b| a.held_at_ms.cmp(&b.held_at_ms).then(a.id.cmp(&b.id)))
-            .map(|held| held.id.clone());
-        if let Some(id) = oldest {
-            values.remove(&id);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -618,6 +400,8 @@ mod tests {
     use super::*;
     use crate::relay::delivery::policy::Attachment;
     use crate::relay::store::Target;
+    use std::collections::BTreeMap;
+    use std::fs;
 
     fn registration(id: &str) -> Registration {
         Registration {
@@ -645,6 +429,7 @@ mod tests {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            registered_target: None,
             gate: None,
             control_url: None,
         }

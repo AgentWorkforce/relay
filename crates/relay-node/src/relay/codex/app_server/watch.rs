@@ -23,28 +23,25 @@
 //! subscribed while it is loaded, so a new turn's first command is never
 //! missed. It forgets a chat once Codex unloads, closes or archives it.
 
-use super::Client;
-use crate::relay::codex::runner::{CodexRunner, ProxyStream, SystemRunner};
+use crate::relay::codex::runner::SystemRunner;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, ErrorKind};
+#[cfg(test)]
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) mod answer;
+mod command;
+mod connection;
 
-/// How long the handshake and the first listing may take.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long one read waits before the loop checks its retries and target.
-const READ_SLICE: Duration = Duration::from_millis(250);
-/// The waits before reconnecting after the proxy failed, longest last.
-const RECONNECT: [Duration; 4] = [
-    Duration::from_secs(1),
-    Duration::from_secs(5),
-    Duration::from_secs(15),
-    Duration::from_secs(30),
-];
+pub use command::{is_call_id, runs_command, Spawned};
+use command::{thread_id, START_SKEW_MS};
+#[cfg(test)]
+use connection::connect;
+use connection::run;
+
 /// A chat can turn active before Codex has written its rollout, and a resume
 /// then fails ("no rollout found"): the waits before trying again.
 const RESUME_RETRY: [Duration; 5] = [
@@ -57,9 +54,6 @@ const RESUME_RETRY: [Duration; 5] = [
 /// How long [`vouch`] waits for a just-started command's announcement, which
 /// can reach the watcher a moment after the command itself starts.
 pub const ANNOUNCE_WAIT: Duration = Duration::from_millis(1500);
-/// How far apart the process's kernel start time and the announced start may
-/// be. Linux reads its boot time in whole seconds, so this allows for that.
-const START_SKEW_MS: i64 = 3_000;
 /// The most commands remembered; the oldest go first past it, so a missed
 /// completion cannot grow the table without bound.
 const MAX_RUNNING: usize = 4096;
@@ -80,18 +74,6 @@ struct Announced {
     bound: Option<(i32, u64)>,
     /// When the watcher heard of it, to drop the oldest first.
     heard: Instant,
-}
-
-/// The caller's ancestor directly under the app-server, as the kernel shows
-/// it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Spawned {
-    pub pid: i32,
-    /// The kernel's start value (`ProcessInfo::start`).
-    pub start: u64,
-    /// The same, in milliseconds since the epoch.
-    pub start_ms: i64,
-    pub argv: Vec<String>,
 }
 
 /// What the watcher knows from one connection to the app-server.
@@ -297,21 +279,34 @@ impl Watch {
     /// process the app-server started for it. The first process to match
     /// binds the command; any other is refused from then on.
     pub(crate) fn vouch(&mut self, thread: &str, call: &str, spawned: &Spawned) -> bool {
+        self.vouch_diagnostic(thread, call, spawned).is_ok()
+    }
+
+    fn vouch_diagnostic(
+        &mut self,
+        thread: &str,
+        call: &str,
+        spawned: &Spawned,
+    ) -> Result<(), &'static str> {
         let Some(command) = self.running.get_mut(call) else {
-            return false;
+            return Err("codex_watch_call_not_announced");
         };
-        let matches = command.thread.eq_ignore_ascii_case(thread)
-            && (spawned.start_ms - command.started_ms).abs() <= START_SKEW_MS
-            && runs_command(&command.argv, &spawned.argv);
-        if !matches {
-            return false;
+        if !command.thread.eq_ignore_ascii_case(thread) {
+            return Err("codex_watch_thread_mismatch");
+        }
+        if (spawned.start_ms - command.started_ms).abs() > START_SKEW_MS {
+            return Err("codex_watch_start_time_mismatch");
+        }
+        if !runs_command(&command.argv, &spawned.argv) {
+            return Err("codex_watch_command_mismatch");
         }
         match command.bound {
             None => {
                 command.bound = Some((spawned.pid, spawned.start));
-                true
+                Ok(())
             }
-            Some(bound) => bound == (spawned.pid, spawned.start),
+            Some(bound) if bound == (spawned.pid, spawned.start) => Ok(()),
+            Some(_) => Err("codex_watch_already_bound"),
         }
     }
 
@@ -324,51 +319,6 @@ impl Watch {
     pub(crate) fn knows(&self, call: &str) -> bool {
         self.running.contains_key(call)
     }
-}
-
-/// Whether a process running `argv` is the command Codex announced as
-/// `announced`. Codex runs a command as `<shell> -lc <script>`; the process
-/// is that shell (which may show `-c` for `-lc`), or, when the shell replaced
-/// itself with a lone simple command, that command's own words.
-pub fn runs_command(announced: &[String], argv: &[String]) -> bool {
-    if announced.is_empty() || argv.is_empty() {
-        return false;
-    }
-    if announced == argv {
-        return true;
-    }
-    let [shell, flag, script] = announced else {
-        return false;
-    };
-    if !matches!(flag.as_str(), "-c" | "-lc") {
-        return false;
-    }
-    let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
-    let as_shell = argv.len() >= 3
-        && name(&argv[0]) == name(shell)
-        && matches!(argv[argv.len() - 2].as_str(), "-c" | "-lc")
-        && argv[argv.len() - 1] == *script;
-    #[cfg(target_os = "macos")]
-    if name(shell) == "zsh" && super::matches_retained_zsh_script(script, argv) {
-        return true;
-    }
-    as_shell || shell_words::split(script).is_ok_and(|words| words == argv)
-}
-
-fn thread_id(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::to_lowercase)
-        .filter(|id| crate::relay::store::is_uuid(id))
-}
-
-/// A tool call id as Codex writes one: short, and nothing but letters,
-/// digits, `-` and `_`.
-pub fn is_call_id(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// The watcher shared by every caller lookup in this process.
@@ -430,7 +380,15 @@ pub fn ensure(executable: &Path, home: &Path, sqlite_home: &Path) {
         let shared = Arc::clone(shared);
         let spawned = std::thread::Builder::new()
             .name("codex-command-watch".into())
-            .spawn(move || run(&shared, &SystemRunner));
+            .spawn(move || {
+                // Trust is checked again at each launch: a Codex trusted only
+                // through a watched home's grant (Linux) is not run once that
+                // grant is withdrawn.
+                let table = crate::relay::process::SystemProcesses::default();
+                run(&shared, &SystemRunner, &|executable: &Path| {
+                    crate::relay::process::ProcessTable::is_trusted_codex(&table, executable)
+                })
+            });
         if let Err(error) = spawned {
             crate::relay::diagnostics::write(format_args!(
                 "codex command watch did not start: {error}"
@@ -444,21 +402,43 @@ pub fn ensure(executable: &Path, home: &Path, sqlite_home: &Path) {
 /// (see [`Watch::vouch`]), waiting up to `wait` for the announcement. False
 /// while the watcher is not connected.
 pub fn vouch(thread: &str, call: &str, spawned: &Spawned, wait: Duration) -> bool {
+    vouch_diagnostic(thread, call, spawned, wait).is_ok()
+}
+
+pub(crate) fn vouch_diagnostic(
+    thread: &str,
+    call: &str,
+    spawned: &Spawned,
+    wait: Duration,
+) -> Result<(), &'static str> {
     if !is_call_id(call) {
-        return false;
+        return Err("codex_watch_call_id_invalid");
     }
-    let shared = shared();
+    vouch_from(shared(), thread, call, spawned, wait)
+}
+
+fn vouch_from(
+    shared: &Shared,
+    thread: &str,
+    call: &str,
+    spawned: &Spawned,
+    wait: Duration,
+) -> Result<(), &'static str> {
     let deadline = Instant::now() + wait;
     let mut watch = shared.watch.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(current) = watch.as_mut() {
             if current.running.contains_key(call) {
-                return current.vouch(thread, call, spawned);
+                return current.vouch_diagnostic(thread, call, spawned);
             }
         }
         let now = Instant::now();
         if now >= deadline {
-            return false;
+            return Err(if watch.is_none() {
+                "codex_watch_disconnected"
+            } else {
+                "codex_watch_call_not_announced"
+            });
         }
         watch = shared
             .changed
@@ -483,7 +463,10 @@ pub(crate) fn consuming_turn(thread: &str, call: &str, spawned: &Spawned) -> Opt
 /// `clientUserMessageId`. The caller must verify the person, workspace and
 /// pinned session before invoking this; the watcher never treats message
 /// metadata or text as authorization. No production caller exists yet.
-#[allow(dead_code)] // Awaiting the verified Cloud intent and host turn-ID integration.
+#[expect(
+    dead_code,
+    reason = "awaiting the verified Cloud intent and host turn-ID integration"
+)]
 pub(crate) fn arm_answer(thread: &str, turn: &str, message_id: &str, request_id: &str) -> bool {
     shared()
         .answers
@@ -494,7 +477,7 @@ pub(crate) fn arm_answer(thread: &str, turn: &str, message_id: &str, request_id:
 
 /// Take advisory deltas for the exact request. An ingress must authorize its
 /// consumer separately; this internal seam cannot publish to a person.
-#[allow(dead_code)] // Awaiting the caller-scoped Cloud stream ingress.
+#[expect(dead_code, reason = "awaiting the caller-scoped Cloud stream ingress")]
 pub(crate) fn take_answer(
     thread: &str,
     turn: &str,
@@ -538,111 +521,6 @@ pub(crate) fn seed_turn(thread: &str, call: &str, argv: &[&str], started_ms: i64
         .as_mut()
     {
         watch.running.get_mut(call).unwrap().turn = Some(turn.to_string());
-    }
-}
-
-fn run(shared: &Shared, runner: &dyn CodexRunner) {
-    let mut failures = 0usize;
-    loop {
-        let outcome = match current_target(shared) {
-            Some(target) => runner
-                .proxy_in_home(&target.executable, &target.home, &target.sqlite_home)
-                .and_then(|mut stream| {
-                    watch_until_closed(shared, stream.as_mut(), &target, &mut failures)
-                }),
-            None => Err(io::Error::new(ErrorKind::NotFound, "no Codex to ask")),
-        };
-        *shared.watch.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        shared
-            .answers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .disconnect();
-        shared.changed.notify_all();
-        let retarget = matches!(&outcome, Err(error) if error.kind() == ErrorKind::Interrupted);
-        if let Err(error) = outcome {
-            if failures == 0 && !retarget {
-                crate::relay::diagnostics::write(format_args!(
-                    "codex command watch disconnected: {:?}",
-                    error.kind()
-                ));
-            }
-        }
-        if retarget {
-            failures = 0;
-            continue;
-        }
-        std::thread::sleep(RECONNECT[failures.min(RECONNECT.len() - 1)]);
-        failures += 1;
-    }
-}
-
-/// Watches over one proxy connection until it fails, or until the target
-/// changes (`Interrupted`, so the caller reconnects at once).
-fn watch_until_closed(
-    shared: &Shared,
-    stream: &mut dyn ProxyStream,
-    target: &Target,
-    failures: &mut usize,
-) -> io::Result<()> {
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut client = Client::open(stream, deadline)?;
-    let loaded: Vec<String> = client.loaded(deadline)?.into_iter().collect();
-    let mut watch = Watch::new();
-    for request in watch.on_loaded(&loaded) {
-        client.send(&request, deadline)?;
-    }
-    *shared.watch.lock().unwrap_or_else(|e| e.into_inner()) = Some(watch);
-    *failures = 0;
-    crate::relay::diagnostics::write(format_args!(
-        "codex command watch connected: {} loaded chats",
-        loaded.len()
-    ));
-    loop {
-        if current_target(shared).as_ref() != Some(target) {
-            return Err(io::Error::new(
-                ErrorKind::Interrupted,
-                "the shared app-server changed",
-            ));
-        }
-        match client.read(Instant::now() + READ_SLICE) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::TimedOut => {}
-            Err(error) => return Err(error),
-        }
-        let messages: Vec<Value> = client
-            .responses
-            .drain(..)
-            .chain(client.notifications.drain(..))
-            .collect();
-        {
-            let mut answers = shared.answers.lock().unwrap_or_else(|e| e.into_inner());
-            for message in &messages {
-                answers.observe(message);
-            }
-        }
-        // Server requests (approvals) are never this watcher's to answer.
-        client.requests.clear();
-        let now = Instant::now();
-        let outgoing = {
-            let mut guard = shared.watch.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(watch) = guard.as_mut() else {
-                return Err(io::Error::other("the watch was reset"));
-            };
-            let mut outgoing: Vec<Value> = messages
-                .iter()
-                .flat_map(|message| watch.on_message(message, now))
-                .collect();
-            outgoing.extend(watch.due(now));
-            outgoing
-        };
-        if !messages.is_empty() {
-            shared.changed.notify_all();
-        }
-        let send_by = Instant::now() + Duration::from_secs(5);
-        for request in outgoing {
-            client.send(&request, send_by)?;
-        }
     }
 }
 

@@ -125,6 +125,12 @@ fn open(path: &std::path::Path) -> Option<File> {
     options.open(path).ok()
 }
 
+pub(crate) fn status_tail(config: &CopilotConfig, sid: &str) -> Option<Vec<u8>> {
+    let stamp = snapshot(config, sid)?;
+    let (_, tail) = bytes(config, sid, &stamp)?;
+    (snapshot(config, sid)? == stamp).then_some(tail)
+}
+
 fn bytes(config: &CopilotConfig, sid: &str, stamp: &Value) -> Option<(u64, Vec<u8>)> {
     let path = path(config, sid)?;
     let mut file = open(&path)?;

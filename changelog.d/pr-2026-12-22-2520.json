@@ -1,0 +1,10 @@
+{
+  "number": 2520,
+  "title": "feat(relay-node): escalate OpenCode, Pi and Oh My Pi questions to the owner's inbox",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-22T01:23:50Z",
+  "mergeCommit": "6b3876132fe2c5201cd683b4fac336082a27dde1",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

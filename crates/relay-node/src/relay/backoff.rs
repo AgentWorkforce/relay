@@ -67,6 +67,13 @@ impl WorkspaceScope {
         &self.key
     }
 
+    pub(crate) fn operation(&self, operation: &str) -> Self {
+        Self {
+            key: format!("{}:operation:{operation}", self.key),
+            label: self.label.clone(),
+        }
+    }
+
     fn write_admission(&self) -> Self {
         Self {
             key: format!("{}:write-admission", self.key),
@@ -139,7 +146,7 @@ impl RelaycastBackoff {
 
     fn remaining_keys(&self, keys: &[&str]) -> Option<Duration> {
         let now = Instant::now();
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         // Check every gate before claiming any probe. A blocked write must
         // not consume the workspace's otherwise-available read recheck.
         if let Some(delay) = keys
@@ -169,6 +176,26 @@ impl RelaycastBackoff {
             .iter()
             .filter_map(|key| entries.get(*key))
             .any(|entry| entry.retry_at > now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&self, workspace: &WorkspaceScope) {
+        let mut entries = self.entries.lock().unwrap();
+        let admission = workspace.write_admission();
+        for key in [&workspace.key, &admission.key] {
+            if let Some(entry) = entries.get_mut(key) {
+                entry.retry_at = Instant::now() - Duration::from_millis(1);
+                entry.probe_until = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, workspace: &WorkspaceScope) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(&workspace.key) {
+            entry.retry_at = Instant::now() + Duration::from_secs(86_400);
+            entry.probe_until = None;
+        }
     }
 
     /// The time left in the workspace's pause, without claiming the recheck
@@ -217,7 +244,7 @@ impl RelaycastBackoff {
     /// Records a successful recheck. An already-running request cannot clear
     /// a newer limit before the gate's retry time.
     pub fn record_success(&self, workspace: &WorkspaceScope) {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries
             .get(&workspace.key)
             .is_some_and(|entry| entry.retry_at <= Instant::now() && entry.probe_until.is_some())
@@ -250,7 +277,7 @@ impl RelaycastBackoff {
             // A completed recheck that is no longer a pacing response ends
             // the old limit even when this particular call failed for a
             // different reason.
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if entries.get(&workspace.key).is_some_and(|entry| {
                 entry.retry_at <= Instant::now() && entry.probe_until.is_some()
             }) {
@@ -300,7 +327,7 @@ impl RelaycastBackoff {
         cap: Duration,
         keep_later: bool,
     ) -> Option<BackoffNotice> {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let attempts = entries
             .get(&workspace.key)
             .map_or(1, |entry| entry.attempts.saturating_add(1));
@@ -336,10 +363,10 @@ impl RelaycastBackoff {
                 limit,
             },
         );
-        notify.then(|| match limit {
-            Limit::Plan { reset_at_ms } => BackoffNotice::PlanLimit { reset_at_ms },
-            Limit::Transient => unreachable!(),
-        })
+        match limit {
+            Limit::Plan { reset_at_ms } if notify => Some(BackoffNotice::PlanLimit { reset_at_ms }),
+            Limit::Plan { .. } | Limit::Transient => None,
+        }
     }
 }
 

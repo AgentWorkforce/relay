@@ -1,0 +1,10 @@
+{
+  "number": 2548,
+  "title": "fix(relay-node): show the redacted command in spawned Claude and Codex approval prompts",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-27T16:13:46Z",
+  "mergeCommit": "d07dfddebe000e6759c736f1e47118f945180bb1",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

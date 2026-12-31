@@ -1,5 +1,6 @@
 use super::*;
 use crate::relay::delivery::policy::Delivery;
+use crate::relay::links::Endpoint;
 use serde_json::json;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -20,7 +21,7 @@ fn registration(name: &str, target: Target) -> Registration {
         title: name.into(),
         base_url: DEFAULT_BASE_URL.into(),
         registered_at: iso8601_from_seconds(0.0),
-        workspace_key: Some(Secret::new("rk_live_cloudcloud")),
+        workspace_key: Some(Secret::new("rk_live_cloud_cloud")),
         machine_prefix: Some(PREFIX.into()),
         added_by_session: None,
         auto_activated: None,
@@ -37,6 +38,7 @@ fn registration(name: &str, target: Target) -> Registration {
         alias: None,
         retired_aliases: None,
         cleared: None,
+        registered_target: None,
         gate: None,
         control_url: None,
     }
@@ -48,6 +50,27 @@ fn fresh(name: &str) -> Registration {
 
 fn token(value: &str) -> Secret {
     Secret::new(value)
+}
+
+#[test]
+fn verified_clear_retains_the_original_published_session_across_successors() {
+    let first = Target::new(SessionKind::ClaudeTerminal, random_uuid());
+    let second = Target::new(SessionKind::ClaudeTerminal, random_uuid());
+    let third = Target::new(SessionKind::ClaudeTerminal, random_uuid());
+    let mut row = registration("claude", first.clone());
+    row.follow_clear(&first, &second, 100);
+    assert_eq!(row.target, second);
+    assert_eq!(row.registered_target, Some(first.clone()));
+    let mut restored: Registration =
+        serde_json::from_value(serde_json::to_value(row).unwrap()).unwrap();
+    restored.follow_clear(&second, &third, 200);
+    assert_eq!(restored.target, third);
+    assert_eq!(restored.registered_target, Some(first));
+
+    let mut old_moved = registration("older-claude", second.clone());
+    old_moved.cleared = Some(100);
+    old_moved.follow_clear(&second, &third, 200);
+    assert!(old_moved.registered_target.is_none());
 }
 
 #[test]
@@ -149,7 +172,7 @@ fn forward_owner_binding_survives_store_roundtrip_and_retires_with_agent() {
 
 fn cloud() -> CloudWorkspace {
     CloudWorkspace {
-        key: Secret::new("rk_live_cloudcloud"),
+        key: Secret::new("rk_live_cloud_cloud"),
         base_url: DEFAULT_BASE_URL.into(),
         workspace_id: Some("rw_cloud".into()),
         account_workspace_id: None,
@@ -163,11 +186,11 @@ fn cloud() -> CloudWorkspace {
 // same bytes: no `relaygateURL` key appears when there is no gate.
 #[test]
 fn a_cloud_record_without_a_gate_round_trips_byte_for_byte() {
-    let old = r#"{"key":"rk_live_cloudcloud","baseURL":"https://cast.agentrelay.com","workspaceID":"rw_cloud","accountWorkspaceID":"workspace","name":"Acme","relayfileWorkspaceID":"rf_1"}"#;
+    let old = r#"{"key":"rk_live_cloud_cloud","baseURL":"https://cast.agentrelay.com","workspaceID":"rw_cloud","accountWorkspaceID":"workspace","name":"Acme","relayfileWorkspaceID":"rf_1"}"#;
     let decoded: CloudWorkspace = serde_json::from_str(old).unwrap();
     assert_eq!(decoded.gate_url, None);
     assert_eq!(serde_json::to_string(&decoded).unwrap(), old);
-    let minimal = r#"{"key":"rk_live_cloudcloud","baseURL":""}"#;
+    let minimal = r#"{"key":"rk_live_cloud_cloud","baseURL":""}"#;
     let decoded: CloudWorkspace = serde_json::from_str(minimal).unwrap();
     assert_eq!(serde_json::to_string(&decoded).unwrap(), minimal);
 
@@ -380,7 +403,7 @@ fn desktop_identity_clear_generations_keep_their_own_sessions() {
         desktop_sync_source_id: Some(random_uuid()),
         cloud_session: Some(old_session.clone()),
         cloud: Some(CloudWorkspace {
-            key: Secret::new("rk_live_cloudcloud"),
+            key: Secret::new("rk_live_cloud_cloud"),
             base_url: DEFAULT_BASE_URL.into(),
             workspace_id: Some("rw_cast".into()),
             account_workspace_id: Some("workspace".into()),
@@ -512,6 +535,7 @@ fn upload_keys_match_the_uploaders_session_keys() {
         Some(format!("antigravity:{THREAD}"))
     );
     for kind in [
+        SessionKind::Aside,
         SessionKind::OpenClaw,
         SessionKind::Hermes,
         SessionKind::Pi,
@@ -667,6 +691,7 @@ fn another_sessions_name_is_never_displaced() {
 fn pending_cleanups_are_recorded_once() {
     let mut store = Store::default();
     let cleanup = PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Channel,
         name: "agent-events-1".into(),
         base_url: DEFAULT_BASE_URL.into(),
@@ -675,12 +700,36 @@ fn pending_cleanups_are_recorded_once() {
     store.add_pending_cleanup(cleanup.clone());
     store.add_pending_cleanup(cleanup);
     store.add_pending_cleanup(PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Agent,
         name: "old-name".into(),
         base_url: DEFAULT_BASE_URL.into(),
         workspace_key: token("rk_live_k"),
     });
     assert_eq!(store.pending_cleanups.unwrap().len(), 2);
+}
+
+#[test]
+fn relink_cleanup_identity_survives_serialization() {
+    let cleanup = PendingCleanup {
+        agent_id: Some("created-by-relink".into()),
+        kind: CleanupKind::Agent,
+        name: "reused-name".into(),
+        base_url: DEFAULT_BASE_URL.into(),
+        workspace_key: token("rk_live_k"),
+    };
+    let mut json = serde_json::to_value(&cleanup).unwrap();
+    assert_eq!(
+        serde_json::from_value::<PendingCleanup>(json.clone()).unwrap(),
+        cleanup
+    );
+    json.as_object_mut().unwrap().remove("agentID");
+    assert_eq!(
+        serde_json::from_value::<PendingCleanup>(json)
+            .unwrap()
+            .agent_id,
+        None
+    );
 }
 
 // testSelfRegistrationMarkerAndOptOutRoundTrip,
@@ -1031,6 +1080,66 @@ fn the_old_name_claims_answers_the_rename_moved() {
     assert_eq!(owner, "a-new");
     assert!(store.reply_routes_for(&owner).contains("m1"));
     assert!(store.claim_socket_reply(&owner, &Endpoint::Name("alice".into()), Some("m1")));
+}
+
+/// A refused send undoes only its own claim: never a claim it found, never
+/// one a later send relies on, and an answer written meanwhile stays queued.
+#[test]
+fn a_refused_send_restores_only_its_own_claim() {
+    let mut agent = registration("agent", target("session"));
+    agent.agent_id = "a1".into();
+    agent.reply_with_final_answer = Some(true);
+    let alice = Endpoint::Name("alice".into());
+    let mut store = Store::default();
+    store.record_reply_opportunity(&delivery("m1", "dm"), &agent, true, PREFIX);
+    let before = store.replies.clone();
+
+    let claim = store.claim_socket_reply_held("a1", &alice, None).unwrap();
+    assert!(store.release_socket_claim(&claim));
+    assert_eq!(
+        store.replies, before,
+        "the queued answer is the fallback again"
+    );
+    assert!(
+        !store.release_socket_claim(&claim),
+        "a claim is undone once"
+    );
+
+    // A later send reached the same answer: it stays claimed for that send.
+    let claim = store.claim_socket_reply_held("a1", &alice, None).unwrap();
+    assert!(store
+        .claim_socket_reply_held("a1", &alice, Some("m1"))
+        .is_none());
+    assert!(!store.release_socket_claim(&claim));
+    assert_eq!(store.replies.as_ref().unwrap()[0].claimed, Some(true));
+    // A claim it found is never its own.
+    assert!(store.claim_socket_reply_held("a1", &alice, None).is_none());
+
+    // Recorded before its answer was written: undone, nothing is left.
+    let mut store = Store {
+        registrations: vec![agent.clone()],
+        ..Store::default()
+    };
+    let claim = store
+        .claim_socket_reply_held("a1", &alice, Some("m2"))
+        .unwrap();
+    assert!(store.release_socket_claim(&claim));
+    assert_eq!(store.replies, None);
+    // Written while claimed: undone, the written answer is queued again.
+    let claim = store
+        .claim_socket_reply_held("a1", &alice, Some("m2"))
+        .unwrap();
+    store.record_reply_opportunity(&delivery("m2", "dm"), &agent, true, PREFIX);
+    assert!(store.release_socket_claim(&claim));
+    let mut written = Store::default();
+    written.record_reply_opportunity(&delivery("m2", "dm"), &agent, true, PREFIX);
+    assert_eq!(store.replies, written.replies);
+    // A kept claim is never undone.
+    let claim = store
+        .claim_socket_reply_held("a1", &alice, Some("m2"))
+        .unwrap();
+    store.keep_socket_claim(&claim);
+    assert!(!store.release_socket_claim(&claim));
 }
 
 // testRepeatedPlainSendsDoNotClaimOlderTurns.
@@ -1421,6 +1530,7 @@ fn a_merge_never_queues_a_kept_agent_for_removal() {
     let mut theirs = base.clone();
     for name in ["agent", "old-name"] {
         theirs.add_pending_cleanup(PendingCleanup {
+            agent_id: None,
             kind: CleanupKind::Agent,
             name: name.into(),
             base_url: DEFAULT_BASE_URL.into(),
@@ -2394,12 +2504,14 @@ fn rotate_workspace_key_rewrites_saved_copies_for_the_origin() {
     other_key.workspace_key = Some(Secret::new("rk_live_elsewhere"));
     store.registrations = vec![rotated, other_origin, other_key];
     store.add_pending_cleanup(PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Agent,
         name: "stale".into(),
         base_url: DEFAULT_BASE_URL.into(),
         workspace_key: Secret::new("rk_live_old"),
     });
     store.add_pending_cleanup(PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Channel,
         name: "untouched".into(),
         base_url: DEFAULT_BASE_URL.into(),
@@ -2904,6 +3016,20 @@ fn thread_parents_are_thread_replies_and_channel_posts_are_refused() {
     );
     assert_eq!(route.destination(), "parent_conversation");
 
+    // With the address known, from the push itself or a mention's queue
+    // entry: others read the thread, so an exact address is refused too.
+    for (id, reason) in [("m4", "thread-reply"), ("m5", "mention")] {
+        let mut addressed = delivery(id, reason);
+        addressed.channel_id = Some("ch_1".into());
+        addressed.sender_address = Some("alice@node-2".into());
+        store.record_reply_route_for("a1", &addressed);
+        let route = store.reply_route("a1", id).unwrap();
+        let at = |address: &str| route.binding(&Endpoint::Address(address.into()));
+        assert_eq!(at("alice@node-2"), ReplyBinding::SharedThread, "{reason}");
+        assert_eq!(at("alice@node-3"), ReplyBinding::Mismatched, "{reason}");
+        assert!(addressed.in_shared_thread());
+    }
+
     // A thread reply inside a DM conversation is a DM candidate.
     let mut dm_thread = dm_from_alice("m7", Some("dmch_alice_me"));
     dm_thread.reason = Some("thread-reply".into());
@@ -3039,4 +3165,34 @@ fn unknown_parents_are_refused_and_old_stores_stay_readable() {
         saved,
         serde_json::json!({"agentID": "a1", "messageID": "m"})
     );
+}
+
+#[test]
+fn registration_credential_for_binds_registration_and_token_to_one_target() {
+    let former = target(THREAD);
+    let successor = target("01a0c221-6806-7210-af25-97e104b15050");
+    let mut store = Store {
+        registrations: vec![registration("worker", former.clone())],
+        tokens: BTreeMap::from([("worker".into(), token("at_former"))]),
+        ..Store::default()
+    };
+
+    let (reg, tok) = store.registration_credential_for(&former).unwrap();
+    assert_eq!(reg.target, former);
+    assert_eq!(tok, Some(token("at_former")));
+
+    // Remove the former registration and reassign its name to a new session.
+    store.registrations = vec![registration("worker", successor.clone())];
+    store.tokens.insert("worker".into(), token("at_successor"));
+
+    assert_eq!(store.registration_credential_for(&former), None);
+    let (reg, tok) = store.registration_credential_for(&successor).unwrap();
+    assert_eq!(reg.target, successor);
+    assert_eq!(tok, Some(token("at_successor")));
+
+    // A registration without its own token never borrows a token by name alone.
+    store.tokens.remove("worker");
+    let (reg, tok) = store.registration_credential_for(&successor).unwrap();
+    assert_eq!(reg.target, successor);
+    assert_eq!(tok, None);
 }

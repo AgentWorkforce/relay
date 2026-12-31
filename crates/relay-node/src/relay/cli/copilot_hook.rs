@@ -1,5 +1,6 @@
 use super::socket_response;
 use crate::relay::copilot::{stop_wait, CopilotConfig};
+use crate::relay::outbound::Build;
 use anyhow::Result;
 use serde::{
     de::{DeserializeOwned, IgnoredAny},
@@ -21,6 +22,14 @@ pub fn copilot_hook(development: bool, event: &str) -> Result<()> {
         return Ok(());
     };
     let Some(socket) = target.socket.as_deref() else {
+        // Neither the build's pointer nor its default socket: it is not
+        // running. Say so once a chat, not on every tool call.
+        if let ("start", Build::Profile(id)) = (event, &target.build) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[Agent Relay] The Agent Relay app for this Copilot setup is not running, so this chat is not connected to Agent Relay. Open the app to connect this chat. (Build: {id})"
+            );
+        }
         return Ok(());
     };
     if value["relayEvent"] == "stop" && value["stopReason"] == "end_turn" {
@@ -267,6 +276,22 @@ mod tests {
         relay["toolName"] = json!("agentrelay-send_relay_message");
         relay["toolArgs"] = json!("{}");
         assert!(input(serde_json::to_vec(&relay).unwrap().as_slice(), "before").is_none());
+    }
+
+    /// The Copilot CLI 1.0.112's own `preToolUse` input for `ask_user` (its
+    /// `elicitation` form, captured live) is forwarded whole.
+    #[test]
+    fn before_forwards_the_cli_form_ask_user() {
+        for fixture in [
+            include_str!("../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user.json"),
+            include_str!("../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user-form.json"),
+        ] {
+            let payload = serde_json::from_str::<Value>(fixture).unwrap()["input"].clone();
+            let value = input(serde_json::to_vec(&payload).unwrap().as_slice(), "before").unwrap();
+            assert_eq!(value["toolName"], "ask_user");
+            assert_eq!(value["toolArgs"], payload["toolArgs"]);
+            assert_eq!(value["sessionId"], payload["sessionId"]);
+        }
     }
 
     #[test]

@@ -65,11 +65,173 @@ impl Outbound {
         uid: u32,
         fields: &Map<String, Value>,
     ) -> Result<Value, OutboundError> {
+        if fields.get("relayEvent").and_then(Value::as_str)
+            == Some(crate::relay::antigravity::call::PRESENT)
+        {
+            if uid != self.uid {
+                return Err(OutboundError::not_this_user());
+            }
+            let directory = self.core.plugins.sessions.clone();
+            let bound = tokio::task::spawn_blocking(move || directory.antigravity_present(pid))
+                .await
+                .unwrap_or(false);
+            if !bound {
+                crate::relay::diagnostics::attribution_refused(pid, "antigravity_ticket_refused");
+            }
+            // The command runs either way, and learns nothing here.
+            return Ok(json!({}));
+        }
         let answer = self.antigravity_hook_answer(pid, uid, fields).await;
         if let Some(line) = stop_decision_line(fields, answer.as_ref().ok()) {
             crate::relay::diagnostics::write(format_args!("{line}"));
         }
         answer
+    }
+
+    fn antigravity_binding(
+        &self,
+        fields: &Map<String, Value>,
+        workspace: Option<&crate::relay::workspace::Workspace>,
+    ) -> Option<String> {
+        let sid = fields.get("conversationId").and_then(Value::as_str)?;
+        let workspace = workspace?;
+        self.core.store.read(|store| {
+            store
+                .registration_for(&Target::new(SessionKind::Antigravity, sid))
+                .filter(|r| {
+                    r.base_url == workspace.base_url
+                        && self.core.key_for(r).as_ref() == Some(&workspace.key)
+                })
+                .map(|r| format!("{}:{}", r.agent_id, r.registered_at))
+        })
+    }
+
+    fn antigravity_in_connect(&self, fields: &Map<String, Value>) -> bool {
+        fields
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|sid| crate::relay::store::is_uuid(sid))
+            .is_some_and(|sid| {
+                self.core
+                    .connect
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .sessions
+                    .contains_key(&Target::new(SessionKind::Antigravity, sid).key())
+            })
+    }
+
+    fn antigravity_advisory_target(&self, fields: &Map<String, Value>) -> Option<Target> {
+        let is_stop = fields.get("relayEvent").and_then(Value::as_str) == Some("stop")
+            && fields.get("terminationReason").and_then(Value::as_str) == Some("NO_TOOL_CALL");
+        if !is_stop {
+            return None;
+        }
+        fields
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|sid| crate::relay::store::is_uuid(sid))
+            .map(|sid| Target::new(SessionKind::Antigravity, sid))
+            .filter(|target| self.core.has_turn_end_advisory(target))
+    }
+
+    fn apply_antigravity_advisory(
+        &self,
+        answer: Value,
+        advisory: Option<(crate::relay::daemon::TurnEndAdvisory, Target)>,
+    ) -> Value {
+        let Some((advisory, target)) = advisory else {
+            return answer;
+        };
+        let reason = match answer["reason"].as_str().filter(|s| !s.is_empty()) {
+            Some(existing) => format!("{existing}\n\n{}", advisory.text),
+            None => advisory.text.clone(),
+        };
+        self.core.turn_end_advisory_shown(&target, &advisory.ids);
+        json!({
+            "decision": "continue",
+            "reason": reason,
+        })
+    }
+
+    async fn antigravity_question_if_due(
+        &self,
+        fields: &Map<String, Value>,
+        arrived: std::time::Instant,
+    ) -> Value {
+        // The proof above took part of the time Antigravity waits for
+        // this hook: a question that might not be sent before it gives
+        // up is not sent at all, and Antigravity asks it.
+        let Some(sid) = fields.get("conversationId").and_then(Value::as_str) else {
+            return json!({});
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(u128::MAX, |now| now.as_millis());
+        let deadline_ms = fields
+            .get("relayQuestionDeadlineMs")
+            .and_then(Value::as_u64)
+            .map(u128::from);
+        let Some(limit) = question_limit(arrived.elapsed(), now_ms, deadline_ms) else {
+            return json!({});
+        };
+        let target = Target::new(SessionKind::Antigravity, sid);
+        self.antigravity_question(&target, fields, limit).await
+    }
+
+    async fn activate_antigravity_start(&self, target: &Target) {
+        let sessions = self.core.plugins.sessions.clone();
+        let lookup = target.clone();
+        let session = tokio::task::spawn_blocking(move || sessions.find_session(&lookup))
+            .await
+            .ok()
+            .flatten();
+        let Some(session) = session else {
+            return;
+        };
+        if !self.setup.auto_activates(&session).await {
+            return;
+        }
+        let core = self.core.clone();
+        tokio::spawn(async move {
+            core.activate_new_sessions().await;
+        });
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        while self
+            .core
+            .store
+            .read(|store| store.registration_for(target).is_none())
+            && tokio::time::Instant::now() < until
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    fn antigravity_hook_payload(
+        &self,
+        fields: &Map<String, Value>,
+        workspace: Option<&crate::relay::workspace::Workspace>,
+    ) -> Value {
+        let mut payload = Value::Object(fields.clone());
+        payload["relayBinding"] = json!(self.antigravity_binding(fields, workspace));
+        // Relay Connect messages wait on the conversation's own Connect
+        // thread. It is drained whatever the conversation's membership now:
+        // Connect keeps a handoff it accepted after the room is left or
+        // closes (its closing notice included), as it does for Codex. A
+        // conversation in a room on this core also keeps its stop hook
+        // waiting for that room's messages.
+        payload["relayConnectBinding"] = json!(crate::relay::antigravity::CONNECT_BINDING);
+        payload["relayConnectMember"] = json!(self.antigravity_in_connect(fields));
+        payload
+    }
+
+    fn antigravity_workspace_unchanged(
+        &self,
+        workspace: &Option<crate::relay::workspace::Workspace>,
+        generation: u64,
+    ) -> bool {
+        self.core.workspace() == *workspace
+            && self.core.plugins.cloud.identity_sync_generation() == generation
     }
 
     async fn antigravity_hook_answer(
@@ -81,129 +243,203 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
+        let arrived = std::time::Instant::now();
         let workspace = self.core.workspace();
         let generation = self.core.plugins.cloud.identity_sync_generation();
         let directory = self.core.plugins.sessions.clone();
-        let mut payload = Value::Object(fields.clone());
-        let binding = fields
-            .get("conversationId")
-            .and_then(Value::as_str)
-            .and_then(|sid| {
-                let workspace = workspace.as_ref()?;
-                self.core.store.read(|store| {
-                    store
-                        .registration_for(&Target::new(SessionKind::Antigravity, sid))
-                        .filter(|r| {
-                            r.base_url == workspace.base_url
-                                && self.core.key_for(r).as_ref() == Some(&workspace.key)
-                        })
-                        .map(|r| format!("{}:{}", r.agent_id, r.registered_at))
-                })
-            });
-        payload["relayBinding"] = json!(binding);
-        // Relay Connect messages wait on the conversation's own Connect
-        // thread. It is drained whatever the conversation's membership now:
-        // Connect keeps a handoff it accepted after the room is left or
-        // closes (its closing notice included), as it does for Codex. A
-        // conversation in a room on this core also keeps its stop hook
-        // waiting for that room's messages.
-        let in_connect = fields
-            .get("conversationId")
-            .and_then(Value::as_str)
-            .filter(|sid| crate::relay::store::is_uuid(sid))
-            .is_some_and(|sid| {
-                self.core
-                    .connect
-                    .lock()
-                    .unwrap()
-                    .sessions
-                    .contains_key(&Target::new(SessionKind::Antigravity, sid).key())
-            });
-        payload["relayConnectBinding"] = json!(crate::relay::antigravity::CONNECT_BINDING);
-        payload["relayConnectMember"] = json!(in_connect);
-        let advisory_target = fields
-            .get("conversationId")
-            .and_then(Value::as_str)
-            .filter(|sid| crate::relay::store::is_uuid(sid))
-            .filter(|_| {
-                fields.get("relayEvent").and_then(Value::as_str) == Some("stop")
-                    && fields.get("terminationReason").and_then(Value::as_str)
-                        == Some("NO_TOOL_CALL")
-            })
-            .map(|sid| Target::new(SessionKind::Antigravity, sid))
-            .filter(|target| self.core.has_turn_end_advisory(target));
+        let payload = self.antigravity_hook_payload(fields, workspace.as_ref());
+        let advisory_target = self.antigravity_advisory_target(fields);
         let core = self.core.clone();
+        let advisory_core = self.core.clone();
         let expected_workspace = workspace.clone();
         let still_current = move || {
             core.workspace() == expected_workspace
                 && core.plugins.cloud.identity_sync_generation() == generation
         };
-        let answer = tokio::task::spawn_blocking(move || {
-            directory.antigravity_hook(pid, &payload, &still_current)
+        let (answer, advisory) = tokio::task::spawn_blocking(move || {
+            let mut advisory = None;
+            let answer = directory.antigravity_hook_with_advisory(
+                pid,
+                &payload,
+                &still_current,
+                &mut || {
+                    advisory = advisory_target
+                        .as_ref()
+                        .filter(|_| still_current())
+                        .and_then(|target| {
+                            Some((
+                                advisory_core.take_turn_end_advisory(target)?,
+                                target.clone(),
+                            ))
+                        });
+                    advisory.is_some()
+                },
+            )?;
+            Some((answer, advisory))
         })
         .await
         .ok()
         .flatten()
-        .ok_or_else(OutboundError::not_a_session)?;
+        .ok_or_else(|| OutboundError::not_a_session())?;
         let claimed = answer.get("decision").is_some() || answer.get("injectSteps").is_some();
-        let unchanged = self.core.workspace() == workspace
-            && self.core.plugins.cloud.identity_sync_generation() == generation;
+        let unchanged = self.antigravity_workspace_unchanged(&workspace, generation);
         if !claimed && !unchanged {
             return Err(OutboundError::not_a_session());
         }
-        let answer = match advisory_target
-            .filter(|_| unchanged)
-            .and_then(|target| Some((self.core.take_turn_end_advisory(&target)?, target)))
-        {
-            Some((advisory, target)) => {
-                let reason = match answer["reason"].as_str().filter(|s| !s.is_empty()) {
-                    Some(existing) => format!("{existing}\n\n{}", advisory.text),
-                    None => advisory.text.clone(),
-                };
-                self.core.turn_end_advisory_shown(&target, &advisory.ids);
-                json!({
-                    "decision": "continue",
-                    "reason": reason,
-                })
-            }
-            None => answer,
-        };
+        let event = fields.get("relayEvent").and_then(Value::as_str);
+        if event == Some(crate::relay::antigravity::QUESTION_FLAG) {
+            return Ok(self.antigravity_question_if_due(fields, arrived).await);
+        }
+        let answer = self.apply_antigravity_advisory(answer, advisory.filter(|_| unchanged));
         let Some(sid) = fields.get("conversationId").and_then(Value::as_str) else {
             return Ok(answer);
         };
-        if fields.get("relayEvent").and_then(Value::as_str) != Some("start") {
+        if event != Some("start") {
             return Ok(answer);
         }
-        let target = Target::new(SessionKind::Antigravity, sid);
-        let sessions = self.core.plugins.sessions.clone();
-        let lookup = target.clone();
-        let session = tokio::task::spawn_blocking(move || sessions.find_session(&lookup))
-            .await
-            .ok()
-            .flatten();
-        if let Some(session) = session {
-            if self.setup.auto_activates(&session).await {
-                let core = self.core.clone();
-                tokio::spawn(async move {
-                    core.activate_new_sessions().await;
-                });
-                let until = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
-                while self
-                    .core
-                    .store
-                    .read(|store| store.registration_for(&target).is_none())
-                    && tokio::time::Instant::now() < until
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                }
-            }
-        }
-        if self.core.workspace() != workspace
-            || self.core.plugins.cloud.identity_sync_generation() != generation
-        {
+        self.activate_antigravity_start(&Target::new(SessionKind::Antigravity, sid))
+            .await;
+        if !self.antigravity_workspace_unchanged(&workspace, generation) {
             return Err(OutboundError::not_a_session());
         }
         Ok(answer)
+    }
+}
+
+impl Outbound {
+    /// Antigravity's `ask_question`, from a conversation whose hook proof
+    /// just passed: with question escalation on, the question goes to the
+    /// question inbox and the tool call is denied with the reason, so the
+    /// conversation keeps working and the answer arrives as a message.
+    /// Anything else (another tool, a conversation not on the relay,
+    /// escalation off, arguments of another shape, a question not sent
+    /// within `question::ROUTE_LIMIT`) answers `{}`, and Antigravity asks
+    /// as usual.
+    async fn antigravity_question(
+        &self,
+        target: &Target,
+        fields: &Map<String, Value>,
+        limit: std::time::Duration,
+    ) -> Value {
+        let call = fields.get("toolCall").cloned().unwrap_or(Value::Null);
+        if call["name"].as_str() != Some(crate::relay::antigravity::QUESTION_TOOL) {
+            return json!({});
+        }
+        let Some(registration) = self
+            .core
+            .store
+            .read(|store| store.registration_for(target).cloned())
+        else {
+            return json!({});
+        };
+        let cwd = fields
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let reason = self
+            .core
+            .escalate_antigravity_question_within(&registration, &call["args"], cwd, limit)
+            .await;
+        antigravity_question_answer(reason.as_deref())
+    }
+}
+
+/// How long an Antigravity `PreToolUse` for `ask_question` may take in all,
+/// from the request's arrival: inside the hook client's own wait
+/// (`cli::antigravity_hook::QUESTION_WAIT`, 28 s) and Antigravity's hook
+/// timeout (30 s).
+const QUESTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(27);
+
+/// Time kept back for answering once the question was sent.
+const QUESTION_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The shortest time worth sending a question in.
+const QUESTION_LEAST: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long the question may take to send, after `elapsed` was spent
+/// proving the caller: at most `question::ROUTE_LIMIT`, and less where the
+/// hook's own deadline (`deadline_ms`, the hook client's clock, the same
+/// machine's; `None` from a client that sends none) or the budget from the
+/// request's arrival leaves less, keeping `QUESTION_MARGIN` to answer.
+/// `None` when less than `QUESTION_LEAST` is left: the question is then not
+/// sent, and Antigravity asks it, never both.
+fn question_limit(
+    elapsed: std::time::Duration,
+    now_ms: u128,
+    deadline_ms: Option<u128>,
+) -> Option<std::time::Duration> {
+    let by_budget = QUESTION_BUDGET.checked_sub(elapsed)?;
+    let by_deadline = match deadline_ms {
+        Some(deadline) => {
+            std::time::Duration::from_millis(u64::try_from(deadline.checked_sub(now_ms)?).ok()?)
+        }
+        None => by_budget,
+    };
+    let limit = by_budget
+        .min(by_deadline)
+        .checked_sub(QUESTION_MARGIN)?
+        .min(crate::relay::question::ROUTE_LIMIT);
+    (limit >= QUESTION_LEAST).then_some(limit)
+}
+
+/// Antigravity's `PreToolUse` answer for `ask_question`: denied with
+/// `reason` once the question went to the inbox (`{"decision": "deny",
+/// "reason"}`, which agy enforces for a tool without permission
+/// resources since 1.5.27), otherwise `{}`, which allows it.
+fn antigravity_question_answer(reason: Option<&str>) -> Value {
+    match reason {
+        Some(reason) => json!({"decision": "deny", "reason": reason}),
+        None => json!({}),
+    }
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+
+    /// A slow proof, or a request that reached the core late, leaves less
+    /// time to send the question; too little, and Antigravity asks it as
+    /// usual instead of both.
+    #[test]
+    fn a_late_or_slow_question_is_bounded_by_the_hooks_deadline() {
+        use std::time::Duration;
+        let route = crate::relay::question::ROUTE_LIMIT;
+        let now = 1_000_000u128;
+        let wait = crate::relay::cli::antigravity_hook::QUESTION_WAIT.as_millis();
+        // Fresh: the full route limit.
+        assert_eq!(
+            question_limit(Duration::ZERO, now, Some(now + wait)),
+            Some(route)
+        );
+        assert_eq!(question_limit(Duration::ZERO, now, None), Some(route));
+        // Dispatch took 10 s before the core saw the request: what is left
+        // of the hook's wait, less the margin.
+        assert_eq!(
+            question_limit(Duration::ZERO, now, Some(now + wait - 10_000)),
+            Some(Duration::from_millis((wait - 10_000) as u64) - QUESTION_MARGIN)
+        );
+        // A slow proof shortens it the same way, from the request's arrival.
+        assert_eq!(
+            question_limit(Duration::from_secs(10), now, Some(now + wait)),
+            Some(QUESTION_BUDGET - Duration::from_secs(10) - QUESTION_MARGIN)
+        );
+        // Too little left, or past the deadline: not sent.
+        assert_eq!(question_limit(Duration::ZERO, now, Some(now + 6_000)), None);
+        assert_eq!(question_limit(Duration::ZERO, now, Some(now - 1)), None);
+        assert_eq!(question_limit(Duration::from_secs(21), now, None), None);
+        assert!(
+            QUESTION_BUDGET < crate::relay::cli::antigravity_hook::QUESTION_WAIT,
+            "inside the client's wait"
+        );
+    }
+
+    #[test]
+    fn only_a_sent_question_denies_ask_question() {
+        assert_eq!(antigravity_question_answer(None), json!({}));
+        assert_eq!(
+            antigravity_question_answer(Some("Sent to @triage.")),
+            json!({"decision": "deny", "reason": "Sent to @triage."})
+        );
     }
 }
 
@@ -240,6 +476,42 @@ mod wake_binding_tests {
 /// injected message's reference), `wait` (logged on the waiting hook's first
 /// poll only) or `return`. `None` (`answer`) is a refused request, which ends
 /// any wait. Never carries message text, bindings or paths.
+fn stop_decision_outcome(
+    fields: &Map<String, Value>,
+    answer: Option<&Value>,
+    reason: &str,
+) -> Option<(&'static str, Option<String>)> {
+    match answer {
+        None => Some(("return refused", None)),
+        Some(answer) if answer.get("decision").is_some() || answer.get("injectSteps").is_some() => {
+            Some((
+                "inject",
+                answer["reason"]
+                    .as_str()
+                    .and_then(crate::relay::delivery::policy::MessageRef::in_text),
+            ))
+        }
+        Some(answer) if answer.get("relayWait").and_then(Value::as_bool) == Some(false) => {
+            Some(("return", None))
+        }
+        Some(_) if reason == "NO_TOOL_CALL" => {
+            if fields.get("relayPoll").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                return None;
+            }
+            Some(("wait", None))
+        }
+        Some(_) => Some(("return", None)),
+    }
+}
+
+fn stop_bool_flag(fields: &Map<String, Value>, name: &str) -> &'static str {
+    match fields.get(name).and_then(Value::as_bool) {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "-",
+    }
+}
+
 fn stop_decision_line(fields: &Map<String, Value>, answer: Option<&Value>) -> Option<String> {
     if fields.get("relayEvent").and_then(Value::as_str) != Some("stop") {
         return None;
@@ -262,36 +534,11 @@ fn stop_decision_line(fields: &Map<String, Value>, answer: Option<&Value>) -> Op
         Some(_) => "other",
         None => "-",
     };
-    let flag = |name: &str| match fields.get(name).and_then(Value::as_bool) {
-        Some(true) => "true",
-        Some(false) => "false",
-        None => "-",
-    };
-    let (decision, delivery) = match answer {
-        None => ("return refused", None),
-        Some(answer) if answer.get("decision").is_some() || answer.get("injectSteps").is_some() => {
-            (
-                "inject",
-                answer["reason"]
-                    .as_str()
-                    .and_then(crate::relay::delivery::policy::MessageRef::in_text),
-            )
-        }
-        Some(answer) if answer.get("relayWait").and_then(Value::as_bool) == Some(false) => {
-            ("return", None)
-        }
-        Some(_) if reason == "NO_TOOL_CALL" => {
-            if fields.get("relayPoll").and_then(Value::as_u64).unwrap_or(0) > 0 {
-                return None;
-            }
-            ("wait", None)
-        }
-        Some(_) => ("return", None),
-    };
+    let (decision, delivery) = stop_decision_outcome(fields, answer, reason)?;
     Some(format!(
         "antigravity stop: session {sid} reason {reason} fullyIdle {} continuationActive {} decision {decision} delivery {}",
-        flag("fullyIdle"),
-        flag("continuationActive"),
+        stop_bool_flag(fields, "fullyIdle"),
+        stop_bool_flag(fields, "continuationActive"),
         delivery.as_deref().unwrap_or("-"),
     ))
 }

@@ -10,6 +10,8 @@
 use std::fs::{DirBuilder, FileType, Metadata, OpenOptions};
 use std::io;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// `options` creating files with `mode` (Unix); unchanged on Windows.
@@ -116,8 +118,7 @@ pub fn owned_by_current_user(metadata: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        metadata.uid() == unsafe { libc::geteuid() }
+        metadata.uid() == nix::unistd::geteuid().as_raw()
     }
     #[cfg(windows)]
     {
@@ -429,22 +430,140 @@ fn make_private_file(path: &Path) -> std::io::Result<()> {
 }
 
 /// Replaces `path` with `body` atomically: a reader sees the old file or the
-/// new one, never a mix. The file is private to this user.
+/// new one, never a mix. The file is private to this user. Any failure is an
+/// error, including one after `path` was replaced; a caller that keeps state
+/// in step with the file tells those apart with [`write_atomic_outcome`].
 pub fn write_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    write_atomic_outcome(path, body).map_err(std::io::Error::from)
+}
+
+/// Why [`write_atomic_outcome`] failed.
+#[derive(Debug)]
+pub enum AtomicWriteError {
+    /// `path` still holds what it held before.
+    NotReplaced(std::io::Error),
+    /// `path` holds the new body, but its directory could not be synced, so
+    /// a crash may still bring the old file back.
+    ReplacedUnsynced(std::io::Error),
+}
+
+impl std::fmt::Display for AtomicWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AtomicWriteError::NotReplaced(error) => write!(f, "file not replaced: {error}"),
+            AtomicWriteError::ReplacedUnsynced(error) => {
+                write!(f, "file replaced, but its directory not synced: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AtomicWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            AtomicWriteError::NotReplaced(error) | AtomicWriteError::ReplacedUnsynced(error) => {
+                Some(error)
+            }
+        }
+    }
+}
+
+impl From<AtomicWriteError> for std::io::Error {
+    fn from(error: AtomicWriteError) -> std::io::Error {
+        match error {
+            AtomicWriteError::NotReplaced(error) | AtomicWriteError::ReplacedUnsynced(error) => {
+                error
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fails the directory sync after the rename, on this thread.
+    pub(crate) static FAIL_DIRECTORY_SYNC: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// An absolute extended path for Win32 APIs, without querying the filesystem.
+#[cfg(windows)]
+fn extended_windows_path(path: &Path) -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+
+    // GetFullPathNameW normalizes relative paths, separators and dot segments
+    // without opening the directory. canonicalize would require querying its
+    // ancestors' normalized names, which a writable SMB share may forbid.
+    let absolute = std::path::absolute(path)?;
+    let mut extended = OsString::from(r"\\?\");
+    match absolute.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => extended.push(absolute.as_os_str()),
+            Prefix::UNC(..) => {
+                extended.push(r"UNC\");
+                let rest: Vec<u16> = absolute.as_os_str().encode_wide().skip(2).collect();
+                extended.push(OsString::from_wide(&rest));
+            }
+            // Already verbatim, or a device namespace whose spelling must stay.
+            _ => return Ok(absolute),
+        },
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected an absolute Windows path",
+            ));
+        }
+    }
+    Ok(PathBuf::from(extended))
+}
+
+/// [`write_atomic`], telling a failure that left the old file in place from
+/// one after `path` was replaced.
+pub fn write_atomic_outcome(path: &Path, body: &[u8]) -> Result<(), AtomicWriteError> {
+    use AtomicWriteError::{NotReplaced, ReplacedUnsynced};
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    make_private_file(file.path())?;
-    std::io::Write::write_all(&mut file, body)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    // tempfile passes these paths directly to Win32 when it persists a file.
+    // Rust's ordinary file APIs accept long paths, but MoveFileExW needs the
+    // extended path form. Normalize the parent without opening it before
+    // creating the temporary file, so both sides of the rename use that form
+    // even though the destination does not exist yet.
+    #[cfg(windows)]
+    let (parent, path) = {
+        let parent = extended_windows_path(parent).map_err(NotReplaced)?;
+        let name = path.file_name().ok_or_else(|| {
+            NotReplaced(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "atomic write requires a file name",
+            ))
+        })?;
+        let path = parent.join(name);
+        (parent, path)
+    };
     // The rename is durable only once the directory is synced; callers rely
-    // on it (a recovery intent must outlive a crash). Windows cannot open a
-    // directory for syncing.
+    // on it (a recovery intent must outlive a crash). The directory is
+    // opened before the rename, so one that cannot be opened fails the
+    // write with the old file intact. Windows cannot open a directory for
+    // syncing.
     #[cfg(unix)]
-    std::fs::File::open(parent)?.sync_all()?;
+    let directory = std::fs::File::open(parent).map_err(NotReplaced)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(NotReplaced)?;
+    make_private_file(file.path()).map_err(NotReplaced)?;
+    std::io::Write::write_all(&mut file, body).map_err(NotReplaced)?;
+    file.as_file().sync_all().map_err(NotReplaced)?;
+    file.persist(path)
+        .map_err(|error| NotReplaced(error.error))?;
+    #[cfg(test)]
+    if FAIL_DIRECTORY_SYNC.with(std::cell::Cell::get) {
+        return Err(ReplacedUnsynced(std::io::Error::other(
+            "injected directory sync failure",
+        )));
+    }
+    #[cfg(unix)]
+    directory.sync_all().map_err(ReplacedUnsynced)?;
     Ok(())
 }
 
@@ -472,6 +591,126 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn extended_paths_normalize_without_querying_directories() {
+        // These need not exist: conversion must not open a local directory
+        // or query a share whose ancestors may deny normalized-name access.
+        for (input, expected) in [
+            (
+                r"C:/relay-path-test-missing/child/../journal",
+                r"\\?\C:\relay-path-test-missing\journal",
+            ),
+            (
+                r"\\relay-path-test.invalid\share\child\..\journal",
+                r"\\?\UNC\relay-path-test.invalid\share\journal",
+            ),
+            (r"\\?\C:\journal", r"\\?\C:\journal"),
+            (
+                r"\\?\UNC\relay-path-test.invalid\share\journal",
+                r"\\?\UNC\relay-path-test.invalid\share\journal",
+            ),
+        ] {
+            assert_eq!(
+                extended_windows_path(Path::new(input)).unwrap(),
+                Path::new(expected)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_normalizes_parent_dot_segments() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("journal");
+        std::fs::create_dir(&parent).unwrap();
+        let path = root
+            .path()
+            .join("unused")
+            .join("..")
+            .join("journal")
+            .join("selection.json");
+        write_atomic(&path, b"selection").unwrap();
+        assert_eq!(
+            std::fs::read(parent.join("selection.json")).unwrap(),
+            b"selection"
+        );
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_creates_and_replaces_files_beyond_max_path() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root
+            .path()
+            .join("journal")
+            .join("a".repeat(96))
+            .join("b".repeat(96));
+        std::fs::create_dir_all(&parent).unwrap();
+        let path = parent.join(format!(
+            "{}_{}.verified.json",
+            "b".repeat(64),
+            "c".repeat(36)
+        ));
+        assert!(path.as_os_str().len() > 260);
+
+        write_atomic(&path, b"first selection").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first selection");
+        write_atomic(&path, b"verified selection").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"verified selection");
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+    }
+
+    /// A directory that cannot be opened for its sync fails the write
+    /// before the rename: the old file stays, and nothing was replaced.
+    #[cfg(unix)]
+    #[test]
+    fn an_unopenable_directory_fails_before_the_rename() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("d");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("state.json");
+        write_atomic(&path, b"old").unwrap();
+        // Writable and searchable, so a temporary file and a rename would
+        // work, but not readable, so it cannot be opened.
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o300)).unwrap();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        let outcome = write_atomic_outcome(&path, b"new");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if root {
+            return; // root opens any directory
+        }
+        assert!(
+            matches!(outcome, Err(AtomicWriteError::NotReplaced(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read_dir(&folder).unwrap().count(),
+            1,
+            "no stray file"
+        );
+    }
+
+    /// A failure after the rename says the file was replaced.
+    #[test]
+    fn a_failure_after_the_rename_reports_the_file_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        write_atomic(&path, b"old").unwrap();
+        FAIL_DIRECTORY_SYNC.with(|fail| fail.set(true));
+        let outcome = write_atomic_outcome(&path, b"new");
+        FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
+        assert!(
+            matches!(outcome, Err(AtomicWriteError::ReplacedUnsynced(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
 
     #[test]
     fn a_lock_another_handle_holds_is_held_on_every_platform() {

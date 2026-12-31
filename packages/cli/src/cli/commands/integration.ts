@@ -36,6 +36,7 @@ import {
 } from '@relayfile/client';
 import { resolveBaseUrl, resolveWorkspaceKey, resolveWorkspaceTransport } from '../lib/sdk-client.js';
 import { describeError } from '../lib/describe-error.js';
+import { explicitUrlOption } from '../lib/explicit-url-option.js';
 
 // Re-export the version gate so existing tests importing it from this module
 // (and any callers) keep working after it moved to the published client package.
@@ -439,7 +440,7 @@ async function resolveWriteback(
   commandOpts: Record<string, unknown>,
   channel: string
 ): Promise<{ url: string; secret: string; workspaceId?: string }> {
-  const explicitUrl = typeof commandOpts.bridgeUrl === 'string' ? commandOpts.bridgeUrl.trim() : '';
+  const explicitUrl = explicitUrlOption(commandOpts.bridgeUrl as string | undefined, '--bridge-url') ?? '';
   const explicitSecret = typeof commandOpts.bridgeSecret === 'string' ? commandOpts.bridgeSecret.trim() : '';
 
   if ((explicitUrl && !explicitSecret) || (!explicitUrl && explicitSecret)) {
@@ -2289,13 +2290,14 @@ export function registerIntegrationCommands(
   ).action(async (event: string, o: Record<string, unknown>) => {
     await runSdk(deps, async () => {
       const filter = typeof o.filter === 'string' ? parseFilter(o.filter) : undefined;
+      const url = explicitUrlOption(o.url as string | undefined, '--url');
       printJson(
         deps,
         await runIntegrationOperation(deps, o, (relay) =>
           relay.integrations.subscriptions.create({
             event,
             ...(filter ? { filter } : {}),
-            ...(typeof o.url === 'string' ? { url: o.url } : {}),
+            ...(url ? { url } : {}),
             ...(typeof o.secret === 'string' ? { secret: o.secret } : {}),
           })
         )

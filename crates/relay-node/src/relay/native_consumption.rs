@@ -1,26 +1,44 @@
 //! Explicit trusted-helper reads, separate from delivery acceptance. No
 //! HTTP GET, reply, queue ACK or inferred activity creates consume evidence.
 use crate::relay::cloud_session::CloudAccount;
-use crate::relay::daemon::Core;
 use crate::relay::message_pointer::{self, Kept};
-use crate::relay::sdk_gaps::{self, NativeDeliveryAcceptance, NativeDeliveryConsumption};
-use crate::relay::store::{PendingNativeSettlement, Registration, Store, StoreError};
+use crate::relay::sdk_gaps::{NativeDeliveryAcceptance, NativeDeliveryConsumption};
+use crate::relay::store::{PendingNativeSettlement, Registration, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 const MAX_READS: usize = 1_000;
 
+mod delivery;
+mod recovery;
+pub(crate) use recovery::RecoveredInput;
+
+// Preparation can refresh descriptive metadata. Receipt authority follows
+// the immutable recipient and original endpoint/session, not its title.
+fn input_recipient_matches(current: &Registration, original: &Registration) -> bool {
+    current.agent_id == original.agent_id
+        && current.base_url == original.base_url
+        && current.target == original.target
+        && current.gate == original.gate
+}
+
+fn input_recipient_current(store: &Store, registration: &Registration) -> bool {
+    store
+        .credential_for_agent_id(&registration.agent_id)
+        .is_some_and(|(current, _)| input_recipient_matches(&current, registration))
+}
+
 fn recipient_retirement_key(base: &str, recipient: &str, session: &str) -> String {
     // Names are reusable; recipient IDs are immutable within one origin.
     // A new origin or recipient ID is a distinct scope for the same session.
-    let scope = serde_json::to_vec(&(
+    let scope = serde_json::json!([
         "relay.native-read-recipient-retirement.v1",
         base,
         recipient,
         session,
-    ))
-    .expect("string tuple serializes");
+    ])
+    .to_string();
     format!("{:x}", Sha256::digest(scope))
 }
 
@@ -110,6 +128,11 @@ pub struct ReadBinding {
     /// events can retry after restart; old bindings cannot mint fresh reads.
     #[serde(default)]
     pub ingress_seal: String,
+    /// Full original input for read-only observation after delivery settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_store: Option<crate::relay::inject::InputStore>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +175,8 @@ impl ReadBinding {
             user_id: account.user_id.clone().filter(|id| !id.is_empty())?,
             accepted: attempt.acceptance.clone()?,
             ingress_seal: String::new(),
+            input_text: None,
+            input_store: None,
         };
         binding.ingress_seal = message_pointer::authenticate(&binding.ingress_bytes())?;
         Some(binding)
@@ -159,7 +184,7 @@ impl ReadBinding {
 
     fn ingress_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(&(
-            "relay.native-read-ingress.v1",
+            "relay.native-read-ingress.v2",
             &self.base_url,
             &self.recipient_id,
             &self.delivery_id,
@@ -169,6 +194,7 @@ impl ReadBinding {
             &self.workspace_id,
             &self.user_id,
             &self.accepted,
+            &self.input_store,
         ))
         .unwrap_or_default()
     }
@@ -202,6 +228,23 @@ impl ReadBinding {
     fn ticket_bytes(&self, turn: &ReadTurn) -> Vec<u8> {
         serde_json::to_vec(&("relay.explicit-helper-read.v1", self, turn)).unwrap_or_default()
     }
+}
+
+fn expired_confirmation(attempt: &PendingNativeSettlement, reads: &[NativeRead], now: i64) -> bool {
+    if !attempt.confirmed {
+        return false;
+    }
+    let old = attempt
+        .acceptance
+        .as_ref()
+        .and_then(|accepted| chrono::DateTime::parse_from_rfc3339(&accepted.observed_at).ok())
+        .is_some_and(|at| now.saturating_sub(at.timestamp_millis()) > message_pointer::LIFETIME_MS);
+    old && !reads.iter().any(|row| {
+        ((row.consumption.is_some() && !row.confirmed) || row.conflicted)
+            && row.binding.base_url == attempt.base_url
+            && row.binding.recipient_id == attempt.recipient_id
+            && row.binding.delivery_id == attempt.delivery_id
+    })
 }
 
 impl Store {
@@ -328,8 +371,87 @@ impl Store {
         true
     }
 
+    pub(crate) fn has_expired_native_confirmations(&self) -> bool {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.pending_native_settlements
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|attempt| {
+                expired_confirmation(
+                    attempt,
+                    self.native_reads.as_deref().unwrap_or_default(),
+                    now,
+                )
+            })
+    }
+    pub(crate) fn prune_native_confirmations(&mut self) -> bool {
+        let now = chrono::Utc::now().timestamp_millis();
+        if let Some(reads) = &mut self.native_reads {
+            prune_reads(reads);
+        }
+        let reads = self.native_reads.as_deref().unwrap_or_default();
+        let Some(pending) = self.pending_native_settlements.as_mut() else {
+            return false;
+        };
+        let before = pending.len();
+        pending.retain(|attempt| !expired_confirmation(attempt, reads, now));
+        pending.len() != before
+    }
+
+    #[cfg(test)]
+    fn record_input_observation(
+        &mut self,
+        registration: &Registration,
+        delivery: &crate::relay::delivery::policy::Delivery,
+        text: &str,
+        account: &CloudAccount,
+    ) -> bool {
+        if registration.target.kind != crate::relay::store::SessionKind::Codex
+            || !input_recipient_current(self, registration)
+            || crate::relay::delivery::policy::MessageRef::in_text(text).as_deref()
+                != Some(&crate::relay::delivery::policy::MessageRef::of(
+                    &delivery.message_id,
+                ))
+        {
+            return false;
+        }
+        // Exact replay keeps both identities, timestamps and the original turn.
+        if let Some(existing) = self
+            .native_reads
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|row| {
+                row.binding.base_url == registration.base_url
+                    && row.binding.recipient_id == registration.agent_id
+                    && row.binding.delivery_id == delivery.id
+            })
+        {
+            return !existing.conflicted
+                && existing.binding.accepted.message_id == delivery.message_id
+                && existing.binding.accepted.session_id == registration.target.id
+                && existing.binding.text_sha256 == text_digest(text)
+                && existing.binding.account() == *account
+                && existing.binding.input_text.as_deref() == Some(text);
+        }
+        let Some(entry) = RecoveredInput::new(registration, delivery, text, account) else {
+            return false;
+        };
+        entry.install(self, registration)
+    }
+
     fn acknowledge_native_read(&mut self, binding: &ReadBinding, turn: &ReadTurn) -> bool {
-        if turn.session_id != binding.accepted.session_id {
+        self.record_consumption(binding, &turn.session_id, &turn.turn_id)
+    }
+
+    fn record_consumption(
+        &mut self,
+        binding: &ReadBinding,
+        session_id: &str,
+        turn_id: &str,
+    ) -> bool {
+        if session_id != binding.accepted.session_id || turn_id.trim().is_empty() {
             return false;
         }
         let Some(row) = self
@@ -353,216 +475,17 @@ impl Store {
                 chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             row.consumption = Some(NativeDeliveryConsumption {
                 evidence,
-                consume_turn_id: turn.turn_id.clone(),
+                consume_turn_id: turn_id.into(),
             });
         }
         true
     }
 }
 
-impl Core {
-    pub(crate) fn has_native_read_binding(&self, registration: &Registration, kept: &Kept) -> bool {
-        self.binding_for_read(registration, kept).is_some()
-    }
-
-    fn binding_for_read(&self, registration: &Registration, kept: &Kept) -> Option<ReadBinding> {
-        if !kept.has_current_seal() {
-            return None;
-        }
-        let digest = text_digest(&kept.text);
-        let binding = self.store.read(|store| {
-            if !credential_current(store, registration) {
-                return None;
-            }
-            let mut matching = store
-                .native_reads
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .filter(|row| {
-                    row.binding.base_url == registration.base_url
-                        && !row.conflicted
-                        && row.binding.accepted.session_id == registration.target.id
-                        && row.binding.kept_matches_digest(kept, &digest)
-                        && bound_recipient_current(store, &row.binding, registration)
-                });
-            let binding = matching.next()?.binding.clone();
-            matching.next().is_none().then_some(binding)
-        })?;
-        self.native_account_current(&binding.account())
-            .then_some(binding)
-    }
-
-    pub(crate) fn native_read_ticket(
-        &self,
-        registration: &Registration,
-        kept: &Kept,
-        turn: &ReadTurn,
-    ) -> Option<String> {
-        let binding = self.binding_for_read(registration, kept)?;
-        if turn.session_id != binding.accepted.session_id {
-            return None;
-        }
-        message_pointer::authenticate(&binding.ticket_bytes(turn))
-    }
-
-    pub(crate) fn acknowledge_native_read(
-        &self,
-        registration: &Registration,
-        kept: &Kept,
-        turn: &ReadTurn,
-        ticket: &str,
-    ) -> Result<bool, StoreError> {
-        let Some(binding) = self.binding_for_read(registration, kept) else {
-            return Ok(false);
-        };
-        if turn.session_id != binding.accepted.session_id
-            || !message_pointer::authentic(&binding.ticket_bytes(turn), ticket)
-        {
-            return Ok(false);
-        }
-        self.store.update_latest(|store| {
-            // The binding lookup checked the account; recheck the recipient
-            // at the durable boundary. Submission fences account scope again.
-            if !credential_current(store, registration)
-                || !bound_recipient_current(store, &binding, registration)
-            {
-                return false;
-            }
-            store.acknowledge_native_read(&binding, turn)
-        })
-    }
-
-    pub(crate) async fn retry_native_consumptions(&self) {
-        let pending = self
-            .store
-            .read(|store| store.native_reads.clone().unwrap_or_default());
-        for attempt in pending
-            .into_iter()
-            .filter(|row| !row.conflicted && !row.confirmed && row.consumption.is_some())
-        {
-            if self.stopping() {
-                return;
-            }
-            let binding = &attempt.binding;
-            let credential = self
-                .store
-                .read(|store| store.credential_for_agent_id(&binding.recipient_id));
-            let Some((registration, token)) = credential else {
-                continue;
-            };
-            if registration.base_url != binding.base_url
-                || registration.target.id != binding.accepted.session_id
-                || !self.native_account_current(&binding.account())
-            {
-                continue;
-            }
-            let lock = self.agent_locks.get(&registration.name);
-            let _agent = lock.lock().await;
-            if !self.consumption_current(&attempt, &registration) || self.store.flush().is_err() {
-                continue;
-            }
-            let scope = self.relaycast_registration_scope(&registration, &token);
-            let lock = self
-                .agent_locks
-                .get(&format!("settlements:{}", scope.key()));
-            let _settlement = lock.lock().await;
-            if !self.relaycast_write_allowed(&scope) {
-                continue;
-            }
-            let Ok(http) = sdk_gaps::http(&binding.base_url, &token) else {
-                continue;
-            };
-            let discovery = sdk_gaps::supports_delivery_settlement(&http).await;
-            self.observe_relaycast_result(&scope, &discovery);
-            if !matches!(discovery, Ok(true))
-                || !self.relaycast_write_allowed(&scope)
-                || !self.consumption_current(&attempt, &registration)
-            {
-                continue;
-            }
-            let result = sdk_gaps::consume_native_delivery(
-                &http,
-                &binding.delivery_id,
-                attempt.consumption.as_ref().unwrap(),
-            )
-            .await;
-            self.observe_relaycast_write_result(&scope, &result);
-            if result.is_ok_and(|record| confirms_consumption(&record, &attempt)) {
-                let _ = self.store.update(|store| {
-                    if let Some(row) = store
-                        .native_reads
-                        .as_mut()
-                        .and_then(|rows| rows.iter_mut().find(|row| **row == attempt))
-                    {
-                        row.confirmed = true;
-                    }
-                });
-            }
-        }
-    }
-
-    fn consumption_current(&self, attempt: &NativeRead, registration: &Registration) -> bool {
-        self.native_account_current(&attempt.binding.account())
-            && self.store.read(|store| {
-                credential_current(store, registration)
-                    && bound_recipient_current(store, &attempt.binding, registration)
-                    && store
-                        .native_reads
-                        .as_deref()
-                        .unwrap_or_default()
-                        .contains(attempt)
-                    && store
-                        .pending_native_settlements
-                        .as_deref()
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|settlement| {
-                            settlement.confirmed
-                                && settlement.base_url == attempt.binding.base_url
-                                && settlement.recipient_id == attempt.binding.recipient_id
-                                && settlement.delivery_id == attempt.binding.delivery_id
-                                && settlement.acceptance.as_ref() == Some(&attempt.binding.accepted)
-                        })
-            })
-    }
-}
-
-fn credential_current(store: &Store, registration: &Registration) -> bool {
-    store
-        .credential_for_agent_id(&registration.agent_id)
-        .is_some_and(|(current, _)| current == *registration)
-}
-
-fn bound_recipient_current(store: &Store, binding: &ReadBinding, caller: &Registration) -> bool {
-    store
-        .credential_for_agent_id(&binding.recipient_id)
-        .is_some_and(|(recipient, _)| {
-            recipient.target == caller.target && recipient.base_url == binding.base_url
-        })
-}
-
-fn confirms_consumption(record: &serde_json::Value, attempt: &NativeRead) -> bool {
-    let Some(consumption) = &attempt.consumption else {
-        return false;
-    };
-    let Ok(serde_json::Value::Object(expected)) = serde_json::to_value(consumption) else {
-        return false;
-    };
-    record["kind"] == "explicit_consume"
-        && record["delivery_id"] == attempt.binding.delivery_id
-        && record["recipient_agent_id"] == attempt.binding.recipient_id
-        && record["recorded_at"]
-            .as_str()
-            .is_some_and(|at| at.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(at).is_ok())
-        && expected
-            .iter()
-            .all(|(key, value)| record.get(key) == Some(value))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use delivery::confirms_consumption;
     use serde_json::json;
 
     fn fixture() -> (tempfile::TempDir, NativeRead, Kept, ReadTurn) {
@@ -778,6 +701,78 @@ mod tests {
             "registeredAt":"2026-12-05T00:00:00Z"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn native_consumption_full_read_journal_preserves_native_acceptance() {
+        let (_dir, row, _kept, _turn) = fixture();
+        let mut store = Store::default();
+        let registration = registration(&row.binding);
+        store.add(
+            registration.clone(),
+            crate::relay::workspace::Secret::new("at_fake"),
+        );
+        for n in 0..MAX_READS {
+            let mut binding = row.binding.clone();
+            binding.delivery_id = format!("full-{n}");
+            assert!(store.bind_native_read(binding));
+        }
+        let delivery = crate::relay::delivery::policy::Delivery {
+            id: "overflow".into(),
+            message_id: "new-message".into(),
+            ..Default::default()
+        };
+        let text = format!(
+            "[via Agent Relay — from @fixture · ref {}]\nbody",
+            crate::relay::delivery::policy::MessageRef::of(&delivery.message_id)
+        );
+        assert!(!store.record_input_observation(
+            &registration,
+            &delivery,
+            &text,
+            &row.binding.account()
+        ));
+        assert!(store.was_injected(&delivery.id));
+        let pending = store.pending_native_settlements.as_ref().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].message_id, delivery.message_id);
+        assert!(pending[0].acceptance.is_some());
+        assert_eq!(store.native_reads.as_ref().unwrap().len(), MAX_READS);
+    }
+
+    #[test]
+    fn native_consumption_confirmation_expiry_keeps_unfinished_and_conflicted_reads() {
+        let (_dir, mut row, _kept, turn) = fixture();
+        row.binding.accepted.observed_at = (chrono::Utc::now()
+            - chrono::Duration::milliseconds(message_pointer::LIFETIME_MS + 1_000))
+        .to_rfc3339();
+        let mut store = Store::default();
+        store.native_reads = Some(vec![row.clone()]);
+        assert!(store.acknowledge_native_read(&row.binding, &turn));
+        let attempt = PendingNativeSettlement {
+            delivery_id: row.binding.delivery_id.clone(),
+            recipient_id: row.binding.recipient_id.clone(),
+            base_url: row.binding.base_url.clone(),
+            session_id: row.binding.accepted.session_id.clone(),
+            message_id: row.binding.accepted.message_id.clone(),
+            acceptance: Some(row.binding.accepted.clone()),
+            confirmed: true,
+            ready_to_submit: false,
+        };
+        store.pending_native_settlements = Some(vec![attempt]);
+        assert!(!store.has_expired_native_confirmations());
+        store.native_reads.as_mut().unwrap()[0].confirmed = true;
+        store.native_reads.as_mut().unwrap()[0].conflicted = true;
+        assert!(!store.has_expired_native_confirmations());
+        store.native_reads.as_mut().unwrap()[0].conflicted = false;
+        assert!(store.has_expired_native_confirmations());
+        assert!(store.prune_native_confirmations());
+        assert!(store
+            .pending_native_settlements
+            .as_ref()
+            .unwrap()
+            .is_empty());
+        assert!(store.native_reads.as_ref().unwrap().is_empty());
     }
 
     #[test]
@@ -1055,6 +1050,91 @@ mod tests {
     }
 
     #[test]
+    fn completed_input_outbox_observes_late_input_after_restart_without_reinjection() {
+        let (_dir, row, _kept, _turn) = fixture();
+        let registration = registration(&row.binding);
+        let account = row.binding.account();
+        let delivery = crate::relay::delivery::policy::Delivery {
+            id: row.binding.delivery_id.clone(),
+            message_id: row.binding.accepted.message_id.clone(),
+            ..Default::default()
+        };
+        let text = format!(
+            "[via Agent Relay — from @fixture · ref {}]\nfull body",
+            crate::relay::delivery::policy::MessageRef::of(&delivery.message_id)
+        );
+        let mut store = Store::default();
+        store.add(
+            registration.clone(),
+            crate::relay::workspace::Secret::new("at_fixture"),
+        );
+        assert!(store.record_input_observation(&registration, &delivery, &text, &account));
+        assert!(store.was_handled(&delivery.id));
+        let observations = store.native_reads.clone();
+        let settlement = store.pending_native_settlements.clone();
+        assert!(observations.as_ref().unwrap()[0].consumption.is_none());
+        let mut restarted: Store =
+            serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert!(restarted.record_input_observation(&registration, &delivery, &text, &account));
+        assert_eq!(restarted.native_reads, observations);
+        assert_eq!(restarted.pending_native_settlements, settlement);
+        assert!(!restarted.record_input_observation(
+            &registration,
+            &delivery,
+            &(text.clone() + " changed"),
+            &account
+        ));
+        let mut other_message = delivery.clone();
+        other_message.message_id = "other-message".into();
+        assert!(!restarted.record_input_observation(
+            &registration,
+            &other_message,
+            &text,
+            &account
+        ));
+        let mut wrong = registration.clone();
+        wrong.target.id = "foreign-session".into();
+        assert!(!restarted.record_input_observation(&wrong, &delivery, &text, &account));
+        wrong = registration.clone();
+        wrong.agent_id = "foreign-recipient".into();
+        assert!(!restarted.record_input_observation(&wrong, &delivery, &text, &account));
+        let mut wrong_account = account.clone();
+        wrong_account.workspace_id = "other-workspace".into();
+        assert!(!restarted.record_input_observation(
+            &registration,
+            &delivery,
+            &text,
+            &wrong_account
+        ));
+        assert_eq!(restarted.native_reads, observations);
+        let binding = observations.as_ref().unwrap()[0].binding.clone();
+        assert!(!restarted.record_consumption(&binding, "foreign-session", "turn"));
+        assert!(!restarted.record_consumption(&binding, &registration.target.id, ""));
+        // Only the later exact provider input observation supplies this turn.
+        assert!(restarted.record_consumption(&binding, &registration.target.id, "turn"));
+        let original = restarted.native_reads.clone();
+        let mut again: Store =
+            serde_json::from_slice(&serde_json::to_vec(&restarted).unwrap()).unwrap();
+        assert!(again.record_consumption(&binding, &registration.target.id, "later-turn"));
+        assert_eq!(again.native_reads, original);
+        assert_eq!(again.pending_native_settlements, settlement);
+        assert!(again.was_handled(&delivery.id));
+        assert_eq!(
+            original.as_ref().unwrap()[0]
+                .consumption
+                .as_ref()
+                .unwrap()
+                .consume_turn_id,
+            "turn"
+        );
+        assert!(original.as_ref().unwrap()[0]
+            .binding
+            .accepted
+            .turn_id
+            .is_none());
+    }
+
+    #[test]
     fn native_consumption_requires_exact_canonical_engine_confirmation() {
         let (_dir, mut row, _kept, turn) = fixture();
         let mut store = Store::default();
@@ -1081,3 +1161,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(unix)]
+mod live_qa;

@@ -29,12 +29,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-mod cli;
+pub(crate) mod cli;
 mod methods;
 mod servers;
 
 pub use cli::Cli;
-pub use methods::call;
+pub(crate) use methods::call;
 pub use servers::{authorization, entry, Authorization, Entry};
 
 /// The name Connect gives the server it adds.

@@ -1,0 +1,10 @@
+{
+  "number": 2002,
+  "title": "fix(broker): validate delivery sizes against recipient wire limits",
+  "author": "Akarshkushwaha",
+  "mergedAt": "2026-12-29T14:58:39Z",
+  "mergeCommit": "d3e3b41ece64b5cc4dbff46d9e4bce8c10ec4630",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

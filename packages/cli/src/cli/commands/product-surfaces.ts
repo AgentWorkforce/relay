@@ -222,15 +222,9 @@ function isUnresolvedSpecifier(error: unknown): boolean {
 /**
  * Import a mounted surface, provisioning it first if this binary has to.
  *
- * On npm — every install, every CI runner, every test in this repo — the first
- * `import()` resolves and this returns exactly what `import(specifier)` returns.
- * Nothing below the `catch` runs, and no directory is created.
- *
- * The compiled standalone binary is the one caller that falls through: it is a
- * single file with no `node_modules`, so a mounted SDK has to be installed
- * before it can be imported (#1795). Only a specifier this CLI pins is eligible
- * — a caller naming something else (the end-to-end test mounts product builds
- * by absolute path) gets its original error back.
+ * The npm distribution imports its dependencies directly. The compiled binary
+ * resolves its pinned packages from the installed store, which also works when
+ * it is invoked from a folder containing unrelated packages.
  *
  * @param specifier - Package subpath exporting `createRelayCliSurface`.
  * @param overrides - Optional dependencies and context (including optionsFor for provisioned surfaces).
@@ -240,18 +234,12 @@ export async function importProductSurface(
   overrides: Partial<SurfaceImportDependenciesWithContext> = {}
 ): Promise<unknown> {
   const deps = withImportDefaults(overrides);
-  try {
-    return await deps.importSpecifier(specifier);
-  } catch (error) {
-    const pkg = SURFACE_PACKAGES[specifier];
-    if (!pkg || !isUnresolvedSpecifier(error) || !deps.isStandalone()) throw error;
+  const pkg = SURFACE_PACKAGES[specifier];
+  if (pkg && deps.isStandalone()) {
     const installRoot = await deps.provision(pkg);
     try {
       return await deps.importFromStore(installRoot, specifier);
     } catch (storeError) {
-      // The package is on disk now, so "not installed" — what the generic
-      // handler would say about an ERR_MODULE_NOT_FOUND — is simply false, and
-      // sends the operator to reinstall something already there.
       if (!isUnresolvedSpecifier(storeError)) throw storeError;
       throw new SurfaceProvisionError(
         `${pkg.name} is installed at ${installRoot}, but this build cannot import it from there.\n` +
@@ -260,6 +248,7 @@ export async function importProductSurface(
       );
     }
   }
+  return deps.importSpecifier(specifier);
 }
 
 /** The only part of the optional Relayhistory cloud client this module uses. */
@@ -286,6 +275,8 @@ const RELAYHISTORY_CLOUD_CLIENT = '@relayhistory/cloud-client';
  * that cannot run.
  */
 async function createSessionsSurfaceOptions(): Promise<{ cloud?: unknown }> {
+  // The standalone runner builds these options from its installed package tree.
+  if (isCompiledStandalone()) return {};
   const { readStoredRelayhistoryAuth, resolveRelayhistoryConfig } = await import('./session.js');
   const { baseUrl, token } = resolveRelayhistoryConfig(readStoredRelayhistoryAuth());
   if (!baseUrl || !token) return {};

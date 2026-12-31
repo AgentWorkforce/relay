@@ -99,6 +99,14 @@ pub struct SettingsExtras {
         skip_serializing_if = "Option::is_none"
     )]
     pub opencode_auto_activate: Option<bool>,
+    /// Missing means false: a message for a closed Aside waits until the
+    /// person opens it (`aside_open_to_deliver`).
+    #[serde(
+        rename = "asideOpenToDeliver",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub aside_open_to_deliver: Option<bool>,
     /// Missing means false: a tool under a host process holding several
     /// sessions names none on the session socket. On, the core gives each
     /// session a send token that names it there (`session_send_tokens`).
@@ -223,6 +231,11 @@ impl SettingsExtras {
                 &ours.opencode_auto_activate,
                 &theirs.opencode_auto_activate,
             ),
+            aside_open_to_deliver: changed(
+                &base.aside_open_to_deliver,
+                &ours.aside_open_to_deliver,
+                &theirs.aside_open_to_deliver,
+            ),
             session_send_tokens: changed(
                 &base.session_send_tokens,
                 &ours.session_send_tokens,
@@ -287,6 +300,7 @@ mod tests {
             teammate_native_input: None,
             connect_detected_tools: Some(false),
             opencode_auto_activate: Some(true),
+            aside_open_to_deliver: Some(true),
             question_escalation: Some(true),
             question_escalation_inbox: Some("lead".into()),
             agent_changes: vec![change("2026-10-16T00:00:03Z", "auto_activate")],
@@ -300,6 +314,7 @@ mod tests {
         assert_eq!(merged.teammate_native_input, Some(false));
         assert_eq!(merged.pi_auto_activate, Some(true));
         assert_eq!(merged.opencode_auto_activate, Some(true));
+        assert_eq!(merged.aside_open_to_deliver, Some(true));
         assert_eq!(merged.question_escalation, Some(true));
         assert_eq!(merged.question_escalation_inbox.as_deref(), Some("lead"));
         let keys: Vec<_> = merged
@@ -379,6 +394,7 @@ mod tests {
         store.extras.spawn_native_input = Some(true);
         store.extras.pi_auto_activate = Some(true);
         store.extras.opencode_auto_activate = Some(false);
+        store.extras.aside_open_to_deliver = Some(true);
         store.extras.question_escalation = Some(true);
         store.extras.question_escalation_inbox = Some("lead".into());
         store
@@ -389,6 +405,7 @@ mod tests {
         assert_eq!(value["spawnNativeInput"], true);
         assert_eq!(value["piAutoActivate"], true);
         assert_eq!(value["opencodeAutoActivate"], false);
+        assert_eq!(value["asideOpenToDeliver"], true);
         assert_eq!(value["questionEscalation"], true);
         assert_eq!(value["questionEscalationInbox"], "lead");
         assert_eq!(value["agentSettingsChanges"][0]["by"], "api");

@@ -1,57 +1,41 @@
 //! Live Antigravity session discovery and hook-authenticated state updates.
 use super::{proof, AntigravityConfig, Host};
 use crate::relay::process::{ProcessInfo, ProcessTable};
+use crate::relay::session_status::hook::Hook;
 use crate::relay::sessions::DiscoveredSession;
 use crate::relay::store::{is_uuid, SessionKind, Target};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::Path;
-use std::time::Duration;
+
+mod hook;
+mod summaries;
+
+pub use hook::hook_answer;
+pub(crate) use hook::{activity, hook_with_advisory};
+#[cfg(test)]
+pub(super) use summaries::decode_file_uri_on;
+use summaries::{non_blank, read_summaries, read_summary, subagent_ids, Summary};
 
 #[derive(Serialize, Deserialize, Default)]
 struct Record {
+    #[serde(
+        default,
+        deserialize_with = "Hook::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    activity: Option<Hook>,
     pid: i32,
     start: u64,
     title: String,
     cwd: Option<String>,
 }
 
-#[derive(Default)]
-struct Summary {
-    title: Option<String>,
-    directory: Option<String>,
-    updated_at_ms: Option<i64>,
-    is_subagent: bool,
-}
-
-fn has_last_modified_time_column(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM pragma_table_info('conversation_summaries') WHERE name = 'last_modified_time'",
-        [],
-        |row| row.get::<_, i64>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .is_some()
-}
-
-fn parse_summary_timestamp_ms(raw: &str) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let normalized = if trimmed.len() > 10 && trimmed.as_bytes()[10] == b' ' {
-        format!("{}T{}", &trimmed[..10], &trimmed[11..])
-    } else {
-        trimmed.to_owned()
-    };
-    chrono::DateTime::parse_from_rfc3339(&normalized)
+fn fresh_record(config: &AntigravityConfig, sid: &str, runtime: ProcessInfo) -> Option<Record> {
+    read_record(config, sid)
         .ok()
-        .map(|dt| dt.timestamp_millis())
+        .flatten()
+        .filter(|rec| rec.pid == runtime.pid && rec.start == runtime.start)
 }
 
 /// Whether `read_record` failed because the record could not be parsed as a
@@ -74,193 +58,6 @@ fn read_record(config: &AntigravityConfig, sid: &str) -> io::Result<Option<Recor
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
-}
-
-fn read_summaries(config: &AntigravityConfig, host: Host) -> Option<HashMap<String, Summary>> {
-    let db = config.summaries_db_of(host);
-    match std::fs::metadata(&db) {
-        Ok(meta) if meta.is_file() => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(HashMap::new()),
-        Ok(_) | Err(_) => return None,
-    }
-    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let _ = conn.busy_timeout(Duration::from_millis(500));
-    let query = if has_last_modified_time_column(&conn) {
-        "SELECT conversation_id, title, workspace_uris, parent_conversation_id, COALESCE(CAST(last_modified_time AS TEXT), '') FROM conversation_summaries"
-    } else {
-        "SELECT conversation_id, title, workspace_uris, parent_conversation_id, '' FROM conversation_summaries"
-    };
-    let mut stmt = conn.prepare(query).ok()?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })
-        .ok()?;
-    let mut out = HashMap::new();
-    for row in rows {
-        let (id, title, workspace_uris, parent, last_modified_time) = row.ok()?;
-        out.insert(
-            id,
-            Summary {
-                title: non_blank(&title),
-                directory: first_workspace_dir(&workspace_uris),
-                updated_at_ms: parse_summary_timestamp_ms(&last_modified_time),
-                is_subagent: !parent.trim().is_empty(),
-            },
-        );
-    }
-    Some(out)
-}
-
-/// Returns `None` if `conversation_summaries.db` exists on disk (or its
-/// metadata cannot be inspected) and cannot be read (fail closed so subagents
-/// are not exposed), `Some(None)` if the DB is absent or no row exists for
-/// `sid`, or `Some(Some(summary))` if found.
-fn read_summary(config: &AntigravityConfig, host: Host, sid: &str) -> Option<Option<Summary>> {
-    let db = config.summaries_db_of(host);
-    match std::fs::metadata(&db) {
-        Ok(meta) if meta.is_file() => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(None),
-        Ok(_) | Err(_) => return None,
-    }
-    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let _ = conn.busy_timeout(Duration::from_millis(500));
-    let query = if has_last_modified_time_column(&conn) {
-        "SELECT title, workspace_uris, parent_conversation_id, COALESCE(CAST(last_modified_time AS TEXT), '') FROM conversation_summaries WHERE conversation_id = ?1"
-    } else {
-        "SELECT title, workspace_uris, parent_conversation_id, '' FROM conversation_summaries WHERE conversation_id = ?1"
-    };
-    let row: Option<(String, String, String, String)> = conn
-        .query_row(query, [sid], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .optional()
-        .ok()?;
-    Some(row.map(
-        |(title, workspace_uris, parent, last_modified_time)| Summary {
-            title: non_blank(&title),
-            directory: first_workspace_dir(&workspace_uris),
-            updated_at_ms: parse_summary_timestamp_ms(&last_modified_time),
-            is_subagent: !parent.trim().is_empty(),
-        },
-    ))
-}
-
-/// Collect child subagent conversation IDs recorded under any of `host`'s
-/// live parents' `<brain>/<sid>/.system_generated/subagents/*.json`
-/// directories, in that host's brain folder. A subagent runs in its parent's
-/// host, so the IDs classify only that host's conversations.
-/// Returns `None` if an existing subagents directory or entry cannot be read,
-/// so that host's discovery fails closed rather than exposing an
-/// unclassified subagent.
-fn subagent_ids<'a>(
-    config: &AntigravityConfig,
-    host: Host,
-    parents: impl IntoIterator<Item = &'a str>,
-) -> Option<HashSet<String>> {
-    let mut children = HashSet::new();
-    for sid in parents {
-        if !is_uuid(sid) {
-            continue;
-        }
-        let dir = config
-            .brain_of(host)
-            .join(sid)
-            .join(".system_generated/subagents");
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
-        };
-        for entry in entries {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let meta = entry.metadata().ok()?;
-            if meta.len() > 64 * 1024 {
-                continue;
-            }
-            let bytes = std::fs::read(&path).ok()?;
-            let val = serde_json::from_slice::<Value>(&bytes).ok()?;
-            if let Some(child_id) = val["conversationId"].as_str().filter(|s| is_uuid(s)) {
-                children.insert(child_id.to_owned());
-            }
-        }
-    }
-    Some(children)
-}
-
-fn fresh_record(config: &AntigravityConfig, sid: &str, runtime: ProcessInfo) -> Option<Record> {
-    read_record(config, sid)
-        .ok()
-        .flatten()
-        .filter(|rec| rec.pid == runtime.pid && rec.start == runtime.start)
-}
-
-fn non_blank(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-fn first_workspace_dir(workspace_uris: &str) -> Option<String> {
-    let parsed: Vec<String> = serde_json::from_str(workspace_uris).ok()?;
-    parsed.into_iter().find_map(|uri| decode_file_uri(&uri))
-}
-
-fn decode_file_uri(uri: &str) -> Option<String> {
-    decode_file_uri_on(proof::PLATFORM, uri)
-}
-
-/// A `file://` workspace URI as a local path. On Windows a drive URI
-/// (`file:///C:/work/repo`) becomes `C:\work\repo` and a host URI
-/// (`file://server/share`) a UNC path (`\\server\share`).
-pub(super) fn decode_file_uri_on(platform: proof::Platform, uri: &str) -> Option<String> {
-    let path = uri.strip_prefix("file://")?;
-    let mut bytes = Vec::with_capacity(path.len());
-    let raw = path.as_bytes();
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'%' && i + 2 < raw.len() {
-            if let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3]) {
-                if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                    bytes.push(byte);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        bytes.push(raw[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8(bytes).ok()?;
-    if decoded.is_empty() {
-        return None;
-    }
-    if platform != proof::Platform::Windows {
-        return Some(decoded);
-    }
-    let local = decoded.strip_prefix("localhost").unwrap_or(&decoded);
-    let drive = local.as_bytes();
-    let windows = if drive.len() >= 3
-        && drive[0] == b'/'
-        && drive[1].is_ascii_alphabetic()
-        && drive[2] == b':'
-    {
-        local[1..].to_owned()
-    } else if decoded.starts_with('/') || local.len() != decoded.len() {
-        return None;
-    } else {
-        format!("//{decoded}")
-    };
-    Some(windows.replace('/', "\\"))
 }
 
 fn build_row(
@@ -360,9 +157,48 @@ fn recorded_sids(config: &AntigravityConfig) -> Option<Vec<String>> {
 /// `None` when the hook records or a conversation database cannot be read,
 /// so callers fail closed and keep what they had.
 fn live_entries(config: &AntigravityConfig, table: &dyn ProcessTable, uid: u32) -> Option<Live> {
+    scan_entries(config, table, uid, &mut HashSet::new())
+}
+
+fn scan_entries(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    ambiguous: &mut HashSet<String>,
+) -> Option<Live> {
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
     let mut withheld = Vec::new();
+    let desktops = collect_held_entries(
+        config,
+        table,
+        uid,
+        &mut seen,
+        &mut entries,
+        &mut withheld,
+        ambiguous,
+    );
+    if !desktops.is_empty() {
+        collect_recorded_desktop_entries(
+            config,
+            &desktops,
+            &mut seen,
+            &mut entries,
+            &mut withheld,
+        )?;
+    }
+    Some(Live { entries, withheld })
+}
+
+fn collect_held_entries(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    seen: &mut HashSet<String>,
+    entries: &mut Vec<(ProcessInfo, Host, String)>,
+    withheld: &mut Vec<(Host, String)>,
+    ambiguous: &mut HashSet<String>,
+) -> Vec<ProcessInfo> {
     let mut desktops = Vec::new();
     for pid in table.all_pids() {
         let Some((runtime, host)) = proof::host(table, pid, uid) else {
@@ -374,32 +210,28 @@ fn live_entries(config: &AntigravityConfig, table: &dyn ProcessTable, uid: u32) 
         for sid in proof::held_by(config, table, runtime, host, uid) {
             if config.host_of_conversation(&sid) != Some(host) {
                 withheld.push((host, sid));
-                continue;
-            }
-            if seen.insert(sid.clone()) {
+            } else if seen.insert(sid.clone()) {
                 entries.push((runtime, host, sid));
+            } else {
+                ambiguous.insert(sid);
             }
         }
     }
-    if desktops.is_empty() {
-        return Some(Live { entries, withheld });
-    }
+    desktops
+}
+
+fn collect_recorded_desktop_entries(
+    config: &AntigravityConfig,
+    desktops: &[ProcessInfo],
+    seen: &mut HashSet<String>,
+    entries: &mut Vec<(ProcessInfo, Host, String)>,
+    withheld: &mut Vec<(Host, String)>,
+) -> Option<()> {
     for sid in recorded_sids(config)? {
         if seen.contains(&sid) || !conversation_on_disk(config, &sid)? {
             continue;
         }
-        let record = match read_record(config, &sid) {
-            Ok(Some(record)) => record,
-            // Removed since the folder was listed, or not a record at all.
-            Ok(None) => continue,
-            Err(error) if malformed(&error) => continue,
-            // An unreadable record fails closed, like an unreadable folder.
-            Err(_) => return None,
-        };
-        let Some(runtime) = desktops
-            .iter()
-            .find(|rt| rt.pid == record.pid && rt.start == record.start)
-        else {
+        let Some(runtime) = desktop_runtime_for_record(config, &sid, desktops)? else {
             continue;
         };
         if config.host_of_conversation(&sid) != Some(Host::Desktop) {
@@ -407,9 +239,30 @@ fn live_entries(config: &AntigravityConfig, table: &dyn ProcessTable, uid: u32) 
             continue;
         }
         seen.insert(sid.clone());
-        entries.push((*runtime, Host::Desktop, sid));
+        entries.push((runtime, Host::Desktop, sid));
     }
-    Some(Live { entries, withheld })
+    Some(())
+}
+
+fn desktop_runtime_for_record(
+    config: &AntigravityConfig,
+    sid: &str,
+    desktops: &[ProcessInfo],
+) -> Option<Option<ProcessInfo>> {
+    let record = match read_record(config, sid) {
+        Ok(Some(record)) => record,
+        // Removed since the folder was listed, or not a record at all.
+        Ok(None) => return Some(None),
+        Err(error) if malformed(&error) => return Some(None),
+        // An unreadable record fails closed, like an unreadable folder.
+        Err(_) => return None,
+    };
+    Some(
+        desktops
+            .iter()
+            .find(|rt| rt.pid == record.pid && rt.start == record.start)
+            .copied(),
+    )
 }
 
 /// What `live_entries` found: the conversations that can be offered, and
@@ -450,7 +303,41 @@ pub fn discover(
     if !proof::SUPPORTED {
         return Some(Vec::new());
     }
-    let live = live_entries(config, table, uid)?;
+    classified(
+        config,
+        live_entries(config, table, uid)?,
+        |runtime, host, sid, summary| {
+            let record = fresh_record(config, sid, runtime);
+            build_row(host, sid, summary, record.as_ref())
+        },
+    )
+}
+
+/// Same host/subagent exclusions as discovery, preserving the exact owner.
+/// Discovery deduplicates rows, but conflicting owners cannot carry status.
+pub(crate) fn owners(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> Option<HashMap<String, (ProcessInfo, Host)>> {
+    if !proof::SUPPORTED {
+        return None;
+    }
+    let mut conflicts = HashSet::new();
+    let live = scan_entries(config, table, uid, &mut conflicts)?;
+    Some(
+        classified(config, live, |p, host, sid, _| (sid.to_owned(), (p, host)))?
+            .into_iter()
+            .filter(|(sid, _)| !conflicts.contains(sid))
+            .collect(),
+    )
+}
+
+fn classified<T>(
+    config: &AntigravityConfig,
+    live: Live,
+    mut project: impl FnMut(ProcessInfo, Host, &str, Option<&Summary>) -> T,
+) -> Option<Vec<T>> {
     let mut classified = HashMap::new();
     let mut failed = false;
     for host in [Host::Desktop, Host::Cli] {
@@ -479,8 +366,7 @@ pub fn discover(
         if summary.is_some_and(|s| s.is_subagent) {
             continue;
         }
-        let record = fresh_record(config, &sid, runtime);
-        sessions.push(build_row(host, &sid, summary, record.as_ref()));
+        sessions.push(project(runtime, host, &sid, summary));
     }
     Some(sessions)
 }
@@ -511,231 +397,4 @@ pub fn session(
     }
     let record = fresh_record(config, sid, runtime);
     Some(build_row(host, sid, summary.as_ref(), record.as_ref()))
-}
-
-fn record_lock(config: &AntigravityConfig, sid: &str) -> io::Result<std::fs::File> {
-    crate::platform::fs::lock_exclusive_bounded(
-        &config.state().join(format!("{sid}.lock")),
-        super::LOCK_TIMEOUT,
-    )
-}
-
-fn observe(
-    config: &AntigravityConfig,
-    sid: &str,
-    runtime: ProcessInfo,
-    payload: &Value,
-) -> Option<()> {
-    let _lock = record_lock(config, sid).ok()?;
-    let old = fresh_record(config, sid, runtime);
-    let cwd = payload["cwd"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            payload["workspacePaths"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .or_else(|| old.as_ref().and_then(|r| r.cwd.clone()));
-    let title = payload["lastUserInput"]
-        .as_str()
-        .and_then(non_blank)
-        .or_else(|| old.as_ref().and_then(|r| non_blank(&r.title)))
-        .unwrap_or_else(|| {
-            cwd.as_deref()
-                .and_then(|p| Path::new(p).file_name())
-                .and_then(|s| s.to_str())
-                .map(|name| format!("Antigravity ({name})"))
-                .unwrap_or_else(|| "Antigravity session".into())
-        });
-    let record = Record {
-        pid: runtime.pid,
-        start: runtime.start,
-        title,
-        cwd,
-    };
-    let bytes = serde_json::to_vec(&record).ok()?;
-    crate::platform::fs::write_atomic(&config.state().join(format!("{sid}.json")), &bytes).ok()
-}
-
-fn transcript_path_belongs_to_sid(
-    config: &AntigravityConfig,
-    host: Host,
-    sid: &str,
-    raw: &str,
-) -> bool {
-    let path = Path::new(raw);
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return false;
-    }
-    let lexical_brain = config.brain_of(host).join(sid);
-    let resolved_brain = std::fs::canonicalize(config.brain_of(host))
-        .map(|b| b.join(sid))
-        .unwrap_or_else(|_| lexical_brain.clone());
-    let candidates = [lexical_brain, resolved_brain];
-    let resolved_path = std::fs::canonicalize(path);
-    match resolved_path {
-        Ok(canon) => candidates.iter().any(|brain| canon.starts_with(brain)),
-        Err(_) => candidates.iter().any(|brain| path.starts_with(brain)),
-    }
-}
-
-/// Handle a peer-authenticated Antigravity lifecycle hook request from the
-/// session socket (`POST /antigravity/hook`).
-///
-/// `still_current` fences workspace/identity-generation changes immediately
-/// before claiming an inbox message, so a claimed offer is never discarded and
-/// stranded in `InDoubt`.
-pub fn hook_answer(
-    config: &AntigravityConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-    pid: i32,
-    payload: &Value,
-    still_current: &(dyn Fn() -> bool + Sync),
-) -> Option<Value> {
-    let table = table.uncached().unwrap_or(table);
-    let sid = payload["conversationId"].as_str().filter(|s| is_uuid(s))?;
-    let event = payload["relayEvent"].as_str()?;
-    if !matches!(event, "start" | "pre" | "post" | "stop") || !config.enabled() {
-        return None;
-    }
-    let hook = table.process(pid).filter(|p| p.uid == uid)?;
-    if !super::settings::caller_is_hook(config, table, pid, event) {
-        return None;
-    }
-    let runtime = proof::hook_runtime(config, table, pid, uid, event)?;
-    let (_, host) = proof::host(table, runtime.pid, uid).filter(|(rt, _)| *rt == runtime)?;
-    if let Some(transcript_path) = payload["transcriptPath"].as_str().filter(|s| !s.is_empty()) {
-        if !transcript_path_belongs_to_sid(config, host, sid, transcript_path) {
-            return None;
-        }
-    }
-    if !proof::hook_environment_ok(config, table, pid, sid) {
-        return None;
-    }
-    let held = proof::held(config, table, runtime.pid, uid);
-    if !held.iter().any(|id| id == sid) {
-        return None;
-    }
-    if held.len() > 1 {
-        let helper = config.helper();
-        if held.iter().any(|other| {
-            other != sid
-                && super::caller::inflight_hook_invocation(config, host, other, &helper, event)
-        }) {
-            return None;
-        }
-    }
-    if table.process(pid) != Some(hook) || table.process(runtime.pid) != Some(runtime) {
-        return None;
-    }
-    observe(config, sid, runtime, payload)?;
-    let claim_deadline_ms = payload["relayClaimDeadlineMs"].as_u64();
-    let still_waiting = || {
-        still_current()
-            && table.process(pid) == Some(hook)
-            && !table.zombie(pid)
-            && table.process(runtime.pid) == Some(runtime)
-            && !table.zombie(runtime.pid)
-            && claim_deadline_ms.is_none_or(|deadline| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .is_ok_and(|now| now.as_millis() <= u128::from(deadline))
-            })
-    };
-    take_answer(config, payload, sid, event, still_current, &still_waiting)
-}
-
-fn take_answer(
-    config: &AntigravityConfig,
-    payload: &Value,
-    sid: &str,
-    event: &str,
-    still_current: &(dyn Fn() -> bool + Sync),
-    still_waiting: &dyn Fn() -> bool,
-) -> Option<Value> {
-    if !still_current() {
-        return None;
-    }
-    if event == "start" {
-        return Some(json!({}));
-    }
-    if event == "stop" && payload["terminationReason"].as_str() != Some("NO_TOOL_CALL") {
-        return Some(json!({"relayWait": false}));
-    }
-    // The relay registration's thread first, then the Relay Connect room's.
-    let registration = payload["relayBinding"].as_str().filter(|s| !s.is_empty());
-    // Only a registered conversation, or one in a Connect room, waits for
-    // messages; any other only takes what is already waiting.
-    let member = payload["relayConnectMember"] == true;
-    let waits = registration.is_some() || member;
-    // Outside a room the Connect thread is read only when something waits
-    // on it, so other hooks never touch the claims journal for it.
-    let connect = payload["relayConnectBinding"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .filter(|binding| member || config.inbox.has_offered(&format!("{sid}:{binding}")));
-    let idle = || {
-        if event == "stop" && !waits {
-            json!({"relayWait": false})
-        } else {
-            json!({})
-        }
-    };
-    let bindings: Vec<&str> = registration.into_iter().chain(connect).collect();
-    if bindings.is_empty() {
-        return Some(idle());
-    }
-    let kind = if event == "stop" {
-        crate::relay::codex::turn_hook::HookEvent::Stop
-    } else {
-        crate::relay::codex::turn_hook::HookEvent::PostToolUse
-    };
-    // Re-check workspace, generation and hook liveness under the journal
-    // lock. A blocked server task may run after its socket client exits.
-    let Some(answer) = bindings
-        .iter()
-        .map(|binding| {
-            config
-                .inbox
-                .answer_if(&format!("{sid}:{binding}"), kind, still_waiting)
-        })
-        .find(|answer| answer.as_object().is_some_and(|o| !o.is_empty()))
-    else {
-        return Some(idle());
-    };
-    if event == "stop" {
-        let Some(reason) = answer["reason"].as_str().filter(|s| !s.is_empty()) else {
-            return Some(json!({}));
-        };
-        return Some(json!({
-            "decision": "continue",
-            "reason": reason,
-        }));
-    }
-    let Some(text) = answer["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-    else {
-        return Some(json!({}));
-    };
-    if event == "post" {
-        Some(json!({
-            "injectSteps": [{"systemMessage": {"systemMessage": text}}],
-            "terminationBehavior": "force_continue",
-        }))
-    } else {
-        Some(json!({
-            "injectSteps": [{"systemMessage": {"systemMessage": text}}],
-        }))
-    }
 }

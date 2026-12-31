@@ -14,14 +14,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+pub mod call;
 pub mod caller;
 mod delivery;
-#[cfg(all(test, target_os = "macos"))]
+mod hook_proof;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod live_tests;
+mod programs;
 pub mod proof;
 mod receipts;
 mod sessions;
+pub(crate) use sessions::{activity, hook_with_advisory, owners};
 mod settings;
+mod shell;
 mod sidecar_settings;
 #[cfg(test)]
 mod tests;
@@ -33,7 +38,11 @@ pub use delivery::{
 pub use proof::Host;
 pub use receipts::final_answer;
 pub use sessions::{discover, hook_answer, session};
-pub use settings::{AntigravitySettings, SETTING as DIRECT_DELIVERY_SETTING};
+pub use settings::{AntigravitySettings, QUESTION_FLAG, SETTING as DIRECT_DELIVERY_SETTING};
+/// Antigravity's ask-the-user tool, as its hooks name it (`ask_question`,
+/// agy 1.6.1): its `PreToolUse` hands the question to question escalation
+/// (`relay::question`).
+pub const QUESTION_TOOL: &str = "ask_question";
 pub use wake::wake_candidate;
 
 #[derive(Clone)]
@@ -49,6 +58,8 @@ pub struct AntigravityConfig {
     input_releases: Arc<Mutex<HashMap<String, ProbeClaim>>>,
     /// Recent sidecar nudges by claim ID. The hook still owns each message.
     wake_attempts: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Which chat each `run_command` that calls Agent Relay is (`call`).
+    calls: Arc<Mutex<call::Calls>>,
     helper: Arc<RwLock<PathBuf>>,
     build: Arc<RwLock<crate::relay::outbound::Build>>,
 }
@@ -85,6 +96,7 @@ impl AntigravityConfig {
             inbox: Arc::new(TurnInbox::open(state.join("claims.json")).retain_claims()),
             input_releases: Arc::default(),
             wake_attempts: Arc::default(),
+            calls: Arc::default(),
             helper: Arc::new(RwLock::new(
                 std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
             )),
@@ -195,6 +207,10 @@ impl AntigravityConfig {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn calls(&self) -> std::sync::MutexGuard<'_, call::Calls> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn enabled(&self) -> bool {

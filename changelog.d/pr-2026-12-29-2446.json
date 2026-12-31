@@ -1,0 +1,10 @@
+{
+  "number": 2446,
+  "title": "Restore changelog history and finish the contribution cutover",
+  "author": "AgentRelayBot",
+  "mergedAt": "2026-12-29T16:46:18Z",
+  "mergeCommit": "81a07587659bf872ad29f30ae9863561fe8b0de8",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

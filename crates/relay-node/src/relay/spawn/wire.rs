@@ -12,7 +12,7 @@
 //!   → inventory.sync {agents:[…]}                     on connect, every 60 s, and when places change
 //!   → node.heartbeat {handlers_live:true, active_agents, load, capabilities, …}
 //!                                                     every 12 s, and when places change
-//!   ← action.invoke {action:"spawn:codex", input:{name, cli, task, worker_cwd?}}
+//!   ← action.invoke {action:"spawn:codex", input:{name, cli, task, worker_cwd?, account?}}
 //!   → agent.register {name, invocation_id}  ← reply {agent_id, token}
 //!   → action.result {output:{spawned:true, ready:true, name}} | {error}
 //!   ← deliver {agent, …}                              read and acked over HTTP
@@ -21,7 +21,9 @@
 //! Each `spawn:<harness>` capability carries `metadata.configured` (what the
 //! person or an agent set: billing, full access, maximum agents,
 //! repositories, whether teammates may spawn here; privacy-gated recent
-//! folders; and what the node is: `node_kind` `desktop` on `machine`) and
+//! folders; the shared logins a spawn may choose, `accounts`
+//! (`[{path, label, default}]`); and what the node is: `node_kind`
+//! `desktop` on `machine`) and
 //! `metadata.live` (measured for this frame: places and resources, stamped
 //! `observed_at`, and the harness's subscription usage when the host
 //! measured it, `usage`). `release` carries the agents it can release with their
@@ -29,17 +31,19 @@
 //! Relaycast's heartbeat and inventory frames are strict, so capability
 //! metadata is the one place for these.
 
-use super::lifecycle::WorkCounts;
-use super::resources::Resources;
-use crate::relay::state::{ProcessEvidence, SpawnSlots, UnfinishedWork, WorkEvidence};
-use crate::relay::workspace::Secret;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 mod action;
+mod advertisement;
+mod invoke;
 pub use action::*;
+pub use advertisement::*;
+pub(crate) use invoke::valid_name;
+pub use invoke::{
+    delivery_agent, invoke, Invoke, ModelOptions, ReleaseRequest, SpawnRequest,
+    LAUNCH_CREDENTIAL_PREFIX, MAX_TASK_BYTES,
+};
 
 /// The capacity this node offers. A bare `spawn` must never be advertised:
 /// Relaycast would pin every spawn in the workspace to this node.
@@ -59,6 +63,16 @@ pub const APPROVAL_PROFILE_CAPABILITY: &str = "relay:spawn-approval-profile:v1";
 /// describe an omitted profile only for nodes that advertise this; older
 /// nodes keep their earlier default. It grants no approval authority.
 pub const APPROVAL_DEFAULT_CAPABILITY: &str = "relay:spawn-approval-default:v1";
+/// Claude and Codex accept model and reasoning_effort on this node.
+pub const MODEL_OPTIONS_CAPABILITY: &str = "relay:spawn-model-options:v1";
+/// This node reads a spawn's `account`: the config folder (Claude's
+/// `CLAUDE_CONFIG_DIR`, Codex's `CODEX_HOME`) whose login the agent runs
+/// under, one of the folders its `spawn:<harness>` capability lists in
+/// `metadata.configured.accounts`. An older node ignores `account` and
+/// spawns under its default login, so a caller must find this marker before
+/// naming one. It grants nothing: the node refuses any folder its owner has
+/// not shared (`spawn_account_refused`).
+pub const ACCOUNT_CAPABILITY: &str = "relay:spawn-account:v1";
 /// What kind of node this is, in each `spawn:<harness>` capability's
 /// `metadata.configured.node_kind`: a person's desktop.
 pub const NODE_KIND: &str = "desktop";
@@ -235,263 +249,6 @@ impl Billing {
     }
 }
 
-/// One offered harness, as configured.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HarnessConfigured {
-    pub harness: HarnessId,
-    pub billing: Billing,
-    pub full_access: bool,
-}
-
-/// What this node offers in every spawn capability. Most fields are stable
-/// between edits; recent folder suggestions change as spawns are saved.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Configured {
-    pub max_agents: u32,
-    /// This computer's name, as agent metadata shows it.
-    pub machine: String,
-    /// Whether workspace owners and admins may spawn here, not only the
-    /// node's owner. Cloud enforces it.
-    pub teammates: bool,
-    /// Owner/name keys of the repositories this computer offers to work in.
-    pub repositories: Vec<String>,
-    /// Newest-first absolute working folders used by saved spawns. `None`
-    /// means the person has not opted into publishing paths to teammates;
-    /// `Some(empty)` means they opted in but no saved spawn has a folder.
-    pub recent_folders: Option<Vec<String>>,
-    /// The harnesses offered, in order.
-    pub harnesses: Vec<HarnessConfigured>,
-}
-
-/// One agent on this node, as the live advertisement lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LiveAgent {
-    pub name: String,
-    pub agent_id: String,
-    pub harness: String,
-    pub holds_slot: bool,
-    pub process: ProcessEvidence,
-    pub work: WorkEvidence,
-}
-
-/// A place taken back from an agent that ended without being released.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reclaimed {
-    pub name: String,
-    pub agent_id: String,
-    pub unfinished: UnfinishedWork,
-}
-
-/// Measured for one frame.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Live {
-    /// ISO-8601, when it was measured.
-    pub observed_at: String,
-    pub slots: SpawnSlots,
-    /// Agents holding places, by what their harness is doing.
-    pub work: WorkCounts,
-    pub resources: Resources,
-    pub agents: Vec<LiveAgent>,
-    pub reclaimed: Vec<Reclaimed>,
-    /// Each offered harness's subscription usage, already in its bounded
-    /// wire form (`usage::HarnessUsage::to_json`), by harness id. A harness
-    /// missing here advertises no `usage`.
-    pub usage: BTreeMap<&'static str, Value>,
-}
-
-/// Everything the node says about itself in one frame.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Advertisement {
-    pub configured: Configured,
-    pub live: Live,
-}
-
-fn evidence(state: &impl serde::Serialize, at: &Option<String>) -> Value {
-    json!({"state": state, "at": at})
-}
-
-impl Advertisement {
-    fn configured_for(&self, harness: &HarnessConfigured) -> Value {
-        let mut configured = json!({
-            "harness": harness.harness.name(),
-            "billing": harness.billing.name(),
-            "full_access": harness.full_access,
-            "max_agents": self.configured.max_agents,
-            "repositories": self.configured.repositories,
-            "node_kind": NODE_KIND,
-            "machine": self.configured.machine,
-            "teammates": self.configured.teammates,
-        });
-        if let Some(folders) = &self.configured.recent_folders {
-            configured["recent_folders"] = json!(folders);
-        }
-        configured
-    }
-
-    fn live_node(&self, harness: HarnessId) -> Value {
-        let (slots, work) = (&self.live.slots, &self.live.work);
-        let mut live = json!({
-            "observed_at": self.live.observed_at,
-            "slots": {
-                "max": slots.max,
-                "held": slots.held,
-                "reserved": slots.reserved,
-                "free": slots.free(),
-                "working": work.working,
-                "idle": work.idle,
-                "waiting": work.waiting,
-                "unknown": work.unknown,
-            },
-            "resources": self.live.resources.to_json(),
-        });
-        if let Some(usage) = self.live.usage.get(harness.name()) {
-            live["usage"] = usage.clone();
-        }
-        live
-    }
-
-    fn live_agents(&self) -> Value {
-        json!({
-            "observed_at": self.live.observed_at,
-            "agents": self.live.agents.iter().map(|agent| json!({
-                "name": agent.name,
-                "agent_id": agent.agent_id,
-                "harness": agent.harness,
-                "holds_slot": agent.holds_slot,
-                "process": evidence(&agent.process.state, &agent.process.at),
-                "work": evidence(&agent.work.state, &agent.work.at),
-            })).collect::<Vec<_>>(),
-            "reclaimed": self.live.reclaimed.iter().map(|reclaimed| json!({
-                "name": reclaimed.name,
-                "agent_id": reclaimed.agent_id,
-                "ended_at": reclaimed.unfinished.ended_at,
-                "turn_in_progress": reclaimed.unfinished.turn_in_progress,
-                "pending_deliveries": reclaimed.unfinished.pending_deliveries,
-            })).collect::<Vec<_>>(),
-        })
-    }
-
-    /// `spawn:<harness>` for each offered harness, and `release`. A bare
-    /// `spawn` is never advertised: Relaycast would pin every spawn in the
-    /// workspace to this node.
-    pub fn capabilities(&self) -> Vec<Value> {
-        self.configured
-            .harnesses
-            .iter()
-            .map(|harness| {
-                json!({
-                    "name": harness.harness.capability(),
-                    "kind": "capacity",
-                    "metadata": {
-                        "configured": self.configured_for(harness),
-                        "live": self.live_node(harness.harness),
-                    },
-                })
-            })
-            .chain([
-                json!({
-                    "name": RELEASE,
-                    "kind": "capacity",
-                    "metadata": {"live": self.live_agents()},
-                }),
-                json!({"name": ERROR_DETAILS_CAPABILITY, "kind": ERROR_DETAILS_KIND}),
-                json!({"name": APPROVAL_PROFILE_CAPABILITY, "kind": "capacity"}),
-                json!({"name": APPROVAL_DEFAULT_CAPABILITY, "kind": "capacity"}),
-            ])
-            .chain(self.fork_capability())
-            .collect()
-    }
-
-    /// `relay:spawn-fork:v1` with the offered harnesses that can start as a
-    /// copy of a session, and the `machine` its agents' `host` metadata
-    /// names, so a requester finds the node holding an agent. An older node
-    /// never lists it and ignores `fork_from`, so a requester must find it
-    /// before asking for a fork.
-    fn fork_capability(&self) -> Option<Value> {
-        let harnesses: Vec<&str> = self
-            .configured
-            .harnesses
-            .iter()
-            .map(|harness| harness.harness)
-            .filter(|harness| crate::relay::spawn::fork::supported(*harness))
-            .map(HarnessId::name)
-            .collect();
-        (!harnesses.is_empty()).then(|| {
-            json!({
-                "name": FORK_CAPABILITY,
-                "kind": "capacity",
-                "metadata": {"harnesses": harnesses, "machine": self.configured.machine},
-            })
-        })
-    }
-
-    /// Slot utilization is unknown without a finite cap, never fabricated as zero.
-    fn load(&self) -> Option<f64> {
-        let max = self.configured.max_agents;
-        (max != 0).then(|| (self.live.slots.held as f64 / max as f64).min(1.0))
-    }
-}
-
-/// Everything that names this node on every frame.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NodeIdentity {
-    pub node_id: String,
-    pub name: String,
-    /// New for every connection; Relaycast refuses a second live instance.
-    pub instance_id: String,
-    pub version: String,
-}
-
-impl NodeIdentity {
-    fn provider(&self) -> Value {
-        json!({"name": "broker", "instance_id": self.instance_id})
-    }
-
-    fn version(&self) -> String {
-        format!("relay-desktop/{}", self.version)
-    }
-
-    /// The first frame on the socket. Tags and repositories are only read
-    /// here, so changing them reconnects the node.
-    pub fn register(&self, id: &str, advertisement: &Advertisement) -> Value {
-        json!({
-            "v": WIRE_VERSION,
-            "type": "node.register",
-            "id": id,
-            "name": self.name,
-            "node_id": self.node_id,
-            "provider": self.provider(),
-            "capabilities": advertisement.capabilities(),
-            "max_agents": advertisement.configured.max_agents,
-            "tags": [],
-            "repo_keys": advertisement.configured.repositories,
-            "version": self.version(),
-            "resume_cursor": null,
-        })
-    }
-
-    /// The keepalive, carrying the whole advertisement again: Relaycast
-    /// replaces the capabilities, their metadata and the maximum with each
-    /// one. `handlers_live` is what makes Cloud offer this node as a spawn
-    /// target; `active_agents` counts held places, idle agents included.
-    pub fn heartbeat(&self, advertisement: &Advertisement) -> Value {
-        json!({
-            "v": WIRE_VERSION,
-            "type": "node.heartbeat",
-            "provider": self.provider(),
-            "name": self.name,
-            "node_id": self.node_id,
-            "capabilities": advertisement.capabilities(),
-            "max_agents": advertisement.configured.max_agents,
-            "version": self.version(),
-            "load": advertisement.load(),
-            "load_reported": advertisement.load().is_some(),
-            "active_agents": advertisement.live.slots.held,
-            "handlers_live": true,
-        })
-    }
-}
-
 /// Whether `key` is a repository key Relaycast accepts: `owner/name`, no
 /// path or URL.
 pub fn valid_repo_key(key: &str) -> bool {
@@ -658,191 +415,16 @@ pub fn registered_agent(data: &Value) -> Option<RegisteredAgent> {
     })
 }
 
-/// An `action.invoke` this node owns.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Invoke {
-    Spawn(SpawnRequest),
-    Release(ReleaseRequest),
-    /// Anything else, answered `handler_unavailable`.
-    Other {
-        invocation_id: String,
-    },
-}
-
-/// What Cloud asks to start: `spawn_relay_agent`'s input, passed through.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpawnRequest {
-    pub invocation_id: String,
-    pub harness: HarnessId,
-    pub name: String,
-    pub task: String,
-    /// Absolute; `None` for the person's home folder, or for a fork, the
-    /// folder of the session it copies.
-    pub directory: Option<PathBuf>,
-    /// The agent on this computer whose session the new agent starts as a
-    /// copy of (`fork_from`), continuing its conversation.
-    pub fork_from: Option<String>,
-    /// Per-spawn approval policy. `None` lets the node choose
-    /// (`ApprovalProfile::resolve`): full access where the machine owner has
-    /// it on for the harness, otherwise `requester`. It limits only
-    /// the spawning agent: with `spawn_leader_approvals` on, workspace
-    /// leaders may approve or deny under any profile, `interactive`
-    /// included.
-    pub approval_profile: Option<ApprovalProfile>,
-    /// The one-time `sh_lt_` credential Control added for this launch on a
-    /// gate-only install (`input.launch_credential`), for the agent's
-    /// relaygate registration. Read once from the frame, taken out of the
-    /// request when the spawn is answered, and presented by the node to
-    /// relaygate once, inside the launch and before the harness starts
-    /// (`Core::register_launch_at_gate`); dropped as soon as that returns.
-    /// Never handed to the agent's process and never kept anywhere else:
-    /// not in the intent, the ledger or any file, and never logged (its
-    /// `Debug` shows only the prefix). `None` when Control sent none: a
-    /// spawn exactly as before.
-    pub launch_credential: Option<Secret>,
-}
-
-/// What a launch credential starts with.
-pub const LAUNCH_CREDENTIAL_PREFIX: &str = "sh_lt_";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReleaseRequest {
-    pub invocation_id: String,
-    pub name: String,
-    pub expected_agent_id: Option<String>,
-}
-
-/// The longest task accepted, as Cloud's own limit.
-pub const MAX_TASK_BYTES: usize = 8192;
-
-/// Reads an `action.invoke`. `Err` carries the invocation id and the error
-/// to answer with, for an invoke this node owns but cannot accept.
-pub fn invoke(frame: &Value) -> Option<Result<Invoke, (String, String)>> {
-    if frame["type"] != "action.invoke" {
-        return None;
-    }
-    let invocation_id = frame["invocation_id"].as_str()?.to_string();
-    let action = frame["action"].as_str().unwrap_or_default();
-    let input = &frame["input"];
-    if action == RELEASE {
-        return Some(match valid_name(input["name"].as_str()) {
-            Some(name) => Ok(Invoke::Release(ReleaseRequest {
-                invocation_id,
-                name,
-                expected_agent_id: input["expected_agent_id"].as_str().map(str::to_string),
-            })),
-            None => Err((invocation_id, "release_failed: invalid agent name".into())),
-        });
-    }
-    let Some(harness_name) = action.strip_prefix("spawn:") else {
-        return Some(Ok(Invoke::Other { invocation_id }));
-    };
-    let fail = |error: &str| Some(Err((invocation_id.clone(), error.to_string())));
-    let Some(harness) = HarnessId::from_name(harness_name) else {
-        return fail(&format!(
-            "spawn_harness_unsupported: this computer cannot spawn {harness_name} yet"
-        ));
-    };
-    // The harness the action names wins; a `cli` that disagrees is a
-    // request this node will not guess at.
-    let cli = input["cli"]
-        .as_str()
-        .or_else(|| input["provider"].as_str())
-        .or_else(|| input["command"].as_str());
-    if cli.is_some_and(|cli| cli != harness.name()) {
-        return fail("spawn_invalid_input: cli does not match the spawn action");
-    }
-    let Some(name) = valid_name(input["name"].as_str()) else {
-        return fail("spawn_invalid_input: invalid agent name");
-    };
-    let task = input["task"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if task.len() > MAX_TASK_BYTES {
-        return fail("spawn_invalid_input: task is longer than 8192 bytes");
-    }
-    let directory = match input["worker_cwd"].as_str().or(input["cwd"].as_str()) {
-        None | Some("") => None,
-        Some(path) if Path::new(path).is_absolute() => Some(PathBuf::from(path)),
-        Some(_) => return fail("spawn_invalid_input: worker_cwd must be an absolute path"),
-    };
-    // A value that is present but not a name is refused, not read as a plain
-    // spawn: that would start an empty agent the caller believes is a fork.
-    let fork_from = match &input["fork_from"] {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(source) if source.is_empty() => None,
-        serde_json::Value::String(source) => match valid_name(Some(source)) {
-            Some(source) if source != name => Some(source),
-            _ => return fail("spawn_invalid_input: fork_from must name another agent"),
-        },
-        _ => return fail("spawn_invalid_input: fork_from must name another agent"),
-    };
-    let approval_profile = match &input["approval_profile"] {
-        Value::Null => None,
-        Value::String(profile) => match ApprovalProfile::from_name(profile) {
-            Some(profile) => Some(profile),
-            None => {
-                return fail(
-                    "spawn_invalid_input: approval_profile must be interactive, requester or full_access",
-                )
-            }
-        },
-        _ => {
-            return fail(
-                "spawn_invalid_input: approval_profile must be interactive, requester or full_access",
-            )
-        }
-    };
-    // Absent is a spawn as before. A value that is not a launch credential
-    // is refused rather than handed to the agent or dropped: the agent
-    // could not register at the gate with it.
-    let launch_credential = match &input["launch_credential"] {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(credential)
-            if credential.len() > LAUNCH_CREDENTIAL_PREFIX.len()
-                && credential.starts_with(LAUNCH_CREDENTIAL_PREFIX) =>
-        {
-            Some(Secret::new(credential.clone()))
-        }
-        _ => return fail("spawn_invalid_input: launch_credential is not a launch credential"),
-    };
-    Some(Ok(Invoke::Spawn(SpawnRequest {
-        invocation_id,
-        harness,
-        name,
-        task,
-        directory,
-        fork_from,
-        approval_profile,
-        launch_credential,
-    })))
-}
-
-/// Cloud's own rule for a spawned agent's name.
-fn valid_name(name: Option<&str>) -> Option<String> {
-    let name = name?;
-    let bytes = name.as_bytes();
-    let valid = (1..=64).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    valid.then(|| name.to_string())
-}
-
-/// The agent a `deliver` frame is for.
-pub fn delivery_agent(frame: &Value) -> Option<&str> {
-    (frame["type"] == "deliver")
-        .then(|| frame["agent"].as_str())
-        .flatten()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::relay::harness::{self, claude, codex};
+    use crate::relay::spawn::lifecycle::WorkCounts;
+    use crate::relay::spawn::resources::Resources;
+    use crate::relay::state::{ProcessEvidence, SpawnSlots, UnfinishedWork, WorkEvidence};
+    use crate::relay::workspace::Secret;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
 
     fn identity() -> NodeIdentity {
         NodeIdentity {
@@ -865,9 +447,12 @@ mod tests {
                 harnesses: harnesses
                     .iter()
                     .map(|harness| HarnessConfigured {
+                        supports_effort: true,
                         harness: *harness,
                         billing: Billing::Subscription,
                         full_access: *harness == codex::ID,
+                        accounts: Vec::new(),
+                        default_login: true,
                     })
                     .collect(),
             },
@@ -968,6 +553,9 @@ mod tests {
                 "relay:spawn-error-details-v1",
                 "relay:spawn-approval-profile:v1",
                 "relay:spawn-approval-default:v1",
+                "relay:spawn-model-options:v1",
+                "relay:spawn-account:v1",
+                "relay:spawn-owner:v1",
                 "relay:spawn-fork:v1"
             ]
         );
@@ -997,13 +585,58 @@ mod tests {
         assert_eq!(routed["full_access_available"], false);
         let off = answer(codex::ID, None, ApprovalProfile::Requester, false);
         assert_eq!(off["prompts_to"], "machine_owner");
-        assert!(off["full_access_note"].as_str().unwrap().contains("go to the machine owner"));
+        assert!(off["full_access_note"]
+            .as_str()
+            .unwrap()
+            .contains("go to the machine owner"));
         let refused = answer(opencode::ID, None, ApprovalProfile::Requester, true);
         assert_eq!(refused["prompts_to"], "refused");
-        let asked = answer(codex::ID, Some(ApprovalProfile::Interactive), ApprovalProfile::Interactive, true);
+        let asked = answer(
+            codex::ID,
+            Some(ApprovalProfile::Interactive),
+            ApprovalProfile::Interactive,
+            true,
+        );
         assert_eq!(asked["prompts_to"], "machine_owner");
         assert_eq!(asked["approval_profile_source"], "requested");
         assert!(asked.get("full_access_note").is_none());
+    }
+
+    #[test]
+    fn model_declarations_match_launch_validation_on_registration_and_heartbeat() {
+        let ad = advertisement(&harness::ids(), 0);
+        for frame in [
+            identity().register("node_register_1", &ad),
+            identity().heartbeat(&ad),
+        ] {
+            for (cap, id) in frame["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(harness::ids())
+            {
+                assert_eq!(cap["name"], id.capability());
+                let options = &cap["metadata"]["configured"]["model_options"];
+                if id == harness::droid::ID && harness::droid::unavailable_reason().is_some() {
+                    assert!(options.is_null());
+                    continue;
+                }
+                assert_eq!(options["version"], 1);
+                for effort in options["reasoning_efforts"].as_array().unwrap() {
+                    assert!(ModelOptions::parse(&json!({"reasoning_effort":effort}), id).is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn older_devin_installs_advertise_only_model_selection() {
+        let mut ad = advertisement(&[harness::devin::ID], 0);
+        ad.configured.harnesses[0].supports_effort = false;
+        assert_eq!(
+            ad.capabilities()[0]["metadata"]["configured"]["model_options"],
+            json!({"version":1,"reasoning_efforts":[]})
+        );
     }
 
     #[test]
@@ -1033,6 +666,7 @@ mod tests {
         assert_eq!(
             codex["configured"],
             json!({"harness": "codex", "billing": "subscription", "full_access": true,
+                "model_options":{"version":1,"reasoning_efforts":["low","medium","high","xhigh","max","ultra","persistent"]},
                 "max_agents": 8, "repositories": ["AgentWorkforce/relay-desktop"],
                 "recent_folders": ["/Users/me/src/relay-desktop"],
                 "node_kind": "desktop", "machine": "Test-Mac-Mini", "teammates": true})
@@ -1109,6 +743,30 @@ mod tests {
             json!(["grok"])
         );
         assert_eq!(fork(&[crate::relay::harness::opencode::ID]), None);
+    }
+
+    #[test]
+    fn a_harness_offered_only_under_a_shared_login_is_not_advertised_for_forks() {
+        // A fork names no login, so it would run under the default one,
+        // which cannot host an agent here.
+        let mut advertisement = advertisement(&[codex::ID, claude::ID], 0);
+        advertisement.configured.harnesses[0].default_login = false;
+        let frame = identity().heartbeat(&advertisement);
+        let capabilities = frame["capabilities"].as_array().unwrap();
+        // Still offered for a spawn that names that login.
+        assert!(capabilities.iter().any(|c| c["name"] == "spawn:codex"));
+        let fork = capabilities
+            .iter()
+            .find(|c| c["name"] == FORK_CAPABILITY)
+            .unwrap();
+        assert_eq!(fork["metadata"]["harnesses"], json!(["claude"]));
+        advertisement.configured.harnesses[1].default_login = false;
+        let frame = identity().heartbeat(&advertisement);
+        assert!(!frame["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == FORK_CAPABILITY));
     }
 
     #[test]
@@ -1264,6 +922,131 @@ mod tests {
         assert_eq!(request.launch_credential, None);
     }
 
+    fn spawn_with(input: Value) -> Option<Result<Invoke, (String, String)>> {
+        invoke(&json!({"type": "action.invoke", "invocation_id": "inv_1",
+            "action": "spawn:claude", "input": input}))
+    }
+
+    #[test]
+    fn an_account_is_read_as_a_bare_name_or_an_absolute_folder_and_absent_is_the_default_login() {
+        let folder = if cfg!(windows) {
+            r"C:\Users\me\.claude-work"
+        } else {
+            "/Users/me/.claude-work"
+        };
+        for (account, expected) in [
+            (None, None),
+            (Some(Value::Null), None),
+            (Some(json!("")), None),
+            (Some(json!(folder)), Some(PathBuf::from(folder))),
+            (
+                Some(json!(".claude-work")),
+                Some(PathBuf::from(".claude-work")),
+            ),
+        ] {
+            let mut input = json!({"name": "w1", "task": "go"});
+            if let Some(account) = account {
+                input["account"] = account;
+            }
+            let Some(Ok(Invoke::Spawn(request))) = spawn_with(input) else {
+                panic!("not a spawn")
+            };
+            assert_eq!(request.account, expected);
+        }
+    }
+
+    #[test]
+    fn an_owner_and_task_id_are_read_when_given_and_absent_or_unreadable_is_a_spawn_as_before() {
+        let Some(Ok(Invoke::Spawn(plain))) = spawn_with(json!({"name": "w1", "task": "go"})) else {
+            panic!("not a spawn")
+        };
+        assert_eq!((plain.owner, plain.task_id), (None, None));
+        let Some(Ok(Invoke::Spawn(request))) = spawn_with(json!({"name": "w1", "task": "go",
+            "task_id": "task-1",
+            "owner": {"name": "lead", "agent_id": "agent_lead", "verified": true,
+                "agent_ref": {"session": {"source": "claude-terminal", "sessionId": "s1"},
+                    "registrationRef": "agent_lead", "relayAddress": "lead@desk"}}}))
+        else {
+            panic!("not a spawn")
+        };
+        assert_eq!(request.task_id.as_deref(), Some("task-1"));
+        let owner = request.owner.unwrap();
+        assert_eq!(owner.agent_id.as_deref(), Some("agent_lead"));
+        assert!(!owner.verified, "never vouched for by the input");
+        assert_eq!(
+            owner.agent_ref.unwrap().session.unwrap().source,
+            "claude-terminal"
+        );
+        let Some(Ok(Invoke::Spawn(ignored))) = spawn_with(json!({"name": "w1", "task": "go",
+            "owner": "lead", "task_id": 1}))
+        else {
+            panic!("an unreadable owner or task never refuses the spawn")
+        };
+        assert_eq!((ignored.owner, ignored.task_id), (None, None));
+        let advertisement = advertisement(&[codex::ID], 0);
+        assert!(advertisement
+            .capabilities()
+            .iter()
+            .any(|capability| capability["name"] == super::super::orchestrator::OWNER_CAPABILITY));
+    }
+
+    #[test]
+    fn a_relative_or_malformed_account_or_one_with_a_fork_is_refused() {
+        for account in [
+            json!("work/.claude-work"),
+            json!("~/.claude-work"),
+            json!("../.claude-work"),
+            json!(".."),
+            json!("."),
+            json!("a\\b"),
+            json!("x\0y"),
+            json!(42),
+            json!({"path": "/Users/me/.claude-work"}),
+        ] {
+            assert!(
+                matches!(
+                    spawn_with(json!({"name": "w1", "task": "go", "account": account})),
+                    Some(Err((_, error))) if error == super::super::account::INVALID
+                ),
+                "{account}"
+            );
+        }
+        let folder = if cfg!(windows) {
+            r"C:\me\.claude-2"
+        } else {
+            "/me/.claude-2"
+        };
+        assert!(matches!(
+            spawn_with(json!({"name": "w2", "task": "go", "fork_from": "w1", "account": folder})),
+            Some(Err((_, error))) if error.contains("account cannot be combined with fork_from")
+        ));
+    }
+
+    #[test]
+    fn each_harness_lists_its_shared_logins_and_the_node_says_it_reads_account() {
+        let mut advertisement = advertisement(&[codex::ID, claude::ID], 0);
+        advertisement.configured.harnesses[1].accounts = vec![
+            super::super::account::SpawnAccount::new(".claude".into(), true, true),
+            super::super::account::SpawnAccount::new(".claude-work".into(), false, true),
+        ];
+        let frame = identity().heartbeat(&advertisement);
+        let capabilities = frame["capabilities"].as_array().unwrap();
+        // Codex offers no choice here: it lists none.
+        assert!(capabilities[0]["metadata"]["configured"]
+            .get("accounts")
+            .is_none());
+        assert_eq!(
+            capabilities[1]["metadata"]["configured"]["accounts"],
+            json!([
+                {"path": ".claude", "label": ".claude", "default": true},
+                {"path": ".claude-work", "label": ".claude-work", "default": false},
+            ])
+        );
+        assert!(capabilities
+            .iter()
+            .any(|capability| capability["name"] == ACCOUNT_CAPABILITY));
+    }
+
     #[test]
     fn advertised_approval_profiles_are_parsed_and_omission_keeps_the_node_default() {
         for (profile, expected) in [
@@ -1283,6 +1066,59 @@ mod tests {
             };
             assert_eq!(request.approval_profile, expected);
         }
+    }
+
+    #[test]
+    fn model_options_are_checked_before_launch() {
+        let parse = |action: &str, model: Value, effort: &str| {
+            invoke(&json!({
+                "type": "action.invoke", "invocation_id": "inv_1", "action": action,
+                "input": {"name": "w1", "task": "go", "model": model, "reasoning_effort": effort}
+            }))
+            .unwrap()
+        };
+        for (action, model, effort) in [
+            ("spawn:claude", "fable", "high"),
+            ("spawn:claude", "opus[1m]", "high"),
+            ("spawn:claude", "us.anthropic.claude-v1:0", "max"),
+            ("spawn:claude", "claude-sonnet@20250514", "high"),
+            ("spawn:codex", "gpt-6.3-astra", "ultra"),
+            ("spawn:agy", "gemini", "none"),
+            ("spawn:grok", "grok-4.5", "low"),
+            ("spawn:muse", "spark", "minimal"),
+            ("spawn:opencode", "openrouter/org/model:free", "high"),
+            ("spawn:devin", "swe", "xhigh"),
+            ("spawn:droid", "custom:m", "off"),
+        ] {
+            let Ok(Invoke::Spawn(request)) = parse(action, json!(model), effort) else {
+                panic!("expected spawn")
+            };
+            assert_eq!(request.model_options.model.as_deref(), Some(model));
+            assert_eq!(
+                request.model_options.reasoning_effort.as_deref(),
+                Some(effort)
+            );
+        }
+        for model in [
+            json!("--help"),
+            json!("a b"),
+            json!("opus[2m]"),
+            json!("opus[1m]extra"),
+            json!(""),
+            json!(true),
+            Value::Null,
+        ] {
+            assert!(parse("spawn:claude", model, "high").is_err());
+        }
+        assert!(parse("spawn:codex", json!("opus[1m]"), "high").is_err());
+        assert!(parse("spawn:claude", json!("fable"), "ultra").is_err());
+        for model in ["missing-provider", "p/", "p/../m", "p//m"] {
+            assert!(parse("spawn:opencode", json!(model), "high").is_err());
+        }
+        for harness in crate::relay::harness::ids() {
+            assert!(!ModelOptions::efforts(harness).is_empty());
+        }
+        assert!(parse("spawn:grok", json!("grok"), "max").is_err());
     }
 
     #[test]

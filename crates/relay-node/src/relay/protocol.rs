@@ -120,6 +120,18 @@ pub struct RpcError {
     pub retry_after_secs: Option<u64>,
 }
 
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() {
+            write!(f, "RPC error {}", self.code)
+        } else {
+            f.write_str(&self.message)
+        }
+    }
+}
+
+impl std::error::Error for RpcError {}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct ErrorData {
     pub kind: ErrorKind,
@@ -394,6 +406,19 @@ impl RpcError {
                 ErrorKind::RelaycastUnreachable,
                 "Agent Relay could not be reached.",
             ),
+            // The SDK's own node socket turned the registration down. The
+            // core registers over its own socket (sdk_gaps), so this is not
+            // expected here; it follows the SDK's verdict on retrying.
+            relaycast::RelayError::RegistrationRejected {
+                retryable: true, ..
+            } => RpcError::new(
+                ErrorKind::RelaycastUnreachable,
+                "Agent Relay could not complete the node registration.",
+            ),
+            relaycast::RelayError::RegistrationRejected { .. } => RpcError::new(
+                ErrorKind::RelaycastRefused,
+                "Agent Relay refused the node registration.",
+            ),
             // A response the SDK could not read, or an origin it could not
             // parse, does not change on retry.
             relaycast::RelayError::Json(_)
@@ -473,18 +498,21 @@ mod tests {
         let refused = RpcError::cloud(&CloudError::Status {
             status: 403,
             message: None,
+            code: None,
         });
         assert_eq!(refused.data.kind, ErrorKind::CloudRefused);
         assert!(!refused.data.retryable);
         let busy = RpcError::cloud(&CloudError::Status {
             status: 503,
             message: None,
+            code: None,
         });
         assert!(busy.data.retryable);
         assert!(
             RpcError::cloud(&CloudError::Status {
                 status: 429,
-                message: None
+                message: None,
+                code: None,
             })
             .data
             .retryable

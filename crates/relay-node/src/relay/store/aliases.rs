@@ -5,6 +5,7 @@
 //! a replaced alias for `RETIRED_FORWARDING` (see `RetiredAlias`).
 
 use super::{CleanupKind, GateEnrolment, LaunchGate, PendingCleanup, Registration, Store, Target};
+use crate::relay::cloud_session::AgentOwner;
 use crate::relay::workspace::Secret;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -150,6 +151,7 @@ impl Registration {
 
     fn cleanup_of(&self, alias: &AgentAlias) -> Option<PendingCleanup> {
         Some(PendingCleanup {
+            agent_id: None,
             kind: CleanupKind::Agent,
             name: alias.name.clone(),
             base_url: self.base_url.clone(),
@@ -250,6 +252,19 @@ impl Store {
             .find(|(registration, _)| registration.name == name)
     }
 
+    /// The registration and its own token for `target`, resolved from one
+    /// store snapshot so a removal and name reassignment cannot mix sessions.
+    pub fn registration_credential_for(
+        &self,
+        target: &Target,
+    ) -> Option<(Registration, Option<Secret>)> {
+        let registration = self.registration_for(target)?;
+        match self.own_credential(registration) {
+            Some((registration, token)) => Some((registration, Some(token))),
+            None => Some((registration.clone(), None)),
+        }
+    }
+
     /// A registration with its own token. A launched agent registered at
     /// relaygate ([`Store::launch_gates`]) acts there with its `rg_` token,
     /// renewed by refresh.
@@ -302,6 +317,18 @@ impl Store {
         self.credentials()
             .into_iter()
             .find(|(registration, _)| registration.agent_id == agent_id)
+    }
+
+    /// Whom the agent `agent_id` was registered for. An alias is its
+    /// registration's agent under another id, so it has the same owner.
+    pub fn owner_of(&self, agent_id: &str) -> Option<&AgentOwner> {
+        self.agent_owners.get(agent_id).or_else(|| {
+            let root = self
+                .registrations
+                .iter()
+                .find(|row| row.agent_ids().iter().any(|id| *id == agent_id))?;
+            self.agent_owners.get(&root.agent_id)
+        })
     }
 
     /// Every agent this computer delivers to: each registration with its

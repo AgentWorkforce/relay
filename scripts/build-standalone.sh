@@ -79,6 +79,8 @@ mkdir -p "$BIN_DIR"
 
 if bun build "$BUILD_DIR/standalone.mjs" \
     --compile \
+    --no-compile-autoload-dotenv \
+    --no-compile-autoload-bunfig \
     --outfile "$BIN_DIR/agent-relay-standalone" \
     2>&1; then
 

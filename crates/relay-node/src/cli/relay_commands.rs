@@ -1,10 +1,21 @@
 //! Local relay command-line entry points, shared by the desktop helper.
-use crate::cli::{output, user_error};
+mod dispatch;
+mod session;
+
+use crate::cli::antigravity_commands::AntigravityCommands;
+use crate::cli::user_error;
 use crate::relay;
 use anyhow::Result;
 use clap::Subcommand;
-use relay::session_cli::{Recipient, SessionCommand};
 use std::path::{Path, PathBuf};
+
+pub use dispatch::run;
+pub use session::session_command;
+
+#[cfg(test)]
+use dispatch::codex_hook_build;
+#[cfg(test)]
+use relay::session_cli::{Recipient, SessionCommand};
 
 #[derive(Subcommand)]
 pub enum RelayCommands {
@@ -51,6 +62,27 @@ pub enum RelayCommands {
         /// or integration defaults). The CLI turns on only what it was asked.
         #[arg(long, requires = "headless", conflicts_with = "connect_ephemeral")]
         cli_managed: bool,
+        /// Only list sessions and their states, beside whichever core owns
+        /// messaging: no hooks, workspace, delivery or session socket. Its
+        /// default socket is its own, and it stops 30 seconds after its last
+        /// client leaves. `observe` starts it when needed.
+        #[arg(long, conflicts_with = "headless")]
+        observer: bool,
+    },
+    /// Stream this computer's sessions and what each is doing, as JSON lines.
+    ///
+    /// Reads from the core already running here when it reports session
+    /// states, else from a shared read-only observer, and moves to such a
+    /// core once one starts. Requests are read from stdin; it stops when
+    /// stdin closes. See docs/observe.md.
+    Observe {
+        /// `auto`; `existing` never starts anything; `private` starts an
+        /// observer only this command uses.
+        #[arg(long, value_enum, default_value_t)]
+        core: relay::observe::CoreChoice,
+        /// The core's bridge socket, as for `serve`.
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
     /// Send one bridge request to the running core and print its result.
     Call {
@@ -64,6 +96,10 @@ pub enum RelayCommands {
     /// Make a session-scoped request to the local relay socket.
     #[command(hide = true)]
     DevinSpawnHost {
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        reasoning_effort: Option<String>,
         #[arg(long)]
         executable: PathBuf,
         #[arg(long)]
@@ -96,6 +132,10 @@ pub enum RelayCommands {
     #[command(hide = true)]
     DroidSpawnHost {
         #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        reasoning_effort: Option<String>,
+        #[arg(long)]
         executable: PathBuf,
         #[arg(long)]
         directory: PathBuf,
@@ -117,6 +157,14 @@ pub enum RelayCommands {
         dev: bool,
         #[arg(long, conflicts_with = "dev")]
         profile: Option<String>,
+    },
+    /// End a locally spawned agent using an owner approval for its exact id.
+    End {
+        name: String,
+        #[arg(long)]
+        approval_ref: String,
+        #[command(flatten)]
+        target: SessionSocket,
     },
     /// Print the relayed message whose pointer names this `REF`.
     Read {
@@ -204,6 +252,14 @@ pub enum RelayCommands {
         #[arg(long, value_parser = ["agent-relay-sessions", "none"])]
         mcp: Option<String>,
     },
+    /// Repair the calling chat's Desktop registration after a workspace or site move.
+    Relink {
+        #[command(flatten)]
+        target: SessionSocket,
+        /// The Cloud workspace UUID this computer is already signed in to.
+        #[arg(long)]
+        workspace: String,
+    },
     /// Fetch an attachment the calling session was sent but did not get in
     /// time (`POST /attachments/fetch`).
     FetchAttachment {
@@ -230,6 +286,53 @@ pub enum RelayCommands {
         /// The message; read from standard input when omitted.
         #[arg(long, allow_hyphen_values = true)]
         body: Option<String>,
+    },
+    /// Raise a blocker in the calling session's owner's Agent Relay inbox.
+    AskOwnerQuestion {
+        #[command(flatten)]
+        target: SessionSocket,
+        /// blocking when dependent work has stopped, urgent when the answer
+        /// is time-sensitive, normal otherwise.
+        #[arg(long, value_parser = ["blocking", "urgent", "normal"])]
+        severity: String,
+        /// Reuse the same key when retrying the same question.
+        #[arg(long, allow_hyphen_values = true)]
+        idempotency_key: String,
+        /// Offer Yes and No as the answers (choice ids yes and no).
+        #[arg(long, conflicts_with = "choice")]
+        yes_no: bool,
+        /// One answer to offer, as ID=LABEL (2–10 of them; the id is 1–64
+        /// letters, digits, _ or -).
+        #[arg(long, value_parser = id_and_text, allow_hyphen_values = true)]
+        choice: Vec<(String, String)>,
+        /// A choice's description, as ID=TEXT.
+        #[arg(long, value_parser = id_and_text, allow_hyphen_values = true)]
+        describe: Vec<(String, String)>,
+        /// Let the owner pick several choices.
+        #[arg(long)]
+        multi_select: bool,
+        /// Let the owner answer in words instead of a choice.
+        #[arg(long)]
+        allow_other: bool,
+        /// How long the question waits for its answer, 1–1440 minutes
+        /// (60 when omitted). Ask again with a new key once it expires.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1440))]
+        expires_in_minutes: Option<u64>,
+        /// Ask through the Relay Connect room the calling session joined.
+        #[arg(long)]
+        connect: bool,
+        /// The question. Read from standard input when omitted.
+        #[arg(long, allow_hyphen_values = true)]
+        body: Option<String>,
+    },
+    /// Read a question the calling session sent to its owner's inbox.
+    GetOwnerQuestion {
+        #[command(flatten)]
+        target: SessionSocket,
+        request_id: String,
+        /// Read the question through the calling session's Relay Connect room.
+        #[arg(long)]
+        connect: bool,
     },
     /// Join one channel as the calling session, so its posts are delivered
     /// (`POST /channels/subscribe`), or leave it with `--remove`. With
@@ -303,6 +406,10 @@ pub enum RelayCommands {
         /// Read Agent Relay Dev's inbox instead of Agent Relay's.
         #[arg(long)]
         dev: bool,
+        /// The question hook: hands `ask_user_question` over, and nothing
+        /// else.
+        #[arg(long)]
+        question: bool,
     },
     /// Copilot's native lifecycle hook, installed by Agent Relay setup.
     CopilotHook {
@@ -311,23 +418,8 @@ pub enum RelayCommands {
         #[arg(long, value_parser = ["start", "before", "tool", "stop"])]
         event: String,
     },
-    /// Antigravity's native lifecycle hook (`~/.gemini/config/hooks.json`).
-    AntigravityHook {
-        #[arg(long)]
-        dev: bool,
-        #[arg(long, conflicts_with = "dev")]
-        profile: Option<String>,
-        #[arg(long, value_parser = ["start", "pre", "post", "stop"])]
-        event: String,
-    },
-    /// Antigravity App's managed idle-wake sidecar.
-    #[command(hide = true)]
-    AntigravitySidecar {
-        #[arg(long)]
-        dev: bool,
-        #[arg(long, conflicts_with = "dev")]
-        profile: Option<String>,
-    },
+    #[command(flatten)]
+    Antigravity(AntigravityCommands),
     /// Agent Relay's Cursor CLI hook, which Cursor runs after each tool call,
     /// when a turn ends and before a prompt starts one: hands the session
     /// the relay messages waiting for it (`additional_context`, or
@@ -491,289 +583,11 @@ impl SocketTarget<'_> {
     }
 }
 
-/// The self-limiting session command `command` is, with the socket it
-/// names and its `--body`: what `run` sends for `send`, `agents`,
-/// `whoami`, `register`, `read --socket`, `fetch-attachment`, `connect-send` and
-/// `subscribe-channel`. `None` for every
-/// other command.
-pub fn session_command(
-    command: &RelayCommands,
-) -> Option<(SocketTarget<'_>, SessionCommand, Option<&str>)> {
-    Some(match command {
-        RelayCommands::Send {
-            target,
-            to,
-            address,
-            channel,
-            reply_to,
-            thread,
-            owner_approval,
-            session_token,
-            body,
-        } => {
-            let recipient = match (to, address, channel) {
-                (Some(to), None, None) => Recipient::To(to.clone()),
-                (None, Some(address), None) => Recipient::Address(address.clone()),
-                (None, None, Some(channel)) => Recipient::Channel(channel.clone()),
-                _ => return None,
-            };
-            (
-                SocketTarget::Default(target),
-                SessionCommand::Send {
-                    recipient,
-                    reply_to: reply_to.clone(),
-                    thread: thread.clone(),
-                    owner_approval: owner_approval.clone(),
-                    session_token: session_token.clone(),
-                },
-                body.as_deref(),
-            )
-        }
-        RelayCommands::Agents { target } => {
-            (SocketTarget::Default(target), SessionCommand::Agents, None)
-        }
-        RelayCommands::Whoami { target } => {
-            (SocketTarget::Default(target), SessionCommand::Whoami, None)
-        }
-        RelayCommands::Webhook { socket, revoke } => (
-            SocketTarget::Given(socket),
-            SessionCommand::Webhook { revoke: *revoke },
-            None,
-        ),
-        RelayCommands::Register {
-            socket,
-            name,
-            description,
-            mcp,
-        } => (
-            SocketTarget::Given(socket),
-            SessionCommand::Register {
-                name: name.clone(),
-                description: description.clone(),
-                mcp: mcp.clone(),
-            },
-            None,
-        ),
-        RelayCommands::SubscribeChannel {
-            target,
-            channel,
-            remove,
-            create,
-            topic,
-        } => (
-            SocketTarget::Default(target),
-            if *create {
-                SessionCommand::CreateChannel {
-                    channel: channel.clone(),
-                    topic: topic.clone(),
-                }
-            } else {
-                SessionCommand::SubscribeChannel {
-                    channel: channel.clone(),
-                    remove: *remove,
-                }
-            },
-            None,
-        ),
-        RelayCommands::FetchAttachment { target, file_id } => (
-            SocketTarget::Default(target),
-            SessionCommand::FetchAttachment {
-                file_id: file_id.clone(),
-            },
-            None,
-        ),
-        RelayCommands::SentDeliveries { target, message_id } => (
-            SocketTarget::Default(target),
-            SessionCommand::SentDeliveries {
-                message_id: message_id.clone(),
-            },
-            None,
-        ),
-        RelayCommands::ConnectSend { target, to, body } => (
-            SocketTarget::Default(target),
-            SessionCommand::ConnectSend { to: to.clone() },
-            body.as_deref(),
-        ),
-        RelayCommands::Read {
-            socket: Some(socket),
-            message_ref,
-            ..
-        } => (
-            SocketTarget::Given(socket),
-            SessionCommand::Read {
-                message_ref: message_ref.clone(),
-            },
-            None,
-        ),
-        _ => return None,
-    })
-}
-
-pub fn run(command: RelayCommands) -> Result<()> {
-    // `read` prints the message and its note itself.
-    if !matches!(command, RelayCommands::Read { .. }) {
-        if let Some((target, session, body)) = session_command(&command) {
-            return relay::session_cli::run(&target.resolve()?, &session, body);
-        }
-    }
-    match command {
-        RelayCommands::Send { .. }
-        | RelayCommands::Agents { .. }
-        | RelayCommands::Whoami { .. }
-        | RelayCommands::Webhook { .. }
-        | RelayCommands::Register { .. }
-        | RelayCommands::SubscribeChannel { .. }
-        | RelayCommands::FetchAttachment { .. }
-        | RelayCommands::SentDeliveries { .. }
-        | RelayCommands::ConnectSend { .. } => Err(user_error(
-            "Name exactly one of --to, --address or --channel.",
-        )),
-        RelayCommands::Serve {
-            socket,
-            app_data_dir,
-            exit_on_stdin_eof,
-            headless,
-            connect_ephemeral,
-            cli_managed,
-        } => relay::daemon::serve(relay::daemon::ServeOptions {
-            socket,
-            app_data_dir,
-            exit_on_stdin_eof,
-            headless,
-            connect_ephemeral,
-            cli_managed,
-        }),
-        RelayCommands::Call {
-            method,
-            params,
-            socket,
-        } => {
-            let params: serde_json::Value =
-                serde_json::from_str(&params).map_err(|_| user_error("--params must be JSON."))?;
-            let result = relay::cli::call(
-                socket.as_deref(),
-                &method,
-                params,
-                std::time::Duration::from_secs(60),
-            )?;
-            output::emit(serde_json::json!({ "result": result }));
-            Ok(())
-        }
-        RelayCommands::DevinSpawnHost {
-            executable,
-            directory,
-            runtime,
-            launch_id,
-            full_access,
-            dev,
-            profile,
-        } => {
-            // Which build spawned this host: `--profile`, `--dev` (or a
-            // legacy `spawned-dev` runtime folder), else Agent Relay.
-            let development = dev || (profile.is_none() && runtime.ends_with("spawned-dev"));
-            relay::harness::devin::host::run(
-                &executable,
-                &directory,
-                &runtime,
-                &launch_id,
-                full_access,
-                &build(development, profile)?,
-            )
-        }
-        RelayCommands::DevinSpawnMcp { dev, profile } => {
-            relay::harness::devin::mcp::run(&build(dev, profile)?)
-        }
-        RelayCommands::DroidSpawnHost {
-            executable,
-            directory,
-            runtime,
-            launch_id,
-            dev,
-            profile,
-        } => {
-            let development = dev || (profile.is_none() && runtime.ends_with("spawned-dev"));
-            relay::harness::droid::host::run(
-                &executable,
-                &directory,
-                &runtime,
-                &launch_id,
-                &build(development, profile)?,
-            )
-        }
-        RelayCommands::DroidSpawnMcp { dev, profile } => {
-            relay::harness::droid::mcp::run(&build(dev, profile)?)
-        }
-        RelayCommands::MuseSpawnMcp { dev, profile } => {
-            relay::harness::relay_mcp::run(&build(dev, profile)?)
-        }
-        RelayCommands::SocketRequest {
-            target,
-            method,
-            path,
-            body,
-        } => relay::cli::socket_request(&target.resolve()?, &method, &path, body.as_deref()),
-        RelayCommands::Read {
-            message_ref,
-            dev,
-            socket,
-            profile,
-        } => relay::cli::read_message(
-            &resolve_socket(socket.as_deref(), dev, profile)?,
-            &message_ref,
-        ),
-        RelayCommands::CodexStopHook {
-            dev,
-            socket,
-            profile,
-        } => relay::cli::codex_stop_hook(socket.as_deref(), &build(dev, profile)?),
-        RelayCommands::DevinHook { dev } => relay::cli::devin_hook(dev),
-        RelayCommands::CopilotHook { dev, event } => relay::cli::copilot_hook(dev, &event),
-        RelayCommands::AntigravityHook {
-            dev,
-            profile,
-            event,
-        } => relay::cli::antigravity_hook(dev, profile.as_deref(), &event),
-        RelayCommands::AntigravitySidecar { dev, profile } => {
-            relay::cli::antigravity_sidecar(dev, profile.as_deref())
-        }
-        RelayCommands::CursorHook { dev, wait } => relay::cli::cursor_hook(dev, wait),
-        RelayCommands::ClaudeSessionHook {
-            dev,
-            socket,
-            profile,
-        } => relay::cli::claude_session_hook(socket.as_deref(), &build(dev, profile)?),
-        RelayCommands::ClaudeStopHook {
-            dev,
-            socket,
-            profile,
-        } => relay::cli::claude_stop_hook(socket.as_deref(), &build(dev, profile)?),
-        RelayCommands::ClaudeQuestionHook {
-            dev,
-            socket,
-            profile,
-        } => relay::cli::claude_question_hook(socket.as_deref(), &build(dev, profile)?),
-        RelayCommands::Settings {
-            changes,
-            dev,
-            socket,
-            profile,
-        } => relay::settings_cli::settings(socket.as_deref(), &build(dev, profile)?, &changes),
-        RelayCommands::Subscribe {
-            pull,
-            remove,
-            dev,
-            socket,
-            profile,
-        } => relay::cli::subscribe(
-            &resolve_socket(socket.as_deref(), dev, profile)?,
-            &pull,
-            remove,
-        ),
-        RelayCommands::MuseSpawnHost {
-            executable,
-            log,
-            arguments,
-        } => relay::harness::muse::host::run(&executable, &log, &arguments),
+/// `ID=TEXT`, split at its first `=`.
+fn id_and_text(value: &str) -> std::result::Result<(String, String), String> {
+    match value.split_once('=') {
+        Some((id, text)) if !id.is_empty() => Ok((id.to_string(), text.to_string())),
+        _ => Err("use ID=TEXT, for example deploy=Deploy now".into()),
     }
 }
 
@@ -803,10 +617,21 @@ mod tests {
     const DEFAULTED: &[&[&str]] = &[
         &["whoami"],
         &["agents"],
+        &["end", "other-agent", "--approval-ref", "apv_7Q2abcdEF"],
         &["send", "--to", "ada", "--body", "hi"],
         &["read", "0123456789ab"],
         &["fetch-attachment", "f1"],
         &["connect-send", "--body", "hi"],
+        &[
+            "ask-owner-question",
+            "--severity",
+            "blocking",
+            "--idempotency-key",
+            "one",
+            "--body",
+            "Which branch?",
+        ],
+        &["get-owner-question", "huq_exampleid"],
         &["subscribe-channel", "planning"],
         &["subscribe", "owner/repo#1"],
         &["socket-request", "--method", "GET", "--path", "/whoami"],
@@ -948,5 +773,30 @@ mod tests {
             conflicting.push("--dev");
             assert!(parse(&conflicting).is_err());
         }
+    }
+
+    /// cs#30: a Codex hook command with an invalid build says that the
+    /// hook's command is at fault, never the value it names.
+    #[test]
+    fn an_invalid_codex_hook_build_names_the_hook_command() {
+        let text = |result: anyhow::Result<crate::relay::outbound::Build>| {
+            result
+                .unwrap_err()
+                .downcast::<crate::relay::daemon::SafeError>()
+                .unwrap()
+                .0
+        };
+        let both = text(super::codex_hook_build(true, Some("acme".into())));
+        assert_eq!(
+            both,
+            "Agent Relay's Codex hook could not start: its command names no valid build. \
+             Pass --dev or --profile, not both."
+        );
+        let bad = text(super::codex_hook_build(false, Some("not a/profile".into())));
+        assert!(bad.starts_with(
+            "Agent Relay's Codex hook could not start: its command names no valid build. --profile"
+        ));
+        assert!(!bad.contains("not a/profile"));
+        assert!(super::codex_hook_build(false, None).is_ok());
     }
 }

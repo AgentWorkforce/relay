@@ -33,6 +33,7 @@ export const RELAY_DELEGATION_CLASSES: readonly RelayDelegationActionClass[] = [
   'external_comms',
   'prompt_approval',
   'config_change',
+  'push',
 ];
 
 /** Settings a `config_change` may never name (the recipient's delegation settings). */
@@ -127,13 +128,20 @@ function validAction(action: unknown): action is RelayDelegationAction {
     conditions.length <= 5 &&
     conditions.every(validCondition) &&
     (a.class !== 'config_change' || parseConfigChangeTarget(a.target) !== undefined) &&
-    (a.class !== 'config_change' ||
+    ((a.class !== 'config_change' && a.class !== 'push') ||
       conditions.every((c) => (c as Record<string, unknown>).type === 'not_before')) &&
     (a.class !== 'prompt_approval' || (conditions.length === 0 && PROMPT_TARGET.test(a.target))) &&
-    (a.class !== 'pr_ops' || parsePrOpsTarget(a.target) !== undefined)
+    (a.class !== 'pr_ops' || parsePrOpsTarget(a.target) !== undefined) &&
+    (a.class !== 'push' || PUSH_TARGET.test(a.target))
   );
 }
 
+/**
+ * `owner/repo:<branch>@<sha40>` or `owner/repo:pr-open:<head>[-><base>]`.
+ * Shape only: Cloud decides which branches may be pushed.
+ */
+const PUSH_TARGET =
+  /^[^\s/#:*]+\/[^\s/#:*]+:(?:pr-open:(?:(?!->)[^\s:*])+(?:->(?:(?!->)[^\s:*])+)?|[^\s:*]+@[0-9a-f]{40})$/;
 const PROMPT_TARGET = /^[^:\s]+:[0-9a-f]{16}:(approve|deny)$/;
 
 /**

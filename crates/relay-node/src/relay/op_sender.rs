@@ -15,7 +15,6 @@
 //! This milestone is the self-contained part: nothing here is wired into
 //! registration or sends yet, and no resolver, translator or enrollment is
 //! configured. Absent everything, sends stay ordinary (legacy, unknown).
-#![allow(dead_code)] // wired into enrollment and sends in the next milestone
 
 mod enrollment;
 pub use enrollment::*;
@@ -55,6 +54,8 @@ impl std::fmt::Display for ProofError {
     }
 }
 
+impl std::error::Error for ProofError {}
+
 /// Visible ASCII, 1 to 255 bytes, as the wire bounds ids and request keys.
 pub(crate) fn bounded(value: &str, field: &'static str) -> Result<(), ProofError> {
     let ok = (1..=255).contains(&value.len()) && value.bytes().all(|b| (0x21..=0x7e).contains(&b));
@@ -86,7 +87,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// A compact UTF-8 JSON array of strings, as `JSON.stringify` writes it.
 fn transcript(parts: &[&str]) -> String {
-    serde_json::to_string(parts).expect("strings always serialize")
+    serde_json::Value::Array(
+        parts
+            .iter()
+            .map(|part| serde_json::Value::String((*part).to_string()))
+            .collect(),
+    )
+    .to_string()
 }
 
 /// What one protected send signs. Built once per operation and frozen:
@@ -194,24 +201,23 @@ impl Intent {
     }
 }
 
-#[derive(Serialize)]
-struct ProofObject<'a> {
-    v: u8,
-    workspace_id: &'a str,
-    agent_id: &'a str,
-    incarnation_id: &'a str,
-    request_key: &'a str,
-    method: &'a str,
-    path: &'a str,
-    body_sha256: &'a str,
-    signature: &'a str,
-}
-
 /// The two headers a protected send adds, besides its Idempotency-Key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendHeaders {
     pub incarnation: String,
     pub proof: String,
+}
+
+/// What [`RuntimeKey::sign_enrollment`] signs, besides the public key.
+pub struct EnrollmentProof<'a> {
+    pub operation: &'a str,
+    pub workspace_id: &'a str,
+    pub agent_id: &'a str,
+    pub enrollment_request_id: &'a str,
+    pub approved_enrollment_ref: &'a str,
+    pub expected_current_id: Option<&'a str>,
+    pub challenge_id: &'a str,
+    pub challenge: &'a str,
 }
 
 /// An actor's runtime key. The private half stays in this process and in
@@ -247,18 +253,17 @@ impl RuntimeKey {
     /// The headers for one frozen intent.
     pub fn sign_send(&self, intent: &Intent) -> SendHeaders {
         let signature = self.sign(&intent.transcript());
-        let object = ProofObject {
-            v: 3,
-            workspace_id: &intent.workspace_id,
-            agent_id: &intent.agent_id,
-            incarnation_id: &intent.incarnation_id,
-            request_key: &intent.request_key,
-            method: "POST",
-            path: &intent.path,
-            body_sha256: &intent.body_sha256,
-            signature: &signature,
-        };
-        let json = serde_json::to_vec(&object).expect("proof always serializes");
+        let quote = |value: &str| serde_json::Value::from(value).to_string();
+        let json = format!(
+            "{{\"v\":3,\"workspace_id\":{},\"agent_id\":{},\"incarnation_id\":{},\"request_key\":{},\"method\":\"POST\",\"path\":{},\"body_sha256\":{},\"signature\":{}}}",
+            quote(&intent.workspace_id),
+            quote(&intent.agent_id),
+            quote(&intent.incarnation_id),
+            quote(&intent.request_key),
+            quote(&intent.path),
+            quote(&intent.body_sha256),
+            quote(&signature),
+        );
         SendHeaders {
             incarnation: intent.incarnation_id.clone(),
             proof: URL_SAFE_NO_PAD.encode(json),
@@ -267,18 +272,17 @@ impl RuntimeKey {
 
     /// The signature over an enrollment challenge (`enroll`, `renew` or
     /// `retire`). `expected_current_id` absent is signed as "".
-    #[allow(clippy::too_many_arguments)]
-    pub fn sign_enrollment(
-        &self,
-        operation: &str,
-        workspace_id: &str,
-        agent_id: &str,
-        enrollment_request_id: &str,
-        approved_enrollment_ref: &str,
-        expected_current_id: Option<&str>,
-        challenge_id: &str,
-        challenge: &str,
-    ) -> Result<String, ProofError> {
+    pub fn sign_enrollment(&self, proof: &EnrollmentProof<'_>) -> Result<String, ProofError> {
+        let EnrollmentProof {
+            operation,
+            workspace_id,
+            agent_id,
+            enrollment_request_id,
+            approved_enrollment_ref,
+            expected_current_id,
+            challenge_id,
+            challenge,
+        } = *proof;
         if !matches!(operation, "enroll" | "renew" | "retire") {
             return Err(ProofError::InvalidField("operation"));
         }
@@ -649,16 +653,16 @@ mod tests {
         let s = |k: &str| e[k].as_str().unwrap();
         assert!(e["expected_current_id"].is_null());
         let signature = key
-            .sign_enrollment(
-                s("operation"),
-                v["proof"]["workspace_id"].as_str().unwrap(),
-                v["proof"]["agent_id"].as_str().unwrap(),
-                s("enrollment_request_id"),
-                s("approved_enrollment_ref"),
-                None,
-                v["challenge_id"].as_str().unwrap(),
-                v["challenge"].as_str().unwrap(),
-            )
+            .sign_enrollment(&EnrollmentProof {
+                operation: s("operation"),
+                workspace_id: v["proof"]["workspace_id"].as_str().unwrap(),
+                agent_id: v["proof"]["agent_id"].as_str().unwrap(),
+                enrollment_request_id: s("enrollment_request_id"),
+                approved_enrollment_ref: s("approved_enrollment_ref"),
+                expected_current_id: None,
+                challenge_id: v["challenge_id"].as_str().unwrap(),
+                challenge: v["challenge"].as_str().unwrap(),
+            })
             .unwrap();
         assert_eq!(signature, v["enrollment_signature"].as_str().unwrap());
     }

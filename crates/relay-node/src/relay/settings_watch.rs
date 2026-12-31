@@ -3,6 +3,7 @@
 //! Gateway can do): their extension is given a way to publish a Settings
 //! invalidation, so the apps read `settings.get` again.
 use crate::relay::daemon::Core;
+use crate::relay::store::{SessionKind, Target};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
@@ -32,6 +33,23 @@ pub trait SettingsExtension: Send + Sync + 'static {
     /// in `get`, such as a one-time default.
     fn write_only(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// The saved state behind this extension's list settings, by the
+    /// setting keys it stands for, as kept on disk rather than as `get`
+    /// shows it, so a refused batch can tell what it changed
+    /// ([`SettingsExtension::restore_saved`]). Empty when it keeps none.
+    fn saved(&self) -> Map<String, Value> {
+        Map::new()
+    }
+
+    /// Undoes a refused batch's own changes to the state
+    /// [`SettingsExtension::saved`] returned (`saved`), under the
+    /// extension's own lock and against what it keeps now, so another
+    /// writer's change since is kept; never so that it shares more than it
+    /// does now.
+    fn restore_saved(&self, _saved: &Map<String, Value>) -> Result<(), String> {
+        Ok(())
     }
 
     /// Gives the extension a way to tell the apps its values changed on
@@ -75,6 +93,17 @@ pub(crate) fn attach_plugins(core: &Arc<Core>) {
                 .map(|core| core.forced_repositories())
                 .unwrap_or_default()
         }));
+    // A waiting message may open Aside only for a chat on the relay, and only
+    // while the person allows it on this computer.
+    let reader = Arc::downgrade(core);
+    core.plugins.sessions.aside_opens_for(Arc::new(move |id| {
+        let target = Target::new(SessionKind::Aside, id);
+        reader.upgrade().is_some_and(|core| {
+            core.store.read(|store| {
+                store.opens_aside_to_deliver() && store.registration_for(&target).is_some()
+            })
+        })
+    }));
     core.sync_organization_hold();
     core.refresh_mobile_claude_plugin();
     if let Some(account) = &core.plugins.account {

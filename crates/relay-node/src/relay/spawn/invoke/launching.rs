@@ -3,6 +3,8 @@
 
 use super::super::intents::{self, InFlight};
 use super::super::launch::{Launch, LaunchError, Launched, SpawnedProcess};
+use super::super::lifecycle;
+use super::super::wire::SpawnFailure;
 use super::unsaved_intent;
 use crate::relay::daemon::Core;
 use crate::relay::state::Level;
@@ -135,7 +137,7 @@ impl Core {
             // is refused for good; one that did not start is `spawn_failed`.
             match &failure {
                 LaunchFailure::Launch(LaunchError::Unavailable(reason)) => {
-                    super::SpawnError::Failure(Box::new(super::SpawnFailure {
+                    super::SpawnError::Failure(Box::new(SpawnFailure {
                         code: super::wire::HARNESS_UNAVAILABLE,
                         message: crate::relay::harness::diagnostics::redact(reason),
                         node: in_flight.intent.node_name.clone(),
@@ -143,7 +145,7 @@ impl Core {
                         active: None,
                         reserved: None,
                         max: None,
-                        observed_at: super::lifecycle::iso(chrono::Utc::now()),
+                        observed_at: lifecycle::iso(chrono::Utc::now()),
                         retryable: false,
                     }))
                 }
@@ -157,6 +159,9 @@ impl Core {
             error.text()
         ));
         let request = super::SpawnRequest {
+            model_options: Default::default(),
+            owner: None,
+            task_id: None,
             invocation_id: in_flight.intent.invocation_id.clone(),
             name: in_flight.intent.name.clone(),
             harness: in_flight.intent.harness,
@@ -165,6 +170,7 @@ impl Core {
             fork_from: None,
             approval_profile: in_flight.intent.approval_profile,
             launch_credential: None,
+            account: None,
         };
         let saved = self.workspace().is_some_and(|workspace| {
             super::Scope::workspace(&workspace)

@@ -92,6 +92,8 @@ impl std::fmt::Display for IpcError {
     }
 }
 
+impl std::error::Error for IpcError {}
+
 /// Frames a payload, refusing one the Codex app would reject.
 pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, IpcError> {
     if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
@@ -461,7 +463,6 @@ impl Session {
 
     /// Dormant until Cloud can attest a person voice request for this exact
     /// delivered message. Never infer this from the text or Relaycast data.
-    #[allow(dead_code)]
     pub(crate) fn start_turn_fast(
         &mut self,
         thread: &str,

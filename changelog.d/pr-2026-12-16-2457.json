@@ -1,0 +1,10 @@
+{
+  "number": 2457,
+  "title": "fix(relay-node): relink Desktop chats after a workspace move",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-16T05:32:03Z",
+  "mergeCommit": "258e080d9fcc87f780c48a1034867524cfacc893",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

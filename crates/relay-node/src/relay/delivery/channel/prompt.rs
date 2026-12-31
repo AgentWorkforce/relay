@@ -3,7 +3,7 @@
 //! reply lines of a direct message.
 
 use crate::relay::daemon::Core;
-use crate::relay::delivery::channel_text::thread_target;
+use crate::relay::delivery::channel_text::{coalesced_text, thread_target};
 use crate::relay::delivery::policy::Delivery;
 use crate::relay::hosted_mcp::{self, ChannelReply};
 use crate::relay::outbound::channels::{
@@ -67,6 +67,42 @@ impl Core {
         saved
     }
 
+    /// The hosted MCP entry a session of `kind` has its tools from: a
+    /// Desktop profile names its own for Codex chats ([`hosted_mcp::server_for`]),
+    /// the one it installs; every other session has the stock entry.
+    pub(crate) fn hosted_mcp_server(&self, kind: SessionKind) -> String {
+        if kind == SessionKind::Codex {
+            hosted_mcp::server_for(&self.config)
+        } else {
+            hosted_mcp::MCP.into()
+        }
+    }
+
+    /// The prompt for `posts`, with as many of them, from the first, as the
+    /// session can be handed in one ([`Injector::prompt_fits`]). A post too
+    /// long on its own is still tried, and refused, by itself.
+    ///
+    /// [`Injector::prompt_fits`]: crate::relay::inject::Injector::prompt_fits
+    pub(super) async fn fitted_prompt(
+        &self,
+        registration: &Registration,
+        channel: &str,
+        mut posts: Vec<Delivery>,
+    ) -> (Vec<Delivery>, String) {
+        loop {
+            // They name the last post's thread.
+            let lines = self
+                .channel_prompt_lines(registration, channel, &posts)
+                .await;
+            let text = coalesced_text(&posts, &registration.name, channel, &lines);
+            let injector = &self.plugins.injector;
+            if posts.len() <= 1 || injector.prompt_fits(&registration.target, &text) {
+                return (posts, text);
+            }
+            posts.pop();
+        }
+    }
+
     /// The lines after a channel injection's attribution: how to reply in
     /// the latest post's thread, then the host's note when the app the
     /// session runs in does not show relayed messages (as for a DM).
@@ -109,7 +145,12 @@ impl Core {
                 .read(|store| store.link_address_for(registration, &self.machine_prefix))
         });
         let access = self.relay_mcp_access(&registration.target);
+        if kind == SessionKind::Aside && access != hosted_mcp::McpAccess::Declared {
+            return crate::relay::aside::channel_lines(channel, thread);
+        }
+        let server = self.hosted_mcp_server(kind);
         let lines = ChannelReply {
+            server: &server,
             access,
             channel,
             thread_id: thread,
@@ -138,7 +179,12 @@ impl Core {
     ) -> Option<String> {
         let injector = self.plugins.injector.clone();
         let target = registration.target.clone();
-        let address = delivery.sender_address.clone();
+        // An exact address in a thread others read is refused
+        // (`ReplyBinding::SharedThread`): answered there by name.
+        let address = delivery
+            .sender_address
+            .clone()
+            .filter(|_| !delivery.in_shared_thread());
         let to = address.is_none().then(|| delivery.sender.clone()).flatten();
         let parent = delivery.message_id.clone();
         let recipient = address.clone().or_else(|| to.clone())?;
@@ -190,7 +236,9 @@ impl Core {
                 &link_address,
             );
         }
-        hosted_mcp::dm_reply_hint(
+        let server = self.hosted_mcp_server(registration.target.kind);
+        hosted_mcp::dm_reply_hint_for(
+            &server,
             access,
             &recipient,
             &delivery.message_id,

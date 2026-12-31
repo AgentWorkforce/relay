@@ -87,6 +87,7 @@ pub(super) fn restorable(
     // spawn stays one and a full-access one keeps its policy. A receipt from
     // an older core records none, and nothing is inferred then.
     let profile = receipt.approval_profile();
+    let (orchestrator, task_id) = receipt.provenance();
     receipt.confirms(&row.name, codex::ID).then(|| SpawnOrigin {
         node_id: node.node_id.clone(),
         node_name: node.node_name.clone(),
@@ -94,8 +95,9 @@ pub(super) fn restorable(
         harness: codex::ID.name().into(),
         approval_profile: profile.map(|(profile, _)| profile),
         approval_profile_defaulted: profile.is_some_and(|(_, defaulted)| defaulted),
-        codex_full_access: profile
-            .is_some_and(|(profile, _)| profile == crate::relay::spawn::wire::ApprovalProfile::FullAccess),
+        codex_full_access: profile.is_some_and(|(profile, _)| {
+            profile == crate::relay::spawn::wire::ApprovalProfile::FullAccess
+        }),
         requester: None,
         launcher: None,
         process: None,
@@ -104,6 +106,9 @@ pub(super) fn restorable(
         taken_over_at: None,
         task_unconfirmed: receipt.verification(),
         gate_launch: false,
+        orchestrator,
+        task_id,
+        account: receipt.account(),
     })
 }
 
