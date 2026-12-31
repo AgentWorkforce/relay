@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- test(relay-node): wait for the delivery journal in the failed-delivery approval test (#2221, graphide-review&#91;bot&#93;, 2026-12-31)
 - test(sdk): run SDK tests in root vitest suite (#1509) (#2598, hallzyx, 2026-12-31)
 - test(relay-node): catch a send that does not wake the Connect inbox (#2608, khaliqgant, 2026-12-31)
 - test(relay-node): cover verified native send rechecks (#2613, saswattulo, 2026-12-31)

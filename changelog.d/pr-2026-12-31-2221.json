@@ -1,0 +1,10 @@
+{
+  "number": 2221,
+  "title": "test(relay-node): wait for the delivery journal in the failed-delivery approval test",
+  "author": "graphide-review[bot]",
+  "mergedAt": "2026-12-31T20:05:15Z",
+  "mergeCommit": "6cceb43fdd0e8368ee54966d9d418f69ed05a636",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}
