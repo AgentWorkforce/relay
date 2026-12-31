@@ -142,7 +142,9 @@ pub(crate) fn deliver(
         },
         Ok(None) => return Outcome::Refused(Failure::IdentityMismatch),
         // Nothing was sent, so this is never in doubt.
-        Err(Failure::JournalUnavailable) => return Outcome::Retry(Failure::JournalUnavailable),
+        Err(failure @ (Failure::JournalUnavailable | Failure::EndpointUnavailable)) => {
+            return Outcome::Retry(failure)
+        }
         Err(other) => return Outcome::Refused(other),
     };
     let adapter = Arc::new(GrokAdapter::new(

@@ -2,7 +2,9 @@
 
 use crate::relay::existing_session::grok::{self, Authority};
 use crate::relay::existing_session::platform::{self, DirBuilderExt, MetadataExt, OpenOptionsExt};
-use crate::relay::existing_session::{Binding, Eligibility, Failure, Gate, Provider, Transport};
+use crate::relay::existing_session::{
+    Binding, Eligibility, Failure, Gate, Outcome, Provider, Transport,
+};
 use crate::relay::store::{random_hex, SessionKind, Target};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -322,13 +324,14 @@ impl Registry {
         match self.read_file(path) {
             Ok(stored) => {
                 let binding = stored.binding();
-                if authority.verify(&binding) && binding.session_id == session_id {
-                    Ok(Some(binding))
-                } else {
-                    if binding.session_id != session_id {
-                        fs::remove_file(path).map_err(|_| Failure::JournalUnavailable)?;
-                    }
-                    Ok(None)
+                if binding.session_id != session_id {
+                    fs::remove_file(path).map_err(|_| Failure::JournalUnavailable)?;
+                    return Ok(None);
+                }
+                match authority.check_delivery(&binding) {
+                    Ok(()) => Ok(Some(binding)),
+                    Err(Outcome::Retry(failure) | Outcome::Waiting(failure)) => Err(failure),
+                    Err(_) => Ok(None),
                 }
             }
             Err(_) => Err(Failure::JournalUnavailable),

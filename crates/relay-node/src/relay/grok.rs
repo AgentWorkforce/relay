@@ -173,7 +173,15 @@ pub fn active_sessions(
     let Ok(data) = std::fs::read(config.active_sessions()) else {
         return Vec::new();
     };
-    decode_active_sessions(&data)
+    eligible_sessions(decode_active_sessions(&data), table, uid)
+}
+
+fn eligible_sessions(
+    sessions: Vec<ActiveSession>,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> Vec<ActiveSession> {
+    sessions
         .into_iter()
         .filter(|session| {
             table
@@ -194,13 +202,69 @@ pub fn open_sessions(
     table: &dyn ProcessTable,
     uid: u32,
 ) -> Vec<ActiveSession> {
-    let mut sessions = active_sessions(config, table, uid);
+    with_paseo_sessions(active_sessions(config, table, uid), table, uid, true)
+}
+
+/// A single registry snapshot for rebinding. A failed read is not an absent
+/// session, even if a later read would recover before delivery settles.
+pub(crate) fn checked_open_sessions(
+    config: &GrokConfig,
+    table: &dyn ProcessTable,
+    binding: &crate::relay::existing_session::Binding,
+) -> Result<Vec<ActiveSession>, ()> {
+    let uid = binding.owner_uid;
+    let session_id = &binding.session_id;
+    let records = attachment::read_registry(config)?;
+    let missing = records.is_none();
+    let mut eligible = Vec::new();
+    for session in records
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| &row.session_id == session_id)
+    {
+        let Some(process) = table.process(session.pid) else {
+            if table.process_gone(session.pid) {
+                continue;
+            }
+            return Err(());
+        };
+        if process.uid != uid {
+            continue;
+        }
+        let executable = table.executable(session.pid).ok_or(())?;
+        if crate::relay::process::is_grok_executable(&executable) {
+            eligible.push(session);
+        }
+    }
+    // Keep listed Paseo clients even while their socket is unavailable. Rebind
+    // still proves the candidate socket before accepting any replacement.
+    let sessions: Vec<_> = with_paseo_sessions(eligible, table, uid, false)
+        .into_iter()
+        .filter(|row| &row.session_id == session_id)
+        .collect();
+    if missing
+        && sessions.is_empty()
+        && crate::relay::process::unified_grok_version(&binding.executable).is_some()
+    {
+        Err(())
+    } else {
+        Ok(sessions)
+    }
+}
+
+fn with_paseo_sessions(
+    mut sessions: Vec<ActiveSession>,
+    table: &dyn ProcessTable,
+    uid: u32,
+    require_attached: bool,
+) -> Vec<ActiveSession> {
     let seen: HashSet<String> = sessions
         .iter()
         .map(|session| session.session_id.clone())
         .collect();
     sessions.extend(paseo_sessions(table, uid).into_iter().filter(|session| {
-        !seen.contains(&session.session_id) && client_reaches_leader(table, uid, session.pid)
+        !seen.contains(&session.session_id)
+            && (!require_attached || client_reaches_leader(table, uid, session.pid))
     }));
     sessions
 }

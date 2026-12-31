@@ -26,17 +26,26 @@ pub(super) fn leader_proves(
     default_socket: bool,
     marker_matches: impl FnOnce(Option<String>) -> bool,
 ) -> bool {
+    check_leader(processes, binding, default_socket, marker_matches).is_ok()
+}
+
+pub(super) fn check_leader(
+    processes: &dyn ProcessTable,
+    binding: &Binding,
+    default_socket: bool,
+    marker_matches: impl FnOnce(Option<String>) -> bool,
+) -> Result<(), Outcome> {
     if binding.owner_uid != current_uid() {
-        return false;
+        return Err(Outcome::Refused(Failure::IdentityMismatch));
     }
     let Some(process) = processes.process(binding.leader_pid) else {
-        return false;
+        return Err(Outcome::Refused(Failure::IdentityMismatch));
     };
     if process.uid != binding.owner_uid || process.start != binding.leader_start {
-        return false;
+        return Err(Outcome::Refused(Failure::IdentityMismatch));
     }
     if !marker_matches(processes.environment_var(binding.leader_pid, MANAGED_MARKER)) {
-        return false;
+        return Err(Outcome::Refused(Failure::IdentityMismatch));
     }
     let executable = processes.executable(binding.leader_pid);
     let trusted_executable = executable
@@ -48,21 +57,45 @@ pub(super) fn leader_proves(
                 && metadata.mode() & 0o022 == 0
         });
     if !trusted_executable {
-        return false;
-    }
-    if !leader_socket_paths(processes, binding.leader_pid, default_socket)
-        .contains(&binding.socket_path)
-    {
-        return false;
+        return Err(Outcome::Refused(Failure::IdentityMismatch));
     }
     let socket = fs::symlink_metadata(&binding.socket_path);
     let cwd = fs::symlink_metadata(&binding.cwd);
-    socket.is_ok_and(|metadata| {
+    let identity_matches = socket.is_ok_and(|metadata| {
         metadata.file_type().is_socket()
             && metadata.uid() == binding.owner_uid
             && metadata.dev() == binding.socket_device
             && metadata.ino() == binding.socket_inode
-    }) && cwd.is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == binding.owner_uid)
+    }) && cwd
+        .is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == binding.owner_uid)
         && socket_peer_matches(&binding.socket_path, binding.owner_uid, binding.leader_pid)
-        && processes.process(binding.leader_pid) == Some(process)
+        && processes.process(binding.leader_pid) == Some(process);
+    if !identity_matches {
+        return Err(Outcome::Refused(Failure::IdentityMismatch));
+    }
+    check_socket_path(processes, binding, default_socket)
+}
+
+fn check_socket_path(
+    processes: &dyn ProcessTable,
+    binding: &Binding,
+    default_socket: bool,
+) -> Result<(), Outcome> {
+    let paths = leader_socket_paths(processes, binding.leader_pid, default_socket);
+    if paths.contains(&binding.socket_path) {
+        return Ok(());
+    }
+    let args = processes.arguments(binding.leader_pid);
+    // A unified daemon with no explicit path relies on a bounded kernel scan.
+    // An empty scan proves no mismatch; registration still requires proof.
+    if paths.is_empty()
+        && default_socket
+        && crate::relay::process::unified_grok_version(&binding.executable).is_some()
+        && is_leader(&args)
+        && explicit_socket(&args) == Ok(None)
+    {
+        Err(Outcome::Retry(Failure::EndpointUnavailable))
+    } else {
+        Err(Outcome::Refused(Failure::IdentityMismatch))
+    }
 }

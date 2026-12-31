@@ -4704,12 +4704,18 @@ mod tests {
             registry: PathBuf,
             client: i32,
             changed: std::sync::atomic::AtomicBool,
+            recover_listing: Option<String>,
         }
         impl ProcessTable for RegistryChanges {
             fn process(&self, pid: i32) -> Option<ProcessInfo> {
                 self.inner.process(pid)
             }
             fn all_pids(&self) -> Vec<i32> {
+                if self.changed.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(listing) = &self.recover_listing {
+                        std::fs::write(&self.registry, listing).unwrap();
+                    }
+                }
                 self.inner.all_pids()
             }
             fn executable(&self, pid: i32) -> Option<PathBuf> {
@@ -4774,29 +4780,36 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let table = Arc::new(RegistryChanges {
-            inner: world.table.clone(),
-            registry,
-            client,
-            changed: std::sync::atomic::AtomicBool::new(false),
-        });
-        let injector = LocalInjector::new(
-            config,
-            table.clone(),
-            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
-            ServingPath::default(),
-        );
-        assert!(matches!(
-            injector.inject_registered(
-                &grok_registration(session, &binding.credential_reference),
-                "d-1",
-                "m-1",
-                "test message"
-            ),
-            InjectOutcome::Waiting(_)
-        ));
-        assert!(table.changed.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(bindings.stored(session).unwrap(), Some(binding));
+        let valid_listing = std::fs::read_to_string(&registry).unwrap();
+        // Both a persistent failure and one that would recover during the
+        // next process scan must stay unknown once the registry read fails.
+        for recover_listing in [None, Some(valid_listing.clone())] {
+            std::fs::write(&registry, &valid_listing).unwrap();
+            let table = Arc::new(RegistryChanges {
+                inner: world.table.clone(),
+                registry: registry.clone(),
+                client,
+                changed: std::sync::atomic::AtomicBool::new(false),
+                recover_listing,
+            });
+            let injector = LocalInjector::new(
+                config.clone(),
+                table.clone(),
+                CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+                ServingPath::default(),
+            );
+            assert!(matches!(
+                injector.inject_registered(
+                    &grok_registration(session, &binding.credential_reference),
+                    "d-1",
+                    "m-1",
+                    "test message"
+                ),
+                InjectOutcome::Waiting(_)
+            ));
+            assert!(table.changed.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(bindings.stored(session).unwrap(), Some(binding.clone()));
+        }
     }
 
     #[test]

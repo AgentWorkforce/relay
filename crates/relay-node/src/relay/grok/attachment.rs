@@ -10,7 +10,7 @@ pub(crate) enum ClientAttachment {
     Unknown,
 }
 
-fn read_registry(config: &GrokConfig) -> Result<Option<Vec<ActiveSession>>, ()> {
+pub(super) fn read_registry(config: &GrokConfig) -> Result<Option<Vec<ActiveSession>>, ()> {
     let bytes = match std::fs::read(config.active_sessions()) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -32,14 +32,18 @@ pub(crate) fn delivery_attachment(
     } else {
         ClientAttachment::Attached
     };
-    let Ok(records) = read_registry(config) else {
-        return unavailable;
+    let records = match read_registry(config) {
+        Ok(records) => records,
+        Err(()) if unavailable == ClientAttachment::Unknown => return unavailable,
+        // Legacy Paseo still needs its own check when the TUI registry cannot
+        // be read, as it did before unified attachment discovery.
+        Err(()) => None,
     };
     let mut states: Vec<_> = records
         .iter()
         .flatten()
         .filter(|client| client.session_id == binding.session_id)
-        .filter_map(|client| client_attachment(table, binding, client.pid, unavailable))
+        .filter_map(|client| client_attachment(table, binding, client.pid, unavailable, false))
         .collect();
     // Only eligible registry clients take precedence over Paseo discovery.
     // Paseo-only sessions need not have a TUI registry in Desktop's Grok home.
@@ -48,7 +52,9 @@ pub(crate) fn delivery_attachment(
             super::paseo_sessions(table, binding.owner_uid)
                 .into_iter()
                 .filter(|client| client.session_id == binding.session_id)
-                .filter_map(|client| client_attachment(table, binding, client.pid, unavailable)),
+                .filter_map(|client| {
+                    client_attachment(table, binding, client.pid, unavailable, true)
+                }),
         );
     }
     if states.contains(&ClientAttachment::Detached) {
@@ -67,6 +73,7 @@ fn client_attachment(
     binding: &Binding,
     pid: i32,
     unavailable: ClientAttachment,
+    paseo: bool,
 ) -> Option<ClientAttachment> {
     let Some(process) = table.process(pid) else {
         return (!table.process_gone(pid)).then_some(unavailable);
@@ -80,7 +87,8 @@ fn client_attachment(
     if !is_grok_executable(&executable) {
         return None;
     }
-    if unified_grok_version(&executable).is_none() {
+    let unified = unified_grok_version(&executable).is_some();
+    if !unified && !paseo {
         return Some(ClientAttachment::Attached);
     }
     if table.arguments(pid).iter().any(|arg| arg == "--no-leader") {
@@ -89,6 +97,7 @@ fn client_attachment(
     Some(match attached_leader_socket(table, pid) {
         Some(socket) if socket != binding.socket_path => ClientAttachment::Detached,
         Some(_) => ClientAttachment::Attached,
-        None => ClientAttachment::Unknown,
+        None if unified => ClientAttachment::Unknown,
+        None => ClientAttachment::Detached,
     })
 }
