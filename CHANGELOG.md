@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): show Bash execution options and reveal invisible characters in command previews (#2533, Mahadevan2005, 2026-12-31)
 - fix(relay-node): keep macOS startup responsive during Codex discovery (#2603, agent-relay-code&#91;bot&#93;, 2026-12-31)
 - fix(sdk): preserve distinct message edits across agent streams (#2600, karanmrn, 2026-12-31)
 - fix(deps): upgrade to flows 3.1 and ai-hist 0.67, and drop every npm override (#2614, willwashburn, 2026-12-31)
