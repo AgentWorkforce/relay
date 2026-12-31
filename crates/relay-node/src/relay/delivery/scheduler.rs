@@ -25,6 +25,26 @@ struct PollLanes<'a> {
     consumptions_finished: bool,
 }
 
+fn refusal_settlement_reason(store: &Store, id: &str) -> Option<String> {
+    let reason = match &store.pending_refusal_settlements {
+        // An explicit journal is authoritative: a stale queue read must not
+        // submit another failure after settlement removed this entry.
+        Some(pending) => pending
+            .iter()
+            .find(|p| p.delivery_id == id)?
+            .reason
+            .as_deref(),
+        // Older stores only retained the no-reinjection marker. They still
+        // need their first non-retryable settlement, without a saved reason.
+        None => None,
+    };
+    Some(
+        reason
+            .map(|reason| format!("refused by the session: {reason}"))
+            .unwrap_or_else(|| "refused by the session, not resent".into()),
+    )
+}
+
 impl<'a> PollLanes<'a> {
     fn new(core: &'a Arc<Core>, present: Vec<(Registration, Secret, WorkspaceScope)>) -> Self {
         Self {
@@ -122,17 +142,10 @@ impl Core {
         token: &Secret,
         id: &str,
     ) -> bool {
+        let Some(reason) = self.store.read(|s| refusal_settlement_reason(s, id)) else {
+            return true;
+        };
         let workspace = self.relaycast_registration_scope(registration, token);
-        let reason = self.store.read(|s| {
-            s.pending_refusal_settlements
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .find(|p| p.delivery_id == id)
-                .and_then(|p| p.reason.as_deref())
-                .map(|reason| format!("refused by the session: {reason}"))
-                .unwrap_or_else(|| "refused by the session, not resent".into())
-        });
         if self
             .try_relaycast_fail(
                 &workspace,
@@ -440,3 +453,7 @@ impl Core {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "scheduler/refusal_tests.rs"]
+mod refusal_tests;
