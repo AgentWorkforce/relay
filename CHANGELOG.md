@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): keep OpenCode and Grok startup tied to the launched process (#2635, willwashburn, 2026-12-31)
 - fix(relay-node): avoid misidentifying reused OpenCode server pids (#2577, N-NeelPatel, 2026-12-31)
 - fix(relay-node): show Bash execution options and reveal invisible characters in command previews (#2533, Mahadevan2005, 2026-12-31)
 - fix(relay-node): keep macOS startup responsive during Codex discovery (#2603, agent-relay-code&#91;bot&#93;, 2026-12-31)
