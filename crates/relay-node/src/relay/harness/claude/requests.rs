@@ -4,10 +4,10 @@
 //!
 //! Each gets a short random reference and a summary. A `Bash` request's
 //! summary shows its command and description, redacted, cut and fenced
-//! (`crate::relay::command_preview`), so whoever may answer sees what they
-//! approve; anything else Claude asked (a path, a form, a tool's input) is
-//! never copied into it, since it may hold a credential. Only the verified
-//! machine owner may answer, by Relaycast's immutable id for the signed-in
+//! (`crate::relay::command_preview`), plus known execution options. Other
+//! inputs (paths, forms, unknown options) stay private because they may hold
+//! credentials. Only the verified machine owner may answer, by Relaycast's
+//! immutable id for the signed-in
 //! person, and the agent that asked for the spawn only when **Approvals from the spawning agent** lets it
 //! (`spawn::drive::Core::approving_requester`), and a listed workspace
 //! leader's approve or deny of an approvable one only when **Approvals from
@@ -108,11 +108,7 @@ fn classify_tool(request: &Value) -> Classified {
     let tool = request["tool_name"].as_str().unwrap_or_default();
     let input = &request["input"];
     let description = match tool {
-        "Bash" => crate::relay::command_preview::render(
-            "Claude",
-            input["command"].as_str(),
-            input["description"].as_str(),
-        ),
+        "Bash" => bash_description(input),
         // A path outside Claude's folder widens what it may touch.
         tool if FILE_TOOLS.contains(&tool) && request["blocked_path"].is_string() => {
             "Claude requests permission to change files outside its folder.".into()
@@ -136,6 +132,41 @@ fn classify_tool(request: &Value) -> Classified {
         approvable: true,
         options: Vec::new(),
     }
+}
+
+/// Only typed options get a label. Even an unknown field's name could
+/// contain private text, so report omitted fields with a single fixed note.
+fn bash_description(input: &Value) -> String {
+    let mut text = crate::relay::command_preview::render(
+        "Claude",
+        input["command"].as_str(),
+        input["description"].as_str(),
+    );
+    let Some(fields) = input.as_object() else {
+        return text;
+    };
+    let mut omitted = false;
+    for (key, value) in fields {
+        match (key.as_str(), value) {
+            ("command" | "description", Value::String(_)) => {}
+            ("timeout", Value::Number(ms)) if ms.is_u64() => {
+                text.push_str(&format!("\nRequested timeout: {ms} ms"));
+            }
+            ("run_in_background", Value::Bool(true)) => text.push_str("\nRun in background: yes"),
+            ("run_in_background", Value::Bool(false)) => text.push_str("\nRun in background: no"),
+            ("dangerouslyDisableSandbox", Value::Bool(true)) => {
+                text.push_str("\nSandbox bypass requested: yes")
+            }
+            ("dangerouslyDisableSandbox", Value::Bool(false)) => {
+                text.push_str("\nSandbox bypass requested: no")
+            }
+            _ => omitted = true,
+        }
+    }
+    if omitted {
+        text.push_str("\nSome Bash inputs are unrecognized and are not shown.");
+    }
+    text
 }
 
 /// A tool's name, when it is short and plain enough to put in a message.
