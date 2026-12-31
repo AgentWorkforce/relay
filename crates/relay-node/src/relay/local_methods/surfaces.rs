@@ -40,13 +40,9 @@ pub(super) async fn surfaces(
         &core.config.app_data_dir,
         core.plugins.processes.clone(),
     );
-    // Read before the rows, as `cached_sessions_list` does: once it is false
-    // they hold the whole first pass. A session the pass has not reached may
-    // still be running.
-    let discovering = core
-        .session_snapshot
-        .discovering
-        .load(std::sync::atomic::Ordering::SeqCst);
+    // Read before the rows: they hold the sessions of every provider not in
+    // it. A session missing from one that is may still be running.
+    let awaited = core.session_snapshot.awaited();
     let rows: Vec<DiscoveredSession> = discovered_sessions(core)
         .into_iter()
         .filter(|s| s.target.kind.source() == source)
@@ -120,7 +116,9 @@ pub(super) async fn surfaces(
         // fresh before offering to start it again, failing closed as
         // navigation does.
         match sessions.fleet_owned(&target) {
-            Ok(false) if discovering && row.is_none() => surface::pending(out),
+            Ok(false) if row.is_none() && awaited.iter().any(|p| p.contains(&target)) => {
+                surface::pending(out)
+            }
             Ok(false) => out,
             Ok(true) => surface::withhold(
                 out,
@@ -354,7 +352,7 @@ mod tests {
                 &home.join("app"),
                 Arc::new(crate::relay::process::FakeProcesses::default()),
             );
-            let core = Core::with_plugins(
+            Core::with_plugins(
                 Config {
                     paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
                     home: home.into(),
@@ -372,12 +370,64 @@ mod tests {
                     ..Plugins::default()
                 },
             )
-            .0;
-            // As after discovery's first pass, which these tests do not run.
-            core.session_snapshot
-                .discovering
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            core
+            .0
+        }
+
+        /// Codex and Claude, one of them stalled until the test answers.
+        struct Stalled {
+            provider: SessionPartition,
+            answer: std::sync::Mutex<std::sync::mpsc::Receiver<Vec<DiscoveredSession>>>,
+        }
+
+        impl crate::relay::sessions::SessionDirectory for Stalled {
+            fn sessions(&self) -> Vec<DiscoveredSession> {
+                Vec::new()
+            }
+
+            fn presentation_partitions(&self) -> Vec<SessionPartition> {
+                vec![SessionPartition::Codex, SessionPartition::Claude]
+            }
+
+            fn discover_partition(
+                &self,
+                partition: SessionPartition,
+            ) -> Option<Vec<DiscoveredSession>> {
+                if partition != self.provider {
+                    return Some(Vec::new());
+                }
+                self.answer.lock().unwrap().recv().ok()
+            }
+        }
+
+        fn stalled(
+            home: &std::path::Path,
+            provider: SessionPartition,
+        ) -> (Arc<Core>, std::sync::mpsc::Sender<Vec<DiscoveredSession>>) {
+            let (answer, waiting) = std::sync::mpsc::channel();
+            let directory = Stalled {
+                provider,
+                answer: std::sync::Mutex::new(waiting),
+            };
+            (core_with(home, Arc::new(directory)), answer)
+        }
+
+        /// Without the clock, which the tests have stopped.
+        async fn until(what: &str, mut done: impl FnMut() -> bool) {
+            let started = std::time::Instant::now();
+            while !done() {
+                assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn assert_not_resumed(out: &Value) {
+            for surface in out["surfaces"].as_array().unwrap() {
+                assert_eq!(surface["available"], false, "{surface}");
+                assert!(surface.get("command").is_none() && surface.get("url").is_none());
+            }
+            assert_eq!(out["surfaces"][0]["reason"], "unknown");
+            assert_eq!(out["running"], Value::Null);
         }
 
         async fn ask(core: &Arc<Core>, source: &str, id: &str) -> Value {
@@ -447,21 +497,69 @@ mod tests {
             }
         }
 
-        #[tokio::test]
-        async fn a_session_the_first_pass_has_not_reached_is_not_resumed_yet() {
+        #[tokio::test(start_paused = true)]
+        async fn a_provider_stalled_past_the_time_limit_is_not_resumed_until_it_reports() {
             let home = tempfile::tempdir().unwrap();
             codex_thread(home.path(), 0);
-            let core = core(home.path());
-            core.session_snapshot
-                .discovering
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let (core, answer) = stalled(home.path(), SessionPartition::Codex);
+            let watching = tokio::spawn(super::super::super::watch(core.clone()));
+            assert_not_resumed(&ask(&core, "codex", THREAD).await);
+            until("Claude reports", || {
+                core.session_snapshot.awaited() == [SessionPartition::Codex].into()
+            })
+            .await;
+            assert_not_resumed(&ask(&core, "codex", THREAD).await);
+
+            let limit = super::super::super::discovery::FIRST_PASS_LIMIT;
+            tokio::time::advance(limit + Duration::from_secs(1)).await;
+            until("the list stops waiting", || {
+                !core
+                    .session_snapshot
+                    .discovering
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .await;
+            assert_not_resumed(&ask(&core, "codex", THREAD).await);
+
+            answer
+                .send(vec![DiscoveredSession {
+                    target: Target::new(SessionKind::Codex, THREAD),
+                    title: "t".into(),
+                    directory: Some("/work".into()),
+                    updated_at_ms: None,
+                    host: None,
+                    live: true,
+                    holder: None,
+                }])
+                .unwrap();
+            until("Codex reports", || {
+                core.session_snapshot.awaited().is_empty()
+            })
+            .await;
             let out = ask(&core, "codex", THREAD).await;
+            assert_eq!(out["running"], true);
             for surface in out["surfaces"].as_array().unwrap() {
-                assert_eq!(surface["available"], false, "{surface}");
-                assert!(surface.get("command").is_none() && surface.get("url").is_none());
+                assert!(surface.get("command").is_none(), "{surface}");
             }
-            assert_eq!(out["surfaces"][0]["reason"], "unknown");
-            assert_eq!(out["running"], Value::Null);
+            drop(answer);
+            watching.abort();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_stalled_provider_holds_back_only_its_own_sessions() {
+            let home = tempfile::tempdir().unwrap();
+            codex_thread(home.path(), 0);
+            let (core, answer) = stalled(home.path(), SessionPartition::Claude);
+            let watching = tokio::spawn(super::super::super::watch(core.clone()));
+            until("Codex reports", || {
+                core.session_snapshot.awaited() == [SessionPartition::Claude].into()
+            })
+            .await;
+            let out = ask(&core, "codex", THREAD).await;
+            assert_eq!(out["surfaces"][0]["available"], true);
+            assert_eq!(out["running"], false);
+            drop(answer);
+            watching.abort();
         }
 
         #[tokio::test]
