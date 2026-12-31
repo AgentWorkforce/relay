@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(deps): upgrade to flows 3.1 and ai-hist 0.67, and drop every npm override (#2614, willwashburn, 2026-12-31)
 - fix(relay-node): stop reading every process&#39;s environment in Codex host checks (#2626, willwashburn, 2026-12-31)
 - fix(core): confirm refusal settlement per delivery (#2629, kjgbot, 2026-12-31)
 - fix(core): restore managed Claude Chat MCP startup (#2619, kjgbot, 2026-12-31)
