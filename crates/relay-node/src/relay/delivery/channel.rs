@@ -690,13 +690,29 @@ mod tests {
         let first = core.delivery_state().retries.get("d-1").unwrap().failures;
         assert_eq!(first, 1);
 
+        core.posts_failed(&settle, "still busy".into());
+        let second = core.delivery_state().retries.get("d-1").unwrap().failures;
+        assert_eq!(second, 2);
+    }
+
+    #[tokio::test]
+    async fn a_mixed_batch_wakes_each_retry_delay_once() {
+        let (_home, core, registration) = channel_core();
+        let token = Secret::new("token");
+        let workspace =
+            crate::relay::backoff::WorkspaceScope::id("http://127.0.0.1:1", "rw_test", "test");
+        let posts = [post("d-1", "alice")];
+        let settle = Settle::new(&registration, &token, &workspace, &posts);
+
+        core.posts_failed(&settle, "busy".into());
+        let first = core.delivery_state().retries.get("d-1").unwrap().failures;
+        assert_eq!(first, 1);
+
         let mixed = [post("d-1", "alice"), post("d-2", "bob"), post("d-3", "bob")];
         let settle = Settle::new(&registration, &token, &workspace, &mixed);
         let mut delays = core.channel_retry_delays(&settle);
         delays.sort_by(f64::total_cmp);
         assert_eq!(delays, [3.0, 6.0]);
-        let second = core.delivery_state().retries.get("d-1").unwrap().failures;
-        assert_eq!(second, 2);
     }
 }
 
