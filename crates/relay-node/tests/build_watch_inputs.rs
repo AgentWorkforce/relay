@@ -99,7 +99,26 @@ fn stamped<'a>(output: &'a str, name: &str) -> &'a str {
         .unwrap()
 }
 
+/// Cargo reruns a build script for an environment change only when the
+/// script names the variable. Without these lines a warm target directory
+/// keeps the previous release's version.
+fn assert_environment_watches(output: &str) {
+    for name in [
+        "AGENT_RELAY_PROBE_VERSION",
+        "AGENT_RELAY_PROBE_BASE_VERSION",
+        "AGENT_RELAY_PROBE_CHANGELOG",
+        "AGENT_RELAY_PROBE_GIT_DIR",
+    ] {
+        let line = format!("cargo:rerun-if-env-changed={name}");
+        assert!(
+            output.lines().any(|found| found == line),
+            "{name} must still invalidate build identity"
+        );
+    }
+}
+
 fn assert_git_watches(output: &str, repo: &Path, runner: &Path, attached: bool) {
+    assert_environment_watches(output);
     let paths: Vec<_> = output
         .lines()
         .filter_map(|line| line.strip_prefix("cargo:rerun-if-changed="))
