@@ -40,6 +40,13 @@ pub(super) async fn surfaces(
         &core.config.app_data_dir,
         core.plugins.processes.clone(),
     );
+    // Read before the rows, as `cached_sessions_list` does: once it is false
+    // they hold the whole first pass. A session the pass has not reached may
+    // still be running.
+    let discovering = core
+        .session_snapshot
+        .discovering
+        .load(std::sync::atomic::Ordering::SeqCst);
     let rows: Vec<DiscoveredSession> = discovered_sessions(core)
         .into_iter()
         .filter(|s| s.target.kind.source() == source)
@@ -90,12 +97,6 @@ pub(super) async fn surfaces(
             },
         },
     };
-    // Read before the rows' use: a session the first pass has not reached
-    // may still be running.
-    let discovering = core
-        .session_snapshot
-        .discovering
-        .load(std::sync::atomic::Ordering::SeqCst);
     let focus = focus(core, &target, discovered.as_ref()).await;
     let row = discovered.clone();
     let spawner = core.plugins.spawner.clone();
