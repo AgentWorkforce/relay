@@ -93,6 +93,29 @@ Call `sessions.navigation` with `{"target":<target from sessions.list>}` on a co
 
 Request a fresh plan at click time. Refuse changes in the target, runtime, process or location. Never use a focus failure to trigger a resume, spawn or takeover. This operation is independent of Relay App's existing `sessions.open_plan` extension. The native UI still owns execution.
 
+## A session's surfaces in its harness
+
+`sessions.surfaces` with `{"source","session_id"}` returns the surfaces where a session can be reached in its own harness (its running window, the desktop app, the terminal, the web), so an app can draw "Go to session", "Resume in Claude", "Resume in Codex" or "Resume in the terminal" for every session, and say why a surface is unavailable instead of hiding it. It is read-only like `sessions.navigation`, and the native app acts.
+
+Each harness answers through its surface facet (`harness::surface::SurfaceFacet`). The facet lives in the harness's own module under [`harness/surface/`](../src/relay/harness/surface.rs) (`surface::codex`, `surface::claude`), is built on the computer's `HarnessContext` like the adapter, and is named on the harness's `BUILTINS` line with `Registration::surface`. Given what discovery knows of the session (`SurfaceSession`: target, folder, whether it runs, holder, host), the facet returns a `SurfacePlan` of plain data. It reads the harness's own files and databases, but never focuses a window, opens a link or starts a command:
+
+* `app`: a deep link into the harness's desktop app;
+* `terminal`: the resume command, as `argv` (the executable's absolute path first), working folder and only the variables that pick the harness's home and store (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CODEX_SQLITE_HOME`, `GROK_HOME`, OpenCode's `XDG_DATA_HOME`);
+* `web`: the page of a cloud session.
+
+Each is `None` when the harness has no such surface, or a `Route` that is available or refused with a reason. The core adds the rest without naming a harness. A `focus` surface comes from the focus plan of a running session. It refuses `terminal` with `not_installed` when the adapter's `detect()`, as spawning reports it, reads `Installed::No`; `Installed::Unusable` describes limits on headless spawning, which a person's own terminal does not have. A session its harness places elsewhere (`remote`) reports `running: null`. Labels come from the `Descriptor` (`Resume in Codex`). A catalog that keeps nothing to resume names a static facet instead, such as `surface::NoResume` for Hermes and OpenClaw. Linked extensions have no surface facet yet.
+
+| Harness | App link | Terminal | Refuses |
+|---|---|---|---|
+| Claude (verified on Claude.app 5.1231.2, CLI 2.1.321) | `claude://code/continue?session=<local id>` for an unarchived Claude.app record, else `claude://resume?session=<uuid>` | `claude --resume <uuid>` in the session's folder (discovery's, else its transcript's `cwd`), with `CLAUDE_CONFIG_DIR` naming the login that holds the transcript unless it is `~/.claude` | `in_use` while a process holds it, `ended` without a transcript, `remote` with the claude.ai page for a web session, `no_resume` for a Claude app chat |
+| Codex (verified on desktop 26.1103.60933, CLI 0.167.0) | `codex://threads/<uuid>`, for a thread in the default home only (the app reads no other) | `codex resume <uuid>` with `CODEX_HOME` set to the shared home holding it and `CODEX_SQLITE_HOME` to its catalog's folder | `in_use` while it runs or a Codex process in its home holds it (a writer lock or `resume <uuid>`), `ended` when archived or deleted, `unknown` when no catalog can be read or the thread is unarchived in more than one home; the app link is `no_resume` for a thread in another home |
+| OpenCode (verified on 2.2.6) | none | `opencode -s <id>` in its folder, only once its database confirms a top-level, unarchived session (`-s` creates a missing one), with `XDG_DATA_HOME` when Relay reads another data home than the default | `in_use`, also while a TUI started before the plugin holds it, `ended`, `no_resume` for a subagent session, `unknown` without the database |
+| Grok (no version verified) | none | `grok --resume <uuid>` in its folder (discovery's, else the one its saved summary names), only when Grok's store holds its `summary.json`, with `GROK_HOME` unless it is `~/.grok` | `in_use`, `no_resume` for a subagent session, `ended`, `unknown` without a folder |
+| Devin | none | none | `remote` for Devin Cloud, `no_resume` locally |
+| Hermes, OpenClaw | none | none | `no_resume` |
+
+Capy, Cursor Cloud and Replicas sessions read `remote`. A session this computer does not hold, which the workspace roster places on another desktop, reads `other_computer`, with that computer named in `detail` when the roster has its name. A session nothing resolves falls back to `unknown`; one its harness still knows, such as an archived Codex thread, reads what the harness says (`ended`). Recheck at click time: a link or command is a point-in-time hint, and a session may have started running since.
+
 ## Existing external mechanisms
 
 The earlier linked example and optional reports are retained for compatibility. Extending or distributing third-party plugins is deferred. Neither mechanism grants access to built-in navigation.

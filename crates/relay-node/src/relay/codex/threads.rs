@@ -454,6 +454,27 @@ pub fn contains_unarchived(config: &CodexConfig, id: &str) -> Option<bool> {
     })
 }
 
+/// Whether this exact thread has an archived catalog row: `None` when the
+/// catalog cannot be read. The pair to [`contains_unarchived`] for telling
+/// an archived thread from a deleted one.
+pub fn contains_archived(config: &CodexConfig, id: &str) -> Option<bool> {
+    if !crate::relay::store::is_uuid(id) {
+        return Some(false);
+    }
+    with_connection(config, Duration::from_secs(2), |connection| {
+        let columns = columns(connection)?;
+        if !["id", "archived"]
+            .iter()
+            .all(|column| columns.contains(*column))
+        {
+            return None;
+        }
+        connection
+            .query_row(&exists_sql(true), [id], |row| row.get(0))
+            .ok()
+    })
+}
+
 /// Those of `ids` with an unarchived catalog row, read over one connection
 /// ([`contains_unarchived`] for many): `None` when the catalog, or any one
 /// id's row, cannot be read, so a caller proving that a thread is in one

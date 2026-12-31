@@ -105,6 +105,29 @@ pub enum SessionKind {
 }
 
 impl SessionKind {
+    /// Every kind, in declaration order.
+    pub const ALL: &'static [SessionKind] = &[
+        SessionKind::External,
+        SessionKind::Droid,
+        SessionKind::Pi,
+        SessionKind::Omp,
+        SessionKind::Codex,
+        SessionKind::ClaudeTerminal,
+        SessionKind::ClaudeCloud,
+        SessionKind::Grok,
+        SessionKind::GrokOpen,
+        SessionKind::OpenCode,
+        SessionKind::MuseOpen,
+        SessionKind::OpenCodeOpen,
+        SessionKind::Devin,
+        SessionKind::CursorCli,
+        SessionKind::Copilot,
+        SessionKind::OpenClaw,
+        SessionKind::Hermes,
+        SessionKind::Antigravity,
+        SessionKind::Aside,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             SessionKind::External => "external",
@@ -184,5 +207,44 @@ impl Target {
             SessionKind::External | SessionKind::Pi | SessionKind::Omp | SessionKind::Aside => None,
             kind => Some(format!("{}:{}", kind.source(), self.id)),
         }
+    }
+}
+
+#[cfg(test)]
+mod all_tests {
+    use super::SessionKind;
+
+    /// `ALL` holds each kind once. The match makes adding a kind without
+    /// listing it here fail to compile.
+    #[test]
+    fn all_lists_every_kind_once() {
+        fn listed(kind: SessionKind) -> bool {
+            match kind {
+                SessionKind::External
+                | SessionKind::Droid
+                | SessionKind::Pi
+                | SessionKind::Omp
+                | SessionKind::Codex
+                | SessionKind::ClaudeTerminal
+                | SessionKind::ClaudeCloud
+                | SessionKind::Grok
+                | SessionKind::GrokOpen
+                | SessionKind::OpenCode
+                | SessionKind::MuseOpen
+                | SessionKind::OpenCodeOpen
+                | SessionKind::Devin
+                | SessionKind::CursorCli
+                | SessionKind::Copilot
+                | SessionKind::OpenClaw
+                | SessionKind::Hermes
+                | SessionKind::Antigravity
+                | SessionKind::Aside => SessionKind::ALL.contains(&kind),
+            }
+        }
+        let names: std::collections::HashSet<_> =
+            SessionKind::ALL.iter().map(|k| k.as_str()).collect();
+        assert_eq!(names.len(), SessionKind::ALL.len());
+        assert_eq!(SessionKind::ALL.len(), 19);
+        assert!(SessionKind::ALL.iter().all(|k| listed(*k)));
     }
 }

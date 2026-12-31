@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 mod discovery;
+mod surfaces;
 pub(crate) use discovery::PresentationSnapshot;
 
 /// Answers `method`, or `None` when this module has no such method, for a
@@ -109,6 +110,12 @@ pub async fn call_from(
                 } else {
                     SessionNavigation::unavailable()
                 })
+            })
+            .await,
+        ),
+        method::SessionsSurfaces::NAME => Some(
+            answer::<method::SessionsSurfaces, _>(raw, |params| async move {
+                surfaces::surfaces(core, params).await
             })
             .await,
         ),

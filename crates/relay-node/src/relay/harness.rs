@@ -38,6 +38,7 @@ pub mod relay_mcp;
 pub(crate) mod reports;
 pub(crate) mod runtime;
 pub mod sessions;
+pub mod surface;
 
 use crate::relay::claude::AgentEnvironment;
 use crate::relay::contract::transcript::{LocalTranscriptCursor, LocalTranscriptPage};
@@ -61,6 +62,8 @@ use std::sync::Arc;
 /// factory appear in spawn settings, wire capabilities or recovery.
 struct Registration {
     builtin: Option<Builtin>,
+    /// Where this catalog's sessions can be reached in their harness (`surface`).
+    surface: Option<surface::Surfaces>,
     sessions: &'static dyn runtime::BuiltinSessions,
     // Stable, independent ordering of the pre-existing public lists.
     scan: u8,
@@ -76,31 +79,50 @@ impl Registration {
     ) -> Self {
         Self {
             builtin,
+            surface: None,
             sessions,
             scan,
             display,
             messaging,
         }
     }
+
+    /// Names where this catalog's sessions can be reached (`surface::SurfaceFacet`).
+    const fn surface(mut self, surface: surface::Surfaces) -> Self {
+        self.surface = Some(surface);
+        self
+    }
 }
 
 /// Spawn order is declaration order. The final column gives the directory,
 /// sessions.list and transport orders. Ordering never establishes authority.
 static BUILTINS: &[Registration] = &[
-    Registration::new(codex::SESSIONS, Some(codex::BUILTIN), [1, 1, 2]),
-    Registration::new(claude::SESSIONS, Some(claude::BUILTIN), [2, 2, 1]),
-    Registration::new(&adapters::OPENCODE, Some(opencode::BUILTIN), [7, 6, 11]),
-    Registration::new(&adapters::GROK, Some(grok::BUILTIN), [4, 3, 10]),
+    Registration::new(codex::SESSIONS, Some(codex::BUILTIN), [1, 1, 2])
+        .surface(surface::Surfaces::Built(surface::codex::facet)),
+    Registration::new(claude::SESSIONS, Some(claude::BUILTIN), [2, 2, 1])
+        .surface(surface::Surfaces::Built(surface::claude::facet)),
+    Registration::new(&adapters::OPENCODE, Some(opencode::BUILTIN), [7, 6, 11])
+        .surface(surface::Surfaces::Built(surface::opencode::facet)),
+    Registration::new(&adapters::GROK, Some(grok::BUILTIN), [4, 3, 10])
+        .surface(surface::Surfaces::Built(surface::grok::facet)),
     Registration::new(&adapters::MUSE, Some(muse::BUILTIN), [5, 4, 12]),
-    Registration::new(&adapters::DEVIN, Some(devin::BUILTIN), [8, 7, 3]),
+    Registration::new(&adapters::DEVIN, Some(devin::BUILTIN), [8, 7, 3])
+        .surface(surface::Surfaces::Static(&surface::devin::FACET)),
     Registration::new(&adapters::DROID, Some(droid::BUILTIN), [9, 12, 5]),
     Registration::new(&adapters::ANTIGRAVITY, Some(agy::BUILTIN), [12, 13, 7]),
     Registration::new(&adapters::CURSOR, None, [10, 8, 4]),
     Registration::new(&adapters::COPILOT, None, [11, 9, 6]),
     Registration::new(&adapters::PI, None, [6, 5, 9]),
     Registration::new(&adapters::ASIDE, None, [13, 14, 8]),
-    Registration::new(&adapters::OPENCLAW, None, [14, 10, 13]),
-    Registration::new(&adapters::HERMES, None, [15, 11, 14]),
+    Registration::new(&adapters::OPENCLAW, None, [14, 10, 13]).surface(surface::Surfaces::Static(&surface::NoResume {
+        kinds: &[crate::relay::store::SessionKind::OpenClaw],
+        detail:
+            "OpenClaw gives each sender a session on its Gateway; there is no thread to reopen.",
+    })),
+    Registration::new(&adapters::HERMES, None, [15, 11, 14]).surface(surface::Surfaces::Static(&surface::NoResume {
+        kinds: &[crate::relay::store::SessionKind::Hermes],
+        detail: "Hermes gives each sender a session of its own; there is no thread to reopen.",
+    })),
 ];
 
 fn builtins() -> impl Iterator<Item = &'static Builtin> {
@@ -469,6 +491,40 @@ pub fn published() -> Vec<HarnessDescriptor> {
             billing: descriptor.billing,
         })
         .collect()
+}
+
+/// Where `session` can be reached: the answer of the first harness whose surface facet
+/// (its `BUILTINS` line's `Registration::surface`, built on `cx`) handles it,
+/// with `installed` telling whether that harness is installed here; `None`
+/// when no harness claims it. Blocking: a facet reads its harness's records.
+pub fn surface_answer(
+    cx: &HarnessContext,
+    session: &surface::SurfaceSession<'_>,
+    installed: &dyn Fn(HarnessId) -> Installed,
+) -> Option<surface::Answer> {
+    BUILTINS.iter().find_map(|entry| {
+        let facet = entry.surface.as_ref()?.facet(cx);
+        if !facet.handles(session.target) {
+            return None;
+        }
+        let descriptor = entry.builtin.as_ref().map(|builtin| builtin.descriptor);
+        Some(surface::Answer {
+            descriptor,
+            installed: descriptor.map(|d| installed(d.id)),
+            plan: facet.plan(session),
+        })
+    })
+}
+
+/// Builds every harness's facet once. Blocking: building one may read the
+/// harness's install.
+pub fn surface_facets(cx: &HarnessContext) -> surface::Facets {
+    surface::Facets::new(
+        BUILTINS
+            .iter()
+            .filter_map(|entry| entry.surface.as_ref().map(|surfaces| surfaces.facet(cx)))
+            .collect(),
+    )
 }
 
 /// The adapters of a computer, in order.

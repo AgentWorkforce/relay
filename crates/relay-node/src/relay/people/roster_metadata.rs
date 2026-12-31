@@ -50,7 +50,7 @@ pub(super) fn history_session_id(metadata: &Value) -> Option<String> {
 }
 
 /// Session kinds registered by a hosted provider rather than a desktop.
-pub(super) const REMOTE_SESSION_KINDS: [&str; 3] = ["capy", "cursor-cloud", "replicas"];
+pub(crate) const REMOTE_SESSION_KINDS: [&str; 3] = ["capy", "cursor-cloud", "replicas"];
 
 /// The harness a roster entry runs on. A desktop registration records its
 /// `session_kind`, as does Agent Relay Cloud for a Capy thread; a spawned

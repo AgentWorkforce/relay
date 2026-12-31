@@ -184,6 +184,7 @@ The Grok Build desktop app, Cursor CLI, Devin, Copilot and Antigravity receive l
 
 - **Status:** use `sessions.list` and read `work_status`. **In progress** can include an approval wait Relay cannot see. When evidence expires or is ambiguous, status falls back to **Unknown** unless another fresh source is available. A pending question can coexist with ongoing work.
 - **Focus:** use `sessions.navigation` to request a focus plan. The client must verify the exact terminal or app target before opening it. Relay never starts or resumes a session to satisfy a focus request.
+- **Surfaces in its harness:** use `sessions.surfaces` with the session's `source` and `session_id` to draw "Go to session", "Resume in Claude", "Resume in Codex" or "Resume in the terminal". Each surface says whether it is available and, when it is not, why (`remote`, `other_computer`, `not_installed`, `no_resume`, `ended`, `in_use` or `unknown`). Claude, Codex, OpenCode and Grok offer a resume command; Claude and Codex also offer an app link. Relay returns data only; the app runs the command or opens the link.
 - **Approvals:** only authorized callers can answer managed approval requests.
 - **Questions:** see [question escalation](question-escalation.md) for where questions go and how answers return.
 
