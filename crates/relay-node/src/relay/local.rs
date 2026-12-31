@@ -4637,6 +4637,33 @@ mod tests {
             injector.inject_registered(&pinned, "d-1", "m-1", "relay message do-not-log"),
             InjectOutcome::Waiting(_)
         ));
+        // A unified client may still be reconnecting to its shared leader.
+        // Missing socket proof alone must not settle the queued message.
+        {
+            let mut processes = world.table.processes.lock().unwrap();
+            let client = processes.get_mut(&tui).unwrap();
+            client.executable =
+                Some("/Users/me/.grok/downloads/agent-host-2.0.31-linux-x86_64".into());
+            client.arguments = vec!["grok".into(), "--leader".into()];
+        }
+        assert!(matches!(
+            injector.inject_registered(&pinned, "d-1", "m-1", "relay message do-not-log"),
+            InjectOutcome::Waiting(_)
+        ));
+        // A chat explicitly resumed without a leader cannot rebind. Refuse
+        // it so the queue can continue to other registered agents.
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&tui)
+            .unwrap()
+            .arguments = vec!["grok".into(), "--no-leader".into()];
+        assert!(matches!(
+            injector.inject_registered(&pinned, "d-1", "m-1", "relay message do-not-log"),
+            InjectOutcome::Refused(_)
+        ));
         // Grok no longer runs the session: nothing will rebind it.
         listing(false);
         assert!(matches!(

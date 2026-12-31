@@ -996,6 +996,41 @@ mod tests {
             ),
             None
         );
+        // Both a default and custom leader run. An equals-form option must
+        // select the custom leader for registration as well as discovery.
+        let custom = temp.path().join("custom.sock");
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&21)
+            .unwrap()
+            .arguments
+            .push(format!("--leader-socket={}", custom.display()));
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&30)
+            .unwrap()
+            .arguments
+            .push(format!("--leader-socket={}", custom.display()));
+        assert!(discover(&config, &table, 501, false, &|_| false)
+            .iter()
+            .any(|row| row.target.id == SESSION && row.live));
+        assert_eq!(attached_leader_socket(&table, 30), Some(custom.clone()));
+        assert_eq!(preferred_leader_socket(&table, 30), Some(custom));
+        // Conflicting socket options never silently select the default.
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&30)
+            .unwrap()
+            .arguments
+            .push(format!("--leader-socket={}", socket.display()));
+        assert_eq!(attached_leader_socket(&table, 30), None);
+        assert_eq!(preferred_leader_socket(&table, 30), None);
     }
 
     #[test]

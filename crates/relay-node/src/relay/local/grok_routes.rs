@@ -305,6 +305,10 @@ impl LocalInjector {
             .iter()
             .any(|session| {
                 session.session_id == session_id
+                    // Explicitly detached unified chats cannot regain a shared
+                    // leader without a restart, so queued delivery must settle.
+                    && !(crate::relay::grok::is_unified_client(&*self.table, session.pid)
+                        && self.table.arguments(session.pid).iter().any(|arg| arg == "--no-leader"))
                     && directory.is_none_or(|wanted| {
                         session.cwd.as_deref().is_some_and(|cwd| {
                             let recorded = Path::new(cwd);
@@ -506,7 +510,10 @@ impl LocalInjector {
                 "The registered Grok binding store is unavailable.".into(),
             );
         };
-        let authority = Arc::new(ExistingLeaderAuthority::new(self.table.clone()));
+        let authority = Arc::new(grok::AttachedClientAuthority::new(
+            self.table.clone(),
+            self.config.grok.clone(),
+        ));
         let outcome = enablement::deliver(
             &registry,
             &paths.journal,

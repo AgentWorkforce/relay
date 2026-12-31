@@ -21,7 +21,7 @@ use events::Event;
 use events::{decode_event, PromptEvidence};
 use proof::leader_proves;
 pub(crate) use proof::verify_title_binding;
-pub(crate) use sockets::{leader_socket_paths, socket_for_client};
+pub(crate) use sockets::{explicit_socket, leader_socket_paths, socket_for_client};
 
 #[cfg(unix)]
 use super::platform::UnixStream;
@@ -113,6 +113,47 @@ impl Authority for ExistingLeaderAuthority {
             && leader_proves(&*self.processes, binding, true, |marker| {
                 marker.is_none() && binding.credential_reference == existing_reference(binding)
             })
+    }
+}
+
+/// Delivery must prove both the leader and the open client's current route.
+/// The ACP transport repeats this check after load, immediately before prompt.
+pub(crate) struct AttachedClientAuthority {
+    leader: ExistingLeaderAuthority,
+    config: crate::relay::grok::GrokConfig,
+}
+
+impl AttachedClientAuthority {
+    pub(crate) fn new(
+        processes: Arc<dyn ProcessTable>,
+        config: crate::relay::grok::GrokConfig,
+    ) -> Self {
+        Self {
+            leader: ExistingLeaderAuthority::new(processes),
+            config,
+        }
+    }
+}
+
+impl Authority for AttachedClientAuthority {
+    fn verify(&self, binding: &Binding) -> bool {
+        let table = &*self.leader.processes;
+        self.leader.verify(binding)
+            && !crate::relay::grok::unified_delivery_block(
+                &self.config,
+                table,
+                binding.owner_uid,
+                &binding.session_id,
+                &binding.socket_path,
+            )
+            && crate::relay::grok::paseo_delivery_block(
+                &self.config,
+                table,
+                binding.owner_uid,
+                &binding.session_id,
+                &binding.socket_path,
+            )
+            .is_none()
     }
 }
 
@@ -610,10 +651,69 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         assert!(ExistingLeaderAuthority::new(table.clone()).verify(&binding));
         assert_eq!(socket_for_client(&*table, client_pid), Some(socket));
 
+        let config = crate::relay::grok::GrokConfig {
+            home: home.to_path_buf(),
+        };
+        let registry = home.join("active_sessions.json");
+        let record = |pid| {
+            serde_json::json!([{
+                "session_id": binding.session_id, "pid": pid, "cwd": binding.cwd,
+            }])
+            .to_string()
+        };
+        fs::write(&registry, record(client_pid)).unwrap();
+        let authority = Arc::new(AttachedClientAuthority::new(table.clone(), config));
+        assert!(authority.verify(&binding));
+
         // The window fell back to a private daemon despite passing --leader.
+        let attached = client.clone();
         client.unix_sockets.connected_to = vec![home.join("private.sock")];
-        table.insert(client_pid, client);
+        table.insert(client_pid, client.clone());
         assert_eq!(socket_for_client(&*table, client_pid), None);
+        assert!(!authority.verify(&binding));
+
+        // Start loading through the correct leader, then move the active
+        // session to a detached client while ACP load is in flight. The
+        // production transport must recheck attachment before writing prompt.
+        table.insert(client_pid, attached);
+        table.insert(client_pid + 1, client);
+        let changed = home.join("changed.json");
+        fs::write(&changed, record(client_pid + 1)).unwrap();
+        let script_binding = fake_grok(home, 0, 1);
+        let script = fs::read_to_string(&script_binding.executable)
+            .unwrap()
+            .replace(
+                "read -r load\n",
+                &format!(
+                    "read -r load\ncp '{}' '{}'\n",
+                    changed.display(),
+                    registry.display()
+                ),
+            );
+        let marker = home.join("prompt-written");
+        fs::write(
+            &binding.executable,
+            format!(
+                "{script}if read -r prompt; then touch '{}'; fi\n",
+                marker.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&binding.executable, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(authority.verify(&binding));
+        let transport = SystemAcpTransport::new(authority);
+        assert_eq!(
+            transport.prompt(&binding, "test message", Duration::from_secs(5)),
+            Outcome::Refused(Failure::IdentityMismatch)
+        );
+        assert_eq!(
+            fs::read_to_string(&registry).unwrap(),
+            record(client_pid + 1)
+        );
+        assert!(
+            !marker.exists(),
+            "the detached client's old leader must receive no prompt"
+        );
     }
 
     #[test]

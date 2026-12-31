@@ -30,7 +30,7 @@ pub(crate) fn attached_leader_socket(table: &dyn ProcessTable, pid: i32) -> Opti
 }
 
 /// The socket registration prefers for a Grok client already listed as
-/// deliverable: the first `--leader-socket` in its argv, else `leader.sock`
+/// deliverable: one valid `--leader-socket` in its argv, else `leader.sock`
 /// in its own Grok home. `--no-leader` does not change this. A Paseo client
 /// started that way is left out of `open_sessions` before this is asked, so
 /// a TUI that passes the flag still prefers its own home.
@@ -38,12 +38,10 @@ pub(crate) fn preferred_leader_socket(table: &dyn ProcessTable, pid: i32) -> Opt
     if is_unified_client(table, pid) {
         return attached_leader_socket(table, pid);
     }
-    let arguments = table.arguments(pid);
-    let named = arguments
-        .windows(2)
-        .find(|pair| pair[0] == "--leader-socket")
-        .map(|pair| PathBuf::from(&pair[1]));
-    named.or_else(|| crate::relay::existing_session::grok::default_leader_socket(table, pid))
+    use crate::relay::existing_session::grok::{default_leader_socket, explicit_socket};
+    explicit_socket(&table.arguments(pid))
+        .ok()?
+        .or_else(|| default_leader_socket(table, pid))
 }
 
 /// Whether a leader of `uid` is serving the socket `pid` is attached to.

@@ -4,7 +4,7 @@ use crate::relay::process::ProcessTable;
 use std::path::{Path, PathBuf};
 
 /// A malformed or repeated option must never fall back to a default socket.
-pub(super) fn explicit_socket(arguments: &[String]) -> Result<Option<PathBuf>, ()> {
+pub(crate) fn explicit_socket(arguments: &[String]) -> Result<Option<PathBuf>, ()> {
     let mut socket = None;
     for (index, argument) in arguments.iter().enumerate() {
         let value = if argument == "--leader-socket" {
