@@ -41,6 +41,12 @@ use std::time::Instant;
 
 pub trait Authority: Send + Sync {
     fn verify(&self, binding: &Binding) -> bool;
+    /// A transiently unreadable route must remain retryable before any prompt.
+    fn check_delivery(&self, binding: &Binding) -> Result<(), Outcome> {
+        self.verify(binding)
+            .then_some(())
+            .ok_or(Outcome::Refused(Failure::IdentityMismatch))
+    }
     /// Whether the bound leader process is positively gone or replaced, as
     /// opposed to failing a check for now. Only a dead binding may be
     /// replaced; an unproved live one is hidden and kept.
@@ -137,23 +143,30 @@ impl AttachedClientAuthority {
 
 impl Authority for AttachedClientAuthority {
     fn verify(&self, binding: &Binding) -> bool {
+        self.check_delivery(binding).is_ok()
+    }
+
+    fn check_delivery(&self, binding: &Binding) -> Result<(), Outcome> {
+        use crate::relay::grok::ClientAttachment;
         let table = &*self.leader.processes;
-        self.leader.verify(binding)
-            && !crate::relay::grok::unified_delivery_block(
-                &self.config,
-                table,
-                binding.owner_uid,
-                &binding.session_id,
-                &binding.socket_path,
-            )
-            && crate::relay::grok::paseo_delivery_block(
-                &self.config,
-                table,
-                binding.owner_uid,
-                &binding.session_id,
-                &binding.socket_path,
-            )
-            .is_none()
+        if !self.leader.verify(binding) {
+            return Err(Outcome::Refused(Failure::IdentityMismatch));
+        }
+        match crate::relay::grok::delivery_attachment(&self.config, table, binding) {
+            ClientAttachment::Detached => return Err(Outcome::Refused(Failure::IdentityMismatch)),
+            ClientAttachment::Unknown => return Err(Outcome::Retry(Failure::EndpointUnavailable)),
+            ClientAttachment::Attached => {}
+        }
+        crate::relay::grok::paseo_delivery_block(
+            &self.config,
+            table,
+            binding.owner_uid,
+            &binding.session_id,
+            &binding.socket_path,
+        )
+        .is_none()
+        .then_some(())
+        .ok_or(Outcome::Refused(Failure::IdentityMismatch))
     }
 }
 
@@ -628,7 +641,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
                 arguments: ["agent-host", "agent", "leader"].map(String::from).to_vec(),
                 environment: environment.clone(),
                 unix_sockets: UnixSocketPaths {
-                    listening: vec![socket.clone()],
+                    listening: vec![socket.clone(), socket.clone()],
                     ..UnixSocketPaths::default()
                 },
                 ..FakeProcess::default()
@@ -665,12 +678,58 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         let authority = Arc::new(AttachedClientAuthority::new(table.clone(), config));
         assert!(authority.verify(&binding));
 
-        // The window fell back to a private daemon despite passing --leader.
+        // Read/parse failure is unknown, while a readable absent session keeps
+        // the existing behavior. Duplicate descriptors above name one route.
+        for invalid in ["{", "{}"] {
+            fs::write(&registry, invalid).unwrap();
+            assert_eq!(
+                authority.check_delivery(&binding),
+                Err(Outcome::Retry(Failure::EndpointUnavailable))
+            );
+        }
+        fs::rename(&registry, home.join("saved-registry.json")).unwrap();
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        fs::write(&registry, "[]").unwrap();
+        assert!(authority.verify(&binding));
+        fs::write(&registry, record(client_pid)).unwrap();
+
+        // An unavailable kernel route must not settle an unsent delivery.
+
         let attached = client.clone();
         client.unix_sockets.connected_to = vec![home.join("private.sock")];
         table.insert(client_pid, client.clone());
         assert_eq!(socket_for_client(&*table, client_pid), None);
-        assert!(!authority.verify(&binding));
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        // A different kernel-proved leader socket is a permanent mismatch.
+        let other_socket = home.join("other.sock.leader.sock");
+        let _other_listener = std::os::unix::net::UnixListener::bind(&other_socket).unwrap();
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&binding.leader_pid)
+            .unwrap()
+            .unix_sockets
+            .listening
+            .push(other_socket);
+        client.unix_sockets.connected_to = vec![home.join("other.sock")];
+        table.insert(client_pid, client.clone());
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+        client.arguments.push("--no-leader".into());
+        table.insert(client_pid, client.clone());
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
 
         // Start loading through the correct leader, then move the active
         // session to a detached client while ACP load is in flight. The
@@ -701,15 +760,23 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         .unwrap();
         fs::set_permissions(&binding.executable, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(authority.verify(&binding));
-        let transport = SystemAcpTransport::new(authority);
-        assert_eq!(
-            transport.prompt(&binding, "test message", Duration::from_secs(5)),
-            Outcome::Refused(Failure::IdentityMismatch)
-        );
-        assert_eq!(
-            fs::read_to_string(&registry).unwrap(),
-            record(client_pid + 1)
-        );
+        let transport = SystemAcpTransport::new(authority.clone());
+        for (next_registry, expected) in [
+            (
+                record(client_pid + 1),
+                Outcome::Refused(Failure::IdentityMismatch),
+            ),
+            ("{".into(), Outcome::Retry(Failure::EndpointUnavailable)),
+        ] {
+            fs::write(&registry, record(client_pid)).unwrap();
+            fs::write(&changed, &next_registry).unwrap();
+            assert!(authority.verify(&binding));
+            assert_eq!(
+                transport.prompt(&binding, "test message", Duration::from_secs(5)),
+                expected
+            );
+            assert_eq!(fs::read_to_string(&registry).unwrap(), next_registry);
+        }
         assert!(
             !marker.exists(),
             "the detached client's old leader must receive no prompt"

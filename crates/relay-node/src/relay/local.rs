@@ -4589,7 +4589,10 @@ mod tests {
         }
         let world = grok_world();
         let session = "01a0fe0c-8b26-7ec2-ad2f-bab882c091f4";
-        let binding = grok_binding(session);
+        let mut binding = grok_binding(session);
+        binding.executable = "/Users/me/.grok/downloads/agent-host-2.0.31-linux-x86_64".into();
+        binding.credential_reference =
+            crate::relay::existing_session::grok::existing_reference(&binding);
         // The leader the binding names was replaced: same pid, new start.
         world.table.insert(
             binding.leader_pid,
@@ -4650,6 +4653,12 @@ mod tests {
             injector.inject_registered(&pinned, "d-1", "m-1", "relay message do-not-log"),
             InjectOutcome::Waiting(_)
         ));
+        std::fs::write(grok_home.join("active_sessions.json"), "{").unwrap();
+        assert!(matches!(
+            injector.inject_registered(&pinned, "d-1", "m-1", "relay message do-not-log"),
+            InjectOutcome::Waiting(_)
+        ));
+        listing(true);
         // A chat explicitly resumed without a leader cannot rebind. Refuse
         // it so the queue can continue to other registered agents.
         world
@@ -5431,6 +5440,96 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             InjectOutcome::Delivered
         );
         assert_eq!(prompts_sent(&prompts), 3);
+    }
+
+    #[test]
+    fn grok_registration_rechecks_the_client_after_readback_before_storing() {
+        use crate::relay::process::UnixSocketPaths;
+        let mut world = grok_world();
+        world.sessions.config.uid = crate::relay::peer::current_uid();
+        let home = world.sessions.config.grok.home.clone();
+        let executable = home.join("downloads/agent-host-2.0.31-linux-x86_64");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, []).unwrap();
+        let session = "01a0fe0c-8b26-7ec2-ad2f-bab882c091f4";
+        let (_listener, binding) = open_grok_leader_running(&world, session, executable.clone());
+        let environment = HashMap::from([("GROK_HOME".into(), home.to_str().unwrap().into())]);
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&binding.leader_pid)
+            .unwrap()
+            .environment = environment.clone();
+        let client_pid = binding.leader_pid + 1;
+        world.table.insert(
+            client_pid,
+            FakeProcess {
+                uid: binding.owner_uid,
+                start: 901,
+                executable: Some(executable),
+                arguments: vec!["grok".into(), "--leader".into()],
+                environment,
+                unix_sockets: UnixSocketPaths {
+                    connected_to: vec![binding.socket_path.clone()],
+                    ..UnixSocketPaths::default()
+                },
+                ..FakeProcess::default()
+            },
+        );
+        std::fs::write(
+            home.join("active_sessions.json"),
+            serde_json::json!([
+                {"session_id": session, "pid": client_pid, "cwd": binding.cwd}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            grok_routes::session_leader_socket_of(&*world.table, client_pid),
+            Some(binding.socket_path)
+        );
+        let inspected = AtomicBool::new(false);
+        let inspect =
+            |_: &crate::relay::existing_session::Binding,
+             _: Arc<dyn crate::relay::existing_session::grok::Authority>| {
+                inspected.store(true, std::sync::atomic::Ordering::SeqCst);
+                world
+                    .table
+                    .processes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&client_pid)
+                    .unwrap()
+                    .arguments
+                    .push("--no-leader".into());
+                Ok(("grok-4.7".to_string(), "2.0.31".to_string()))
+            };
+        assert!(world
+            .sessions
+            .register_existing_with(open_leader_request(&world, session), &inspect)
+            .is_err());
+        let registry = enablement::Registry::open(&existing_grok_paths(&world).bindings).unwrap();
+        assert!(registry.stored(session).unwrap().is_none());
+        assert!(inspected.load(std::sync::atomic::Ordering::SeqCst));
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&client_pid)
+            .unwrap()
+            .arguments
+            .retain(|arg| arg != "--no-leader");
+        assert!(world
+            .sessions
+            .register_existing_with(open_leader_request(&world, session), &|_, _| Ok((
+                "grok-4.7".to_string(),
+                "2.0.31".to_string()
+            )),)
+            .is_ok());
+        assert!(registry.stored(session).unwrap().is_some());
     }
 
     #[test]

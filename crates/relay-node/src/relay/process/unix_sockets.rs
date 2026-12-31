@@ -17,12 +17,21 @@ fn unix_socket_paths_report_the_listener_and_the_connected_peer() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("daemon.sock");
     let listener = UnixListener::bind(&path).unwrap();
+    let _duplicate_listener = listener.try_clone().unwrap();
     let client = UnixStream::connect(&path).unwrap();
     let _server = listener.accept().unwrap();
     let table = SystemProcesses::default();
     let pid = std::process::id() as i32;
     let paths = table.unix_socket_paths(pid);
-    assert!(paths.listening.contains(&path), "{paths:?}");
+    assert_eq!(
+        paths
+            .listening
+            .iter()
+            .filter(|found| *found == &path)
+            .count(),
+        1,
+        "{paths:?}"
+    );
     assert!(paths.connected_to.contains(&path), "{paths:?}");
     drop(client);
     assert!(!table.unix_socket_paths(pid).connected_to.contains(&path));

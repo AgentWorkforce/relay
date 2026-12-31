@@ -54,6 +54,8 @@ pub(crate) fn leader_socket_paths(
         .listening
         .into_iter()
         .filter(|path| default.as_ref() == Some(path) || is_daemon_leader(path))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect()
 }
 

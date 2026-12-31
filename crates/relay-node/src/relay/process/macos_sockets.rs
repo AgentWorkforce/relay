@@ -45,6 +45,10 @@ pub(super) fn paths(table: &dyn ProcessTable, pid: i32) -> UnixSocketPaths {
     if table.process(pid) != Some(process) {
         return UnixSocketPaths::default();
     }
+    paths.listening.sort();
+    paths.listening.dedup();
+    paths.connected_to.sort();
+    paths.connected_to.dedup();
     paths
 }
 

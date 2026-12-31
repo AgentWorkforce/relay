@@ -19,6 +19,8 @@
 //!
 //! Processes are read through a `ProcessTable`, so tests never start Grok.
 
+mod attachment;
+pub(crate) use attachment::{delivery_attachment, ClientAttachment};
 mod component;
 mod config_toml;
 mod paseo;
@@ -477,22 +479,6 @@ pub(crate) fn is_unified_client(table: &dyn ProcessTable, pid: i32) -> bool {
         .is_some_and(|path| crate::relay::process::unified_grok_version(&path).is_some())
 }
 
-pub(crate) fn unified_delivery_block(
-    config: &GrokConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-    session_id: &str,
-    socket: &Path,
-) -> bool {
-    active_sessions(config, table, uid)
-        .into_iter()
-        .any(|client| {
-            client.session_id == session_id
-                && is_unified_client(table, client.pid)
-                && attached_leader_socket(table, client.pid).as_deref() != Some(socket)
-        })
-}
-
 // Its fixtures assume Grok runs here, as it does only on Unix.
 #[cfg(test)]
 #[cfg(unix)]
@@ -509,13 +495,21 @@ mod tests {
         }
     }
 
+    fn install_legacy(settings: &GrokSettings) {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = settings.config.home.join("bin/grok");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, []).unwrap();
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn leader_mode_defaults_on_only_where_grok_has_no_choice_recorded() {
         let temp = tempfile::tempdir().unwrap();
         let settings = GrokSettings::new(&config(temp.path()));
         // Grok not installed: nothing to turn on.
         assert!(settings.default_on().is_empty());
-        std::fs::create_dir_all(temp.path().join(".grok")).unwrap();
+        install_legacy(&settings);
         assert_eq!(settings.default_on(), vec![SETTING]);
         let file = temp.path().join(".grok/config.toml");
         std::fs::write(&file, "[ui]\ntheme = \"dark\"\n").unwrap();
@@ -1371,7 +1365,7 @@ mod tests {
         let settings = GrokSettings::new(&config(temp.path()));
         assert!(settings.get().is_empty());
         assert_eq!(settings.set("direct_delivery", &Value::Bool(true)), None);
-        std::fs::create_dir_all(&settings.config.home).unwrap();
+        install_legacy(&settings);
         assert_eq!(settings.get()[SETTING], Value::Bool(false));
         assert_eq!(
             settings.set(SETTING, &Value::String("yes".into())),
@@ -1412,7 +1406,7 @@ mod tests {
     fn an_ambiguous_config_is_left_alone() {
         let temp = tempfile::tempdir().unwrap();
         let settings = GrokSettings::new(&config(temp.path()));
-        std::fs::create_dir_all(&settings.config.home).unwrap();
+        install_legacy(&settings);
         let text = "[cli]\nuse_leader = true\n[ui]\n[cli]\n";
         std::fs::write(settings.config.config_file(), text).unwrap();
         assert!(!settings.leader_enabled());
