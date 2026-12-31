@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import * as tar from 'tar';
 import type { RunWorkflowResponse } from './types.js';
 
 const s3SendMock = vi.hoisted(() => vi.fn());
@@ -257,6 +258,68 @@ describe('parseWorkflowPaths', () => {
         pushBase: 'develop',
         pushPrBody: 'Custom body',
       },
+    ]);
+  });
+
+  it('keeps escaped YAML quotes in a path and PR body before a trailing comment', () => {
+    const paths = parseWorkflowPaths(
+      String.raw`paths:
+  - name: docs
+    path: '../team''s repo' # local checkout
+    pushPrBody: "Fix \"example #42\" today" # note`,
+      'yaml'
+    );
+
+    expect(paths).toEqual([{ name: 'docs', path: "../team's repo", pushPrBody: 'Fix "example #42" today' }]);
+  });
+
+  it('keeps escaped TypeScript quotes and backslashes in path declarations', () => {
+    const paths = parseWorkflowPaths(
+      String.raw`workflow('docs').paths([
+        { name: 'docs', path: '..\\team\'s repo', pushPrBody: "Fix \"example\" today" }
+      ])`,
+      'ts'
+    );
+
+    expect(paths).toEqual([{ name: 'docs', path: "..\\team's repo", pushPrBody: 'Fix "example" today' }]);
+  });
+
+  it('decodes either escaped quote inside a TypeScript string', () => {
+    const paths = parseWorkflowPaths(
+      String.raw`const cfg = { paths: [{ name: 'docs', path: "team\'s", pushPrBody: 'Fix \"docs\"' }] };`,
+      'ts'
+    );
+
+    expect(paths).toEqual([{ name: 'docs', path: "team's", pushPrBody: 'Fix "docs"' }]);
+  });
+
+  it('ignores path properties quoted in earlier TypeScript fields', () => {
+    const paths = parseWorkflowPaths(
+      String.raw`const cfg = { paths: [{
+        name: 'docs',
+        pushPrBody: "Show \"}]\" // path: 'other'",
+        path: /* local */ "real\\"
+      }] };`,
+      'ts'
+    );
+
+    expect(paths).toEqual([{ name: 'docs', path: 'real\\', pushPrBody: `Show "}]" // path: 'other'` }]);
+  });
+
+  it('does not sync path declarations inside TypeScript strings or templates', () => {
+    const paths = parseWorkflowPaths(
+      [
+        'const metadata = { paths: "[]" };',
+        "const items = [{ name: 'unrelated', path: '../unrelated' }];",
+        "const example = `workflow().paths([{ name: 'extra', path: '../extra' }])`;",
+        "workflow().paths([{ name: 'docs', path: '.',",
+        "  pushPrBody: \"Example paths: [{ name: 'demo', path: '../demo' }]\" }]);",
+      ].join('\n'),
+      'ts'
+    );
+
+    expect(paths).toEqual([
+      { name: 'docs', path: '.', pushPrBody: "Example paths: [{ name: 'demo', path: '../demo' }]" },
     ]);
   });
 
@@ -666,6 +729,73 @@ describe('runWorkflow code sync', () => {
       s3CodeKey: 'code.tar.gz',
     });
     expect((runBodies[0] as { paths?: unknown }).paths).toBeUndefined();
+  });
+
+  async function uploadedFiles(): Promise<Record<string, string>> {
+    const outDir = await mkdtemp(path.join(os.tmpdir(), 'cloud-uploaded-'));
+    try {
+      const archivePath = path.join(outDir, 'code.tar.gz');
+      await writeFile(archivePath, s3SendMock.mock.calls[0][0].input.Body);
+      const cwd = path.join(outDir, 'out');
+      await mkdir(cwd);
+      // The cloud worker also unpacks this archive with these safety options.
+      await tar.extract({ file: archivePath, cwd, strict: true, preservePaths: false });
+      const entries = await readdir(cwd, { recursive: true, withFileTypes: true });
+      const files = entries.filter((entry) => entry.isFile()).map((e) => path.join(e.parentPath, e.name));
+      return Object.fromEntries(
+        await Promise.all(
+          files.map(async (file) => {
+            const name = path.relative(cwd, file).split(path.sep).join('/');
+            return [name, await readFile(file, 'utf-8')] as const;
+          })
+        )
+      );
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  }
+
+  const LEGACY_WORKFLOW = [
+    'version: "1.0"',
+    'name: legacy',
+    'swarm:',
+    '  pattern: dag',
+    'agents: []',
+    'workflows: []',
+  ].join('\n');
+
+  it('uploads a readable archive without ignored files outside a git repo', async () => {
+    await mkdir('src');
+    await writeFile('src/index.txt', 'content\n');
+    await writeFile('.gitignore', 'ignored.txt\n');
+    await writeFile('ignored.txt', 'ignored\n');
+    const workflowPath = path.join(tmpRoot, 'workflow.yaml');
+    await writeFile(workflowPath, LEGACY_WORKFLOW);
+    mockPrepareAndRun([]);
+
+    await runWorkflow(workflowPath);
+
+    expect(await uploadedFiles()).toEqual({
+      '.gitignore': 'ignored.txt\n',
+      'src/index.txt': 'content\n',
+      'workflow.yaml': LEGACY_WORKFLOW,
+    });
+  });
+
+  it('uploads only tracked files when one was deleted from the working tree', async () => {
+    const workflowPath = path.join(tmpRoot, 'workflow.yaml');
+    await writeFile(workflowPath, LEGACY_WORKFLOW);
+    await writeFile('kept.txt', 'kept\n');
+    await writeFile('deleted.txt', 'deleted\n');
+    execFileSync('git', ['init', '-q']);
+    execFileSync('git', ['add', '.']);
+    await rm('deleted.txt');
+    await writeFile('untracked.txt', 'untracked\n');
+    mockPrepareAndRun([]);
+
+    await runWorkflow(workflowPath);
+
+    expect(await uploadedFiles()).toEqual({ 'kept.txt': 'kept\n', 'workflow.yaml': LEGACY_WORKFLOW });
   });
 
   it('reports the prepared run id before upload when supervising automation opts in', async () => {

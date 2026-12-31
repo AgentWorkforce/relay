@@ -59,6 +59,7 @@ const EXPECTED_PATHS: Record<ToolId, Record<InstallScope, string>> = {
   grok: { project: 'my-project/.grok/config.toml', global: 'home/.grok/config.toml' },
   pi: { project: 'my-project/.pi/mcp.json', global: 'home/.pi/agent/mcp.json' },
   devin: { project: 'my-project/.devin/mcp_config.json', global: 'home/.config/devin/mcp_config.json' },
+  cursor: { project: 'my-project/.cursor/mcp.json', global: 'home/.cursor/mcp.json' },
 };
 
 /** Unrelated content a person already has in each tool's config. */
@@ -134,7 +135,7 @@ describe('parseToolsFlag', () => {
   });
 
   it('rejects unknown and unsupported tools', () => {
-    expect(() => parseToolsFlag('claude,cursor')).toThrow(/Unknown tool for --tools: cursor/);
+    expect(() => parseToolsFlag('claude,windsurf')).toThrow(/Unknown tool for --tools: windsurf/);
     expect(() => parseToolsFlag('gemini,vscode')).toThrow(/Unknown tools/);
     expect(() => parseToolsFlag('all,claude')).toThrow(/cannot be combined/);
     expect(() => parseToolsFlag(' , ')).toThrow(/needs a value/);
@@ -180,13 +181,32 @@ describe.each(TOOL_IDS)('%s config writer', (id) => {
       const own =
         id === 'codex' || id === 'grok'
           ? '[mcp_servers.agent-relay]\ncommand = "npx"\nargs = ["agent-relay", "mcp"]\n'
-          : `${JSON.stringify({ [id === 'opencode' ? 'mcp' : 'mcpServers']: { 'agent-relay': { command: 'npx' } } }, null, 2)}\n`;
+          : `${JSON.stringify({ [id === 'opencode' ? 'mcp' : 'mcpServers']: { 'agent-relay': { command: id === 'opencode' ? ['npx', 'agent-relay', 'mcp'] : 'npx' } } }, null, 2)}\n`;
       fs.mkdirSync(path.dirname(file()), { recursive: true });
       fs.writeFileSync(file(), own);
 
-      expect(installTool(target(id), launch, op()).status).toBe('kept');
-      expect(uninstallTool(target(id), op()).status).toBe('kept');
+      expect(installTool(target(id), launch, op())).toMatchObject({
+        status: 'kept',
+        message: expect.stringContaining('saved temporary package command'),
+      });
+      expect(uninstallTool(target(id), op())).toMatchObject({
+        status: 'kept',
+        message: expect.stringContaining('saved temporary package command'),
+      });
       expect(read(file())).toBe(own);
+    });
+
+    it('replaces a saved npx entry that init owns with a warning', () => {
+      installTool(
+        target(id),
+        { command: 'npx', args: ['-y', 'agent-relay@18.23.0', 'mcp'], reason: 'old' },
+        op()
+      );
+      expect(installTool(target(id), launch, op())).toMatchObject({
+        status: 'updated',
+        message: expect.stringContaining('older saved temporary package'),
+      });
+      expect(read(file())).not.toContain('"npx"');
     });
 
     it('uninstall removes only its entry', () => {
@@ -207,6 +227,29 @@ describe.each(TOOL_IDS)('%s config writer', (id) => {
       expect(uninstallTool(target(id), op()).status).toBe('removed');
       expect(fs.existsSync(file())).toBe(false);
     });
+  });
+});
+
+describe('temporary package launchers', () => {
+  it.each([
+    ['bunx', ['agent-relay', 'mcp']],
+    ['npm', ['exec', 'agent-relay', '--', 'mcp']],
+    ['pnpm', ['dlx', 'agent-relay', 'mcp']],
+    ['yarn', ['dlx', 'agent-relay', 'mcp']],
+    ['cmd.exe', ['/c', 'bunx', 'agent-relay', 'mcp']],
+    ['cmd.exe', ['/c', 'npm', 'exec', 'agent-relay', '--', 'mcp']],
+  ])('warns about a hand-made %s MCP entry', (command, args) => {
+    const file = target('claude').configPath('project', ctx);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const own = JSON.stringify({ mcpServers: { 'agent-relay': { command, args } } });
+    fs.writeFileSync(file, own);
+    expect(installTool(target('claude'), launch, { ctx, scope: 'project', useToolCli: false })).toMatchObject(
+      {
+        status: 'kept',
+        message: expect.stringContaining('saved temporary package command'),
+      }
+    );
+    expect(read(file)).toBe(own);
   });
 });
 
@@ -243,6 +286,8 @@ describe('formats', () => {
   });
 
   it('writes Devin stdio servers with a transport', () => {
+    installTool(target('cursor'), launch, op('global'));
+    expect(fs.statSync(path.join(ctx.home, '.cursor', 'mcp.json')).mode & 0o777).toBe(0o600);
     installTool(target('devin'), launch, op('global'));
     const doc = JSON.parse(read(path.join(ctx.home, '.config', 'devin', 'mcp_config.json')));
     expect(doc.mcpServers['agent-relay']).toMatchObject({ transport: 'stdio', command: launch.command });
@@ -456,6 +501,42 @@ describe('resolveMcpLaunch', () => {
     }
   );
 
+  it.each(['project', 'global'] as const)(
+    'skips a project node_modules/.bin launcher at %s scope',
+    (scope) => {
+      const { script, bin } = npxRun();
+      const projectBin = path.join(ctx.projectRoot, 'node_modules', '.bin');
+      executable(path.join(projectBin, 'agent-relay'));
+      ctx.env = { PATH: [projectBin, bin].join(path.delimiter) };
+      expect(
+        resolveMcpLaunch({ ctx, scope, version: '15.0.0', execPath: '/usr/bin/node', script })
+      ).toMatchObject({
+        command: 'npx',
+        args: ['-y', 'agent-relay@15.0.0', 'mcp'],
+      });
+    }
+  );
+
+  it.each(['project', 'global'] as const)(
+    'skips a PATH symlink whose target is in the project at %s scope',
+    (scope) => {
+      const { script, bin } = npxRun();
+      const target = executable(
+        path.join(ctx.projectRoot, 'node_modules', 'agent-relay', 'dist', 'index.js')
+      );
+      const otherBin = path.join(root, 'other-bin');
+      fs.mkdirSync(otherBin);
+      fs.symlinkSync(target, path.join(otherBin, 'agent-relay'));
+      ctx.env = { PATH: [otherBin, bin].join(path.delimiter) };
+      expect(
+        resolveMcpLaunch({ ctx, scope, version: '15.0.0', execPath: '/usr/bin/node', script })
+      ).toMatchObject({
+        command: 'npx',
+        args: ['-y', 'agent-relay@15.0.0', 'mcp'],
+      });
+    }
+  );
+
   it('does not fall back to an installed launcher that is not on PATH from npx', () => {
     // It may be an old, unrelated install; npx pins the version that ran init.
     executable(path.join(ctx.home, '.agentworkforce', 'relay', 'bin', 'agent-relay'));
@@ -645,5 +726,13 @@ describe('Codex project trust', () => {
 });
 
 it('offers exactly the supported tools', () => {
-  expect(TOOL_TARGETS.map((t) => t.id)).toEqual(['claude', 'codex', 'opencode', 'grok', 'pi', 'devin']);
+  expect(TOOL_TARGETS.map((t) => t.id)).toEqual([
+    'claude',
+    'codex',
+    'opencode',
+    'grok',
+    'pi',
+    'devin',
+    'cursor',
+  ]);
 });

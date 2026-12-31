@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { describeError } from './describe-error.js';
 
 /** Where a skill is installed: into the current project or the user's home. */
 export type SkillScope = 'project' | 'global';
@@ -232,7 +233,7 @@ export function installSkill(opts: {
         label: target.label,
         path: filePath,
         status: 'failed',
-        error: err instanceof Error ? err.message : String(err),
+        error: describeError(err),
       };
     }
   });
@@ -253,24 +254,28 @@ export async function fetchSkill(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res: Response;
+  let text: string;
   try {
     res = await fetch(url, {
       headers: { accept: 'text/markdown, text/plain, */*' },
       signal: controller.signal,
     });
+    // fetch resolves at the headers. Keep the deadline active while reading the body.
+    text = res.ok ? await res.text() : '';
   } catch (err) {
     if (controller.signal.aborted) {
       throw new Error(`Timed out downloading skill from ${url} after ${timeoutMs}ms`);
     }
-    const message = err instanceof Error ? err.message : String(err);
+    const message = describeError(err);
     throw new Error(`Failed to reach ${url}: ${message}`);
   } finally {
     clearTimeout(timer);
   }
   if (!res.ok) {
+    // Release the unread stream without waiting on a stalled error response.
+    void res.body?.cancel().catch(() => undefined);
     throw new Error(`Failed to download skill from ${url} (HTTP ${res.status})`);
   }
-  const text = await res.text();
   if (!text.trim()) {
     throw new Error(`Skill at ${url} was empty`);
   }

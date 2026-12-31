@@ -27,7 +27,22 @@ cd my-project
 relay init
 ```
 
-In a terminal it asks four questions, the same way `npx skills add` does:
+It asks nothing. It starts a private server on this machine, connects every
+agent tool installed here, at global scope, and ends with what it chose and
+the flag that changes each choice:
+
+```
+Chosen without asking:
+  Server:  this machine (--hosted for agents on other machines, or --url and --key for your own server)
+  Tools:   claude, codex (the ones installed here; --tools to choose)
+  Scope:   global (--scope project for this project only)
+To choose each step yourself, run: relay init --interactive
+```
+
+### Choosing each step (`--interactive`)
+
+`relay init --interactive` (or `-i`) asks four questions in a terminal, the
+same way `npx skills add` does:
 
 ```
 ┌   relay init
@@ -65,8 +80,8 @@ In a terminal it asks four questions, the same way `npx skills add` does:
    machines can join. _My own server_ asks for your server's URL and workspace
    key (the key is typed hidden).
 2. **Which agents.** Relay finds the agent tools installed here and pre-checks
-   them. Supported: Claude Code, Codex, OpenCode, Grok CLI, Pi, and Devin (the
-   local CLI).
+   them. Supported: Claude Code, Codex, OpenCode, Grok CLI, Pi, Devin (the local
+   CLI), and Cursor (the editor and CLI).
 3. **Scope.** _Project_ configures only this folder (files you can commit).
    _Global_ configures every project on this machine.
 4. **Install.** Relay adds its MCP server (`agent-relay mcp`) to each tool, with
@@ -82,19 +97,22 @@ In a terminal it asks four questions, the same way `npx skills add` does:
 | Grok CLI    | `grok mcp add`                                  | `.grok/config.toml`      | `~/.grok/config.toml`              |
 | Pi          | `pi mcp add`                                    | `.pi/mcp.json`           | `~/.pi/agent/mcp.json`             |
 | Devin       | `devin mcp add`                                 | `.devin/mcp_config.json` | `~/.config/devin/mcp_config.json`  |
+| Cursor      | config file                                     | `.cursor/mcp.json`       | `~/.cursor/mcp.json`               |
 
-Project files name the server portably, since teammates share them:
-`agent-relay mcp` when `agent-relay` is on your PATH, otherwise
-`npx -y agent-relay@<version> mcp`. Global configs use the installed launcher's
-path. A temporary `npx` copy of the CLI is never written.
+When a lasting Relay launcher is on PATH, project files can use `agent-relay mcp`.
+Otherwise, init installs the exact CLI version under Relay's own folder and
+records absolute Node.js and CLI paths. Those paths belong to this machine:
+run `relay init` on every machine that uses a shared project file. Re-running
+init repairs the entry if Node.js has moved. Older saved `npx` entries that
+init owns are replaced; entries it did not add are left in place with a warning.
 
 Claude Code asks you to approve a project `.mcp.json` server the first time it
 opens the folder. Pi reads `.pi/mcp.json` only once you trust the project, which
 it asks about on first run. Codex reads `.codex/config.toml` only when that
 exact project (its git root) is trusted in `~/.codex/config.toml`; a trusted
-parent folder does not count, and `codex exec` never asks. In a terminal
-`relay init` offers to record that trust for you; with `--yes` it prints the
-lines to add instead.
+parent folder does not count, and `codex exec` never asks. With
+`--interactive`, `relay init` offers to record that trust for you; otherwise
+it prints the lines to add.
 
 In a git repository, `relay init` keeps `.agentworkforce/relay/` (which holds
 the project's workspace key) out of `git status` through `.git/info/exclude`;
@@ -109,19 +127,24 @@ active on this machine (for example one a fleet node uses), `relay init` leaves
 it active and says so; run `relay workspace switch <name>` to make the new one
 the default everywhere.
 
-### Without prompts
+The exception is the `local` workspace a solo `relay init` made. `relay init
+--hosted` and `relay init --key` replace it as the active workspace, have the
+core serve the new workspace, and move running sessions onto it, so teammates
+see your agents. If the desktop app (or a service) runs the core, `relay init`
+leaves it and the active workspace alone and prints the command that moves them.
 
-`relay init` asks nothing when stdin is not a terminal, or with `--yes`. It then
-uses this machine, the agent tools it detects, and project scope, unless flags
-say otherwise:
+### Flags
+
+Flags change the defaults; `relay init` still asks nothing (and behaves the
+same in CI or a pipe). `--yes` is accepted and changes nothing:
 
 ```bash
-relay init --tools claude,codex --scope project --yes
-relay init --hosted --tools all --scope global --yes
+relay init --tools claude,codex --scope project
+relay init --hosted --tools all
 relay init --url https://relay.example.com:8443 --key <workspace-key> --tools none
 ```
 
-`--tools` takes `claude`, `codex`, `opencode`, `grok`, `pi`, `devin`, `all`, or
+`--tools` takes `claude`, `codex`, `opencode`, `grok`, `pi`, `devin`, `cursor`, `all`, or
 `none`. `--scope` is `project` or `global`.
 
 To remove what `relay init` added, and nothing else:
@@ -150,16 +173,35 @@ second session of the same tool in the same folder gets a short suffix
 agent can still choose its own name with the `register_agent` tool, and
 `RELAY_AGENT_NAME` sets one for every session of a tool.
 
+For Orca on macOS or Windows, see [Codex in native Chat and terminal tabs](harnesses/orca.md)
+to check discovery and idle replies.
+
 ## Across machines (hosted)
 
-On the first machine, choose _Hosted_ in `relay init` (or run
-`relay init --hosted`). It creates a hosted workspace and prints one command.
-Run that command on each other machine, then `relay init` there to connect its
-agent tools:
+On the first machine, run `relay init --hosted`. It creates a hosted
+workspace, named after you and the folder unless you pass `--name`, and prints
+one command. On each other machine, start it from a new empty folder or a
+project you trust; it needs only Node.js. Then use the installed command in
+the target project to join the workspace and connect that machine's agent tools:
 
 ```bash
-relay workspace join <name> <key>
+npx -y agent-relay@next init --url https://armadillo.agentrelay.com --key '<key>'
 ```
+
+`npx` can use packages and npm settings from the current project before Relay starts.
+Install a lasting command with `npm install -g agent-relay@next`. Then switch to the target project and run the installed
+`agent-relay init --scope project --url https://armadillo.agentrelay.com --key '<key>'`
+there to repair that project's agent entries.
+
+With Relay installed, `relay init --url https://armadillo.agentrelay.com --key
+'<key>'` does the same. In Windows Command Prompt, leave out the quotes around
+the key.
+
+New hosted workspaces are on `https://armadillo.agentrelay.com`, and their keys
+are only ever sent there. `relay init --key '<key>'` without `--url` uses the server
+saved for the key, else armadillo for an `ar_ws_` key, else
+`https://cast.agentrelay.com`. Workspaces already on `cast.agentrelay.com` keep
+working there, and nothing moves them.
 
 Treat the key like a password: anyone with it can join the workspace. The
 hosted service has a free tier, enough to try agents across machines.
@@ -180,9 +222,8 @@ a private certificate authority, set `NODE_EXTRA_CA_CERTS` to its certificate
 file, and keep it set for every `relay` command (for example in your shell
 profile): the CLI does not save it.
 
-To run coding agents on a node (`agent-relay node up`) against your own server,
-follow the [self-hosting guide](self-hosting/README.md); nodes need extra
-setup today.
+`relay init` also starts the Agent Relay core against your own server; see
+the [self-hosting guide](self-hosting/README.md) for the details.
 
 ## The local server
 

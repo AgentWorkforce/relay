@@ -1,0 +1,25 @@
+[
+  {"name": "silent tool stays working across a long heartbeat gap", "steps": [
+    {"kind": "start", "workEpisodeId": "episode_a", "sequence": 1, "expectedRevision": 0, "outcome": "applied", "state": "working", "expectedReason": "thinking"},
+    {"kind": "activity", "workEpisodeId": "episode_a", "reason": "tool_running", "sequence": 2, "expectedRevision": 1, "outcome": "applied", "state": "working", "expectedReason": "tool_running"},
+    {"kind": "heartbeat", "workEpisodeId": "episode_a", "sequence": 3, "expectedRevision": 2, "outcome": "applied", "state": "working", "expectedReason": "tool_running"},
+    {"kind": "turn_finished", "workEpisodeId": "episode_a", "sequence": 4, "expectedRevision": 3, "outcome": "applied", "state": "idle", "expectedReason": "turn_finished"}
+  ]},
+  {"name": "approval survives turn completion and heartbeat", "steps": [
+    {"kind": "start", "workEpisodeId": "episode_a", "sequence": 1, "expectedRevision": 0, "outcome": "applied", "state": "working", "expectedReason": "thinking"},
+    {"kind": "wait", "workEpisodeId": "episode_a", "reason": "approval", "sequence": 2, "expectedRevision": 1, "outcome": "applied", "state": "needs_attention", "expectedReason": "approval"},
+    {"kind": "turn_finished", "workEpisodeId": "episode_a", "sequence": 3, "expectedRevision": 2, "outcome": "applied", "state": "needs_attention", "expectedReason": "approval"},
+    {"kind": "heartbeat", "workEpisodeId": "episode_a", "sequence": 4, "expectedRevision": 3, "outcome": "applied", "state": "needs_attention", "expectedReason": "approval"},
+    {"kind": "complete", "workEpisodeId": "episode_a", "reason": "completed", "sequence": 5, "expectedRevision": 4, "outcome": "invalid_transition", "state": "needs_attention", "expectedReason": "approval"},
+    {"kind": "resolve_dependency", "workEpisodeId": "episode_a", "sequence": 6, "expectedRevision": 4, "outcome": "applied", "state": "idle", "expectedReason": "dependencies_resolved"},
+    {"kind": "complete", "workEpisodeId": "episode_a", "reason": "completed", "sequence": 7, "expectedRevision": 5, "outcome": "applied", "state": "done", "expectedReason": "completed"}
+  ]},
+  {"name": "new episode rejects late completion and stale revisions", "steps": [
+    {"kind": "start", "workEpisodeId": "episode_a", "sequence": 1, "expectedRevision": 0, "outcome": "applied", "state": "working", "expectedReason": "thinking"},
+    {"kind": "complete", "workEpisodeId": "episode_a", "reason": "completed", "sequence": 2, "expectedRevision": 1, "outcome": "applied", "state": "done", "expectedReason": "completed"},
+    {"kind": "start", "workEpisodeId": "episode_b", "sequence": 3, "expectedRevision": 2, "outcome": "applied", "state": "working", "expectedReason": "thinking"},
+    {"kind": "complete", "workEpisodeId": "episode_a", "reason": "merged", "sequence": 4, "expectedRevision": 3, "outcome": "wrong_episode", "state": "working", "expectedReason": "thinking"},
+    {"kind": "activity", "workEpisodeId": "episode_b", "reason": "testing", "sequence": 5, "expectedRevision": 0, "outcome": "conflict", "state": "working", "expectedReason": "thinking"},
+    {"kind": "heartbeat", "workEpisodeId": "episode_b", "sequence": 1, "expectedRevision": 3, "outcome": "duplicate", "state": "working", "expectedReason": "thinking"}
+  ]}
+]

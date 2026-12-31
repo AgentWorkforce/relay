@@ -1,0 +1,10 @@
+{
+  "number": 2437,
+  "title": "fix(relay-node): recognize npm's native Claude Code binary",
+  "author": "agent-relay-code[bot]",
+  "mergedAt": "2026-12-14T21:52:18Z",
+  "mergeCommit": "52681c432d8cc39cbeb6f6897e2316317ab40c2a",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

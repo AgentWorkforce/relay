@@ -56,6 +56,15 @@ describe('workspace session persistence', () => {
     expect(env.RELAY_WORKSPACE_KEY).toBe('rk_live_alias');
   });
 
+  it('skips an unresolved workspace-key template before promoting a valid alias', () => {
+    const env = {
+      RELAY_WORKSPACE_KEY: '${RELAY_WORKSPACE_KEY}',
+      AGENT_RELAY_WORKSPACE_KEY: ' rk_live_alias ',
+    };
+    expect(promoteWorkspaceKeyEnvAlias(env)).toBe('rk_live_alias');
+    expect(env.RELAY_WORKSPACE_KEY).toBe('rk_live_alias');
+  });
+
   it('preserves the canonical workspace-key environment precedence', () => {
     const env = {
       RELAY_WORKSPACE_KEY: ' rk_live_canonical ',
@@ -86,6 +95,46 @@ describe('workspace session persistence', () => {
         'session-two': { key: 'rk_live_session_two' },
       },
     });
+  });
+
+  it('outside a project (the relay home) switches a named workspace machine-wide and pins nothing', () => {
+    const root = tempRoot();
+    const env = isolatedEnv(root);
+    const relayHome = env.AGENT_RELAY_HOME!;
+
+    const result = persistWorkspaceSession({
+      workspaceKey: 'rk_live_home',
+      name: 'home-ws',
+      projectDataDir: relayHome,
+      env,
+    });
+
+    expect(result).toEqual({ projectPinSkipped: true });
+    expect(fs.existsSync(path.join(relayHome, 'workspace-key.json'))).toBe(false);
+    expect(readWorkspaceStore(env).active).toBe('home-ws');
+    // A bare key only ever pins a project, so there it is refused.
+    expect(() =>
+      persistWorkspaceSession({ workspaceKey: 'rk_live_bare', projectDataDir: relayHome, env })
+    ).toThrow(/inside a project folder/);
+    expect(() =>
+      pinProjectWorkspaceSession({ workspaceKey: 'rk_live_bare', projectDataDir: relayHome, env })
+    ).toThrow(/Relay home/);
+    expect(fs.existsSync(path.join(relayHome, 'workspace-key.json'))).toBe(false);
+  });
+
+  it('ignores a pin an older version left in the relay home, so a switch from ~ takes effect', () => {
+    const root = tempRoot();
+    const env = isolatedEnv(root);
+    const relayHome = env.AGENT_RELAY_HOME!;
+    fs.mkdirSync(relayHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(relayHome, 'workspace-key.json'),
+      JSON.stringify({ workspaceKey: 'rk_live_stale' })
+    );
+
+    persistWorkspaceSession({ workspaceKey: 'rk_live_new', name: 'new-ws', projectDataDir: relayHome, env });
+
+    expect(resolveWorkspaceSessionKey({ projectDataDir: relayHome, env })).toBe('rk_live_new');
   });
 
   it('records the previous global workspace when a named session changes it', () => {

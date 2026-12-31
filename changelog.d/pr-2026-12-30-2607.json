@@ -1,0 +1,10 @@
+{
+  "number": 2607,
+  "title": "test(relay-node): run the Antigravity live checks on Linux",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-30T11:32:48Z",
+  "mergeCommit": "feb28b4a609983d1481e295b699bc92e4d8d25c1",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

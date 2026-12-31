@@ -1,0 +1,10 @@
+{
+  "number": 2532,
+  "title": "feat(relay-node): put Aside chats on the relay",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-30T16:41:08Z",
+  "mergeCommit": "f4b05af58c3a48b747eae6bbb36fb2e2f7a75d41",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

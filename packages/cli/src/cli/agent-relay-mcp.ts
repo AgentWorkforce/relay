@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { readSetting } from '@agent-relay/session';
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -36,7 +37,13 @@ import {
 import { z } from 'zod';
 import { declaredWorkforceMetadata } from './lib/registration-metadata.js';
 import { isBundledBunEntrypointPath } from './lib/agent-relay-mcp-command.js';
-import { guardCredentialOrigin } from './lib/relaycast-origin-binding.js';
+import { localEnvCredential, localEnvCredentialMatches, localEnvPair } from './lib/local-env.js';
+import { launchKeyMissing } from './lib/launch-key.js';
+import {
+  boundOrigin,
+  guardCredentialOrigin,
+  UNBOUND_CREDENTIAL_ORIGIN,
+} from './lib/relaycast-origin-binding.js';
 import { isAgentAlreadyExists, takeOverAgent } from './lib/agent-takeover.js';
 import { pickAvailableName, sessionBaseName } from './lib/mcp-session-name.js';
 import {
@@ -88,6 +95,7 @@ import type {
   SessionSetter,
   SessionState,
 } from './mcp/types.js';
+import { describeError } from './lib/describe-error.js';
 export type { AgentRelayMcpServerOptions } from './mcp/types.js';
 
 export const AGENT_RELAY_MCP_VERSION =
@@ -283,7 +291,7 @@ async function pollInvocation(
     } catch (error) {
       if (isInvocationAuthorizationError(error)) {
         throw new VerifiedSpawnError(
-          `Spawn confirmation could not be read after acceptance (${error instanceof Error ? error.message : String(error)}). The invocation may still be running; do not retry without checking it first. Invocation: ${current.invocationId}.`,
+          `Spawn confirmation could not be read after acceptance (${describeError(error)}). The invocation may still be running; do not retry without checking it first. Invocation: ${current.invocationId}.`,
           {
             code: 'spawn_unconfirmed',
             state: 'unconfirmed_may_be_running',
@@ -487,14 +495,11 @@ type RegisterAgentWithRebindArgs = {
 
 /** Return env var value, or undefined if missing / an unresolved ${...} template. */
 function resolveEnv(key: string): string | undefined {
-  const value = process.env[key]?.trim();
-  if (!value || isUnresolvedEnvTemplate(value)) return undefined;
-  return value;
-}
-
-/** Return whether an environment value is an unresolved `${...}` placeholder. */
-function isUnresolvedEnvTemplate(value: string): boolean {
-  return /^\$\{.+\}$/.test(value.trim());
+  const pair = localEnvPair('RELAY_BASE_URL');
+  const value =
+    process.env[key] ??
+    (key === 'RELAY_BASE_URL' ? pair?.address : localEnvCredential(key, 'RELAY_BASE_URL'));
+  return readSetting(value);
 }
 
 /**
@@ -1016,7 +1021,7 @@ async function verifyMetadataLanded(
       timeoutMs
     );
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
+    const detail = describeError(error);
     return {
       verified: false,
       warning: `Registered "${name}", but could not read the record back to confirm metadata landed: ${detail}`,
@@ -1024,8 +1029,7 @@ async function verifyMetadataLanded(
   }
 
   const record = agents.find((agent) => (agent as { name?: string } | null)?.name === name) as
-    | { metadata?: Record<string, unknown> }
-    | undefined;
+    { metadata?: Record<string, unknown> } | undefined;
 
   if (!record) {
     return {
@@ -1058,11 +1062,14 @@ function registerAgentRelayTools(
   getSession: () => SessionState,
   setSession: SessionSetter,
   baseUrl: string | undefined,
+  baseUrlSource: 'explicit' | 'project' | 'derived',
   strictAgentName: boolean | undefined,
   preferredAgentName: string | undefined,
   forcedAgentType: AgentType | undefined,
-  requestReplay: McpRequestReplay
+  requestReplay: McpRequestReplay,
+  recordWorkspaceOrigin: (key: string, baseUrl: string | undefined) => void
 ): void {
+  const createdWorkspaces = new Map<string, { server: string }>();
   // A retained spawn key belongs to the workspace and the identity it acts as.
   const spawnReplayScope = (as?: string): string => {
     const session = getSession();
@@ -1095,6 +1102,24 @@ function registerAgentRelayTools(
         throw new Error('Workspace created, but the response did not include a workspace key.');
       }
       const workspaceName = extractWorkspaceName(workspace, requestedName);
+      createdWorkspaces.set(workspaceKey, {
+        server: new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin,
+      });
+      try {
+        recordWorkspaceOrigin(workspaceKey, baseUrl);
+        // An embedded host may inject a failure, but cannot replace the
+        // issuer-binding check before this key becomes active or durable.
+        guardCredentialOrigin(workspaceKey, baseUrl, process.env, 'minted');
+      } catch (error) {
+        return jsonContent({
+          workspaceKey,
+          workspaceName,
+          baseUrl: baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN,
+          warning:
+            `Workspace created, but its server could not be recorded locally: ${describeError(error)}. ` +
+            'Keep the returned workspace key and server address; this session was not changed.',
+        });
+      }
 
       setSession({
         workspaceKey,
@@ -1111,7 +1136,7 @@ function registerAgentRelayTools(
           persistWorkspaceSession({ name: workspaceName, workspaceKey })
         );
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = describeError(error);
         persistenceWarning =
           `Workspace created, but its session could not be persisted locally: ${message}. ` +
           'Keep the returned workspace key and retry persistence before starting another session.';
@@ -1119,6 +1144,7 @@ function registerAgentRelayTools(
       return jsonContent({
         workspaceKey,
         workspaceName,
+        ...(persistenceWarning ? { baseUrl: baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN } : {}),
         ...(persistenceWarning ? { warning: persistenceWarning } : {}),
       });
     }
@@ -1132,7 +1158,7 @@ function registerAgentRelayTools(
         'Join this MCP session to an existing Agent Relay workspace using a shared workspace key. ' +
         'Returns a confirmation message stating whether the key was persisted for this project, and whether "register_agent" must be called to claim an identity in the newly joined workspace. The message also reports when joining dropped this project\'s enrolled Cloud fleet node, which happens when the key names a workspace that node does not belong to.',
       inputSchema: {
-        workspace_key: z.string().optional().describe('Workspace key starting with "rk_live_"'),
+        workspace_key: z.string().optional().describe('Workspace key starting with "rk_live_" or "ar_ws_"'),
         api_key: z.string().optional().describe('Deprecated alias for workspace_key'),
       },
       outputSchema: messageResult,
@@ -1148,8 +1174,31 @@ function registerAgentRelayTools(
       if (!key || typeof key !== 'string') {
         throw new Error('Workspace key is required.');
       }
-      if (!key.startsWith('rk_live_')) {
-        throw new Error('Workspace key must start with "rk_live_"');
+      if (!key.startsWith('rk_live_') && !key.startsWith('ar_ws_')) {
+        throw new Error('Workspace key must start with "rk_live_" or "ar_ws_"');
+      }
+      const sessionOrigin = new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin;
+      const created = createdWorkspaces.get(key);
+      const createdHere = created?.server === sessionOrigin;
+      if (baseUrlSource === 'project' && !createdHere && !localEnvCredentialMatches('RELAY_BASE_URL', key)) {
+        throw new Error(
+          'This session uses a project .env connection; only its matching workspace key can be set.'
+        );
+      }
+      if (createdHere) {
+        // The first recording attempt may have failed after the server made
+        // this key. Retry that binding before changing the active session.
+        recordWorkspaceOrigin(key, baseUrl);
+        guardCredentialOrigin(key, baseUrl, process.env, 'minted');
+      }
+      // This server's clients keep the URL it started with, so a key that
+      // belongs elsewhere is refused rather than sent to the wrong server.
+      const keyOrigin = boundOrigin(key);
+      if (keyOrigin && new URL(keyOrigin).origin !== sessionOrigin) {
+        throw new Error(
+          `This workspace key belongs to ${new URL(keyOrigin).origin}, but this MCP server is connected to ` +
+            `${sessionOrigin}. Restart it with RELAY_BASE_URL=${new URL(keyOrigin).origin}.`
+        );
       }
 
       const session = getSession();
@@ -1172,9 +1221,12 @@ function registerAgentRelayTools(
       try {
         // Joining a different workspace drops this project's enrolled fleet
         // node; surface that here instead of at the next `node up`.
+        // A retry may follow another process saving a different key under
+        // the created workspace's name. Re-pin this project without rewriting
+        // that machine-wide name or active workspace.
         clearedEnrollmentWarning = describeClearedEnrollment(persistWorkspaceSession({ workspaceKey: key }));
       } catch (error) {
-        const persistenceError = error instanceof Error ? error.message : String(error);
+        const persistenceError = describeError(error);
         persistenceWarning =
           `The workspace is active for this process, but its session could not be persisted locally: ` +
           `${persistenceError}. Retry persistence before restarting this MCP server.`;
@@ -1656,7 +1708,7 @@ function registerAgentRelayTools(
           requireWorkspaceKey(session);
           workspace = new AgentRelay({ workspaceKey: session.workspaceKey!, baseUrl });
         } catch (error) {
-          unavailable = error instanceof Error ? error.message : String(error);
+          unavailable = describeError(error);
         }
         const removal = workspace
           ? await waitForAgentRemoval({
@@ -1846,10 +1898,12 @@ export function createAgentRelayMcpServer(options: AgentRelayMcpServerOptions): 
     getSession,
     setSession,
     options.baseUrl,
+    options.baseUrlSource ?? 'explicit',
     options.strictAgentName,
     options.agentName,
     options.agentType,
-    requestReplay
+    requestReplay,
+    options.recordWorkspaceOrigin ?? (() => {})
   );
   registerAgentRelayActionTools(
     mcpServer,
@@ -1921,7 +1975,6 @@ export function createAgentRelayMcpServer(options: AgentRelayMcpServerOptions): 
   return mcpServer;
 }
 
-const RELAYCAST_HOSTED_ORIGIN = 'https://cast.agentrelay.com';
 /** Under Relaycast's 60s presence TTL, with room for one missed beat. */
 const SESSION_HEARTBEAT_MS = 25_000;
 
@@ -1942,7 +1995,7 @@ async function liveAgentNames(
 ): Promise<Set<string>> {
   const live = new Set<string>();
   try {
-    const response = await fetchImpl(new URL('/v1/agents/presence', baseUrl ?? RELAYCAST_HOSTED_ORIGIN), {
+    const response = await fetchImpl(new URL('/v1/agents/presence', baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN), {
       headers: { authorization: `Bearer ${workspaceKey}` },
       signal: AbortSignal.timeout(5_000),
     });
@@ -2035,7 +2088,7 @@ function installSessionAutoRegistration(
   const beat = (): void => {
     const token = ctx.getSession().agentToken;
     if (!token) return;
-    void fetchImpl(new URL('/v1/agents/heartbeat', ctx.baseUrl ?? RELAYCAST_HOSTED_ORIGIN), {
+    void fetchImpl(new URL('/v1/agents/heartbeat', ctx.baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN), {
       method: 'POST',
       headers: { authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(5_000),
@@ -2081,7 +2134,7 @@ function installSessionAutoRegistration(
     const token = ctx.getSession().agentToken;
     if (!token) return;
     ctx.getSession().wsBridge?.stop();
-    await fetchImpl(new URL('/v1/agents/disconnect', ctx.baseUrl ?? RELAYCAST_HOSTED_ORIGIN), {
+    await fetchImpl(new URL('/v1/agents/disconnect', ctx.baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN), {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: '{}',
@@ -2109,11 +2162,11 @@ function disconnectSessionOnExit(mcpServer: McpServer): void {
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(signal, shutdown);
 }
 
-/** Relaycast agent tokens are opaque `at_live_<hex>` literals. Anything else
+/** Relaycast agent tokens are opaque `at_live_<hex>` or `ar_ag_…` literals. Anything else
  * (for example a RelayAuth JWT carried in RELAY_AGENT_TOKEN by `relay on start`)
  * is not a valid Relaycast credential and must be replaced. */
 function isRelaycastAgentToken(token: string | undefined): token is string {
-  return typeof token === 'string' && token.startsWith('at_live_');
+  return typeof token === 'string' && (token.startsWith('at_live_') || token.startsWith('ar_ag_'));
 }
 
 export async function resolveStdioBootstrapOptions(
@@ -2190,18 +2243,14 @@ export async function startAgentRelayMcpStdio(options: AgentRelayMcpServerOption
 }
 
 export function optionsFromEnv(): AgentRelayMcpServerOptions {
+  const launchAddress = readSetting(process.env.RELAY_BASE_URL);
+  const missingLaunchKey = launchAddress ? launchKeyMissing(process.env) : undefined;
   let workspaceKey =
     resolveEnv('RELAY_WORKSPACE_KEY') ??
     resolveEnv('AGENT_RELAY_WORKSPACE_KEY') ??
     resolveEnv('RELAY_API_KEY');
   let resumedPersistedWorkspace = false;
-  const hasUnresolvedWorkspacePlaceholder = [
-    process.env.RELAY_WORKSPACE_KEY,
-    process.env.AGENT_RELAY_WORKSPACE_KEY,
-    process.env.RELAY_API_KEY,
-  ].some((value) => value !== undefined && isUnresolvedEnvTemplate(value));
-
-  if (!workspaceKey && !hasUnresolvedWorkspacePlaceholder) {
+  if (!workspaceKey && !missingLaunchKey) {
     try {
       workspaceKey = resolveWorkspaceSessionKey();
       resumedPersistedWorkspace = Boolean(workspaceKey);
@@ -2219,16 +2268,31 @@ export function optionsFromEnv(): AgentRelayMcpServerOptions {
   // a persisted project/store fallback must register into that workspace
   // instead of silently pairing it with a possibly stale ambient token.
   const agentToken = resumedPersistedWorkspace ? undefined : resolveEnv('RELAY_AGENT_TOKEN');
+  if (missingLaunchKey && !workspaceKey && !agentToken) {
+    throw new Error(`${missingLaunchKey} is set but empty or an unresolved placeholder.`);
+  }
   // The same rule as the CLI: a credential bound to a self-hosted or local
   // server (by `relay init`, `workspace join`, …) only ever goes back to it,
   // so the MCP server never sends it to the hosted default.
   const credential = workspaceKey ?? agentToken;
+  const pair = localEnvPair('RELAY_BASE_URL');
+  const projectAddressSelected =
+    credential !== undefined && pair !== undefined && Object.values(pair.credentials).includes(credential);
+  const requestedSource = projectAddressSelected ? 'project' : launchAddress ? 'explicit' : 'derived';
+  const requestedAddress = projectAddressSelected
+    ? pair?.address
+    : (launchAddress ?? (credential ? boundOrigin(credential) : undefined));
   const baseUrl = credential
-    ? guardCredentialOrigin(credential, resolveEnv('RELAY_BASE_URL'))
-    : resolveEnv('RELAY_BASE_URL');
+    ? guardCredentialOrigin(credential, requestedAddress, process.env, requestedSource)
+    : requestedAddress;
+  const baseUrlSource =
+    requestedSource === 'project' && baseUrl?.trim() !== requestedAddress?.trim()
+      ? 'derived'
+      : requestedSource;
   return {
     workspaceKey,
     baseUrl,
+    baseUrlSource,
     agentToken,
     agentName,
     agentType: normalizeAgentType(resolveEnv('RELAY_AGENT_TYPE')),
