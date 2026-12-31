@@ -1,0 +1,10 @@
+{
+  "number": 2564,
+  "title": "fix(relay-node): send a spawned agent's first-turn question instead of dropping it",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-25T10:34:25Z",
+  "mergeCommit": "e7516b9ee6d5c0781ef8bf46e6c557507274f1e3",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

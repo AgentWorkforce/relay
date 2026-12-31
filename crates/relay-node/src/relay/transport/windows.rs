@@ -330,16 +330,19 @@ impl AsyncWrite for Stream {
 /// The runtime blocking clients' pipes live on: one background worker, so
 /// a blocking call never starts or enters a runtime on its caller's thread
 /// (which may be inside another runtime) and still gets timeouts.
-fn runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("relay-pipe-client")
-            .enable_all()
-            .build()
-            .expect("start the pipe client runtime")
-    })
+fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("relay-pipe-client")
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.clone()))
 }
 
 /// Runs `work` on the pipe runtime and blocks this thread until it ends, as
@@ -348,7 +351,7 @@ fn run<T: Send + 'static>(
     work: impl Future<Output = io::Result<T>> + Send + 'static,
 ) -> io::Result<T> {
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    runtime().spawn(async move {
+    runtime()?.spawn(async move {
         let _ = sender.send(work.await);
     });
     receiver
@@ -446,13 +449,19 @@ impl BlockingStream {
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         let timeout = checked(timeout)?;
-        self.timeouts.lock().unwrap().read = timeout.map(Limit::After);
+        self.timeouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read = timeout.map(Limit::After);
         Ok(())
     }
 
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         let timeout = checked(timeout)?;
-        self.timeouts.lock().unwrap().write = timeout.map(Limit::After);
+        self.timeouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write = timeout.map(Limit::After);
         Ok(())
     }
 
@@ -468,7 +477,11 @@ impl BlockingStream {
             return Ok(0);
         }
         let pipe = self.pipe.clone();
-        let limit = self.timeouts.lock().unwrap().read;
+        let limit = self
+            .timeouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read;
         let capacity = buf.len();
         // A read that times out leaves nothing behind: data arriving later
         // waits in the pipe for the next read.
@@ -498,7 +511,11 @@ impl BlockingStream {
             return Ok(0);
         }
         let pipe = self.pipe.clone();
-        let limit = self.timeouts.lock().unwrap().write;
+        let limit = self
+            .timeouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write;
         let owned = buf.to_vec();
         run(async move {
             within(limit, async {

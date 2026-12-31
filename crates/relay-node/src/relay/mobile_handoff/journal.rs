@@ -1,11 +1,12 @@
 //! A durable, bounded native-input queue. Taking text is irreversible: a
 //! lost acknowledgement never makes it eligible for another submission.
 
+mod dispatch;
+mod storage;
+
 use super::Refusal;
-use crate::platform::fs::{create_private_dir, write_atomic};
-use crate::relay::store::random_uuid;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+pub(crate) use storage::{edit, edit_with_commit, Commit};
 
 const MAX_ENTRIES: usize = 256;
 const MAX_TEXT: usize = 96 * 1024;
@@ -374,147 +375,6 @@ impl Journal {
                 && matches!(entry.state, State::Queued { until } if until > now)
         })
     }
-
-    /// `poll_allowing` with teammates' messages allowed.
-    #[cfg(test)]
-    pub fn poll(&mut self, binding: &Binding, runtime: &Runtime, now: i64) -> Option<Action> {
-        self.poll_allowing(binding, runtime, true, now)
-    }
-
-    /// The next message for the session's plugin to submit. With
-    /// `teammates` off, a teammate's unsent message is cancelled instead of
-    /// handed over, so a setting turned off between queueing and polling
-    /// still holds.
-    pub fn poll_allowing(
-        &mut self,
-        binding: &Binding,
-        runtime: &Runtime,
-        teammates: bool,
-        now: i64,
-    ) -> Option<Action> {
-        if !teammates {
-            self.cancel_teammates();
-        }
-        if !self
-            .active
-            .iter()
-            .any(|active| active.binding.scope == binding.scope)
-            && self.active.len() >= MAX_ENTRIES
-        {
-            return None;
-        }
-        let entry = self.entries.iter_mut().find(|entry| {
-            entry.binding == *binding
-                && matches!(entry.state, State::Queued { .. } | State::Submitting { .. })
-        })?;
-        expire(entry, now);
-        if let State::Queued { until } = &mut entry.state {
-            // A verified installed mod can keep an idle-wait alive. An absent
-            // mod cannot leave a phone message queued forever.
-            if *until - now < LEASE_MS / 2 {
-                *until = now + LEASE_MS;
-            }
-        } else {
-            return None;
-        }
-        if !runtime.idle {
-            return None;
-        }
-        let lease_id = random_uuid();
-        let delivery_id = entry.delivery_id.clone();
-        let text = entry.text.clone();
-        let forward_answer = !entry.teammate;
-        entry.state = State::Submitting {
-            runtime: runtime.clone(),
-            lease: lease_id.clone(),
-            until: now + LEASE_MS,
-        };
-        if !self.active_runtime(binding, runtime) {
-            self.active
-                .retain(|active| active.binding.scope != binding.scope);
-            self.active.push(Active {
-                binding: binding.clone(),
-                runtime: runtime.clone(),
-                confirmed: false,
-                control_token: random_uuid(),
-            });
-        }
-        let control_token = self
-            .active
-            .iter()
-            .find(|active| active.binding == *binding)
-            .map(|active| active.control_token.clone())?;
-        Some(Action::Submit {
-            delivery_id,
-            lease_id,
-            control_token,
-            text,
-            forward_answer,
-        })
-    }
-
-    pub fn ack(
-        &mut self,
-        binding: &Binding,
-        runtime: &Runtime,
-        lease: &str,
-        started: bool,
-        now: i64,
-    ) -> Option<String> {
-        let entry = self.entries.iter_mut().find(|entry| {
-            entry.binding == *binding
-                && match &entry.state {
-                    State::Submitting {
-                        runtime: claimed,
-                        lease: key,
-                        ..
-                    } => {
-                        key == lease && (claimed.pid, claimed.start) == (runtime.pid, runtime.start)
-                    }
-                    _ => false,
-                }
-        })?;
-        expire(entry, now);
-        entry.state = match (&entry.state, started) {
-            (State::Submitting { .. }, true) => State::Started,
-            (State::Submitting { .. }, false) => State::Failed,
-            _ => return None,
-        };
-        entry.text.clear();
-        let delivery_id = entry.delivery_id.clone();
-        if started {
-            for active in &mut self.active {
-                if active.binding == *binding
-                    && (active.runtime.pid, active.runtime.start) == (runtime.pid, runtime.start)
-                {
-                    active.confirmed = true;
-                }
-            }
-        } else {
-            // Provisional control exists only so the first submission can
-            // ask for approval before its acknowledgement. A refusal ends
-            // that authority. A previously confirmed generation, however,
-            // still belongs to the earlier accepted turn.
-            self.active.retain(|active| {
-                active.binding != *binding
-                    || (active.runtime.pid, active.runtime.start) != (runtime.pid, runtime.start)
-                    || active.confirmed
-            });
-        }
-        Some(delivery_id)
-    }
-
-    /// Called only after this lease's authenticated failed acknowledgement.
-    /// It adds an explanation, never a second submission or retry path.
-    pub fn record_refusal(&mut self, delivery_id: &str, refusal: Refusal) {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.delivery_id == delivery_id && matches!(entry.state, State::Failed))
-        {
-            entry.refusal = Some(refusal);
-        }
-    }
 }
 
 fn cancel(entry: &mut Entry) {
@@ -546,62 +406,6 @@ fn outcome(entry: &Entry) -> Outcome {
         State::Unavailable => Outcome::Unavailable,
         _ => Outcome::Waiting,
     }
-}
-
-/// Cross-process lock and synced atomic replacement: no payload is returned
-/// unless its non-replayable lease reached disk first.
-pub(crate) fn edit<T>(
-    data: &Path,
-    action: impl FnOnce(&mut Journal) -> Result<T, String>,
-) -> Result<T, String> {
-    edit_with_commit(data, action, |_, commit| commit.write().map(Ok)).and_then(|result| result)
-}
-
-pub(crate) struct Commit<'a> {
-    path: &'a Path,
-    changed: Option<&'a [u8]>,
-}
-
-impl Commit<'_> {
-    pub(crate) fn write(self) -> Result<(), String> {
-        if let Some(bytes) = self.changed {
-            write_atomic(self.path, bytes)
-                .map_err(|_| "Could not save the mobile message queue.".to_string())?;
-        }
-        Ok(())
-    }
-}
-
-/// Gives the caller a prepared commit while the journal lock is held.
-/// The caller can deny it or commit under an additional admission lock.
-pub(crate) fn edit_with_commit<T, E>(
-    data: &Path,
-    action: impl FnOnce(&mut Journal) -> Result<T, String>,
-    save: impl FnOnce(&T, Commit<'_>) -> Result<Result<(), E>, String>,
-) -> Result<Result<T, E>, String> {
-    let directory = data.join("mobile-claude-handoff");
-    create_private_dir(&directory)
-        .map_err(|_| "Could not open the mobile message queue.".to_string())?;
-    let path = directory.join("queue.json");
-    let lock_path: PathBuf = directory.join("queue.lock");
-    let _lock = crate::platform::fs::lock_exclusive(&lock_path)
-        .map_err(|_| "Could not lock the mobile message queue.".to_string())?;
-    let mut journal = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|_| "The mobile message queue could not be read.".to_string())?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Journal::default(),
-        Err(_) => return Err("The mobile message queue could not be read.".into()),
-    };
-    let before = serde_json::to_vec(&journal)
-        .map_err(|_| "Could not encode the mobile message queue.".to_string())?;
-    let result = action(&mut journal)?;
-    let bytes = serde_json::to_vec(&journal)
-        .map_err(|_| "Could not encode the mobile message queue.".to_string())?;
-    let commit = Commit {
-        path: &path,
-        changed: (bytes != before).then_some(bytes.as_slice()),
-    };
-    Ok(save(&result, commit)?.map(|()| result))
 }
 
 #[cfg(test)]

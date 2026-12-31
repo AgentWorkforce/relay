@@ -5,12 +5,14 @@
 
 use super::*;
 use crate::relay::cloud_http::Answer;
-use crate::relay::cloud_session::{AgentOwner, CloudAccess, CloudAccount};
-use crate::relay::daemon::{Config, Plugins};
+use crate::relay::cloud_session::{AgentOwner, CloudAccess, CloudAccount, CloudError};
+use crate::relay::daemon::{Config, Core, Plugins};
 use crate::relay::delivery::DeliveryTiming;
 use crate::relay::paths::CorePaths;
 use crate::relay::push::PushTiming;
+use crate::relay::store::Registration;
 use futures_util::future::BoxFuture;
+use std::sync::Arc;
 
 const WS: &str = "cloud-workspace";
 const AGENT: &str = "agent_worker";

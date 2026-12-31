@@ -40,6 +40,10 @@ fn home_dir(state_dir: &Path, home: &Path) -> PathBuf {
     state_dir.join(HOMES_DIR).join(&digest[..32])
 }
 
+fn real_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.into())
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
@@ -64,7 +68,7 @@ pub struct HomeHooks {
 }
 
 impl HomeHooks {
-    pub fn new(
+    pub(crate) fn new(
         default_home: PathBuf,
         default: Arc<StopHookInbox>,
         state_dir: Option<PathBuf>,
@@ -78,13 +82,14 @@ impl HomeHooks {
     }
 
     /// The default home's inbox.
-    pub fn default_inbox(&self) -> &Arc<StopHookInbox> {
+    #[cfg(test)]
+    pub(crate) fn default_inbox(&self) -> &Arc<StopHookInbox> {
         &self.default
     }
 
     /// The inbox of the other Codex home `home` (by its watched path), made
     /// on first use: not ready until the hook is in that home.
-    pub fn inbox(&self, home: &Path) -> Arc<StopHookInbox> {
+    pub(crate) fn inbox(&self, home: &Path) -> Arc<StopHookInbox> {
         lock(&self.homes)
             .entry(home.to_path_buf())
             .or_insert_with(|| {
@@ -121,7 +126,7 @@ impl HomeHooks {
     /// refuses the call: a relative path, or a home that is not shared or
     /// not watched at all. The name is only the call's claim; the thread
     /// must still be proven in that home before anything is handed over.
-    pub fn for_claim(&self, claim: Option<&Path>) -> Option<Arc<StopHookInbox>> {
+    pub(crate) fn for_claim(&self, claim: Option<&Path>) -> Option<Arc<StopHookInbox>> {
         let Some(claim) = claim else {
             return Some(self.default.clone());
         };
@@ -157,7 +162,7 @@ impl CodexStopHookSettings {
     /// Also puts the hook in every other Codex home `homes` shares, each
     /// with its own inbox from `hooks`. Needs [`Self::with_state_dir`],
     /// which records the homes the hook was put in.
-    pub fn with_other_homes(mut self, homes: CodexHomes, hooks: Arc<HomeHooks>) -> Self {
+    pub(crate) fn with_other_homes(mut self, homes: CodexHomes, hooks: Arc<HomeHooks>) -> Self {
         self.others = Some(OtherHomes {
             homes,
             hooks,
@@ -190,6 +195,7 @@ impl CodexStopHookSettings {
             checked: AtomicBool::new(false),
             owns_alias: false,
             others: None,
+            mcp_server: self.mcp_server.clone(),
         }
     }
 
@@ -225,55 +231,75 @@ impl CodexStopHookSettings {
             tried.clear();
         }
         for home in &shared {
-            let folder = home_dir(state_dir, home);
-            let inbox = others.hooks.inbox(home);
-            // Its record must name it exactly, or it could not be taken out
-            // again: a path that is not Unicode gets no hook.
-            if home.to_str().is_none() {
-                inbox.set_ready(false);
-                continue;
-            }
-            let settings = self.in_home(home, inbox.clone(), folder.clone());
-            if !wanted {
-                inbox.set_ready(false);
-                if installed_in(&folder).is_some() {
-                    settings.take_out_of_home(&folder);
-                }
-                continue;
-            }
-            if !settings.applies() {
-                inbox.set_ready(false);
-                continue;
-            }
-            if tried.contains(home) && settings.current() {
-                continue;
-            }
-            tried.insert(home.clone());
-            // Recorded before anything is written, so a hook half put in is
-            // still taken out once the home is no longer shared.
-            if let Err(error) = record_installed(&folder, home) {
-                inbox.set_ready(false);
-                crate::relay::diagnostics::write(format_args!(
-                    "codex: hook not installed in {}: {error}",
-                    home.display()
-                ));
-                continue;
-            }
-            let outcome = settings.install();
-            if let Err(error) = &outcome {
-                crate::relay::diagnostics::write(format_args!(
-                    "codex: hook not installed in {}: {error}",
-                    home.display()
-                ));
-            }
-            inbox.set_ready(outcome.is_ok());
+            self.reconcile_shared_home(state_dir, others, home, wanted, &mut tried);
         }
-        // Homes the hook was put in that are no longer shared. While the
-        // hook is on, one that is the default home now, or another shared
-        // home by another path, is still in use: only its record goes. A
-        // distinct home whose `hooks.json` is one of theirs by a link keeps
-        // its record, and is taken out once that file is no longer in use.
-        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        self.prune_unshared_homes(state_dir, others, &shared, wanted);
+    }
+
+    fn reconcile_shared_home(
+        &self,
+        state_dir: &Path,
+        others: &OtherHomes,
+        home: &Path,
+        wanted: bool,
+        tried: &mut HashSet<PathBuf>,
+    ) {
+        let folder = home_dir(state_dir, home);
+        let inbox = others.hooks.inbox(home);
+        // Its record must name it exactly, or it could not be taken out
+        // again: a path that is not Unicode gets no hook.
+        if home.to_str().is_none() {
+            inbox.set_ready(false);
+            return;
+        }
+        let settings = self.in_home(home, inbox.clone(), folder.clone());
+        if !wanted {
+            inbox.set_ready(false);
+            if installed_in(&folder).is_some() {
+                settings.take_out_of_home(&folder);
+            }
+            return;
+        }
+        if !settings.applies() {
+            inbox.set_ready(false);
+            return;
+        }
+        if tried.contains(home) && settings.current() {
+            return;
+        }
+        tried.insert(home.to_path_buf());
+        // Recorded before anything is written, so a hook half put in is
+        // still taken out once the home is no longer shared.
+        if let Err(error) = record_installed(&folder, home) {
+            inbox.set_ready(false);
+            crate::relay::diagnostics::write(format_args!(
+                "codex: hook not installed in {}: {error}",
+                home.display()
+            ));
+            return;
+        }
+        let outcome = settings.install();
+        if let Err(error) = &outcome {
+            crate::relay::diagnostics::write(format_args!(
+                "codex: hook not installed in {}: {error}",
+                home.display()
+            ));
+        }
+        inbox.set_ready(outcome.is_ok());
+    }
+
+    /// Homes the hook was put in that are no longer shared. While the
+    /// hook is on, one that is the default home now, or another shared
+    /// home by another path, is still in use: only its record goes. A
+    /// distinct home whose `hooks.json` is one of theirs by a link keeps
+    /// its record, and is taken out once that file is no longer in use.
+    fn prune_unshared_homes(
+        &self,
+        state_dir: &Path,
+        others: &OtherHomes,
+        shared: &[PathBuf],
+        wanted: bool,
+    ) {
         let active: Vec<&Path> = if wanted {
             shared
                 .iter()
@@ -283,20 +309,20 @@ impl CodexStopHookSettings {
         } else {
             Vec::new()
         };
-        let in_use: Vec<PathBuf> = active.iter().map(|home| real(home)).collect();
+        let in_use: Vec<PathBuf> = active.iter().map(|home| real_path(home)).collect();
         let hooks_in_use: Vec<PathBuf> = active
             .iter()
-            .map(|home| real(&home.join("hooks.json")))
+            .map(|home| real_path(&home.join("hooks.json")))
             .collect();
         for (folder, home) in installed_homes(state_dir) {
             if shared.contains(&home) {
                 continue;
             }
-            if in_use.contains(&real(&home)) {
+            if in_use.contains(&real_path(&home)) {
                 forget_installed(&folder);
                 continue;
             }
-            if hooks_in_use.contains(&real(&home.join("hooks.json"))) {
+            if hooks_in_use.contains(&real_path(&home.join("hooks.json"))) {
                 continue;
             }
             let settings = self.in_home(&home, others.hooks.inbox(&home), folder.clone());

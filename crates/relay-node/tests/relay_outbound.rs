@@ -279,6 +279,105 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
     h.stop().await;
 }
 
+/// A renamed session asks with its alias's own id and token; its owner is
+/// still the one its registration was made for.
+#[tokio::test]
+async fn a_renamed_session_asks_owner_questions_only_as_its_registered_owner() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed149";
+    let chat = session(SessionKind::Copilot, sid, "/fixture/copilot-vscode");
+    h.sessions.0.lock().unwrap().push(chat.clone());
+    h.sessions.call_from(4500, chat.clone());
+    h.core
+        .register_session(&chat, Some("copilot-first"), None, false)
+        .await
+        .unwrap();
+    h.core
+        .register_session(&chat, Some("copilot-renamed"), None, false)
+        .await
+        .unwrap();
+    let alias = h.fake.agent("copilot-renamed").unwrap();
+    let path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        path,
+        Ok(json!({"request_id":"huq_copilot1","status":"pending"})),
+    );
+    let ask = json!({
+        "sessionId": sid, "relayEvent": "before", "toolName": "ask_user",
+        "toolArgs": {"question":
+            r#"ask_owner_question {"question":"Which scope?","severity":"urgent","idempotency_key":"scope"}"#},
+    });
+    let asked = || -> Vec<Value> {
+        let calls = cloud.calls.lock().unwrap();
+        calls
+            .iter()
+            .filter_map(|(_, called, body)| (called == path).then(|| body.clone().unwrap()))
+            .collect()
+    };
+
+    let _ = h.call(4500, "POST", "/copilot/hook", ask.clone()).await;
+    assert_eq!(asked().len(), 1);
+    assert_eq!(asked()[0]["agent_id"], alias.id);
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-owner".into());
+    let _ = h.call(4500, "POST", "/copilot/hook", ask).await;
+    assert_eq!(
+        asked().len(),
+        1,
+        "another person asked as the owner's agent"
+    );
+    h.stop().await;
+}
+
+/// An owner saved before their Cloud workspace was attached names no
+/// workspace. The same person may still ask; nobody else may.
+#[tokio::test]
+async fn an_owner_saved_without_a_workspace_can_still_ask_owner_questions() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    h.register(IN_CODEX, json!({"name":"test-codex","mcp":"none"}))
+        .await;
+    let agent = h.fake.agent("test-codex").unwrap();
+    let cloud_path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({"request_id": "huq_native01", "status": "pending", "severity": "normal"})),
+    );
+    let ask = "/owner/questions?severity=normal&idempotency_key=scope";
+    let saved = |user: &str, workspace: Option<&str>| {
+        h.core
+            .store
+            .update(|store| {
+                let owner = store.agent_owners.get_mut(&agent.id).unwrap();
+                owner.user_id = user.into();
+                owner.workspace_id = workspace.map(str::to_owned);
+            })
+            .unwrap();
+    };
+
+    saved("test-owner", None);
+    let result = h
+        .call_text(IN_CODEX, "POST", ask, "Which scope?")
+        .await
+        .unwrap();
+    assert_eq!(result["request_id"], "huq_native01");
+
+    for (user, workspace) in [
+        ("other-owner", None),
+        ("test-owner", Some("other-workspace")),
+    ] {
+        saved(user, workspace);
+        assert_eq!(
+            code(h.call_text(IN_CODEX, "POST", ask, "Which scope?").await),
+            (403, "owner_inbox_unavailable".into())
+        );
+    }
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn workspace_owner_questions_forward_only_the_retry_after_cloud_sent() {
     use agent_relay_node::relay::cloud_http::Answer;
@@ -1033,12 +1132,15 @@ async fn an_idle_connect_inbox_backs_off_and_a_delivery_or_send_makes_it_fast_ag
                 .is_some_and(|delivery| delivery.state == "acked")
     })
     .await;
+    // The waits start again from 0.1 s, and the first may be over by now: two
+    // more reads take up to 0.6 s. An inbox still idle would need almost 2 s.
     let after_delivery = reads();
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    assert!(
-        reads() >= after_delivery + 2,
-        "a delivery puts the inbox back on the fast poll"
-    );
+    eventually_for(
+        "a delivery to put the inbox back on the fast poll",
+        Duration::from_millis(1200),
+        || reads() >= after_delivery + 2,
+    )
+    .await;
 
     tokio::time::sleep(Duration::from_secs(3)).await;
     h.call_text(IN_CODEX, "POST", "/connect/send?to=connect-host", "Yes.")
@@ -3374,6 +3476,72 @@ async fn setup_status_names_a_renamed_session_as_whoami_does() {
 }
 
 #[tokio::test]
+async fn a_workspace_key_rotation_keeps_the_codex_join_link_and_sender() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("user-1"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud)).await;
+    let original = h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let renamed = h.register(IN_CODEX, json!({"name": "codex-renamed"})).await;
+    let old_agent = h.fake.agent("codex-api").unwrap();
+    let rotated = Secret::new("rk_live_rotated_fixture");
+    h.core.verify_workspace().await.unwrap();
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().key = rotated.clone())
+        .unwrap();
+    h.core.refresh_workspace().await;
+
+    let synced_address = h.core.store.read(|store| {
+        let registered = store.registration_named("codex-api").unwrap();
+        assert_eq!(registered.workspace_key.as_ref(), Some(&rotated));
+        assert_eq!(registered.agent_id, old_agent.id);
+        assert_eq!(store.tokens["codex-api"].expose(), old_agent.token);
+        assert_eq!(
+            store.owner_of(&registered.agent_id).unwrap().user_id,
+            "user-1"
+        );
+        // Desktop sync builds its identity row from this root registration.
+        registered.direct_address(&h.core.machine_prefix)
+    });
+    let status = h
+        .call(IN_CODEX, "GET", "/setup/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(status["session"]["link_address"], synced_address);
+    assert_eq!(original["address"], synced_address);
+    let hook = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/codex/stop-hook",
+            json!({"session_id": CODEX, "hook_event_name": "SessionStart"}),
+        )
+        .await
+        .unwrap();
+    let guidance = hook["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(guidance.contains(&format!("join_relay desktop_address=\"{synced_address}\"")));
+    let joined = h.register(IN_CODEX, json!({})).await;
+    assert_eq!(joined["already_registered"], true);
+    assert_eq!(joined["address"], renamed["address"]);
+    assert_eq!(status["session"]["address"], joined["address"]);
+    assert_ne!(joined["address"], synced_address);
+    let chat_registrations = h
+        .fake
+        .calls("POST", "/v1/agents")
+        .into_iter()
+        .filter(|call| {
+            matches!(
+                call.body["name"].as_str(),
+                Some("codex-api" | "codex-renamed")
+            )
+        })
+        .count();
+    assert_eq!(chat_registrations, 2);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_self_rename_keeps_the_mcp_it_declares() {
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
@@ -4437,6 +4605,20 @@ async fn whoami_names_the_caller_registered_or_not() {
         code(h.call(OUTSIDE, "GET", "/whoami", Value::Null).await),
         (403, "not_a_relay_session".into())
     );
+    h.stop().await;
+}
+
+/// A caller that several sessions may have started is looked up again, and
+/// named only by a later look.
+#[tokio::test]
+async fn a_contested_caller_is_named_once_only_one_session_can_have_started_it() {
+    let h = Harness::start().await;
+    let whoami = || h.call(IN_CODEX, "GET", "/whoami", Value::Null);
+    h.sessions.contest(IN_CODEX, 3);
+    assert_eq!(whoami().await.unwrap()["session_id"], CODEX);
+    // More than can be ruled out in the time there is.
+    h.sessions.contest(IN_CODEX, 1_000);
+    assert_eq!(code(whoami().await), (403, "not_a_relay_session".into()));
     h.stop().await;
 }
 
@@ -7419,6 +7601,24 @@ async fn a_renamed_gate_agent_sends_as_its_new_name() {
 // the session once and acknowledged over HTTP; nothing is ever deferred,
 // and a group DM the gate filtered never arrives.
 #[tokio::test]
+async fn a_gate_chat_waits_for_its_account_workspace_binding() {
+    let h = Harness::start_gate().await;
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().account_workspace_id = None)
+        .unwrap();
+    let error = h
+        .call(IN_CODEX, "POST", "/register", json!({"name": "codex-api"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 401);
+    assert_eq!(error.code, "not_signed_in");
+    assert!(h.fake.calls("POST", "/v1/register").is_empty());
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_gate_agent_goes_live_through_the_gate_and_acks_over_http() {
     let h = Harness::start_gate().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
@@ -7690,6 +7890,22 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
         };
         async move { harness.call_text(pid, "POST", &path, "hello").await }
     };
+    let reused = |pid: i32, token: String| {
+        let sessions = &h.sessions;
+        let send = &send;
+        async move {
+            let (entered, resume) = sessions.hold_caller(pid);
+            let (result, ()) = tokio::join!(send(pid, Some(token)), async {
+                tokio::task::spawn_blocking(move || entered.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                sessions.replace_process(pid);
+                resume.send(()).unwrap();
+            });
+            result
+        }
+    };
     // Without a token, or with a wrong one, the tool is nobody.
     assert_eq!(
         send(under_x, None).await.unwrap_err().code,
@@ -7711,6 +7927,11 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
     assert_eq!(sent["from"], "codex-api");
     let sent = send(under_x, Some(second.clone())).await.unwrap();
     assert_eq!(sent["from"], "codex-web");
+    // The token cannot name the process that got this pid during caller lookup.
+    assert_eq!(
+        reused(under_x, first.clone()).await.unwrap_err().code,
+        "not_a_relay_session"
+    );
 
     // An observed missing-history refusal keeps this same opt-in, host-scoped
     // token path. It does not enable tokens or infer a session on its own.
@@ -7727,6 +7948,22 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
     assert_eq!(
         send(under_x, Some(first.clone())).await.unwrap()["from"],
         "codex-api"
+    );
+    assert_eq!(
+        reused(under_x, first.clone()).await.unwrap_err().code,
+        "codex_history_unavailable"
+    );
+    h.sessions.15.lock().unwrap().remove(&under_x);
+
+    // A contested caller's token names it before any wait would.
+    h.sessions.contest(under_x, 1_000);
+    assert_eq!(
+        send(under_x, Some(first.clone())).await.unwrap()["from"],
+        "codex-api"
+    );
+    assert_eq!(
+        reused(under_x, first.clone()).await.unwrap_err().code,
+        "not_a_relay_session"
     );
     h.sessions.15.lock().unwrap().remove(&under_x);
 
@@ -7775,6 +8012,196 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
         send(under_x, Some(first)).await.unwrap_err().code,
         "not_a_relay_session"
     );
+    h.stop().await;
+}
+
+// The bridge Aside's daemon starts names the chat it acts for in a header; the
+// claim counts only when the directory verifies it and the chat is registered,
+// and only on three routes.
+#[tokio::test]
+async fn an_aside_bridge_acts_only_as_a_verified_registered_chat() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    const OTHER: &str = "zowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let row = |id: &str| {
+        let mut row = session(SessionKind::Aside, id, "/unused");
+        row.directory = None;
+        row
+    };
+    let bridge = 4900;
+    h.sessions.0.lock().unwrap().push(row(CHAT));
+    h.sessions
+        .call_from_host(bridge, vec![row(CHAT), row(OTHER)]);
+    let call = |pid: i32, method: &'static str, path: &'static str, claim: Option<&str>| {
+        let mut request = Request {
+            method: method.into(),
+            path: path.into(),
+            ..Request::default()
+        };
+        if path == "/send" {
+            request.query = vec![("to".into(), "alice".into())];
+            request.body = b"hello".to_vec();
+            request
+                .headers
+                .insert("content-type".into(), "text/plain".into());
+        }
+        if let Some(claim) = claim {
+            request
+                .headers
+                .insert("x-relay-aside-session".into(), claim.into());
+        }
+        let outbound = &h.outbound;
+        let uid = agent_relay_node::relay::peer::current_uid();
+        async move { outbound.handle(pid, uid, &request).await }
+    };
+
+    // Verified, and not on the relay: the person has not turned it on.
+    let refused = call(bridge, "GET", "/whoami", Some(CHAT))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (403, "not_a_relay_session")
+    );
+
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    let who = call(bridge, "GET", "/whoami", Some(CHAT)).await.unwrap();
+    assert_eq!(who["name"], "trip");
+    assert_eq!(who["session_id"], CHAT);
+    assert!(call(bridge, "GET", "/agents", Some(CHAT)).await.is_ok());
+    let sent = call(bridge, "POST", "/send", Some(CHAT)).await.unwrap();
+    assert_eq!(sent["from"], "trip");
+
+    let before = h.fake.calls("POST", "/v1/dm").len();
+    // No claim, another chat of the same daemon, or one it does not run.
+    for (claim, code) in [
+        (None, "not_a_relay_session"),
+        (Some(OTHER), "not_a_relay_session"),
+        (Some("nope-nope"), "aside_session_not_verified"),
+        (Some(""), "aside_session_not_verified"),
+    ] {
+        let refused = call(bridge, "POST", "/send", claim).await.unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code.as_str()),
+            (403, code),
+            "{claim:?}"
+        );
+    }
+    // A process elsewhere, and a registered Codex session that makes a claim.
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    for pid in [4901, IN_CODEX] {
+        let refused = call(pid, "POST", "/send", Some(CHAT)).await.unwrap_err();
+        assert_eq!(refused.code, "aside_session_not_verified");
+    }
+    for (method, path) in [
+        ("POST", "/register"),
+        ("DELETE", "/register"),
+        ("GET", "/messages"),
+        ("POST", "/owner/questions"),
+        ("POST", "/setup/auto-activate"),
+    ] {
+        let refused = call(bridge, method, path, Some(CHAT)).await.unwrap_err();
+        assert_eq!(refused.code, "aside_route_not_allowed", "{path}");
+    }
+    assert_eq!(h.fake.calls("POST", "/v1/dm").len(), before);
+    h.stop().await;
+}
+
+// The bridge may answer while the message's turn still runs, before delivery is
+// confirmed; that answer replaces the automatic one.
+#[tokio::test]
+async fn an_aside_bridge_reply_is_allowed_mid_turn_and_replaces_the_automatic_answer() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let reference = agent_relay_node::relay::delivery::policy::MessageRef::of;
+    let h = Harness::start().await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let mut row = session(SessionKind::Aside, CHAT, "/unused");
+    row.directory = None;
+    h.sessions.0.lock().unwrap().push(row.clone());
+    h.sessions.call_from_host(4900, vec![row]);
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    h.injector
+        .then(InjectOutcome::WaitingForTurn("queued in Aside".into()));
+    let (delivery, message) = h.fake.send_private_dm("alice", "trip", "Which day?");
+    eventually("the message handed over", || {
+        h.injector.injected().len() == 1
+    })
+    .await;
+    let mut request = Request {
+        method: "POST".into(),
+        path: "/send".into(),
+        body: json!({"to": "alice", "text": "Friday.", "reply_to": message})
+            .to_string()
+            .into_bytes(),
+        ..Request::default()
+    };
+    for (name, value) in [
+        ("content-type", "application/json"),
+        ("x-relay-aside-session", CHAT),
+    ] {
+        request.headers.insert(name.into(), value.into());
+    }
+    let uid = agent_relay_node::relay::peer::current_uid();
+    // In the chat's queue still: the turn running now knows nothing of it.
+    let refused = h.outbound.handle(4900, uid, &request).await.unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (403, "reply_target_not_started")
+    );
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{message}/replies"))
+        .is_empty());
+    h.sessions.21.lock().unwrap().insert(message.clone());
+    let sent = h.outbound.handle(4900, uid, &request).await.unwrap();
+    assert_eq!(sent["from"], "trip");
+    // The turn ends only now: a final answer never exists while it runs, and
+    // the core's own reply pass would send one it could read earlier.
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(reference(&message), "Automatic.".into());
+
+    eventually_for("the message settles", Duration::from_secs(30), || {
+        h.fake
+            .delivery_state(&delivery)
+            .is_some_and(|item| item.state == "acked")
+    })
+    .await;
+    h.core.check_replies().await;
+    let automatic = || {
+        let activity = h.core.activity_list(None);
+        activity
+            .iter()
+            .filter(|entry| entry.detail.as_deref() == Some("Final answer sent"))
+            .count()
+    };
+    assert_eq!(automatic(), 0, "one answer, not two");
+
+    // A message the bridge does not answer still gets the automatic one.
+    let (_, message) = h.fake.send_private_dm("alice", "trip", "Which week?");
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(reference(&message), "Automatic.".into());
+    eventually("the second message handed over", || {
+        h.injector
+            .injected()
+            .iter()
+            .any(|i| i.message_id == message)
+    })
+    .await;
+    h.core.check_replies().await;
+    eventually("its automatic answer", || automatic() == 1).await;
     h.stop().await;
 }
 
@@ -9078,7 +9505,11 @@ async fn a_grant_for_another_sender_never_adopts_or_swallows_a_notice() {
     // never swallowed, and asks nothing of the app.
     *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
     send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
-    assert!(skipped_notice_detail(&h).is_some(), "the real one adopts");
+    // The notice is acknowledged before its activity is recorded.
+    eventually("the real one adopts", || {
+        skipped_notice_detail(&h).is_some()
+    })
+    .await;
     send_notice(&h, "agent-relay-connect-2", &control_notice(ROOM)).await;
     let injected = h.injector.injected();
     assert_eq!(injected.len(), 3);
@@ -9486,5 +9917,255 @@ async fn a_hold_that_starts_while_the_seat_is_claimed_adopts_nothing_and_holds_t
         h.fake.delivery_state(&notice).map(|d| d.state).as_deref(),
         Some("acked")
     );
+    h.stop().await;
+}
+
+fn aside_chat(id: &str) -> agent_relay_node::relay::sessions::DiscoveredSession {
+    let mut row = session(SessionKind::Aside, id, "/unused");
+    row.directory = None;
+    row
+}
+
+// `aside_open_to_deliver` is off until the person turns it on, and even then
+// is only for a chat on the relay.
+#[tokio::test]
+async fn a_message_may_open_aside_only_where_the_person_allows_it_for_a_registered_chat() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    let may_open = h.sessions.18.lock().unwrap().clone().unwrap();
+    let set = |on: bool| {
+        h.core
+            .set_settings(&serde_json::from_value(json!({"aside_open_to_deliver": on})).unwrap())
+    };
+    set(true).unwrap();
+    assert!(!may_open(CHAT), "it is not on the relay");
+    set(false).unwrap();
+    let target = Target::new(SessionKind::Aside, CHAT);
+    h.core
+        .register_target(&target, Some("trip"), None)
+        .await
+        .unwrap();
+    assert!(!may_open(CHAT), "the setting is off");
+    set(true).unwrap();
+    assert!(may_open(CHAT));
+    assert!(!may_open("zowN_0123-abcdeF"));
+    h.core.unregister("trip").await.unwrap();
+    assert!(!may_open(CHAT), "it left the relay");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_aside_bridge_is_refused_with_its_own_reason_where_aside_does_not_run() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.call_from_host(4900, vec![aside_chat(CHAT)]);
+    *h.sessions.19.lock().unwrap() = Some("Aside has no browser here.");
+    let mut request = Request {
+        method: "GET".into(),
+        path: "/whoami".into(),
+        ..Request::default()
+    };
+    request
+        .headers
+        .insert("x-relay-aside-session".into(), CHAT.into());
+    let uid = agent_relay_node::relay::peer::current_uid();
+    let refused = h.outbound.handle(4900, uid, &request).await.unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str(), &*refused.message),
+        (403, "aside_not_supported", "Aside has no browser here.")
+    );
+    h.stop().await;
+}
+
+// The bridge can post in a channel but not leave one, and the chat's sandbox
+// reaches no socket: its text names only what it may have.
+#[tokio::test]
+async fn a_channel_post_to_an_aside_chat_names_only_what_its_bridge_offers() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_channel("swarm", &["trip", "alice"]);
+    let queued = queue_in_one_pass(
+        &h,
+        "trip",
+        &[("message", "alice", Some("ch_swarm"), "Schema is merged.")],
+    )
+    .await;
+    eventually("the post settled", || !channel_injections(&h).is_empty()).await;
+    let text = &channel_injections(&h)[0];
+    let id = &queued[0].1;
+    assert!(
+        text.contains(&format!(
+            "[reply: in #swarm with post_relay_channel channel=\"swarm\" thread_id=\"{id}\" (agent-relay MCP), if this chat has that tool;"
+        )),
+        "{text}"
+    );
+    for absent in [
+        "unsubscribe",
+        "POST /send",
+        "DELETE ",
+        "socket",
+        "join_relay",
+    ] {
+        assert!(!text.contains(absent), "{absent}: {text}");
+    }
+    assert!(text.contains("Schema is merged."));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn shared_codex_witness_refusals_keep_legacy_wire_errors_and_distinct_reasons() {
+    use agent_relay_node::relay::sessions::{CallerMiss, CodexWitnessRefusal as Witness};
+    let h = Harness::start().await;
+    for (refusal, reason) in [
+        (Witness::ConflictingRollouts, "codex_rollouts_conflict"),
+        (
+            Witness::RecordedWithoutRollout,
+            "codex_recorded_rollout_unavailable",
+        ),
+        (Witness::UninspectableStore, "codex_store_uninspectable"),
+        (Witness::HeldChatsChanged, "codex_held_chats_changed"),
+        (Witness::NoOpenRollout, "codex_rollout_unavailable"),
+        (Witness::UnreadableTranscript, "codex_transcript_unreadable"),
+        (Witness::CommandNotSeen, "codex_command_not_seen"),
+        (Witness::OtherChats, "codex_command_ambiguous"),
+        (Witness::AlreadyBound, "codex_command_already_bound"),
+    ] {
+        h.sessions
+            .15
+            .lock()
+            .unwrap()
+            .insert(IN_CODEX, CallerMiss::CodexWitness(refusal));
+        for (method, path) in [
+            ("GET", "/setup/status"),
+            ("POST", "/integrations/subscribe"),
+            ("GET", "/connect/local-state"),
+        ] {
+            let error = h.call(IN_CODEX, method, path, json!({})).await.unwrap_err();
+            assert_eq!(
+                (error.status, error.code.as_str()),
+                (403, "not_a_relay_session"),
+                "{refusal:?}: {path}"
+            );
+            assert!(
+                error.message.contains(reason),
+                "{refusal:?}: {}",
+                error.message
+            );
+            assert!(!error.message.contains(CODEX));
+        }
+    }
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    h.stop().await;
+}
+
+// A bridge posts only where the chat already is, and answers a thread only once
+// the chat has been shown it: a join would bring later posts to the chat long
+// after the turn that made the claim.
+#[tokio::test]
+async fn an_aside_bridge_posts_only_in_the_chats_channels_and_threads_it_was_shown() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    h.sessions.call_from_host(4900, vec![aside_chat(CHAT)]);
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_channel("swarm", &["trip", "alice"]);
+    h.fake.seed_channel("elsewhere", &["alice"]);
+    let post = |body: Value| {
+        let mut request = Request {
+            method: "POST".into(),
+            path: "/send".into(),
+            body: body.to_string().into_bytes(),
+            ..Request::default()
+        };
+        for (name, value) in [
+            ("content-type", "application/json"),
+            ("x-relay-aside-session", CHAT),
+        ] {
+            request.headers.insert(name.into(), value.into());
+        }
+        let outbound = &h.outbound;
+        let uid = agent_relay_node::relay::peer::current_uid();
+        async move { outbound.handle(4900, uid, &request).await }
+    };
+    let refused = post(json!({"channel": "elsewhere", "text": "hello"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (403, "aside_channel_not_joined")
+    );
+    assert!(h
+        .fake
+        .calls("POST", "/v1/channels/elsewhere/join")
+        .is_empty());
+    let sent = post(json!({"channel": "swarm", "text": "hello"}))
+        .await
+        .unwrap();
+    assert_eq!(sent["channel"], "swarm");
+
+    let queued = queue_in_one_pass(
+        &h,
+        "trip",
+        &[("message", "alice", Some("ch_swarm"), "Schema is merged.")],
+    )
+    .await;
+    eventually("the post handed over", || {
+        !channel_injections(&h).is_empty()
+    })
+    .await;
+    let thread = queued[0].1.clone();
+    let answer = json!({"channel": "swarm", "thread_id": &thread, "text": "Good."});
+    let refused = post(answer.clone()).await.unwrap_err();
+    assert_eq!(refused.code, "reply_target_not_started");
+    h.sessions.21.lock().unwrap().insert(thread);
+    assert_eq!(post(answer).await.unwrap()["from"], "trip");
+    h.stop().await;
+}
+
+// Sixteen posts of 2,000 characters pass the shared budget and not a Windows
+// command line: they go in as many prompts as it takes, each post once.
+#[tokio::test]
+async fn channel_posts_too_long_for_one_prompt_are_split_not_refused() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    const LONGEST: usize = 30_000;
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    *h.injector.longest_prompt.lock().unwrap() = Some(LONGEST);
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_channel("swarm", &["trip", "alice"]);
+    let bodies: Vec<String> = (0..16)
+        .map(|n| format!("post-{n:02}-{}", "x".repeat(1_992)))
+        .collect();
+    let items: Vec<_> = bodies
+        .iter()
+        .map(|body| ("message", "alice", Some("ch_swarm"), body.as_str()))
+        .collect();
+    let queued = queue_in_one_pass(&h, "trip", &items).await;
+    eventually_for("every post settled", Duration::from_secs(30), || {
+        queued.iter().all(|(delivery, _)| acked(&h, delivery))
+    })
+    .await;
+    let prompts = channel_injections(&h);
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts.iter().all(|prompt| prompt.len() <= LONGEST));
+    for body in &bodies {
+        let holding = prompts.iter().filter(|p| p.contains(body.as_str()));
+        assert_eq!(holding.count(), 1, "{}", &body[..7]);
+    }
     h.stop().await;
 }

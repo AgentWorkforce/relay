@@ -16,7 +16,7 @@ use crate::relay::store::random_hex;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The environment variable that carries a server's marker, which its
@@ -34,6 +34,12 @@ pub struct Served {
     /// `http://127.0.0.1:<port>`.
     pub endpoint: String,
     pub marker: String,
+    /// The OpenCode binary the process runs, as the kernel reports it, once
+    /// it runs one (its file is named `opencode`). A launcher such as a
+    /// mise or asdf shim, or a wrapper script, execs the real binary from
+    /// another path, so the path that was started is not the one the
+    /// process runs; the binding pins this one instead (`binding`).
+    pub executable: Option<PathBuf>,
 }
 
 impl Served {
@@ -41,13 +47,19 @@ impl Served {
     /// authority (`workspace_id`, `owner_id`), its credential reference
     /// sealed with the marker. OpenCode's project and workspace ids are
     /// still to be read back (`opencode_existing::inspect_session`).
+    ///
+    /// It pins the OpenCode binary the process runs (`executable`), or the
+    /// `launched` path while the process has not exec'd one yet. Delivery
+    /// proves the process runs exactly the pinned binary, so pinning a
+    /// shim the process left behind would refuse every request.
     pub fn binding(
         &self,
         (workspace_id, owner_id): (&str, &str),
         session_id: &str,
-        executable: &Path,
+        launched: &Path,
         directory: &Path,
     ) -> Binding {
+        let executable = self.executable.as_deref().unwrap_or(launched);
         let mut binding = Binding {
             relay_workspace_id: workspace_id.to_string(),
             owner_id: owner_id.to_string(),
@@ -61,6 +73,7 @@ impl Served {
             project_id: "pending-readback".into(),
             model_options: Default::default(),
             opencode_workspace_id: None,
+            api: Default::default(),
             credential_reference: String::new(),
         };
         binding.credential_reference = credential_reference(&binding, &self.marker);
@@ -75,6 +88,14 @@ pub type Start<'a> = dyn Fn(&[OsString], &BTreeMap<String, String>) -> Result<i3
 /// A server that did not start, or never became ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotServed;
+
+impl std::fmt::Display for NotServed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenCode server did not start or become ready")
+    }
+}
+
+impl std::error::Error for NotServed {}
 
 /// How to start one server.
 pub struct Serve<'a> {
@@ -164,6 +185,9 @@ fn wait<T>(
                 process,
                 endpoint: endpoint.to_string(),
                 marker: marker.to_string(),
+                executable: crate::relay::opencode::is_opencode_process(serve.table, pid)
+                    .then(|| serve.table.executable(pid))
+                    .flatten(),
             };
             if let Some(value) = ready(&served) {
                 return (Some(value), launched);
@@ -300,5 +324,78 @@ mod tests {
             terminate: &terminate,
         };
         assert_eq!(serve(&serve_it, &mut |_: &Served| Some(())), Err(NotServed));
+    }
+
+    /// A launcher shim (mise's `opencode` script on Linux) execs the real
+    /// binary from another path: the binding pins the binary the process
+    /// runs, which delivery proves, not the shim that was started.
+    #[test]
+    fn a_server_started_through_a_shim_pins_the_binary_it_runs() {
+        let table = table();
+        let real = PathBuf::from("/home/u/.local/share/mise/installs/opencode/1.18.31/opencode");
+        let start = |_: &[OsString], _: &BTreeMap<String, String>| {
+            table.insert(
+                77,
+                FakeProcess {
+                    uid: 501,
+                    start: 3,
+                    executable: Some(real.clone()),
+                    ..FakeProcess::default()
+                },
+            );
+            Ok(77)
+        };
+        let terminate = |_: ProcessInfo| panic!("a ready server is kept");
+        let serve_it = Serve {
+            table: &table,
+            owner_uid: 501,
+            environment: BTreeMap::new(),
+            timeout: Duration::from_secs(5),
+            start: &start,
+            terminate: &terminate,
+        };
+        let served = serve(&serve_it, &mut |served: &Served| Some(served.clone())).unwrap();
+        assert_eq!(served.executable.as_deref(), Some(real.as_path()));
+        let shim = Path::new("/home/u/.local/bin/opencode");
+        let binding = served.binding(("w", "o"), "ses_abcd", shim, Path::new("/d"));
+        assert_eq!(binding.executable, real);
+        assert_eq!(
+            binding.credential_reference,
+            credential_reference(&binding, &served.marker)
+        );
+    }
+
+    /// While the shim still runs (bash, then mise), nothing named
+    /// `opencode` runs yet, so the started path stays pinned and the proof
+    /// waits for the exec.
+    #[test]
+    fn a_server_still_in_its_shim_pins_the_started_path() {
+        let table = table();
+        let start = |_: &[OsString], _: &BTreeMap<String, String>| {
+            table.insert(
+                78,
+                FakeProcess {
+                    uid: 501,
+                    start: 3,
+                    executable: Some(PathBuf::from("/usr/bin/bash")),
+                    ..FakeProcess::default()
+                },
+            );
+            Ok(78)
+        };
+        let terminate = |_: ProcessInfo| panic!("a ready server is kept");
+        let serve_it = Serve {
+            table: &table,
+            owner_uid: 501,
+            environment: BTreeMap::new(),
+            timeout: Duration::from_secs(5),
+            start: &start,
+            terminate: &terminate,
+        };
+        let served = serve(&serve_it, &mut |served: &Served| Some(served.clone())).unwrap();
+        assert_eq!(served.executable, None);
+        let shim = Path::new("/home/u/.local/bin/opencode");
+        let binding = served.binding(("w", "o"), "ses_abcd", shim, Path::new("/d"));
+        assert_eq!(binding.executable, shim);
     }
 }

@@ -213,20 +213,25 @@ pub(super) fn complete_create(
         create_room(path, state, services)?;
     }
     let id = room_id(state)?;
-    let joined = match services.adopt(
-        &id,
-        state.name.as_deref(),
-        state.room_token.as_ref().unwrap().expose(),
-    ) {
+    let adopt_result = {
+        let token = state
+            .room_token
+            .as_ref()
+            .ok_or_else(|| error("The site returned no host credential for this room."))?
+            .expose();
+        services.adopt(&id, state.name.as_deref(), token)
+    };
+    let joined = match adopt_result {
         // The saved bearer was rotated, by a create retry from another
         // attempt: the same key rotates it again and returns the new one.
         Err(cause) if refused_seat(&cause) => {
             create_room(path, state, services)?;
-            services.adopt(
-                &id,
-                state.name.as_deref(),
-                state.room_token.as_ref().unwrap().expose(),
-            )?
+            let token = state
+                .room_token
+                .as_ref()
+                .ok_or_else(|| error("The site returned no host credential for this room."))?
+                .expose();
+            services.adopt(&id, state.name.as_deref(), token)?
         }
         result => result?,
     };

@@ -25,6 +25,7 @@
 //! | `client` | Relaycast clients over the `relaycast` SDK |
 //! | `sdk_gaps` | The Relaycast surface the SDK does not yet cover |
 //! | `push` | Per-agent direct node sockets |
+//! | `command_preview` | The redacted, fenced command text a spawned agent's approval DM shows |
 //! | `cli` | `call`, a one-shot bridge client |
 //! | `store` | The agent store: format, migration, three-way merge, the file |
 //! | `agents` | Registration, rename, removal, webhooks, test messages, settings |
@@ -60,6 +61,7 @@ pub mod admission;
 pub mod agents;
 pub mod antigravity;
 pub mod app_store;
+pub mod aside;
 pub mod automatic_edit;
 pub mod backoff;
 pub mod cf_access;
@@ -77,6 +79,7 @@ pub mod cloud_session;
 pub mod codex;
 pub mod codex_dirs;
 pub mod codex_mobile;
+pub mod command_preview;
 pub mod conductor;
 pub mod config_dirs;
 pub mod connect;
@@ -127,6 +130,8 @@ pub mod muse;
 pub(crate) mod native_consumption;
 pub(crate) mod native_continuation;
 pub mod node_credential;
+pub mod observe;
+pub mod observer;
 pub mod op_sender;
 pub mod openclaw;
 pub mod opencode;
@@ -156,6 +161,7 @@ pub mod server;
 pub mod session_cli;
 pub mod session_socket;
 pub mod session_sources;
+pub mod session_status;
 pub mod session_titles;
 pub mod session_tokens;
 pub mod sessions;

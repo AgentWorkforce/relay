@@ -1,0 +1,10 @@
+{
+  "number": 2601,
+  "title": "refactor(relay-node): eliminate rust-oleum baseline exceptions",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-31T01:29:04Z",
+  "mergeCommit": "2f7c160101e9573770ac3e128e1064c211f49338",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

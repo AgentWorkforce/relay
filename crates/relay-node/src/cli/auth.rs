@@ -171,88 +171,97 @@ pub(super) struct Printed {
     pub exit: i32,
 }
 
+fn format_json(answer: &Value) -> Zeroizing<String> {
+    Zeroizing::new(format!("{answer:#}\n"))
+}
+
+fn format_env_exports(env: &serde_json::Map<String, Value>) -> Result<Zeroizing<String>> {
+    let mut out = Zeroizing::new(String::new());
+    for (name, value) in env {
+        // The core checked each name; nothing else is ever written unquoted.
+        let valid_name = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        if !valid_name {
+            return Err(refuse("Agent Relay answered with an unusable credential."));
+        }
+        let value = value.as_str().unwrap_or_default();
+        out.push_str("export ");
+        out.push_str(name);
+        out.push('=');
+        push_shell_quoted(&mut out, value);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn print_issued_lease(answer: &Value, target: &str, format: Format) -> Result<Printed> {
+    let env = answer["credential"]["env"]
+        .as_object()
+        .filter(|env| !env.is_empty())
+        .ok_or_else(|| refuse("Agent Relay answered without a credential."))?;
+    let stdout = match format {
+        Format::Json => format_json(answer),
+        Format::Env => format_env_exports(env)?,
+    };
+    let cached = if answer["cached"] == true {
+        " (held)"
+    } else {
+        ""
+    };
+    Ok(Printed {
+        stdout,
+        stderr: format!(
+            "Leased {target} until {} as {}{cached}.",
+            answer["lease"]["expires_at"].as_str().unwrap_or("?"),
+            answer["lease"]["lease_id"].as_str().unwrap_or("?"),
+        ),
+        exit: 0,
+    })
+}
+
+fn print_approval_needed(answer: &Value, status: &str, format: Format) -> Printed {
+    // A redeemable approval id (`apv_…`) when the broker gave one; else
+    // only the approval request's id (`apq_…`).
+    let redeemable = answer["approval_ref"].as_str();
+    let request = answer["approval_request_id"]
+        .as_str()
+        .or(redeemable)
+        .unwrap_or("?");
+    let retry = match redeemable {
+        Some(approval) => format!("run this again with --approval-ref {approval}"),
+        None => format!(
+            "run this again with --approval-ref and the approval's own id (apv_…), which the owner's approval of request {request} names. A broker that resolves request ids also takes --approval-ref {request}"
+        ),
+    };
+    let stderr = if status == "pending" {
+        format!("The owner has not decided approval request {request} yet. Once they approve it, {retry}.")
+    } else {
+        let link = answer["approve_url"]
+            .as_str()
+            .map(|url| format!(" Approve it at {url}."))
+            .unwrap_or_default();
+        format!("This lease needs the owner's approval (request {request}).{link} Once approved, {retry}.")
+    };
+    let stdout = match format {
+        Format::Json => format_json(answer),
+        Format::Env => Zeroizing::new(String::new()),
+    };
+    Printed {
+        stdout,
+        stderr,
+        exit: APPROVAL_EXIT,
+    }
+}
+
 /// How a mint `answer` is printed in `format`, or why it failed.
 pub(super) fn print_lease(answer: &Value, format: Format) -> Result<Printed> {
     let target = answer["lease"]["target"].as_str().unwrap_or("the target");
-    let json_out = || Zeroizing::new(format!("{answer:#}\n"));
     match answer["status"].as_str() {
-        Some("issued") if answer["ok"] == true => {
-            let env = answer["credential"]["env"]
-                .as_object()
-                .filter(|env| !env.is_empty())
-                .ok_or_else(|| refuse("Agent Relay answered without a credential."))?;
-            let stdout = match format {
-                Format::Json => json_out(),
-                Format::Env => {
-                    let mut out = Zeroizing::new(String::new());
-                    for (name, value) in env {
-                        // The core checked each name; nothing else is ever
-                        // written unquoted.
-                        if name.is_empty()
-                            || !name
-                                .bytes()
-                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                        {
-                            return Err(refuse(
-                                "Agent Relay answered with an unusable credential.",
-                            ));
-                        }
-                        let value = value.as_str().unwrap_or_default();
-                        out.push_str("export ");
-                        out.push_str(name);
-                        out.push('=');
-                        push_shell_quoted(&mut out, value);
-                        out.push('\n');
-                    }
-                    out
-                }
-            };
-            let cached = if answer["cached"] == true {
-                " (held)"
-            } else {
-                ""
-            };
-            Ok(Printed {
-                stdout,
-                stderr: format!(
-                    "Leased {target} until {} as {}{cached}.",
-                    answer["lease"]["expires_at"].as_str().unwrap_or("?"),
-                    answer["lease"]["lease_id"].as_str().unwrap_or("?"),
-                ),
-                exit: 0,
-            })
-        }
+        Some("issued") if answer["ok"] == true => print_issued_lease(answer, target, format),
         Some(status @ ("approval_required" | "pending")) => {
-            // A redeemable approval id (`apv_…`) when the broker gave one;
-            // else only the approval request's id (`apq_…`).
-            let redeemable = answer["approval_ref"].as_str();
-            let request = answer["approval_request_id"]
-                .as_str()
-                .or(redeemable)
-                .unwrap_or("?");
-            let retry = match redeemable {
-                Some(approval) => format!("run this again with --approval-ref {approval}"),
-                None => format!(
-                    "run this again with --approval-ref and the approval's own id (apv_…), which the owner's approval of request {request} names. A broker that resolves request ids also takes --approval-ref {request}"
-                ),
-            };
-            let stderr = if status == "pending" {
-                format!("The owner has not decided approval request {request} yet. Once they approve it, {retry}.")
-            } else {
-                let link = answer["approve_url"]
-                    .as_str()
-                    .map(|url| format!(" Approve it at {url}."))
-                    .unwrap_or_default();
-                format!("This lease needs the owner's approval (request {request}).{link} Once approved, {retry}.")
-            };
-            Ok(Printed {
-                stdout: match format {
-                    Format::Json => json_out(),
-                    Format::Env => Zeroizing::new(String::new()),
-                },
-                stderr,
-                exit: APPROVAL_EXIT,
-            })
+            Ok(print_approval_needed(answer, status, format))
         }
         Some(status @ ("denied" | "unavailable")) => {
             let reason = answer["reason"].as_str().unwrap_or("refused");

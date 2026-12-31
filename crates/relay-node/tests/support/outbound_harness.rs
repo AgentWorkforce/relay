@@ -620,7 +620,8 @@ impl Harness {
             std::fs::write(
                 home.join("app-data/injectable-agents.json"),
                 json!({"cloud": {"key": "", "baseURL": fake.base_url,
-                    "relaygateURL": fake.base_url, "workspaceID": "rw_fake"}})
+                    "relaygateURL": fake.base_url, "workspaceID": "rw_fake",
+                    "accountWorkspaceID": "50587328-441d-4acb-b8f3-dbe1b3c5de99"}})
                 .to_string(),
             )
             .unwrap();

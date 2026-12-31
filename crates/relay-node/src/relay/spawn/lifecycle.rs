@@ -126,6 +126,8 @@ pub struct Observation {
 /// Everything known of one spawned agent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentRecord {
+    /// Target, agent id and registration time sampled by the observer.
+    pub(crate) observed_for: Option<(crate::relay::store::Target, String, String)>,
     pub process: Option<Seen<ProcessLiveness>>,
     pub work: Option<Seen<WorkState>>,
     pub unfinished: Option<UnfinishedWork>,
@@ -224,6 +226,14 @@ pub enum CapacityRefusal {
         advertised_free: u32,
     },
 }
+
+impl std::fmt::Display for CapacityRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for CapacityRefusal {}
 
 impl CapacityRefusal {
     pub fn slots(&self) -> SpawnSlots {

@@ -1,195 +1,16 @@
 //! Write-ahead intent and recovery of native input handovers.
-use super::*;
+use super::{input_recipient_current, MAX_READS};
+use crate::relay::cloud_session::CloudAccount;
+use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::{Delivery, MessageRef};
+use crate::relay::message_pointer;
+use crate::relay::store::{Registration, StoreError};
 use fs2::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RecoveredInput {
-    #[serde(default = "confirmed_legacy_handover")]
-    handover_confirmed: bool,
-    scope: String,
-    attempt: PendingNativeSettlement,
-    binding: ReadBinding,
-}
-
-fn confirmed_legacy_handover() -> bool {
-    true
-}
-
-impl RecoveredInput {
-    pub(super) fn new(
-        registration: &Registration,
-        delivery: &Delivery,
-        text: &str,
-        account: &CloudAccount,
-    ) -> Option<Self> {
-        let attempt = PendingNativeSettlement {
-            delivery_id: delivery.id.clone(),
-            recipient_id: registration.agent_id.clone(),
-            base_url: registration.base_url.clone(),
-            session_id: registration.target.id.clone(),
-            message_id: delivery.message_id.clone(),
-            confirmed: false,
-            ready_to_submit: false,
-            acceptance: Some(NativeDeliveryAcceptance {
-                message_id: delivery.message_id.clone(),
-                evidence_id: crate::relay::store::random_uuid(),
-                adapter: "codex".into(),
-                session_id: registration.target.id.clone(),
-                turn_id: None,
-                source_at: None,
-                source_authority: None,
-                observed_at: chrono::Utc::now()
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            }),
-        };
-        let Some(mut binding) = ReadBinding::from_acceptance(
-            &attempt,
-            account,
-            crate::relay::delivery::policy::MessageRef::of(&delivery.message_id),
-            text,
-        ) else {
-            return None;
-        };
-        binding.input_text = Some(text.into());
-        Some(Self {
-            handover_confirmed: true,
-            scope: authority_scope(registration),
-            attempt,
-            binding,
-        })
-    }
-
-    fn matches(
-        &self,
-        registration: &Registration,
-        delivery: &Delivery,
-        text: &str,
-        account: &CloudAccount,
-    ) -> bool {
-        self.valid()
-            && self.scope == authority_scope(registration)
-            && self.attempt.base_url == registration.base_url
-            && self.attempt.recipient_id == registration.agent_id
-            && self.attempt.session_id == registration.target.id
-            && self.attempt.delivery_id == delivery.id
-            && self.attempt.message_id == delivery.message_id
-            && self.binding.account() == *account
-            && self.binding.input_text.as_deref() == Some(text)
-    }
-
-    fn valid(&self) -> bool {
-        !self.attempt.confirmed
-            && !self.attempt.ready_to_submit
-            && self.binding.accepted.adapter == "codex"
-            && self.attempt.acceptance.as_ref() == Some(&self.binding.accepted)
-            && self.attempt.base_url == self.binding.base_url
-            && self.attempt.recipient_id == self.binding.recipient_id
-            && self.attempt.delivery_id == self.binding.delivery_id
-            && self.attempt.session_id == self.binding.accepted.session_id
-            && self.attempt.message_id == self.binding.accepted.message_id
-            && self.binding.input_text.as_ref().is_some_and(|text| {
-                text_digest(text) == self.binding.text_sha256
-                    && MessageRef::in_text(text).as_deref()
-                        == Some(&MessageRef::of(&self.attempt.message_id))
-            })
-    }
-
-    pub(super) fn install(&self, store: &mut Store, registration: &Registration) -> bool {
-        if !self.handover_confirmed
-            || !self.valid()
-            || self.scope != authority_scope(registration)
-            || registration.target.kind != crate::relay::store::SessionKind::Codex
-            || !input_recipient_current(store, registration)
-            || self.attempt.base_url != registration.base_url
-            || self.attempt.recipient_id != registration.agent_id
-            || self.attempt.session_id != registration.target.id
-        {
-            return false;
-        }
-        let existing = store
-            .pending_native_settlements
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .find(|row| {
-                row.base_url == self.attempt.base_url
-                    && row.recipient_id == self.attempt.recipient_id
-                    && row.delivery_id == self.attempt.delivery_id
-            });
-        if let Some(existing) = existing {
-            if existing.acceptance != self.attempt.acceptance
-                || existing.session_id != self.attempt.session_id
-                || existing.message_id != self.attempt.message_id
-            {
-                return false;
-            }
-        } else if !store.record_native_settlement(self.attempt.clone()) {
-            return false;
-        }
-        // Acceptance is durable even when Read admission has reached its cap.
-        store.bind_native_read(self.binding.clone())
-    }
-}
-
-fn journal_root(core: &Core) -> PathBuf {
-    core.config.app_data_dir.join("native-input-recovery")
-}
-fn authority_scope(registration: &Registration) -> String {
-    text_digest(
-        &serde_json::to_string(&(
-            "relay.native-input-authority.v1",
-            &registration.base_url,
-            &registration.agent_id,
-            &registration.target,
-            &registration.gate,
-        ))
-        .unwrap(),
-    )
-}
-// A pending original must fence the delivery even after its target changes.
-// The original session/gate remains frozen in the entry, never in its lookup.
-fn journal_path(core: &Core, base: &str, recipient: &str, delivery: &str) -> PathBuf {
-    journal_root(core).join(journal_name(base, recipient, delivery))
-}
-fn journal_name(base: &str, recipient: &str, delivery: &str) -> String {
-    let key = serde_json::to_string(&("relay.native-input-recovery.v1", base, recipient, delivery))
-        .unwrap();
-    format!("{}.json", text_digest(&key))
-}
-fn failed(path: &Path, error: impl std::fmt::Display) -> StoreError {
-    StoreError::Write {
-        path: path.into(),
-        reason: error.to_string(),
-    }
-}
-fn load(path: &Path) -> Result<Option<RecoveredInput>, StoreError> {
-    use std::io::Read;
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(failed(path, error)),
-    };
-    let mut bytes = Vec::new();
-    file.take(32 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| failed(path, error))?;
-    if bytes.len() > 32 * 1024 * 1024 {
-        return Err(failed(path, "recovery record too large"));
-    }
-    let entry: RecoveredInput =
-        serde_json::from_slice(&bytes).map_err(|_| failed(path, "invalid recovery record"))?;
-    let expected = journal_name(
-        &entry.attempt.base_url,
-        &entry.attempt.recipient_id,
-        &entry.attempt.delivery_id,
-    );
-    if !entry.valid() || path.file_name() != Some(std::ffi::OsStr::new(&expected)) {
-        return Err(failed(path, "inconsistent recovery record"));
-    }
-    Ok(Some(entry))
-}
+mod record;
+pub(crate) use record::RecoveredInput;
+use record::{authority_scope, failed, journal_path, journal_root, load};
 
 impl Core {
     /// Reserve before dispatch. Failure is ordinary-delivery fallback only
@@ -234,42 +55,14 @@ impl Core {
             );
             return Ok(false);
         }
-        let reserve = || -> Result<bool, StoreError> {
-            let root = journal_root(self);
-            let lock = crate::platform::fs::open_private_lock(&root.join("journal.lock"))
-                .map_err(|e| failed(&path, e))?;
-            lock.lock_exclusive().map_err(|e| failed(&path, e))?;
-            if load(&path)?.is_some() {
-                return Err(failed(&path, "original input already reserved"));
-            }
-            let files = std::fs::read_dir(&root).map_err(|e| failed(&path, e))?;
-            if files
-                .filter_map(Result::ok)
-                .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
-                .take(MAX_READS)
-                .count()
-                >= MAX_READS
-            {
-                return Ok(false);
-            }
-            let Some(mut entry) = RecoveredInput::new(registration, delivery, text, account) else {
-                return Ok(false);
-            };
-            entry.handover_confirmed = false;
-            entry.binding.input_store = input_store
-                .clone()
-                .map(crate::relay::inject::InputStore::checked);
-            entry.binding.ingress_seal =
-                message_pointer::authenticate(&entry.binding.ingress_bytes())
-                    .ok_or_else(|| failed(&path, "could not bind original input store"))?;
-            self.write_input_recovery(&path, &entry)?;
-            self.native_unsaved_inputs
-                .lock()
-                .unwrap()
-                .insert(path.clone(), entry);
-            Ok(true)
-        };
-        let result = match reserve() {
+        let result = match self.reserve_input_entry(
+            &path,
+            registration,
+            delivery,
+            text,
+            account,
+            input_store.as_ref(),
+        ) {
             Ok(saved) => Ok(saved),
             Err(error) => match load(&path) {
                 Ok(None) => Ok(false),
@@ -284,6 +77,49 @@ impl Core {
             );
         }
         result
+    }
+
+    fn reserve_input_entry(
+        &self,
+        path: &Path,
+        registration: &Registration,
+        delivery: &Delivery,
+        text: &str,
+        account: &CloudAccount,
+        input_store: Option<&crate::relay::inject::InputStore>,
+    ) -> Result<bool, StoreError> {
+        let root = journal_root(self);
+        let lock = crate::platform::fs::open_private_lock(&root.join("journal.lock"))
+            .map_err(|e| failed(path, e))?;
+        lock.lock_exclusive().map_err(|e| failed(path, e))?;
+        if load(path)?.is_some() {
+            return Err(failed(path, "original input already reserved"));
+        }
+        let files = std::fs::read_dir(&root).map_err(|e| failed(path, e))?;
+        if files
+            .filter_map(Result::ok)
+            .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
+            .take(MAX_READS)
+            .count()
+            >= MAX_READS
+        {
+            return Ok(false);
+        }
+        let Some(mut entry) = RecoveredInput::new(registration, delivery, text, account) else {
+            return Ok(false);
+        };
+        entry.handover_confirmed = false;
+        entry.binding.input_store = input_store
+            .cloned()
+            .map(crate::relay::inject::InputStore::checked);
+        entry.binding.ingress_seal = message_pointer::authenticate(&entry.binding.ingress_bytes())
+            .ok_or_else(|| failed(path, "could not bind original input store"))?;
+        self.write_input_recovery(path, &entry)?;
+        self.native_unsaved_inputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.to_path_buf(), entry);
+        Ok(true)
     }
 
     fn write_input_recovery(&self, path: &Path, entry: &RecoveredInput) -> Result<(), StoreError> {
@@ -317,14 +153,17 @@ impl Core {
                     );
                 }
                 let _ = std::fs::remove_file(&path);
-                self.native_unsaved_inputs.lock().unwrap().remove(&path);
+                self.native_unsaved_inputs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&path);
             }
             InjectOutcome::Delivered => {}
             _ => {
                 let memory = self
                     .native_unsaved_inputs
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&path)
                     .cloned();
                 if let Ok(Some(mut entry)) = memory.map(Some).map(Ok).unwrap_or_else(|| load(&path))
@@ -340,7 +179,7 @@ impl Core {
                         entry.binding.ingress_seal = seal;
                         self.native_unsaved_inputs
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(path.clone(), entry.clone());
                         let _ = self.write_input_recovery(&path, &entry);
                     }
@@ -391,7 +230,7 @@ impl Core {
         let memory = self
             .native_unsaved_inputs
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&path)
             .cloned();
         let mut entry = match memory.map(Some).map(Ok).unwrap_or_else(|| load(&path))? {
@@ -416,7 +255,7 @@ impl Core {
         // payload also survives a publication failure in this running Core.
         self.native_unsaved_inputs
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(path.clone(), entry.clone());
         let _ = self.write_input_recovery(&path, &entry);
         self.install_recovered_input(&path, &entry, registration)
@@ -431,7 +270,7 @@ impl Core {
         if !self.native_account_current(&entry.binding.account()) {
             return Ok(false);
         }
-        if entry.scope != authority_scope(registration)
+        if authority_scope(registration).as_deref() != Some(&entry.scope)
             || !self
                 .store
                 .read(|store| input_recipient_current(store, registration))
@@ -449,7 +288,10 @@ impl Core {
             .is_some_and(|row| row.acceptance == entry.attempt.acceptance);
         if saved {
             let _ = std::fs::remove_file(path);
-            self.native_unsaved_inputs.lock().unwrap().remove(path);
+            self.native_unsaved_inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(path);
             self.plugins
                 .injector
                 .input_store_persisted(&registration.target, &entry.attempt.message_id);
@@ -465,7 +307,7 @@ impl Core {
         resume_delivery: Option<&Delivery>,
     ) -> RecoveredInput {
         if entry.handover_confirmed
-            || entry.scope != authority_scope(registration)
+            || authority_scope(registration).as_deref() != Some(&entry.scope)
             || !self.native_account_current(&entry.binding.account())
             || !self
                 .store
@@ -476,6 +318,13 @@ impl Core {
         let Some(text) = entry.binding.input_text.clone() else {
             return entry.clone();
         };
+        // An owner delegate line in the recorded text advances an untaken
+        // offer only on a current verdict; a restarted core holds none, so
+        // it asks Cloud again for this exact message first.
+        if let Some(delivery) = resume_delivery {
+            self.refresh_owner_delegate(registration, delivery, &text)
+                .await;
+        }
         let injector = self.plugins.injector.clone();
         let target = registration.target.clone();
         let message = entry.attempt.message_id.clone();
@@ -486,7 +335,11 @@ impl Core {
         let account = entry.binding.account();
         let proof = tokio::task::spawn_blocking(move || {
             // Recheck on the blocking thread that may finish an untaken
-            // offer, immediately before the original route is called.
+            // offer, immediately before the original route is called. An
+            // owner delegate line in the recorded text needs its verdict
+            // still current, as a fresh hand-over does
+            // (`Core::owner_delegate_lapsed`); without it the offer is only
+            // observed, never advanced.
             let resume_untaken_offer = resume.as_ref().is_some_and(|delivery| {
                 core.as_ref().is_some_and(|core| {
                     !core.stopping()
@@ -495,6 +348,7 @@ impl Core {
                             .store
                             .read(|store| input_recipient_current(store, &original))
                         && core.hand_over_held(&original, delivery).is_none()
+                        && !core.owner_delegate_lapsed(&delivery.id, &text)
                 })
             });
             matches!(
@@ -518,7 +372,7 @@ impl Core {
         confirmed.handover_confirmed = true;
         self.native_unsaved_inputs
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(path.into(), confirmed.clone());
         let _ = self.write_input_recovery(path, &confirmed);
         confirmed
@@ -540,7 +394,7 @@ impl Core {
         let memory = self
             .native_unsaved_inputs
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&path)
             .cloned();
         match memory.map(Some).map(Ok).unwrap_or_else(|| load(&path)) {
@@ -568,7 +422,13 @@ impl Core {
             .map(|file| file.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
             .collect();
-        paths.extend(self.native_unsaved_inputs.lock().unwrap().keys().cloned());
+        paths.extend(
+            self.native_unsaved_inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keys()
+                .cloned(),
+        );
         paths.sort();
         paths.dedup();
         if paths.is_empty() {
@@ -583,7 +443,7 @@ impl Core {
             let memory = self
                 .native_unsaved_inputs
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&path)
                 .cloned();
             let Ok(Some(entry)) = memory.map(Some).map(Ok).unwrap_or_else(|| load(&path)) else {

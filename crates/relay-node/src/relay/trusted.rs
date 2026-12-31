@@ -88,7 +88,7 @@ pub fn is_list_key(key: &str) -> bool {
 
 /// Keeps the people in the workspace that OpenClaw and Hermes trust current,
 /// until the core stops.
-pub async fn keep_members_current(core: std::sync::Arc<crate::relay::daemon::Core>) {
+pub(crate) async fn keep_members_current(core: std::sync::Arc<crate::relay::daemon::Core>) {
     let Some(trusted) = core.plugins.trusted.clone() else {
         return;
     };
@@ -162,7 +162,7 @@ impl TrustedSenders {
 
     /// Binds the live account before deliveries start. Member lists live only
     /// in this process, and are shared by Settings, OpenClaw and Hermes.
-    pub fn bind_cloud(&self, cloud: Arc<dyn CloudAccess>) {
+    pub(crate) fn bind_cloud(&self, cloud: Arc<dyn CloudAccess>) {
         let _ = self.members.cloud.set(cloud);
     }
 
@@ -347,7 +347,7 @@ impl TrustedSettings {
         }
     }
 
-    pub fn bind_cloud(&self, cloud: Arc<dyn CloudAccess>) {
+    pub(crate) fn bind_cloud(&self, cloud: Arc<dyn CloudAccess>) {
         self.senders.bind_cloud(cloud);
     }
 

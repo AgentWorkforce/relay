@@ -15,11 +15,24 @@
 //! writers (the core and the probe) never lose each other's change. Each
 //! folder is listed once, by its real path.
 
-use crate::relay::process::ProcessTable;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+mod fs;
+mod journal;
+mod types;
+
+use fs::FileLock;
+pub(crate) use fs::{expand_tilde, file_stamp, lock_path, real, write_private, Stamp};
+pub use fs::{parse_list, running_dirs, siblings};
+pub use journal::Journal;
+use journal::{
+    folders_of, is_active, new_revision, record_write, take_writes_for, undo, Revised, Revision,
+    Written,
+};
+pub use types::{
+    choice, has_choice, origin_shared, shared_as_chosen, FolderChoice, Origin, Record, Recorded,
+    WatchedDir,
+};
+
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// What one tool's folders are called and where they come from.
@@ -59,152 +72,6 @@ impl Spec {
     }
 }
 
-/// Why a folder is watched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Origin {
-    /// The tool's own default folder.
-    Default,
-    /// A `<prefix>` or `<prefix>-<name>` folder beside the default.
-    Sibling,
-    /// Named in the spec's environment list.
-    Environment,
-    /// Added in Settings.
-    Added,
-    /// Named by a running process of the tool.
-    Running,
-}
-
-/// One watched folder.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WatchedDir {
-    pub path: PathBuf,
-    pub origin: Origin,
-    /// Its sessions may be put on the relay and uploaded.
-    pub shared: bool,
-}
-
-/// The person's choices for one folder. Missing means the defaults; a later
-/// field (the workspace the folder's sessions go to) fits beside `shared`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FolderChoice {
-    #[serde(default = "yes")]
-    pub shared: bool,
-}
-
-impl Default for FolderChoice {
-    fn default() -> FolderChoice {
-        FolderChoice { shared: true }
-    }
-}
-
-fn yes() -> bool {
-    true
-}
-
-/// What a recorded file keeps that this module reads and changes. A tool
-/// may keep more beside it (Claude's cloud-session opt-in).
-pub trait Record: Default + Serialize + DeserializeOwned {
-    /// Added in Settings, in the order added.
-    fn added(&self) -> &Vec<PathBuf>;
-    fn added_mut(&mut self) -> &mut Vec<PathBuf>;
-    /// Seen on a running process.
-    fn running(&self) -> &Vec<PathBuf>;
-    fn running_mut(&mut self) -> &mut Vec<PathBuf>;
-    /// The person's choices, by folder; a folder not here has the defaults.
-    fn folders(&self) -> &BTreeMap<PathBuf, FolderChoice>;
-    fn folders_mut(&mut self) -> &mut BTreeMap<PathBuf, FolderChoice>;
-}
-
-/// The choices for `path` in `folders`, matched by its real path too.
-pub fn choice(folders: &BTreeMap<PathBuf, FolderChoice>, path: &Path) -> FolderChoice {
-    folders
-        .get(path)
-        .or_else(|| {
-            let path = real(path);
-            folders
-                .iter()
-                .find(|(folder, _)| real(folder) == path)
-                .map(|(_, choice)| choice)
-        })
-        .cloned()
-        .unwrap_or_default()
-}
-
-/// Whether a folder of `origin` is shared before the person chooses.
-pub fn origin_shared(spec: &Spec, origin: Origin) -> bool {
-    origin != Origin::Running || spec.running_shared
-}
-
-/// Whether `path`, watched for `origin`, is shared: the person's choice,
-/// else the origin's default ([`origin_shared`]).
-pub fn shared_as_chosen(
-    spec: &Spec,
-    folders: &BTreeMap<PathBuf, FolderChoice>,
-    path: &Path,
-    origin: Origin,
-) -> bool {
-    let real_path = real(path);
-    folders
-        .get(path)
-        .or_else(|| {
-            folders
-                .iter()
-                .find(|(folder, _)| real(folder) == real_path)
-                .map(|(_, choice)| choice)
-        })
-        .map_or_else(|| origin_shared(spec, origin), |choice| choice.shared)
-}
-
-/// Whether the person's choices name `path`, by its own path or its real
-/// one.
-pub fn has_choice(folders: &BTreeMap<PathBuf, FolderChoice>, path: &Path) -> bool {
-    let real_path = real(path);
-    folders.contains_key(path) || folders.keys().any(|folder| real(folder) == real_path)
-}
-
-/// A recorded file with nothing beyond the folders.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Recorded {
-    /// Added in Settings, in the order added.
-    #[serde(default)]
-    pub added: Vec<PathBuf>,
-    /// Seen on a running process.
-    #[serde(default)]
-    pub running: Vec<PathBuf>,
-    /// The person's choices, by folder; a folder not here has the defaults.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub folders: BTreeMap<PathBuf, FolderChoice>,
-}
-
-impl Recorded {
-    /// The choices for `path`, matched by its real path too.
-    pub fn choice(&self, path: &Path) -> FolderChoice {
-        choice(&self.folders, path)
-    }
-}
-
-impl Record for Recorded {
-    fn added(&self) -> &Vec<PathBuf> {
-        &self.added
-    }
-    fn added_mut(&mut self) -> &mut Vec<PathBuf> {
-        &mut self.added
-    }
-    fn running(&self) -> &Vec<PathBuf> {
-        &self.running
-    }
-    fn running_mut(&mut self) -> &mut Vec<PathBuf> {
-        &mut self.running
-    }
-    fn folders(&self) -> &BTreeMap<PathBuf, FolderChoice> {
-        &self.folders
-    }
-    fn folders_mut(&mut self) -> &mut BTreeMap<PathBuf, FolderChoice> {
-        &mut self.folders
-    }
-}
-
 /// Where one tool's extra folders come from: the environment's list and the
 /// file of added and seen folders.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,6 +85,16 @@ pub struct ConfigDirs {
     /// private file failed its checks); `None` allows both. Read as empty
     /// and refused as a write while set.
     pub refusal: Option<String>,
+}
+
+/// Set for good by [`leave_running_unrecorded`].
+static UNRECORDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process records no folder seen running: it only observes sessions,
+/// and the record belongs to the core that owns messaging. Folders already
+/// recorded are still read.
+pub(crate) fn leave_running_unrecorded() {
+    UNRECORDED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 impl ConfigDirs {
@@ -401,17 +278,7 @@ impl ConfigDirs {
         let Some(file) = self.file.as_deref() else {
             return Ok(());
         };
-        let written = JOURNAL.with(|journal| {
-            let mut journal = journal.borrow_mut();
-            let Some(writes) = journal.as_mut() else {
-                return Vec::new();
-            };
-            let (own, other) = std::mem::take(writes)
-                .into_iter()
-                .partition(|write| write.file == file);
-            *writes = other;
-            own
-        });
+        let written = take_writes_for(file);
         if written.is_empty() {
             return Ok(());
         }
@@ -452,6 +319,9 @@ impl ConfigDirs {
         seen: &[PathBuf],
         default: Option<&Path>,
     ) -> bool {
+        if UNRECORDED.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
         let spec = self.spec;
         let mut changed = false;
         let saved = self.update(|recorded: &mut R| {
@@ -547,7 +417,7 @@ impl ConfigDirs {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (R::default(), None),
             Err(error) => return Err(failed(error)),
         };
-        let journaled = noted && JOURNAL.with(|journal| journal.borrow().is_some());
+        let journaled = noted && is_active();
         let before = journaled.then(|| folders_of(&recorded));
         if !change(&mut recorded, found.clone())? {
             return Ok(());
@@ -561,20 +431,13 @@ impl ConfigDirs {
             revision: &revision,
         };
         write_private(file, &stamped).map_err(failed)?;
-        {
-            let write = Written {
-                file: file.to_path_buf(),
-                found,
-                revision,
-                before,
-                after: folders_of(&recorded),
-            };
-            JOURNAL.with(|journal| {
-                if let Some(writes) = journal.borrow_mut().as_mut() {
-                    writes.push(write);
-                }
-            });
-        }
+        record_write(Written {
+            file: file.to_path_buf(),
+            found,
+            revision,
+            before,
+            after: folders_of(&recorded),
+        });
         Ok(())
     }
 
@@ -640,282 +503,6 @@ pub fn saved_state(
         serde_json::to_value(folders).unwrap_or_default(),
     );
     saved
-}
-
-/// The added folders and the choices of one record.
-type Folders = (Vec<PathBuf>, BTreeMap<PathBuf, FolderChoice>);
-
-fn folders_of<R: Record>(recorded: &R) -> Folders {
-    (recorded.added().clone(), recorded.folders().clone())
-}
-
-/// One write this thread made to a recorded file: the folders as read under
-/// the lock and as written, and the file's revision then and as stamped.
-struct Written {
-    file: PathBuf,
-    found: Option<String>,
-    revision: String,
-    before: Folders,
-    after: Folders,
-}
-
-/// The revision a journaled write stamps beside the record. Every other
-/// write, an older core's included, leaves none, so a put-back can tell
-/// whether another writer wrote the file since.
-#[derive(Deserialize)]
-struct Revision {
-    #[serde(default)]
-    revision: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Revised<'a, R: Serialize> {
-    #[serde(flatten)]
-    recorded: &'a R,
-    revision: &'a str,
-}
-
-/// A revision no other write has: this process, a count and the time.
-fn new_revision() -> String {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    format!("{}-{next}-{nanos}", std::process::id())
-}
-
-thread_local! {
-    /// This thread's writes since its [`Journal`] began; `None` keeps none.
-    static JOURNAL: std::cell::RefCell<Option<Vec<Written>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Notes this thread's writes to the recorded files while it lives, so a
-/// refused settings batch undoes only its own
-/// ([`ConfigDirs::restore_folders`]), not another writer's.
-pub struct Journal(());
-
-impl Journal {
-    pub fn start() -> Journal {
-        JOURNAL.with(|journal| *journal.borrow_mut() = Some(Vec::new()));
-        Journal(())
-    }
-}
-
-impl Drop for Journal {
-    fn drop(&mut self) {
-        JOURNAL.with(|journal| *journal.borrow_mut() = None);
-    }
-}
-
-/// Undoes `write` in `recorded`, as it is now; true when that changed it.
-/// A folder the write added comes out; no folder ever comes back, since a
-/// folder back on the list is watched and may be shared again: the write's
-/// own removals stay, like its own Offs. `exact` (no other writer wrote
-/// since) also puts the folders still listed back in the order the write
-/// read them. A choice the write changed goes back only while it is still
-/// the one written, and never to one that may share more: an Off it wrote
-/// stays.
-fn undo<R: Record>(recorded: &mut R, write: &Written, exact: bool) -> bool {
-    let ((added_before, choices_before), (added_after, choices_after)) =
-        (&write.before, &write.after);
-    let added = recorded.added_mut();
-    let was = added.clone();
-    added.retain(|path| added_before.contains(path) || !added_after.contains(path));
-    if exact {
-        // Stable: a folder the write did not find keeps its place after
-        // those it did.
-        added.sort_by_key(|path| {
-            added_before
-                .iter()
-                .position(|known| known == path)
-                .unwrap_or(usize::MAX)
-        });
-    }
-    let mut changed = *added != was;
-    let folders = recorded.folders_mut();
-    let paths: std::collections::BTreeSet<&PathBuf> =
-        choices_before.keys().chain(choices_after.keys()).collect();
-    for path in paths {
-        let (was, wrote) = (choices_before.get(path), choices_after.get(path));
-        if was == wrote || folders.get(path) != wrote {
-            continue;
-        }
-        // Back to `was` only when it shares no more than what was written:
-        // it is Off, or what was written is On.
-        let narrower =
-            was.is_some_and(|choice| !choice.shared) || wrote.is_some_and(|choice| choice.shared);
-        if !narrower {
-            continue;
-        }
-        match was {
-            Some(choice) => folders.insert(path.clone(), choice.clone()),
-            None => folders.remove(path),
-        };
-        changed = true;
-    }
-    changed
-}
-
-/// The `<prefix>` and `<prefix>-<name>` folders beside `default` that count
-/// ([`Spec::counts`]), sorted.
-pub fn siblings(spec: &Spec, default: &Path) -> Vec<PathBuf> {
-    let Some(parent) = default.parent() else {
-        return Vec::new();
-    };
-    let dashed = format!("{}-", spec.sibling_prefix);
-    let mut found: Vec<PathBuf> = std::fs::read_dir(parent)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name == spec.sibling_prefix || name.starts_with(&dashed)
-        })
-        .map(|entry| entry.path())
-        .filter(|path| spec.counts(path))
-        .collect();
-    found.sort();
-    found
-}
-
-/// The folder each running process of this user that `is_program` accepts
-/// names in `variable`: absolute paths only, each once.
-pub fn running_dirs(
-    table: &dyn ProcessTable,
-    variable: &str,
-    is_program: impl Fn(&dyn ProcessTable, i32) -> bool,
-) -> Vec<PathBuf> {
-    let uid = crate::relay::peer::current_uid();
-    let mut found = Vec::new();
-    for pid in table.all_pids() {
-        if table.process(pid).is_none_or(|p| p.uid != uid) {
-            continue;
-        }
-        if !is_program(table, pid) {
-            continue;
-        }
-        let Some(dir) = table
-            .environment_var(pid, variable)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        else {
-            continue;
-        };
-        let path = PathBuf::from(dir);
-        if path.is_absolute() && !found.contains(&path) {
-            found.push(path);
-        }
-    }
-    found
-}
-
-/// A colon-separated list of folders (semicolons on Windows, where a drive
-/// letter takes the colon); `~` is the home folder.
-pub fn parse_list(value: &str, home: &Path) -> Vec<PathBuf> {
-    let separator = if cfg!(windows) { ';' } else { ':' };
-    let mut found = Vec::new();
-    for part in value
-        .split(separator)
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
-        let path = expand_tilde(part, home);
-        if path.is_absolute() && !found.contains(&path) {
-            found.push(path);
-        }
-    }
-    found
-}
-
-pub(crate) fn expand_tilde(path: &str, home: &Path) -> PathBuf {
-    match path.strip_prefix('~') {
-        Some("") => home.to_path_buf(),
-        Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
-        _ => PathBuf::from(path),
-    }
-}
-
-pub(crate) fn real(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// `<file>.lock`, beside the file.
-pub(crate) fn lock_path(file: &Path) -> PathBuf {
-    let mut path = file.as_os_str().to_owned();
-    path.push(".lock");
-    PathBuf::from(path)
-}
-
-/// Length, modification time (seconds, nanoseconds) and inode of a file.
-pub(crate) type Stamp = (u64, i64, i64, u64);
-
-/// Length, modification time (seconds, nanoseconds) and inode of `file`,
-/// which change whenever it is rewritten.
-#[cfg(unix)]
-pub(crate) fn file_stamp(file: &Path) -> Option<Stamp> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(file).ok()?;
-    Some((m.len(), m.mtime(), m.mtime_nsec(), m.ino()))
-}
-
-/// Windows has no inode in std; the length and the modification time,
-/// which `write_private`'s rename carries over from the new file, tell a
-/// rewrite apart.
-#[cfg(windows)]
-pub(crate) fn file_stamp(file: &Path) -> Option<Stamp> {
-    let m = std::fs::metadata(file).ok()?;
-    let modified = m
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    Some((
-        m.len(),
-        i64::try_from(modified.as_secs()).ok()?,
-        i64::from(modified.subsec_nanos()),
-        0,
-    ))
-}
-
-/// An exclusive `flock` held until dropped (closing the file releases it).
-struct FileLock {
-    // Never read: holding the file open is what keeps the lock.
-    _file: std::fs::File,
-}
-
-impl FileLock {
-    fn exclusive(path: &Path) -> std::io::Result<FileLock> {
-        let file = crate::platform::fs::lock_exclusive(path)?;
-        Ok(FileLock { _file: file })
-    }
-}
-
-pub(crate) fn write_private(file: &Path, recorded: &impl Serialize) -> std::io::Result<()> {
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut bytes = serde_json::to_vec_pretty(recorded)?;
-    bytes.push(b'\n');
-    let mut temporary = file.as_os_str().to_owned();
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    temporary.push(format!(".{}.{next}.tmp", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    let mut out = crate::platform::fs::private(
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true),
-    )
-    .open(&temporary)?;
-    out.write_all(&bytes)?;
-    out.sync_all()?;
-    // Closed before the rename, so no handle of this core outlives it.
-    drop(out);
-    std::fs::rename(&temporary, file)
 }
 
 #[cfg(test)]

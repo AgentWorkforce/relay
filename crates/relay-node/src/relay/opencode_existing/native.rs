@@ -3,6 +3,7 @@
 //! busy/refused preflight and prevents a later retry becoming a peer turn.
 use super::*;
 use crate::relay::delivery::policy::MessageRef;
+use std::path::Path;
 
 const INDEX_LIMIT: u64 = 4096;
 
@@ -311,7 +312,7 @@ impl OpenCodeInjector {
             "/global/health".into()
         };
         let response = self
-            .http
+            .http_for(binding)
             .request(
                 "GET",
                 &format!("{base}{route}"),

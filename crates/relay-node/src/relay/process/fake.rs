@@ -26,6 +26,9 @@ pub struct FakeProcess {
     pub zombie: bool,
 }
 
+/// A change a test makes to the fake computer at a chosen moment.
+pub type AfterCheck = Box<dyn FnOnce(&FakeProcesses) + Send>;
+
 /// A process table the tests write, so no test starts a real session.
 /// Executables in `trusted_codex` count as trusted Codex, those in
 /// `trusted_cursor` as Cursor's own; processes outside `untrusted_claude` as
@@ -33,6 +36,8 @@ pub struct FakeProcess {
 #[derive(Default)]
 pub struct FakeProcesses {
     pub processes: std::sync::Mutex<HashMap<i32, FakeProcess>>,
+    #[cfg(test)]
+    pub open_files_errors: std::sync::Mutex<HashMap<i32, super::OpenFilesError>>,
     pub trusted_codex: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_relay_helpers: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_hook_shells: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -40,14 +45,25 @@ pub struct FakeProcesses {
     pub executable_sequence: std::sync::Mutex<HashMap<i32, Vec<PathBuf>>>,
     /// Native open-file observations that change while identity is checked.
     pub opened_files_sequence: std::sync::Mutex<HashMap<i32, Vec<Vec<OpenedFile>>>>,
+    /// Replaces the caller after an ancestry walk first reads it.
+    pub replace_after_first_caller_read: std::sync::Mutex<Option<(i32, FakeProcess)>>,
     pub trusted_vscode_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_vscode: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_copilot: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_copilot_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_antigravity: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_antigravity_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    /// How often an Antigravity bundle was verified.
+    pub antigravity_bundle_checks: std::sync::atomic::AtomicUsize,
     /// Executables that count as Google's `agy` CLI.
     pub trusted_antigravity_cli: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    /// Executables that count as Aside's daemon.
+    pub trusted_aside: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    /// How often a process was checked to be Aside's daemon.
+    pub aside_checks: std::sync::atomic::AtomicUsize,
+    /// Runs once, right after the next such check: what happens on the
+    /// computer between two looks at the daemon.
+    pub after_aside_check: std::sync::Mutex<Option<AfterCheck>>,
     pub trusted_cursor: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     /// Executables that count as a trusted Grok CLI whatever their name.
     pub trusted_grok: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -68,20 +84,33 @@ pub struct FakeProcesses {
 
 impl FakeProcesses {
     pub fn insert(&self, pid: i32, process: FakeProcess) {
-        self.processes.lock().unwrap().insert(pid, process);
+        self.processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid, process);
     }
 
     /// A copy of the fake process `pid`, to change and insert again.
     pub fn process_record(&self, pid: i32) -> Option<FakeProcess> {
-        self.processes.lock().unwrap().get(&pid).cloned()
+        self.processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pid)
+            .cloned()
     }
 
     pub fn remove(&self, pid: i32) {
-        self.processes.lock().unwrap().remove(&pid);
+        self.processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
     }
 
     pub fn trust(&self, executable: impl Into<PathBuf>) {
-        self.trusted_codex.lock().unwrap().insert(executable.into());
+        self.trusted_codex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(executable.into());
     }
 
     pub fn trust_cursor(&self, executable: impl Into<PathBuf>) {
@@ -92,13 +121,20 @@ impl FakeProcesses {
     }
 
     fn with<T>(&self, pid: i32, read: impl FnOnce(&FakeProcess) -> T) -> Option<T> {
-        self.processes.lock().unwrap().get(&pid).map(read)
+        self.processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pid)
+            .map(read)
     }
 }
 
 impl ProcessTable for FakeProcesses {
     fn process_gone(&self, pid: i32) -> bool {
-        self.gone.lock().unwrap().contains(&pid)
+        self.gone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid)
     }
 
     fn zombie(&self, pid: i32) -> bool {
@@ -113,13 +149,30 @@ impl ProcessTable for FakeProcesses {
             start: p.start,
         })
     }
+    #[cfg(test)]
+    fn after_first_caller_read(&self) {
+        if let Some((pid, process)) = self.replace_after_first_caller_read.lock().unwrap().take() {
+            self.insert(pid, process);
+        }
+    }
     fn all_pids(&self) -> Vec<i32> {
-        let mut pids: Vec<i32> = self.processes.lock().unwrap().keys().copied().collect();
+        let mut pids: Vec<i32> = self
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect();
         pids.sort_unstable();
         pids
     }
     fn executable(&self, pid: i32) -> Option<PathBuf> {
-        if let Some(sequence) = self.executable_sequence.lock().unwrap().get_mut(&pid) {
+        if let Some(sequence) = self
+            .executable_sequence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&pid)
+        {
             if sequence.len() > 1 {
                 return Some(sequence.remove(0));
             }
@@ -132,7 +185,11 @@ impl ProcessTable for FakeProcesses {
     fn is_trusted_codex(&self, executable: &Path) -> bool {
         // `codex`, or `codex.exe` on Windows.
         executable.file_stem().is_some_and(|name| name == "codex")
-            && self.trusted_codex.lock().unwrap().contains(executable)
+            && self
+                .trusted_codex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(executable)
     }
     fn is_trusted_vscode(&self, _pid: i32, executable: &Path) -> bool {
         self.trusted_vscode
@@ -141,12 +198,15 @@ impl ProcessTable for FakeProcesses {
             .contains(executable)
     }
     fn is_trusted_copilot(&self, _pid: i32, executable: &Path) -> bool {
-        self.trusted_copilot.lock().unwrap().contains(executable)
+        self.trusted_copilot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(executable)
     }
     fn is_trusted_copilot_bundle(&self, bundle: &Path) -> bool {
         self.trusted_copilot_bundles
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .contains(bundle)
     }
     fn is_trusted_antigravity(&self, _pid: i32, executable: &Path) -> bool {
@@ -161,7 +221,27 @@ impl ProcessTable for FakeProcesses {
             .unwrap_or_else(|e| e.into_inner())
             .contains(executable)
     }
+    fn is_trusted_aside_daemon(&self, _pid: i32, executable: &Path) -> bool {
+        self.aside_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let trusted = self
+            .trusted_aside
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(executable);
+        let after = self
+            .after_aside_check
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(after) = after {
+            after(self);
+        }
+        trusted
+    }
     fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        self.antigravity_bundle_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.trusted_antigravity_bundles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -189,7 +269,7 @@ impl ProcessTable for FakeProcesses {
     fn is_trusted_native_read_helper(&self, _pid: i32, executable: &Path) -> bool {
         self.trusted_native_read_helpers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .contains(executable)
     }
     /// A Grok CLI by its executable's name, or listed in `trusted_grok`:
@@ -245,8 +325,27 @@ impl ProcessTable for FakeProcesses {
     fn open_files(&self, pid: i32) -> Vec<PathBuf> {
         self.with(pid, |p| p.open_files.clone()).unwrap_or_default()
     }
+    #[cfg(test)]
+    fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, super::OpenFilesError> {
+        match self.open_files_errors.lock().unwrap().get(&pid) {
+            Some(error) => Err(*error),
+            None => Ok(self.open_files(pid)),
+        }
+    }
+    #[cfg(test)]
+    fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, super::OpenFilesError> {
+        match self.open_files_errors.lock().unwrap().get(&pid) {
+            Some(error) => Err(*error),
+            None => Ok(self.opened_files(pid)),
+        }
+    }
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
-        if let Some(sequence) = self.opened_files_sequence.lock().unwrap().get_mut(&pid) {
+        if let Some(sequence) = self
+            .opened_files_sequence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&pid)
+        {
             if sequence.len() > 1 {
                 return sequence.remove(0);
             }

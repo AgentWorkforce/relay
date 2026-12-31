@@ -12,7 +12,10 @@ impl Outbound {
     /// Counts one request of the session `session_key` against its share.
     pub(super) fn admit(&self, session_key: &str) -> Result<(), OutboundError> {
         let now = (self.clock)();
-        let mut sent = self.sent.lock().unwrap();
+        let mut sent = self
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let recent = sent.entry(session_key.to_string()).or_default();
         while recent
             .front()

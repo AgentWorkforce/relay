@@ -4,7 +4,7 @@ use super::*;
 impl LocalInjector {
     /// Spawned OpenCode agents use the managed OpenCode route whatever its
     /// flag says, so its injector is always ready.
-    pub fn with_managed(mut self, managed: Arc<ManagedSessions>) -> Self {
+    pub(crate) fn with_managed(mut self, managed: Arc<ManagedSessions>) -> Self {
         self.opencode = opencode_existing::OpenCodeInjector::system(
             self.table.clone(),
             &managed.journal("opencode"),
@@ -317,7 +317,8 @@ impl LocalInjector {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use crate::relay::managed_sessions::ManagedRuntime;
@@ -438,6 +439,7 @@ mod tests {
             project_id: "project".into(),
             model_options: Default::default(),
             opencode_workspace_id: None,
+            api: Default::default(),
             credential_reference: String::new(),
         };
         binding.credential_reference =
