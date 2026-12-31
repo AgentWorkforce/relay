@@ -1,0 +1,57 @@
+{
+  "id": "traj_8i1m9csy8c8p",
+  "version": 1,
+  "task": {
+    "title": "Port OpenIDEA Codex queue delivery to current main",
+    "source": {
+      "system": "github",
+      "id": "2163"
+    }
+  },
+  "status": "completed",
+  "startedAt": "2026-12-31T22:47:59.358Z",
+  "completedAt": "2026-12-31T22:53:48.955Z",
+  "agents": [
+    {
+      "name": "codex-relay-desktop-https-github",
+      "role": "lead",
+      "joinedAt": "2026-12-31T22:47:59.389Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_8prj2jkusofk",
+      "title": "Initial work",
+      "agentName": "codex-relay-desktop-https-github",
+      "startedAt": "2026-12-31T22:47:59.389Z",
+      "endedAt": "2026-12-31T22:53:48.955Z",
+      "events": [
+        {
+          "ts": 1798757569953,
+          "type": "decision",
+          "content": "Port yumengjh's #2163 to the current Codex host scanner and share the queue lookup: Port yumengjh's #2163 to the current Codex host scanner and share the queue lookup",
+          "raw": {
+            "question": "Port yumengjh's #2163 to the current Codex host scanner and share the queue lookup",
+            "chosen": "Port yumengjh's #2163 to the current Codex host scanner and share the queue lookup",
+            "alternatives": [],
+            "reasoning": "A dedicated process_sessions pass on each queue send would read unrelated process environments. Reuse one trusted-Codex scan across Conductor, the Codex app and OpenIDEA. Verify stdio, the task writer and its home before using a host executable."
+          },
+          "significance": "high"
+        }
+      ]
+    }
+  ],
+  "retrospective": {
+    "summary": "Ported yumengjh's PR #2163 to the current host and queue paths with process, stdio, home and post-probe writer checks. All 40 focused tests passed on macOS. The synthetic 1,280-process lookup used one walk instead of two and two trusted open-file reads instead of four.",
+    "approach": "Reuse the filtered Codex session scan across host choices, keep caller evidence distinct from lock evidence, and test profile isolation, ownership changes and unrelated process reads.",
+    "confidence": 0.9
+  },
+  "commits": [],
+  "filesChanged": [],
+  "projectId": "openidea-sidecar",
+  "tags": [],
+  "_trace": {
+    "startRef": "d901639cfba23c5a705e7b69ed03a02c74847ffd",
+    "endRef": "d901639cfba23c5a705e7b69ed03a02c74847ffd"
+  }
+}

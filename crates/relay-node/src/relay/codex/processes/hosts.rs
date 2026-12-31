@@ -1,6 +1,7 @@
 //! Host classification and executable lookup for live Codex processes.
 
-use super::{collect_pid_sessions, CodexProcessSession, Trust};
+use super::{collect_pid_sessions, openidea, CodexProcessSession, Trust};
+use crate::relay::codex::CodexConfig;
 use crate::relay::process::{is_codex_tui, ProcessTable};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -8,8 +9,25 @@ use std::path::{Path, PathBuf};
 /// Whether `pid` is a trusted Codex that runs queued messages for the
 /// threads it holds: the TUI, a Conductor or Paseo session's app-server, an
 /// Orca native Chat's app-server (macOS and Windows), or the Codex desktop
-/// app's own app-server.
+/// app's own app-server, or an OpenIDEA task. The caller has already
+/// established the writer in the right home.
 pub fn drains_queue(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
+    standard_host(table, uid, pid) || openidea::server(table, uid, pid).is_some()
+}
+
+/// A session can also be a caller or a legacy resume. Neither is a
+/// substitute for the target thread's writer lock in an OpenIDEA task.
+pub(in crate::relay::codex) fn session_drains_queue(
+    table: &dyn ProcessTable,
+    uid: u32,
+    session: &CodexProcessSession,
+    config: Option<&CodexConfig>,
+) -> bool {
+    standard_host(table, uid, session.pid)
+        || openidea::writer(table, uid, session, config).is_some()
+}
+
+fn standard_host(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
     is_terminal_codex(table, pid)
         || is_conductor_codex(table, uid, pid)
         || is_paseo_codex(table, uid, pid)
@@ -234,11 +252,8 @@ pub fn codex_app_executable(table: &dyn ProcessTable, uid: u32, thread: &str) ->
     if !crate::relay::store::is_uuid(&thread) {
         return None;
     }
-    codex_sessions(table, uid, &BTreeSet::from([thread]))
-        .iter()
-        .filter(|session| !session.authorizes_callers)
-        .find(|session| is_codex_app_codex(table, uid, session.pid))
-        .and_then(|session| table.executable(session.pid))
+    let sessions = codex_sessions(table, uid, &BTreeSet::from([thread]));
+    host_executable(table, uid, &sessions, is_codex_app_codex)
 }
 
 /// Whether `arguments` start a Codex `app-server` that talks over stdio:
@@ -356,11 +371,8 @@ pub fn conductor_executable(table: &dyn ProcessTable, uid: u32, thread: &str) ->
     if !crate::relay::store::is_uuid(&thread) {
         return None;
     }
-    codex_sessions(table, uid, &BTreeSet::from([thread]))
-        .iter()
-        .filter(|session| !session.authorizes_callers)
-        .find(|session| is_conductor_codex(table, uid, session.pid))
-        .and_then(|session| table.executable(session.pid))
+    let sessions = codex_sessions(table, uid, &BTreeSet::from([thread]));
+    host_executable(table, uid, &sessions, is_conductor_codex)
 }
 
 /// Whether `pid` is the trusted Codex app-server Conductor runs for one of
@@ -552,4 +564,41 @@ pub fn app_server_login_problem(
         }
     }
     None
+}
+
+fn host_executable(
+    table: &dyn ProcessTable,
+    uid: u32,
+    sessions: &[CodexProcessSession],
+    matches: fn(&dyn ProcessTable, u32, i32) -> bool,
+) -> Option<PathBuf> {
+    sessions
+        .iter()
+        .filter(|s| !s.authorizes_callers)
+        .find(|s| matches(table, uid, s.pid))
+        .and_then(|s| table.executable(s.pid))
+}
+
+pub(in crate::relay::codex) enum QueueHost {
+    Bundled(PathBuf),
+    OpenIdea(openidea::Server),
+}
+
+/// One trusted-Codex scan for every queue host, in priority order.
+/// Never inspect unrelated processes' environments looking for an IDE.
+pub(in crate::relay::codex) fn queue_host(
+    table: &dyn ProcessTable,
+    uid: u32,
+    thread: &str,
+    config: &CodexConfig,
+) -> Option<QueueHost> {
+    let sessions = codex_sessions(table, uid, &BTreeSet::from([thread.to_lowercase()]));
+    host_executable(table, uid, &sessions, is_conductor_codex)
+        .or_else(|| host_executable(table, uid, &sessions, is_codex_app_codex))
+        .map(QueueHost::Bundled)
+        .or_else(|| {
+            sessions.iter().find_map(|session| {
+                openidea::writer(table, uid, session, Some(config)).map(QueueHost::OpenIdea)
+            })
+        })
 }
