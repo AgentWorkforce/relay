@@ -121,13 +121,22 @@ export const PRODUCT_SURFACES: readonly ProductSurfaceDefinition[] = [
  * is invisible until someone runs the binary.
  */
 export const SURFACE_PACKAGES: Readonly<Record<string, SurfacePackage>> = {
-  '@relayfile/sdk/relay-cli': { name: '@relayfile/sdk', range: '^0.10.77' },
+  '@relayfile/sdk/relay-cli': { name: '@relayfile/sdk', range: '^0.10.80' },
   // Match the npm pin: GitLab setup checks and repository-backed approval
   // resume, with support for Relay 15.1 through 18 peers.
-  '@relayflows/sdk/relay-cli': { name: '@relayflows/sdk', range: '2.0.66' },
+  '@relayflows/sdk/relay-cli': {
+    name: '@relayflows/sdk',
+    range: '3.1.0',
+    // Agent steps import these from Flows' own tree. They are optional peers of
+    // Flows and direct dependencies of this CLI, so npm users already have them.
+    companions: [
+      { name: '@agent-relay/sdk', range: '^18.1.0' },
+      { name: '@agent-relay/core-bridge', range: '^18.1.0' },
+    ],
+  },
   'ai-hist/relay-cli': {
     name: 'ai-hist',
-    range: '^0.18.1',
+    range: '^0.67.0',
     // The cloud client is an optional dependency of this CLI, not of ai-hist,
     // so provisioning ai-hist alone leaves the child unable to build it and
     // `sessions cloud …` vanishes in the standalone binary only.
