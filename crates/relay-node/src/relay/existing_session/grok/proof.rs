@@ -68,12 +68,16 @@ pub(super) fn check_leader(
             && metadata.ino() == binding.socket_inode
     }) && cwd
         .is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == binding.owner_uid)
-        && socket_peer_matches(&binding.socket_path, binding.owner_uid, binding.leader_pid)
-        && processes.process(binding.leader_pid) == Some(process);
+        && socket_peer_matches(&binding.socket_path, binding.owner_uid, binding.leader_pid);
     if !identity_matches {
         return Err(Outcome::Refused(Failure::IdentityMismatch));
     }
-    check_socket_path(processes, binding, default_socket)
+    let socket_proof = check_socket_path(processes, binding, default_socket);
+    // Kernel enumeration may outlive the process we proved above.
+    if processes.process(binding.leader_pid) != Some(process) {
+        return Err(Outcome::Refused(Failure::IdentityMismatch));
+    }
+    socket_proof
 }
 
 fn check_socket_path(

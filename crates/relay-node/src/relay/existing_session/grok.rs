@@ -906,6 +906,25 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
             authority.check_delivery(&binding),
             Err(Outcome::Refused(Failure::IdentityMismatch))
         );
+        table.insert(binding.leader_pid, leader.clone());
+        let changed = table.clone();
+        let pid = binding.leader_pid;
+        let changing = Arc::new(SocketReadTable {
+            inner: table.clone(),
+            unavailable: Box::new(move |queried| {
+                if queried == pid {
+                    let mut replacement = changed.process_record(pid).unwrap();
+                    replacement.start += 1;
+                    changed.insert(pid, replacement);
+                }
+                false
+            }),
+        });
+        assert_eq!(
+            ExistingLeaderAuthority::new(changing).check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch)),
+            "a process replacement during socket enumeration must not prove the old binding"
+        );
         table.insert(binding.leader_pid, leader);
         fs::set_permissions(&binding.executable, fs::Permissions::from_mode(0o666)).unwrap();
         assert_eq!(
