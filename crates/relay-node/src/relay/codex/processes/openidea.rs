@@ -52,6 +52,42 @@ fn under_app(table: &dyn ProcessTable, child: ProcessInfo) -> bool {
     false
 }
 
+/// A launcher may supply global Codex overrides before the subcommand.
+/// Consume their values as well, so an option value or an exec prompt
+/// named "app-server" never selects the queue.
+fn stdio_task(args: &[String]) -> bool {
+    let mut rest = args.get(1..).unwrap_or_default();
+    while let Some((arg, tail)) = rest.split_first() {
+        if arg == "app-server" {
+            return is_stdio_app_server(rest)
+                && !tail.iter().any(|arg| {
+                    matches!(
+                        arg.as_str(),
+                        "proxy" | "daemon" | "generate-ts" | "generate-json-schema" | "help"
+                    )
+                });
+        }
+        let (option, value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        rest = match option {
+            "--strict-config" | "--no-daemon" if value.is_none() => tail,
+            "-c" | "--config" | "--enable" | "--disable" | "-p" | "--profile" | "-m"
+            | "--model" | "-C" | "--cd" | "-s" | "--sandbox" | "-a" | "--ask-for-approval"
+            | "--add-dir" => {
+                if value.is_some() {
+                    tail
+                } else {
+                    tail.get(1..).unwrap_or_default()
+                }
+            }
+            _ if option.starts_with("-c") && value.is_some() => tail,
+            _ => return false,
+        };
+    }
+    false
+}
+
 #[derive(PartialEq)]
 pub(in crate::relay::codex) struct Server {
     process: ProcessInfo,
@@ -63,7 +99,7 @@ pub(super) fn server(table: &dyn ProcessTable, uid: u32, pid: i32) -> Option<Ser
         .process(pid)
         .filter(|p| p.uid == uid && p.parent > 1)?;
     let args = table.arguments(pid);
-    if !is_stdio_app_server(&args) || args.get(1)?.as_str() != "app-server" {
+    if !stdio_task(&args) {
         return None;
     }
     let executable = table.executable(pid)?;
@@ -280,7 +316,14 @@ mod checks {
             &["app-server", "--listen"],
             &["app-server", "proxy"],
             &["app-server", "daemon"],
+            &["app-server", "--strict-config", "proxy"],
+            &["-p", "app-server"],
             &["exec", "app-server"],
+            &["--enable", "app-server"],
+            &["-c", "model=example", "exec", "app-server"],
+            &["--config=model=example", "app-server", "proxy"],
+            &["--enable", "app-server", "app-server", "daemon"],
+            &["--", "app-server"],
         ] {
             let mut candidate = task.clone();
             candidate.arguments = std::iter::once("codex")
@@ -295,6 +338,49 @@ mod checks {
             assert!(
                 queue_host(&table, UID, SESSION, &config).is_none(),
                 "{tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn global_overrides_before_the_stdio_subcommand_preserve_the_writer() {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        let (table, mut task) = task(home.path());
+        for args in [
+            &["codex", "-c", "features.code_mode_host=true", "app-server"][..],
+            &[
+                "codex",
+                "--strict-config",
+                "--profile",
+                "work",
+                "app-server",
+            ],
+            &[
+                "codex",
+                "--config",
+                "model=example",
+                "--enable",
+                "feature",
+                "app-server",
+                "--listen=stdio://",
+            ],
+            &[
+                "codex",
+                "--config=model=example",
+                "-cfoo=true",
+                "app-server",
+            ],
+        ] {
+            task.arguments = args.iter().copied().map(String::from).collect();
+            table.insert(600, task.clone());
+            assert!(
+                terminal_live(&table, UID, SESSION, Some(&config)),
+                "{args:?}"
+            );
+            assert!(
+                queue_host(&table, UID, SESSION, &config).is_some(),
+                "{args:?}"
             );
         }
     }
