@@ -6,15 +6,25 @@ use serde_json::Map;
 impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
     fn get(&self) -> Map<String, Value> {
         let mut values = Map::new();
+        // A pending probe must not make a physical/logical On look already Off
+        // to policy planning, even if the first trust attempt failed.
+        let pending_choice = self
+            .discovery_pending()
+            .then(|| self.desired().load())
+            .flatten();
+        let pending_on = self.discovery_pending() && pending_choice != Some(false);
         if self.applies() {
-            // On only while it works: an entry Codex does not trust never
-            // runs, so it reads as off and turning it on tries again.
-            let working = self.inbox.is_ready() || !self.checked.load(Ordering::SeqCst);
-            values.insert(SETTING.into(), Value::Bool(self.hook_enabled() && working));
+            // Preserve the saved/enabled choice during discovery. Runtime
+            // readiness remains the inbox's own state, not this preference.
+            let working =
+                self.inbox.is_ready() || !self.checked.load(Ordering::SeqCst) || pending_on;
+            let enabled = pending_choice.unwrap_or_else(|| self.hook_enabled());
+            values.insert(SETTING.into(), Value::Bool(enabled && working));
         } else if self.other_homes_apply() {
             // No default home, but another shared one: the choice, while
             // the hook works in one of them.
-            let working = self.other_homes_ready() || !self.checked.load(Ordering::SeqCst);
+            let working =
+                self.other_homes_ready() || !self.checked.load(Ordering::SeqCst) || pending_on;
             // Reading settings must not persist a legacy choice while a
             // refresh or an explicit setting change is writing it.
             let wanted = self.desired().load().unwrap_or_else(|| self.hook_enabled());

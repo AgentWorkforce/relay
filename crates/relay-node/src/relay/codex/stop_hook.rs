@@ -743,12 +743,47 @@ mod tests {
         let (settings, trusted, inbox) = settings(home.path());
         let settings = settings.with_state_dir(home.path().join("app-data"));
         assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
-        let settings = settings.with_startup_discovery(Some(pending.clone()));
+        let settings = settings
+            .with_startup_discovery(Some(pending.clone()))
+            .with_trust(|_, _| Err("fixture initial trust unavailable".into()));
+        settings.refresh();
+        assert!(
+            !inbox.is_ready(),
+            "pending is not evidence of runtime readiness"
+        );
         assert_eq!(settings.get()[SETTING], json!(true));
         assert!(settings.default_on().is_empty());
         settings.reclaim();
-        assert_eq!(settings.set(SETTING, &json!(false)), Some(Ok(())));
+        use crate::relay::daemon::{Config, Core, Plugins};
+        use crate::relay::settings_policy::SettingsPolicy;
+        let settings = std::sync::Arc::new(settings);
+        let (core, _) = Core::with_plugins(
+            Config {
+                paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock"))
+                    .unwrap(),
+                home: home.path().into(),
+                app_data_dir: home.path().join("core-data"),
+                env: Default::default(),
+                version: "fixture".into(),
+                host_name: "test.local".into(),
+                rediscover_every: std::time::Duration::from_secs(3600),
+                push_timing: Default::default(),
+                delivery_timing: Default::default(),
+            },
+            Plugins {
+                settings: vec![settings.clone()],
+                ..Default::default()
+            },
+        );
+        // Exercise the real policy comparison/write path: false must differ
+        // from the pending On and be saved, not discarded as a no-op.
+        core.apply_settings_policy(Some(SettingsPolicy {
+            locked: serde_json::Map::from_iter([(SETTING.into(), json!(false))]),
+            ..Default::default()
+        }))
+        .unwrap();
         assert_eq!(settings.desired().load(), Some(false));
+        assert_eq!(settings.get()[SETTING], json!(false));
         pending.set(None).unwrap();
         settings.refresh();
         assert_eq!(settings.get()[SETTING], json!(false));
