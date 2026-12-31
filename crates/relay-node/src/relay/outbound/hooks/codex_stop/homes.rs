@@ -82,16 +82,20 @@ struct Fixture {
     other: Arc<StopHookInbox>,
 }
 
-fn fixture() -> Fixture {
-    let temp = tempfile::tempdir().expect("the system temp folder is writable");
-    let home = std::fs::canonicalize(temp.path()).expect("the temp folder was just created");
+fn fixture() -> Result<Fixture, String> {
+    let temp = tempfile::tempdir()
+        .map_err(|error| format!("the system temp folder is writable: {error}"))?;
+    let home = std::fs::canonicalize(temp.path())
+        .map_err(|error| format!("the temp folder was just created: {error}"))?;
     let (codex, second) = (home.join(".codex"), home.join(".codex-2"));
     for folder in [&codex, &second] {
-        std::fs::create_dir_all(folder).expect("the test owns its new temp folder");
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("the test owns its new temp folder: {error}"))?;
     }
     let config = Config {
-        paths: CorePaths::for_socket(home.join("core.sock"))
-            .expect("a socket in the test's own temp folder is allowed"),
+        paths: CorePaths::for_socket(home.join("core.sock")).map_err(|error| {
+            format!("a socket in the test's own temp folder is allowed: {error}")
+        })?,
         home: home.clone(),
         app_data_dir: home.join("data"),
         env: BTreeMap::new(),
@@ -130,29 +134,29 @@ fn fixture() -> Fixture {
         ..Plugins::default()
     };
     let (core, _) = Core::with_plugins(config, plugins);
-    Fixture {
+    Ok(Fixture {
         _temp: temp,
         outbound: Outbound::new(core, direct),
         hooks,
         second,
         default,
         other,
-    }
+    })
 }
 
 /// A Stop already continuing from a block, from `thread`'s running turn in
 /// the Codex home `home` (`None`: the default home, named by no
 /// `CODEX_HOME`).
 fn stop(thread: &str, home: Option<&Path>) -> Map<String, Value> {
-    let mut fields = json!({"session_id": thread, "hook_event_name": "Stop",
-        "turn_id": TURN, "stop_hook_active": true});
+    let mut fields = Map::new();
+    fields.insert("session_id".into(), json!(thread));
+    fields.insert("hook_event_name".into(), json!("Stop"));
+    fields.insert("turn_id".into(), json!(TURN));
+    fields.insert("stop_hook_active".into(), json!(true));
     if let Some(home) = home {
-        fields["codex_home"] = json!(home);
+        fields.insert("codex_home".into(), json!(home));
     }
     fields
-        .as_object()
-        .expect("fields is built above as a JSON object")
-        .clone()
 }
 
 fn handed(answer: &Value, text: &str) -> bool {
@@ -161,7 +165,7 @@ fn handed(answer: &Value, text: &str) -> bool {
 
 #[tokio::test]
 async fn a_hook_claim_from_one_home_never_settles_another_homes_message() {
-    let f = fixture();
+    let f = fixture().unwrap();
     let uid = f.outbound.uid;
     // The same message offered to a thread in each home, as two routers
     // would; and a second message for the other home's thread alone.
@@ -234,7 +238,7 @@ async fn a_hook_claim_from_one_home_never_settles_another_homes_message() {
 
 #[tokio::test]
 async fn a_hook_call_naming_an_unshared_or_unknown_home_is_refused() {
-    let f = fixture();
+    let f = fixture().unwrap();
     let uid = f.outbound.uid;
     f.other
         .turns()
@@ -269,7 +273,7 @@ async fn a_hook_call_naming_an_unshared_or_unknown_home_is_refused() {
 
 #[tokio::test]
 async fn early_hook_events_are_refused_from_another_homes_thread() {
-    let f = fixture();
+    let f = fixture().unwrap();
     let uid = f.outbound.uid;
     let event = |thread: &str, home: Option<&Path>, name: &str| {
         let mut fields = stop(thread, home);
@@ -301,7 +305,7 @@ async fn early_hook_events_are_refused_from_another_homes_thread() {
 
 #[tokio::test]
 async fn only_a_new_session_may_name_another_home_at_session_start() {
-    let f = fixture();
+    let f = fixture().unwrap();
     let allows = |thread: &'static str, inbox: Arc<StopHookInbox>, starting: bool| {
         let outbound = &f.outbound;
         async move {

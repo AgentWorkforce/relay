@@ -660,6 +660,9 @@ impl FakeRelaycast {
         for delivery in shared.world.deliveries.values_mut().flatten() {
             if delivery.item["id"] == id {
                 delivery.state = state.into();
+                // The queue serves the row itself: one put back in the queue
+                // after it settled must not still read as settled.
+                delivery.item["status"] = json!(state);
             }
         }
     }

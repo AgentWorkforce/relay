@@ -142,7 +142,10 @@ impl CodexRouter {
         if let (Some(turns), Some(claim)) = (self.turns(), claim) {
             // This is called only after Ok(false), so the token proves there
             // was no handoff. Keep that proof if writing the release fails.
-            let mut pending = self.pending_probe_releases.lock().unwrap();
+            let mut pending = self
+                .pending_probe_releases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if turns.release_probe(message_id, &claim).is_err() {
                 pending.insert(message_id.to_owned(), claim);
                 return Err(InjectOutcome::Waiting(CLAIM_UNRECORDED.into()));
@@ -154,7 +157,10 @@ impl CodexRouter {
     /// Retry before either offering to the hook or acquiring another host
     /// claim. A replacement claim would invalidate the original token.
     pub(super) fn retry_host_probe_release(&self, message_id: &str) -> Result<(), InjectOutcome> {
-        let mut pending = self.pending_probe_releases.lock().unwrap();
+        let mut pending = self
+            .pending_probe_releases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let (Some(turns), Some(claim)) = (self.turns(), pending.get(message_id)) {
             turns
                 .release_probe(message_id, claim)

@@ -76,7 +76,8 @@ pub struct DevinAdapter {
 }
 
 impl DevinAdapter {
-    pub fn new(
+    #[cfg(test)]
+    pub(crate) fn new(
         resolve_credential: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {

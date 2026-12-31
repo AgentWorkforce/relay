@@ -89,6 +89,14 @@ pub type Start<'a> = dyn Fn(&[OsString], &BTreeMap<String, String>) -> Result<i3
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotServed;
 
+impl std::fmt::Display for NotServed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenCode server did not start or become ready")
+    }
+}
+
+impl std::error::Error for NotServed {}
+
 /// How to start one server.
 pub struct Serve<'a> {
     pub table: &'a dyn ProcessTable,

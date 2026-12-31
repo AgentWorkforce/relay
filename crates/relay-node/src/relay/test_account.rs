@@ -116,7 +116,10 @@ impl AccountPlugin for TestAccount {
     fn person_changed_settings(&self, _changes: &serde_json::Map<String, Value>) {}
 
     fn record_usage(&self, event: UsageEvent) {
-        self.usage.lock().unwrap().push(event);
+        self.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event);
     }
 
     fn auto_activate_by_default(&self) -> bool {

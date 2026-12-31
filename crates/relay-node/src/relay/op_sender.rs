@@ -87,7 +87,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// A compact UTF-8 JSON array of strings, as `JSON.stringify` writes it.
 fn transcript(parts: &[&str]) -> String {
-    serde_json::to_string(parts).expect("strings always serialize")
+    serde_json::Value::Array(
+        parts
+            .iter()
+            .map(|part| serde_json::Value::String((*part).to_string()))
+            .collect(),
+    )
+    .to_string()
 }
 
 /// What one protected send signs. Built once per operation and frozen:
@@ -195,19 +201,6 @@ impl Intent {
     }
 }
 
-#[derive(Serialize)]
-struct ProofObject<'a> {
-    v: u8,
-    workspace_id: &'a str,
-    agent_id: &'a str,
-    incarnation_id: &'a str,
-    request_key: &'a str,
-    method: &'a str,
-    path: &'a str,
-    body_sha256: &'a str,
-    signature: &'a str,
-}
-
 /// The two headers a protected send adds, besides its Idempotency-Key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendHeaders {
@@ -260,18 +253,17 @@ impl RuntimeKey {
     /// The headers for one frozen intent.
     pub fn sign_send(&self, intent: &Intent) -> SendHeaders {
         let signature = self.sign(&intent.transcript());
-        let object = ProofObject {
-            v: 3,
-            workspace_id: &intent.workspace_id,
-            agent_id: &intent.agent_id,
-            incarnation_id: &intent.incarnation_id,
-            request_key: &intent.request_key,
-            method: "POST",
-            path: &intent.path,
-            body_sha256: &intent.body_sha256,
-            signature: &signature,
-        };
-        let json = serde_json::to_vec(&object).expect("proof always serializes");
+        let quote = |value: &str| serde_json::Value::from(value).to_string();
+        let json = format!(
+            "{{\"v\":3,\"workspace_id\":{},\"agent_id\":{},\"incarnation_id\":{},\"request_key\":{},\"method\":\"POST\",\"path\":{},\"body_sha256\":{},\"signature\":{}}}",
+            quote(&intent.workspace_id),
+            quote(&intent.agent_id),
+            quote(&intent.incarnation_id),
+            quote(&intent.request_key),
+            quote(&intent.path),
+            quote(&intent.body_sha256),
+            quote(&signature),
+        );
         SendHeaders {
             incarnation: intent.incarnation_id.clone(),
             proof: URL_SAFE_NO_PAD.encode(json),

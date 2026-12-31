@@ -81,15 +81,22 @@ pub fn event<T: EventData>(value: Value) -> Result<T, Unreadable> {
         .iter()
         .find(|(topic, _)| *topic == name)
         .map(|(_, ty)| ty)
-        .expect("every EventData is registered");
+        .ok_or_else(|| Unreadable {
+            detail: format!("{name}: not in the contract"),
+        })?;
     read(contract, ty, value, &name)
 }
 
 fn topic_name(topic: Topic) -> String {
-    match serde_json::to_value(topic) {
-        Ok(Value::String(name)) => name,
-        _ => unreachable!("a topic is a string"),
+    match topic {
+        Topic::Status => "status",
+        Topic::Activity => "activity",
+        Topic::Shutdown => "shutdown",
+        Topic::Invalidated => "invalidated",
+        Topic::Notify => "notify",
+        Topic::SignIn => "sign_in",
     }
+    .to_string()
 }
 
 fn read<T: DeserializeOwned>(
