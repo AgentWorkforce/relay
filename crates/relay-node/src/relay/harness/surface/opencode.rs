@@ -134,8 +134,10 @@ impl SurfaceFacet for OpenCodeSurface {
     }
 }
 
-/// The session's row in OpenCode's database: `session`, as relay reads it
-/// elsewhere, else 2.x's `session_v2`.
+/// The session's row in OpenCode's database. Both tables are checked:
+/// `session`, as relay reads it elsewhere, and 2.x's `session_v2`, since an
+/// upgraded store can hold sessions in either. Missing only when neither
+/// has the row.
 fn record(config: &OpenCodeConfig, id: &str) -> Record {
     if !Target::new(SessionKind::OpenCode, id).is_valid() {
         return Record::Missing;
