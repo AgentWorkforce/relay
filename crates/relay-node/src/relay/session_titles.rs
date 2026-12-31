@@ -107,11 +107,7 @@ pub fn set(
             if !status.supported {
                 return Err(status.reason.unwrap_or_default());
             }
-            let executable = config
-                .codex
-                .executable
-                .as_ref()
-                .ok_or("Codex is not installed.")?;
+            let executable = config.codex.executable().ok_or("Codex is not installed.")?;
             let codex = crate::relay::local::proven_codex_config(config, codex_homes, id)
                 .ok_or("This Codex thread is unavailable or archived.")?;
             let mut stream = SystemRunner
@@ -213,6 +209,61 @@ fn patch_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn a_deferred_codex_executable_can_rename_the_proven_thread() {
+        use crate::relay::codex::threads::tests::{config as codex_config, seed, THREAD};
+        use crate::relay::local::CodexHomeIndex;
+        use crate::relay::process::FakeProcesses;
+        use std::sync::{Arc, OnceLock};
+
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join(".codex");
+        std::fs::create_dir(&codex_home).unwrap();
+        let _database = seed(&codex_home, "wal");
+        let cli = home.path().join("codex-fixture");
+        std::fs::write(
+            &cli,
+            concat!(
+                "#!/bin/sh\nset -eu\nread -r init\n",
+                "printf '%s\\n' '{\"id\":1,\"result\":{}}'\n",
+                "read -r initialized\nread -r rename\n",
+                "printf '%s\\n' \"$rename\" > \"$CODEX_HOME/rename-request.json\"\n",
+                "printf '%s\\n' '{\"id\":31,\"result\":{}}'\n",
+            ),
+        )
+        .unwrap();
+        crate::platform::fs::set_mode(&cli, 0o700).unwrap();
+        let mut local = LocalConfig::from_env(
+            &|key| {
+                (key == "RELAY_DESKTOP_CODEX")
+                    .then(|| home.path().join("absent").display().to_string())
+            },
+            home.path(),
+        );
+        local.codex = codex_config(&codex_home);
+        let pending = Arc::new(OnceLock::new());
+        local.codex.startup_executable = Some(pending.clone());
+        let index = CodexHomeIndex::default();
+        let processes = FakeProcesses::default();
+        assert!(!capability(&local, &index, &processes, "codex", THREAD).supported);
+        pending.set(Some(cli)).unwrap();
+        assert!(local.codex.executable.is_none());
+        assert!(capability(&local, &index, &processes, "codex", THREAD).supported);
+        assert_eq!(
+            set(&local, &index, &processes, "codex", THREAD, "Renamed chat").unwrap(),
+            "Renamed chat"
+        );
+        let request: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(codex_home.join("rename-request.json")).unwrap())
+                .unwrap();
+        assert_eq!(request["method"], "thread/name/set");
+        assert_eq!(
+            request["params"],
+            serde_json::json!({"threadId": THREAD, "name": "Renamed chat"})
+        );
+    }
+
     #[test]
     fn publication_fences_stale_discovery_and_only_changes_exact_identity() {
         use crate::relay::{

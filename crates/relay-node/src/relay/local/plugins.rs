@@ -408,7 +408,9 @@ mod tests {
         use std::time::Instant;
 
         static FALLBACK: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        static REFRESHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         for found_cli in [true, false] {
+            REFRESHES.store(0, std::sync::atomic::Ordering::SeqCst);
             let home = tempfile::tempdir().unwrap();
             let mut config = config(home.path()).unwrap();
             // Keep local config loading from probing installed Codex candidates.
@@ -466,7 +468,10 @@ mod tests {
                             .map(Path::to_path_buf)
                             .or_else(|| FALLBACK.lock().unwrap().clone())
                     },
-                    refresh_live: |_, _| Ok(()),
+                    refresh_live: |_, _| {
+                        REFRESHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
                 },
             );
             let key = codex::stop_hook::SETTING;
@@ -476,17 +481,30 @@ mod tests {
                 .find(|s| s.get().contains_key(key))
                 .unwrap();
             let request = codex_home.join("hooks-list-request.json");
-            assert!(!request.exists());
-            discovery.set(found_cli.then_some(cli)).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             while !plugins.codex_stop_hook.as_ref().unwrap().is_ready() {
                 assert!(
                     Instant::now() < deadline,
-                    "startup hook refresh was dropped"
+                    "bundled CLI must ready the inbox while generic discovery is held"
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
+            assert!(
+                discovery.get().is_none(),
+                "readiness must not wait for generic discovery"
+            );
             assert_eq!(hook.get()[key], json!(true));
+            assert_eq!(REFRESHES.load(std::sync::atomic::Ordering::SeqCst), 1);
+            std::fs::remove_file(&request).unwrap();
+            discovery.set(found_cli.then_some(cli)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while REFRESHES.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "required post-probe refresh was dropped"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let request: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(request).unwrap()).unwrap();
             assert_eq!(request["method"], "hooks/list");
