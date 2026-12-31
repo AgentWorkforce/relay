@@ -1,0 +1,10 @@
+{
+  "number": 2604,
+  "title": "refactor(relay-node): move the session socket tests to their own file",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-30T06:41:49Z",
+  "mergeCommit": "ad175d12944fa9971d1e4e886985f6f8854c7c68",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

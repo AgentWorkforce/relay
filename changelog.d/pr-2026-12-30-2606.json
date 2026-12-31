@@ -1,0 +1,10 @@
+{
+  "number": 2606,
+  "title": "fix(relay-node): preserve OpenCode 2 successful retries",
+  "author": "N-NeelPatel",
+  "mergedAt": "2026-12-30T17:43:25Z",
+  "mergeCommit": "05de49197f2d7f7ee0a864a4163b4d74fa27e691",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -182,7 +182,11 @@ impl Core {
             let _ = gate_delete_self(gate_url, &refreshed.token).await;
             return Renewal::NotRenewed;
         }
-        self.gate_renewals.lock().unwrap().errors.remove(name);
+        self.gate_renewals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .errors
+            .remove(name);
         // The push channel restarts with the new token.
         self.sync_agents().await;
         self.hub.invalidated(Listing::Agents);

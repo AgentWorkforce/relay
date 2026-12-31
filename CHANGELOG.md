@@ -9,14 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- feat(relay-node): put Aside chats on the relay (#2532, willwashburn, 2026-12-30)
+
+### Changed
+
+- ci(relay-node): run unit and integration tests as parallel jobs to finish under 10 minutes (#2615, willwashburn, 2026-12-31)
+- refactor(relay-node): eliminate rust-oleum baseline exceptions (#2601, willwashburn, 2026-12-31)
+- test(relay-node): fix flaky idle Connect inbox test (#2605, khaliqgant, 2026-12-30)
+- test(relay-node): run the Antigravity live checks on Linux (#2607, khaliqgant, 2026-12-30)
+
+### Fixed
+
+- fix(relay-node): bind socket registration and credential lookup to one target (#2621, Rythamo8055, 2026-12-31)
+- fix(relay-node): stop re-verifying the Antigravity app&#39;s signature on every discovery pass (#2618, willwashburn, 2026-12-31)
+- fix(relay-node): preserve OpenCode 2 successful retries (#2606, N-NeelPatel, 2026-12-30)
+- fix: dispatch verified native text through existing session authority (#2610, khaliqgant, 2026-12-30)
+
+## [18.27.0] - 2026-12-30
+
+### Added
+
 - feat(relay-node): stream local session states to any tool with &#96;observe&#96; (#2590, barryollama, 2026-12-29)
 
 ### Changed
 
+- refactor(relay-node): move the session socket tests to their own file (#2604, khaliqgant, 2026-12-30)
+- Gate relay-node source changes with Rust-Oleum (#2316, willwashburn, 2026-12-29)
 - Restore changelog history and finish the contribution cutover (#2446, AgentRelayBot, 2026-12-29)
 
 ### Fixed
 
+- fix(relay-node): name Antigravity chats that run the same command at once (#2599, khaliqgant, 2026-12-30)
+- fix(relay-node): ask a hook&#39;s own default socket when its pointer is missing (#2581, wilson-swe, 2026-12-30)
+- fix(deps): upgrade tar to 8 and patch css-what and parse5 (#2545, willwashburn, 2026-12-29)
+- fix(connect): poll for approval without waiting for the browser (#2426, DivyamTalwar, 2026-12-29)
+- fix(cli): show safe cloud failure details (#1848, OmkarBansod02, 2026-12-29)
 - fix(relay-node): stop quadratic process scans on Windows (#2143, tcaselli, 2026-12-29)
 
 ## [18.26.1] - 2026-12-29

@@ -1,0 +1,10 @@
+{
+  "number": 2605,
+  "title": "test(relay-node): fix flaky idle Connect inbox test",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-30T11:33:06Z",
+  "mergeCommit": "9e275780e032318a20b6100dcd2dfb86480133cd",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

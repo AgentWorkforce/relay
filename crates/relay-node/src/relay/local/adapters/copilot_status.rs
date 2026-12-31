@@ -11,6 +11,119 @@ impl Evidence {
     }
 }
 
+enum TurnStep {
+    State(State),
+    Clear,
+    Abort,
+}
+
+fn matching_session_id(event: &Value, id: &str) -> bool {
+    let data = &event["data"];
+    [
+        event.get("sessionId"),
+        data.get("sessionId"),
+        data.pointer("/input/sessionId"),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|sid| sid.as_str() == Some(id))
+}
+
+fn is_tracked_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "session.start"
+            | "session.resume"
+            | "session.shutdown"
+            | "user.message"
+            | "assistant.turn_start"
+            | "assistant.message"
+            | "assistant.turn_end"
+            | "abort"
+            | "session.error"
+    )
+}
+
+fn turn_id(data: &Value) -> Option<&str> {
+    data["turnId"].as_str().filter(|s| !s.is_empty())
+}
+
+fn is_final_answer(data: &Value) -> bool {
+    copilot::final_message(data)
+        && data["content"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        && (data["toolRequests"].is_null() || data["toolRequests"].is_array())
+}
+
+fn step_turn(kind: &str, data: &Value, active: &mut Option<String>, answer: &mut bool) -> TurnStep {
+    match kind {
+        "assistant.turn_start" => start_turn(data, active, answer),
+        "assistant.message" => step_assistant_message(data, active, answer),
+        "assistant.turn_end" => step_turn_end(data, active, *answer),
+        "abort" | "session.error" => stop_turn(kind, data, active),
+        _ => {
+            *active = None;
+            TurnStep::Clear
+        }
+    }
+}
+
+fn start_turn(data: &Value, active: &mut Option<String>, answer: &mut bool) -> TurnStep {
+    let Some(turn) = turn_id(data) else {
+        return TurnStep::Abort;
+    };
+    *active = Some(turn.to_owned());
+    *answer = false;
+    TurnStep::State(State::InProgress)
+}
+
+fn step_assistant_message(
+    data: &Value,
+    active: &mut Option<String>,
+    answer: &mut bool,
+) -> TurnStep {
+    let Some(turn) = turn_id(data) else {
+        return TurnStep::Abort;
+    };
+    if active.as_deref() != Some(turn) {
+        *active = None;
+        return TurnStep::Clear;
+    }
+    *answer = is_final_answer(data);
+    TurnStep::State(State::InProgress)
+}
+
+fn step_turn_end(data: &Value, active: &mut Option<String>, answer: bool) -> TurnStep {
+    let Some(turn) = turn_id(data) else {
+        return TurnStep::Abort;
+    };
+    let matches = active.as_deref() == Some(turn);
+    *active = None;
+    if matches && answer {
+        TurnStep::State(State::Idle)
+    } else {
+        TurnStep::Clear
+    }
+}
+
+fn stop_turn(kind: &str, data: &Value, active: &mut Option<String>) -> TurnStep {
+    if data.get("turnId").is_some() {
+        let Some(turn) = turn_id(data) else {
+            return TurnStep::Abort;
+        };
+        if active.as_deref() != Some(turn) {
+            return TurnStep::Abort;
+        }
+    }
+    *active = None;
+    if kind == "abort" {
+        TurnStep::State(State::Interrupted)
+    } else {
+        TurnStep::State(State::Failed)
+    }
+}
+
 fn latest(bytes: &[u8], id: &str, start: i64) -> Option<(i64, Evidence)> {
     let mut active = None;
     let mut answer = false;
@@ -18,32 +131,11 @@ fn latest(bytes: &[u8], id: &str, start: i64) -> Option<(i64, Evidence)> {
     let mut last = 0;
     for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         let event: Value = serde_json::from_slice(line).ok()?;
-        let data = &event["data"];
-        for sid in [
-            event.get("sessionId"),
-            data.get("sessionId"),
-            data.pointer("/input/sessionId"),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if sid.as_str() != Some(id) {
-                return None;
-            }
+        if !matching_session_id(&event, id) {
+            return None;
         }
         let kind = event["type"].as_str()?;
-        if !matches!(
-            kind,
-            "session.start"
-                | "session.resume"
-                | "session.shutdown"
-                | "user.message"
-                | "assistant.turn_start"
-                | "assistant.message"
-                | "assistant.turn_end"
-                | "abort"
-                | "session.error"
-        ) {
+        if !is_tracked_event(kind) {
             continue;
         }
         let at = chrono::DateTime::parse_from_rfc3339(event["timestamp"].as_str()?)
@@ -56,47 +148,11 @@ fn latest(bytes: &[u8], id: &str, start: i64) -> Option<(i64, Evidence)> {
             return None;
         }
         last = at;
-        let turn = || data["turnId"].as_str().filter(|s| !s.is_empty());
-        let state = match kind {
-            "assistant.turn_start" => {
-                active = Some(turn()?.to_owned());
-                answer = false;
-                State::InProgress
-            }
-            "assistant.message" if active.as_deref() == Some(turn()?) => {
-                answer = copilot::final_message(data)
-                    && data["content"]
-                        .as_str()
-                        .is_some_and(|s| !s.trim().is_empty())
-                    && (data["toolRequests"].is_null() || data["toolRequests"].is_array());
-                State::InProgress
-            }
-            "assistant.turn_end" if active.as_deref() == Some(turn()?) => {
-                active = None;
-                if !answer {
-                    sample = None;
-                    continue;
-                }
-                State::Idle
-            }
-            "abort" | "session.error" => {
-                if data.get("turnId").is_some() && active.as_deref() != Some(turn()?) {
-                    return None;
-                }
-                active = None;
-                if kind == "abort" {
-                    State::Interrupted
-                } else {
-                    State::Failed
-                }
-            }
-            _ => {
-                active = None;
-                sample = None;
-                continue;
-            }
-        };
-        sample = Some((at, Evidence(state)));
+        match step_turn(kind, &event["data"], &mut active, &mut answer) {
+            TurnStep::State(state) => sample = Some((at, Evidence(state))),
+            TurnStep::Clear => sample = None,
+            TurnStep::Abort => return None,
+        }
     }
     sample
 }

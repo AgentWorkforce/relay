@@ -139,8 +139,14 @@ pub struct FakeSessions(
     pub Mutex<HashMap<i32, ProcessInfo>>,
     /// Stops one caller lookup so a test can replace its process.
     pub Mutex<HashMap<i32, CallerGate>>,
+    /// The core's answer to which Aside chats a message may open Aside for.
+    pub Mutex<Option<agent_relay_node::relay::aside::MayOpen>>,
+    /// Why this pretend computer has no Aside.
+    pub Mutex<Option<&'static str>>,
     /// Verified predecessor and successor pairs from a Claude `/clear`.
     pub Mutex<Vec<(Target, Target, i64)>>,
+    /// The messages and threads the pretend Aside chats have in a turn.
+    pub Mutex<HashSet<String>>,
 );
 
 pub struct CallerGate {
@@ -165,6 +171,9 @@ impl FakeSessions {
             Mutex::new(sessions),
             Mutex::default(),
             Mutex::new(Ok(Vec::new())),
+            Mutex::default(),
+            Mutex::default(),
+            Mutex::default(),
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
@@ -333,7 +342,7 @@ impl SessionDirectory for FakeSessions {
     }
 
     fn cleared(&self, targets: &[Target]) -> Vec<(Target, Target, i64)> {
-        self.18
+        self.20
             .lock()
             .unwrap()
             .iter()
@@ -405,6 +414,26 @@ impl SessionDirectory for FakeSessions {
         (self.process_at(original.pid) == original)
             .then_some(found)
             .flatten()
+    }
+
+    /// The Aside chats the daemon above `pid` is running (`.13`).
+    fn aside_bridge_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
+        self.caller_among_held(
+            self.process_at(pid),
+            &Target::new(SessionKind::Aside, session_id),
+        )
+    }
+
+    fn aside_was_shown(&self, _session_id: &str, parent: &str) -> bool {
+        self.21.lock().unwrap().contains(parent)
+    }
+
+    fn aside_bridge_unsupported(&self) -> Option<&'static str> {
+        *self.19.lock().unwrap()
+    }
+
+    fn aside_opens_for(&self, may: agent_relay_node::relay::aside::MayOpen) {
+        *self.18.lock().unwrap() = Some(may);
     }
 
     /// Activation admits a session the test names (`.8`) once it is live
@@ -482,6 +511,8 @@ pub struct FakeInjector {
     pub connect_observed: Mutex<Vec<String>>,
     pub hint: Mutex<Option<String>>,
     pub note: Mutex<Option<String>>,
+    /// The longest prompt a session takes, in bytes; `None` for any length.
+    pub longest_prompt: Mutex<Option<usize>>,
     pub answers: Mutex<HashMap<String, String>>,
     pub hold: AtomicBool,
     pub holding: AtomicBool,
@@ -570,6 +601,11 @@ impl Injector for FakeInjector {
             .lock()
             .unwrap()
             .push((target.clone(), message_id.into()));
+    }
+
+    fn prompt_fits(&self, _: &Target, text: &str) -> bool {
+        let longest = *self.longest_prompt.lock().unwrap();
+        longest.is_none_or(|longest| text.len() <= longest)
     }
 
     fn host_note(&self, _: &Target) -> Option<String> {

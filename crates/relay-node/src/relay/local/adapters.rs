@@ -10,6 +10,7 @@ use crate::relay::{
     state::now_ms,
 };
 use std::collections::HashMap;
+mod aside_status;
 mod copilot_status;
 mod grok_status;
 mod lifecycle;
@@ -146,6 +147,17 @@ pub(crate) static ANTIGRAVITY: KindSessions<lifecycle::Antigravity> = KindSessio
     })
     .observing(lifecycle::Antigravity::map)
     .terminal()],
+};
+
+pub(crate) static ASIDE: KindSessions<aside_status::Evidence> = KindSessions {
+    partition: SessionPartition::Aside,
+    discover: |local| {
+        crate::relay::aside::discover(&local.config.aside, local.scan(), local.config.uid)
+    },
+    runtimes: &[&Runtime::transport(SessionKind::Aside, |local, _| {
+        Arc::new(sessions::AsideHarness::new(local))
+    })
+    .observing(aside_status::Evidence::map)],
 };
 
 pub(crate) static CURSOR: KindSessions<lifecycle::Cursor> = KindSessions {

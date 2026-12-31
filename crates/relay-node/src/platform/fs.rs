@@ -118,8 +118,7 @@ pub fn owned_by_current_user(metadata: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        metadata.uid() == unsafe { libc::geteuid() }
+        metadata.uid() == nix::unistd::geteuid().as_raw()
     }
     #[cfg(windows)]
     {
@@ -446,6 +445,27 @@ pub enum AtomicWriteError {
     /// `path` holds the new body, but its directory could not be synced, so
     /// a crash may still bring the old file back.
     ReplacedUnsynced(std::io::Error),
+}
+
+impl std::fmt::Display for AtomicWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AtomicWriteError::NotReplaced(error) => write!(f, "file not replaced: {error}"),
+            AtomicWriteError::ReplacedUnsynced(error) => {
+                write!(f, "file replaced, but its directory not synced: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AtomicWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            AtomicWriteError::NotReplaced(error) | AtomicWriteError::ReplacedUnsynced(error) => {
+                Some(error)
+            }
+        }
+    }
 }
 
 impl From<AtomicWriteError> for std::io::Error {

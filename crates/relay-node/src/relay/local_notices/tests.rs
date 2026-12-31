@@ -262,6 +262,7 @@ async fn supported_kind_admission_preserves_the_exact_target_and_disjoint_key() 
         SessionKind::Devin,
         SessionKind::CursorCli,
         SessionKind::Copilot,
+        SessionKind::Aside,
     ] {
         registration.target.kind = kind;
         core.store

@@ -55,7 +55,6 @@ pub(super) fn window_native_turn_with_receipt(
 
 /// Staged fast-tier form of the exact native window turn. Callers must verify
 /// the Cloud-issued binding before selecting it.
-#[allow(dead_code)]
 pub(super) fn window_native_turn_fast(
     socket: &Path,
     thread: &str,
@@ -124,7 +123,6 @@ pub(super) fn window_native_turn_fast_until_with_receipt(
     )
 }
 
-#[allow(dead_code)]
 pub(super) fn window_native_turn_fast_with_receipt(
     socket: &Path,
     thread: &str,
@@ -213,11 +211,13 @@ impl SystemCodexRoutes {
         };
         app_server::recovery::recover_checked(
             stream.as_mut(),
-            thread,
-            turn,
-            steer,
-            message_id,
-            interrupt,
+            app_server::recovery::SilentTurn {
+                thread,
+                turn,
+                steer,
+                message_id,
+                interrupt,
+            },
             app_server::SEND_TIMEOUT,
             admit,
         )

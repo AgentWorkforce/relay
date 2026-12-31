@@ -188,7 +188,10 @@ async fn existing_register(
         })?
         .map_err(|message| RpcError::new(crate::relay::protocol::ErrorKind::Refused, message))?;
     {
-        let mut snapshot = core.session_snapshot.lock().unwrap();
+        let mut snapshot = core
+            .session_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         snapshot.0 += 1;
         snapshot.1.retain(|row| row.target != session.target);
         snapshot.1.push(session.clone());
@@ -231,7 +234,10 @@ async fn managed_launch(
         })?
         .map_err(|message| RpcError::new(crate::relay::protocol::ErrorKind::Refused, message))?;
     {
-        let mut snapshot = core.session_snapshot.lock().unwrap();
+        let mut snapshot = core
+            .session_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         snapshot.0 += 1;
         snapshot.1.retain(|row| row.target != session.target);
         snapshot.1.push(session.clone());

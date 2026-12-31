@@ -3,7 +3,7 @@
 //! reply lines of a direct message.
 
 use crate::relay::daemon::Core;
-use crate::relay::delivery::channel_text::thread_target;
+use crate::relay::delivery::channel_text::{coalesced_text, thread_target};
 use crate::relay::delivery::policy::Delivery;
 use crate::relay::hosted_mcp::{self, ChannelReply};
 use crate::relay::outbound::channels::{
@@ -78,6 +78,31 @@ impl Core {
         }
     }
 
+    /// The prompt for `posts`, with as many of them, from the first, as the
+    /// session can be handed in one ([`Injector::prompt_fits`]). A post too
+    /// long on its own is still tried, and refused, by itself.
+    ///
+    /// [`Injector::prompt_fits`]: crate::relay::inject::Injector::prompt_fits
+    pub(super) async fn fitted_prompt(
+        &self,
+        registration: &Registration,
+        channel: &str,
+        mut posts: Vec<Delivery>,
+    ) -> (Vec<Delivery>, String) {
+        loop {
+            // They name the last post's thread.
+            let lines = self
+                .channel_prompt_lines(registration, channel, &posts)
+                .await;
+            let text = coalesced_text(&posts, &registration.name, channel, &lines);
+            let injector = &self.plugins.injector;
+            if posts.len() <= 1 || injector.prompt_fits(&registration.target, &text) {
+                return (posts, text);
+            }
+            posts.pop();
+        }
+    }
+
     /// The lines after a channel injection's attribution: how to reply in
     /// the latest post's thread, then the host's note when the app the
     /// session runs in does not show relayed messages (as for a DM).
@@ -120,6 +145,9 @@ impl Core {
                 .read(|store| store.link_address_for(registration, &self.machine_prefix))
         });
         let access = self.relay_mcp_access(&registration.target);
+        if kind == SessionKind::Aside && access != hosted_mcp::McpAccess::Declared {
+            return crate::relay::aside::channel_lines(channel, thread);
+        }
         let server = self.hosted_mcp_server(kind);
         let lines = ChannelReply {
             server: &server,

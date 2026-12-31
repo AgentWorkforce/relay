@@ -35,12 +35,13 @@ An open Codex turn means `in_progress` and can include an unseen wait. Pending r
 | cursor-cli | Cursor CLI or editor hooks | No | — |
 | copilot | Registered chat hooks | No | — |
 | antigravity | Registered conversation hooks | No | agy |
+| aside | `aside session queue`, behind the running turn | Yes | — |
 | pi | Pi extension inbox | Yes | — |
 | omp | Oh My Pi extension inbox | Yes | — |
 | openclaw | Enabled loopback gateway, per sender | Yes | — |
 | hermes | Enabled loopback gateway, per sender | Yes | — |
 
-Spawn IDs identify the existing product launchers. They confer no control over independently opened sessions. The [hook and extension](../src/relay/local/messaging/sessions.rs) and [managed and gateway](../src/relay/local/messaging/managed.rs) handlers still enforce delivery prerequisites. A hook that can drain during a turn cannot promise next-turn queueing. None of these 14 routes offers a direct interrupt, pre-tool steering or native scheduled delivery. The daemon scheduler remains separate.
+Spawn IDs identify the existing product launchers. They confer no control over independently opened sessions. The [hook and extension](../src/relay/local/messaging/sessions.rs) and [managed and gateway](../src/relay/local/messaging/managed.rs) handlers still enforce delivery prerequisites. A hook that can drain during a turn cannot promise next-turn queueing. None of these 15 routes offers a direct interrupt, pre-tool steering or native scheduled delivery. The daemon scheduler remains separate.
 
 ### Live evidence in kind-based catalogs
 
@@ -56,6 +57,7 @@ Spawn IDs identify the existing product launchers. They confer no control over i
 | devin | Local hooks under a Devin process holding exactly one verified session lock | Single CLI terminal, including an ACP child with a verified Devin parent on the same TTY |
 | copilot | Hook-registered VS Code or Copilot app session with a unique native holder and a dated turn journal | Unavailable |
 | antigravity | Verified desktop or CLI invocation and stop hooks for a classified conversation | Interactive CLI with one held conversation and a TTY only |
+| aside | The chat's newest turn in the signed daemon's own state, read while that daemon runs | Unavailable |
 
 [Grok](../src/relay/local/adapters/grok_status.rs) maps explicit permission requests and the permission-prompt phase to `waiting_for_approval`. Resolution and other recognized turn activity map to `in_progress`, and a turn end maps to `idle`. An event must belong to the current session incarnation. The file modification time is used only for an undated final event. Permission visibility grants no ability to answer.
 
@@ -72,6 +74,8 @@ Spawn IDs identify the existing product launchers. They confer no control over i
 These five integrations have no native approval channel or reliable approval-wait signal here. An observed open turn is `in_progress` and may include an unseen wait. Missing hooks, long quiet turns and expired observations revert to unknown in the absence of another fresh source. The same 30-second lifetime applies to event and hook evidence. Terminal plans require a unique current owner and a verified device. There is no desktop chat selector, Paseo focus or generic app activation fallback.
 
 [Shared question escalation](../src/relay/question.rs) exposes only `work_status.has_pending_question: true` for open, unexpired questions belonging to the exact registration. A hook can continue after escalation. Only a confirmed native wait overrides work. Managed OpenCode confirmations use its existing question poll and expire independently of the inbox deadline. No new question or permission route is enabled. [Question coverage](../src/relay/question/coverage.rs) remains platform-specific.
+
+[Aside](../src/relay/local/adapters/aside_status.rs) reads whether the chat's newest turn is still open, and dates the sample when it reads. A chat with no turn is idle. A closed Aside, unreadable state and a chat a person cannot put on the relay give no observation, because the status a closed Aside leaves behind is not evidence. Aside has no approval or question signal here.
 
 Droid, OpenClaw and Hermes retain their existing discovery and delivery paths. [Spawn reconciliation](../src/relay/spawn/reconcile.rs) can supply fallback work from fresh process and work observations for a running registration before takeover. Generic working maps to `in_progress` and an unspecified wait maps to `unknown`. This does not change which sessions appear in discovery.
 

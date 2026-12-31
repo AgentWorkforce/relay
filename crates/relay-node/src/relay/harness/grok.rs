@@ -19,10 +19,13 @@
 mod credentials;
 mod diagnostics;
 mod fork;
+mod idle;
 mod install;
+mod launch;
 mod leader;
 mod record;
 
+pub(crate) use idle::{idle_sample, IdleSample};
 pub use install::{find_executable, too_old, version_of};
 pub use leader::{
     ForkFrom, LeaderRuntime, LeaderStart, OpenError, Opened, SessionOpen, SystemLeaders,
@@ -38,29 +41,30 @@ use super::{
     SpawnFacet,
 };
 use crate::relay::claude::AgentEnvironment;
+#[cfg(all(test, unix))]
+use crate::relay::existing_session::grok::credential_reference;
 use crate::relay::existing_session::grok::{
-    credential_reference, AcpTransport, Authority, GrokAdapter as GrokRoute, SystemAcpTransport,
-    SystemAuthority, MANAGED_MARKER,
+    AcpTransport, Authority, GrokAdapter as GrokRoute, SystemAcpTransport, SystemAuthority,
+    MANAGED_MARKER,
 };
 use crate::relay::existing_session::platform::{self, FileTypeExt, MetadataExt};
-use crate::relay::existing_session::{
-    self, Binding, Coordinator, Gate, Journal, Outcome, Provider, Request, Transport,
-};
+#[cfg(all(test, unix))]
+use crate::relay::existing_session::{Binding, Transport};
+use crate::relay::existing_session::{Coordinator, Gate, Journal, Outcome, Provider, Request};
 use crate::relay::grok::GrokConfig;
 use crate::relay::inject::InjectOutcome;
-use crate::relay::managed_sessions::{grok_socket_path, private_short_runtime_dir};
 use crate::relay::process::ProcessTable;
 use crate::relay::spawn::intents::Intent;
+#[cfg(all(test, unix))]
+use crate::relay::spawn::launch::TaskHandoff;
 use crate::relay::spawn::launch::{
-    scope_unit, start_scoped_or_plain, stop_process, Launch, LaunchError, Launched, Message,
-    SpawnedProcess, Started, TaskHandoff,
+    stop_process, Launch, LaunchError, Launched, Message, SpawnedProcess, Started,
 };
 use crate::relay::spawn::lifecycle::{self, Observation};
 use crate::relay::spawn::observe::{read_tail, Watched};
 use crate::relay::state::{ProcessLiveness, WorkState};
-use crate::relay::store::{random_hex, SessionKind, Target};
+use crate::relay::store::{SessionKind, Target};
 use std::collections::BTreeMap;
-use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -92,75 +96,11 @@ pub const MIN_VERSION: (u32, u32, u32) = (1, 0, 46);
 
 /// How long a new leader gets to listen on its socket.
 const LEADER_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long each ACP phase gets; Grok 1.0.46 can take most of twenty
-/// seconds to initialize, leaving the first task its own receipt budget.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long one later message gets.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of a session's events is read.
 const EVENTS_TAIL: u64 = 64 * 1024;
 
-/// The last turn in a spawned Grok's session log, when the core has the
-/// record and the log can be read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct IdleTurn {
-    pub work: WorkState,
-    pub mark: Option<u64>,
-}
-
-/// One look at that log. A missing record is not a failed read: an idle
-/// observation then has no turn to compare. A record or log that cannot be
-/// read is not evidence the leader is idle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IdleSample {
-    Absent,
-    Unreadable,
-    Seen(IdleTurn),
-}
-
-pub(crate) fn idle_sample(folder: &Path, session: &str) -> IdleSample {
-    let Some(record_path) =
-        crate::relay::store::is_uuid(session).then(|| folder.join(format!("{session}.json")))
-    else {
-        return IdleSample::Absent;
-    };
-    match std::fs::metadata(&record_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return IdleSample::Absent,
-        Err(_) => return IdleSample::Unreadable,
-        Ok(_) => {}
-    }
-    let Some(saved) = record::read(folder, session) else {
-        return IdleSample::Unreadable;
-    };
-    let mut file = match std::fs::File::open(saved.events()) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return IdleSample::Seen(IdleTurn {
-                work: WorkState::Unknown,
-                mark: None,
-            });
-        }
-        Err(_) => return IdleSample::Unreadable,
-    };
-    // Length and bytes come from this handle. A second open can start
-    // later, and a mark measured from the earlier length then collides
-    // with a turn that was appended in between.
-    let Ok(length) = file.metadata().map(|meta| meta.len()) else {
-        return IdleSample::Unreadable;
-    };
-    let start = length.saturating_sub(EVENTS_TAIL);
-    if file.seek(std::io::SeekFrom::Start(start)).is_err() {
-        return IdleSample::Unreadable;
-    }
-    let mut tail = Vec::new();
-    if file.take(length - start).read_to_end(&mut tail).is_err() {
-        return IdleSample::Unreadable;
-    }
-    IdleSample::Seen(IdleTurn {
-        work: record::work_state(&tail).unwrap_or(WorkState::Unknown),
-        mark: record::last_turn_mark(&tail, start),
-    })
-}
 /// The route fields a spawned Grok's binding names in place of a Relaycast
 /// workspace and owner: its leader is proven by its marker, and only the
 /// agent's spawn registration reaches it.
@@ -201,7 +141,7 @@ impl GrokAdapter {
     }
 
     /// The executable to spawn with, or why there is none.
-    fn usable(&self) -> Result<PathBuf, LaunchError> {
+    pub(super) fn usable(&self) -> Result<PathBuf, LaunchError> {
         // Its leader is reached over a Unix socket, which Windows lacks.
         if let Some(reason) = platform::unsupported(DESCRIPTOR.label) {
             return Err(LaunchError::Unavailable(reason));
@@ -233,7 +173,11 @@ impl GrokAdapter {
 
     /// The leader's environment: the agents' own, its marker, and its
     /// sandbox.
-    fn leader_environment(&self, full_access: bool, marker: &str) -> BTreeMap<String, String> {
+    pub(super) fn leader_environment(
+        &self,
+        full_access: bool,
+        marker: &str,
+    ) -> BTreeMap<String, String> {
         let mut environment: BTreeMap<String, String> = std::env::vars().collect();
         if let Some(agent_environment) = &self.environment {
             environment = agent_environment("grok", environment);
@@ -250,7 +194,7 @@ impl GrokAdapter {
 
     /// Ready once the leader listens on its socket: its process, and the
     /// socket's device and inode.
-    fn wait_leader(
+    pub(super) fn wait_leader(
         &self,
         pid: i32,
         socket: &Path,
@@ -442,173 +386,7 @@ impl SpawnFacet for GrokAdapter {
     }
 
     fn launch(&self, launch: &Launch, started: Started) -> Result<Launched, LaunchError> {
-        let executable = self.usable()?;
-        let fork = fork::source(launch)?;
-        let failed = |what: &str, error: &dyn std::fmt::Display| {
-            LaunchError::Failed(format!("{what}: {error}"))
-        };
-        let directory = std::fs::canonicalize(&launch.directory).map_err(|error| match fork {
-            Some(_) => LaunchError::Fork(fork::FOLDER_GONE.into()),
-            None => failed("could not read the folder", &error),
-        })?;
-        record::private_folder(&self.folder)
-            .map_err(|error| failed("could not make the spawn folder", &error))?;
-        // Under `/tmp`, which Grok's workspace sandbox still lets the leader
-        // write, in this user's private folder there.
-        let socket = private_short_runtime_dir()
-            .and_then(|folder| grok_socket_path(&folder))
-            .map_err(|()| failed("could not place Grok's leader socket", &"no private folder"))?;
-        let marker = random_hex(64);
-        let environment = self.leader_environment(launch.full_access, &marker);
-        let log = self.folder.join(format!("{}.log", launch.session_id));
-        let request = LeaderStart {
-            options: &launch.model_options,
-            executable: &executable,
-            socket: &socket,
-            directory: &directory,
-            environment: &environment,
-            log: &log,
-        };
-        let launch_ms = chrono::Utc::now().timestamp_millis();
-        let start = |scope: Option<(&Path, &str)>| self.leaders.start(&request, scope);
-        let pid = match &self.systemd_run {
-            Some(systemd_run) => {
-                start_scoped_or_plain(systemd_run, &scope_unit(&launch.session_id), start)
-            }
-            None => start(None),
-        }
-        .map_err(|error| {
-            let args = leader::leader_arguments(&socket, request.options)
-                .iter()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-            LaunchError::Failed(super::diagnostics::launch_failure(
-                &format!("Grok could not start its leader: {error}"),
-                &executable,
-                &args,
-                &log,
-            ))
-        })?;
-        let diagnostic_home = environment
-            .get("GROK_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| self.grok.home.clone());
-        let reason = |fallback: String| {
-            let reason =
-                diagnostics::startup_error(&diagnostic_home, pid, launch_ms).unwrap_or(fallback);
-            let args = leader::leader_arguments(&socket, request.options)
-                .iter()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-            super::diagnostics::launch_failure(&reason, &executable, &args, &log)
-        };
-        // Until the session exists, the leader is known under the spawn's
-        // own session id, so a restart in between ends it (`find`). `sh`
-        // printed its pid after forking it, so a leader not seen now has
-        // already exited or is someone else's: recorded without it, a
-        // restart could neither reclaim nor end it.
-        let Some(seen) = self
-            .table
-            .process(pid)
-            .filter(|process| process.uid == self.uid)
-        else {
-            return Err(LaunchError::Unavailable(reason(format!(
-                "Grok's leader did not start; see {}",
-                log.display()
-            ))));
-        };
-        let pending = Target::new(SessionKind::Grok, launch.session_id.clone());
-        started(&pending, Some(SpawnedProcess::of(seen)));
-        let (leader, socket_device, socket_inode) = self
-            .wait_leader(pid, &socket, &log)
-            .map_err(|error| LaunchError::Unavailable(reason(error)))?;
-        let grok_home = environment
-            .get("GROK_HOME")
-            .map(|home| PathBuf::from(home.trim()))
-            .filter(|home| home.is_absolute())
-            .unwrap_or_else(|| self.grok.home.clone());
-        let accept = |opened: &Opened| {
-            let binding = Binding {
-                provider: Provider::Grok,
-                transport: Transport::Acp,
-                workspace_id: SPAWN_ROUTE.into(),
-                session_id: opened.session_id.clone(),
-                endpoint_id: String::new(),
-                owner_id: SPAWN_ROUTE.into(),
-                credential_reference: String::new(),
-                owner_uid: self.uid,
-                auth_id: String::new(),
-                protocol_id: String::new(),
-                cwd: directory.clone(),
-                model_id: opened.model_id.clone(),
-                agent_version: opened.agent_version.clone(),
-                executable: executable.clone(),
-                leader_pid: leader.pid,
-                leader_start: leader.start,
-                socket_path: socket.clone(),
-                socket_device,
-                socket_inode,
-            };
-            let binding = Binding {
-                credential_reference: credential_reference(&binding, &marker),
-                ..binding
-            };
-            let record = SpawnedGrok {
-                binding,
-                grok_home: grok_home.clone(),
-            };
-            let accepted = self.authority.verify(&record.binding)
-                && existing_session::printable(&record.binding.session_id, 256)
-                && record::write(&self.folder, &record).is_ok();
-            if accepted {
-                started(
-                    &Target::new(SessionKind::Grok, opened.session_id.clone()),
-                    Some(leader),
-                );
-            }
-            accepted
-        };
-        let open = SessionOpen {
-            options: &launch.model_options,
-            executable: &executable,
-            socket: &socket,
-            directory: &directory,
-            text: &launch.text,
-            timeout: OPEN_TIMEOUT,
-            fork,
-        };
-        let refused = |failure: String| {
-            // Capture evidence before cleanup can replace the original exit.
-            let diagnostic = reason(failure);
-            stop_process(self.table.as_ref(), leader.pid, Some(leader.start));
-            LaunchError::Unavailable(diagnostic)
-        };
-        let (opened, outcome) = self
-            .leaders
-            .open(&open, &accept)
-            .map_err(|error| match error {
-                OpenError::Failed(error) => {
-                    refused(format!("Grok did not open a session: {error}"))
-                }
-                OpenError::Fork(code) => {
-                    stop_process(self.table.as_ref(), leader.pid, Some(leader.start));
-                    LaunchError::Fork(code)
-                }
-            })?;
-        let task = match outcome {
-            Outcome::Delivered { .. } => TaskHandoff::Confirmed,
-            Outcome::InDoubt(_) => TaskHandoff::Unconfirmed("in_doubt"),
-            Outcome::Retry(_) | Outcome::Waiting(_) | Outcome::Refused(_) => {
-                record::remove(&self.folder, &opened.session_id);
-                return Err(refused("Grok refused the first task".into()));
-            }
-        };
-        Ok(Launched {
-            target: Target::new(SessionKind::Grok, opened.session_id),
-            process: Some(leader),
-            task,
-        })
+        launch::run(self, launch, started)
     }
 
     /// A Grok session in the Grok home spawned leaders run with.

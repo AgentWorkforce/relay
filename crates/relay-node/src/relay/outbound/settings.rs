@@ -32,17 +32,23 @@
 //! process's since, stays and is named so. Every other setting is put back
 //! as it was.
 
+mod put_back;
+mod widening;
+
 use super::{payload, Outbound, OutboundError, Purpose, Request};
-use crate::relay::contract::agents::{AgentSettingsChange, SettingsChange};
+use crate::relay::contract::agents::AgentSettingsChange;
 use crate::relay::daemon::Core;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::sessions::DiscoveredSession;
-use crate::relay::settings_registry::{
-    describe, person_only, writing, PERSON_ADDS, PERSON_SETS, PERSON_TURNS_ON, PERSON_WIDENS,
-    RECORDS,
-};
+#[cfg(test)]
+use crate::relay::settings_registry::PERSON_TURNS_ON;
+use crate::relay::settings_registry::{describe, writing};
 use crate::relay::state::{Level, Listing};
+use put_back::{keep_choices, restore_failed_batch};
+#[cfg(test)]
+use put_back::{restoring, widens_on_put_back, PUT_BACK};
 use serde_json::{json, Map, Value};
+use widening::{checked, observed, saved_folder, widening};
 
 impl Outbound {
     /// `GET /settings` and `PATCH /settings`, for a live session of this
@@ -139,68 +145,50 @@ fn apply(
     // This batch's own writes to the folder files, which a refusal undoes
     // (and only those: another process may write them meanwhile).
     let _journal = crate::relay::config_dirs::Journal::start();
-    let mut outcome = Ok(());
-    for part in [&tools, &store] {
-        if outcome.is_ok() && !part.is_empty() {
-            // As an agent's: an extension refuses a widening against what it
-            // reads under its own lock, too.
-            outcome =
-                crate::relay::settings_registry::as_agent(|| core.set_settings(part)).map(drop);
-        }
-    }
-    let mut unrestored = None;
-    if outcome.is_err() {
-        // Saved state is put back from the record as it is now, undoing
-        // only this batch's own writes and never sharing or re-adding a
-        // folder, not rebuilt from what `settings.get` showed.
-        let mut failures = Vec::new();
-        for (extension, saved) in &saved_before {
-            if extension.saved() != *saved {
-                if let Err(error) = extension.restore_saved(saved) {
-                    failures.push(error);
-                }
-            }
-        }
-        let covered = |key: &str| {
-            saved_before
-                .iter()
-                .any(|(_, saved)| saved.contains_key(key))
-        };
-        let applied: Vec<AgentSettingsChange> =
-            differences(&before, &core.settings(), &tools, by, &at)
-                .into_iter()
-                .filter(|change| !covered(&change.key))
-                .collect();
-        // Only what still holds what this batch wrote is put back: another
-        // writer's value since is theirs, and stays.
-        let restore = still_written(restoring(&before, &applied), &core.settings(), changes);
-        if !restore.is_empty() {
-            if let Err(error) = core.set_settings(&restore) {
-                failures.push(error.message);
-            }
-        }
-        unrestored = (!failures.is_empty()).then(|| failures.join(" "));
-    }
+    let outcome = write_partitioned(core, &tools, &store);
+    let unrestored = outcome
+        .as_ref()
+        .err()
+        .and_then(|_| restore_failed_batch(core, &before, &tools, changes, &saved_before, by, &at));
     let mut changed = differences(&before, &core.settings(), changes, by, &at);
     saved_differences(&saved_before, changes, by, &at, &mut changed);
     if outcome.is_err() {
         keep_choices(core, chosen, &changed);
     }
-    // Recorded before the lock is let go, so the record's order is the
-    // order the changes were made in.
-    let kept = match changed.is_empty() {
-        true => Ok(()),
-        false => core
-            .store
-            .update(|store| store.extras.record(changed.clone())),
-    };
-    if let Err(error) = kept {
+    record_agent_changes(core, by, &changed);
+    Ok((changed, outcome, unrestored))
+}
+
+fn write_partitioned(
+    core: &Core,
+    tools: &Map<String, Value>,
+    store: &Map<String, Value>,
+) -> Result<(), RpcError> {
+    for part in [tools, store] {
+        if !part.is_empty() {
+            // As an agent's: an extension refuses a widening against what it
+            // reads under its own lock, too.
+            crate::relay::settings_registry::as_agent(|| core.set_settings(part)).map(drop)?;
+        }
+    }
+    Ok(())
+}
+
+/// Recorded before the lock is let go, so the record's order is the
+/// order the changes were made in.
+fn record_agent_changes(core: &Core, by: &str, changed: &[AgentSettingsChange]) {
+    if changed.is_empty() {
+        return;
+    }
+    if let Err(error) = core
+        .store
+        .update(|store| store.extras.record(changed.to_vec()))
+    {
         core.hub.activity(
             Level::Warning,
             format!("Could not record {by}'s settings change: {error}"),
         );
     }
-    Ok((changed, outcome, unrestored))
 }
 
 /// Each settings extension whose saved state stands for a key in
@@ -254,374 +242,12 @@ fn saved_differences(
     }
 }
 
-/// The person's recorded choices (`integration_defaults_applied`) after a
-/// refused batch: as they were before it, the put-back's own writes
-/// included, since a change that did not stand is no choice and the default
-/// pass may still turn the tool on; plus each tool setting that stays
-/// changed because it could not be put back, so the default pass never
-/// undoes it. A command stands for the setting it changes.
-fn keep_choices(core: &Core, chosen: Option<Vec<String>>, changed: &[AgentSettingsChange]) {
-    let mut kept = chosen;
-    for change in changed.iter().filter(|change| !store_key(&change.key)) {
-        let key = match change.key.as_str() {
-            "direct_delivery_default" => "direct_delivery",
-            key => key,
-        };
-        let list = kept.get_or_insert_with(Vec::new);
-        if !list.iter().any(|known| known == key) {
-            list.push(key.to_string());
-        }
-    }
-    let saved = core
-        .store
-        .update(|store| store.integration_defaults_applied = kept);
-    if let Err(error) = saved {
-        core.hub.activity(
-            Level::Warning,
-            format!("Could not put back a refused settings change's choices: {error}"),
-        );
-    }
-}
-
 /// Whether the store keeps `key` (spawning's and question escalation's
 /// among them); the rest are tools' settings.
 fn store_key(key: &str) -> bool {
     crate::relay::store_settings::STORE_SETTINGS.contains(&key)
         || crate::relay::spawn::settings::KEYS.contains(&key)
         || crate::relay::question::settings::KEYS.contains(&key)
-}
-
-/// Whether a Claude Code folder (`claude_config_dirs`) or a Codex home
-/// (`codex_homes`) is added in Settings already, as saved: the list read
-/// does not show every one (a deleted folder, one also found another way),
-/// and `settings.set` keeps those.
-fn saved_folder(core: &Core) -> impl Fn(&str, &str) -> bool + '_ {
-    let env = |key: &str| core.config.env.get(key).cloned();
-    let relay_home = crate::relay::workspace::relay_home(&env, &core.config.home);
-    let dirs =
-        crate::relay::claude_dirs::ClaudeDirs::from_env(&env, &core.config.home, &relay_home);
-    let homes =
-        crate::relay::codex_dirs::CodexHomes::from_env(&env, &core.config.home, &relay_home);
-    move |key, folder| match key {
-        CODEX_HOMES => homes.is_added(folder, &core.config.home),
-        _ => dirs.is_added(folder, &core.config.home),
-    }
-}
-
-/// The Codex homes, as `settings.get` lists them, and one home's change.
-const CODEX_HOMES: &str = crate::relay::codex_dirs::SETTING;
-const CODEX_HOME: &str = crate::relay::codex_dirs::CHOICE_SETTING;
-
-/// The list a one-folder change names its folder in.
-fn folder_list(key: &str) -> Option<&'static str> {
-    match key {
-        "claude_config_dir" => Some("claude_config_dirs"),
-        CODEX_HOME => Some(CODEX_HOMES),
-        _ => None,
-    }
-}
-
-/// The refusal of the first change in `changes` only the person makes,
-/// given the settings now and the folders saved as added: one that widens
-/// who can reach or act as them. A value a setting already has widens
-/// nothing.
-fn widening(
-    values: &Map<String, Value>,
-    saved_folder: &dyn Fn(&str, &str) -> bool,
-    changes: &Map<String, Value>,
-) -> Option<OutboundError> {
-    let (key, _) = changes
-        .iter()
-        .find(|(key, asked)| widens(values, saved_folder, key, asked))?;
-    let rule = person_only(key).unwrap_or_default();
-    Some(OutboundError::new(403, "person_only_setting", rule))
-}
-
-/// Whether changing `key` to `asked` turns on what only the person turns
-/// on, or adds an entry only the person adds.
-fn widens(
-    values: &Map<String, Value>,
-    saved_folder: &dyn Fn(&str, &str) -> bool,
-    key: &str,
-    asked: &Value,
-) -> bool {
-    // `true`, or `"on"` for a setting read and written as `"on"`/`"off"`.
-    let on = |value: Option<&Value>| {
-        matches!(value, Some(Value::Bool(true))) || value.and_then(Value::as_str) == Some("on")
-    };
-    let now = observed(values, key, asked);
-    if PERSON_TURNS_ON.contains(&key) {
-        return on(Some(asked)) && !on(now.as_ref());
-    }
-    if PERSON_SETS.contains(&key) {
-        // A value other than the one set now; clearing it widens nothing.
-        fn text(value: Option<&Value>) -> &str {
-            value
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or_default()
-        }
-        let wanted = text(Some(asked));
-        return !wanted.is_empty() && !wanted.eq_ignore_ascii_case(text(now.as_ref()));
-    }
-    if PERSON_ADDS.contains(&key) {
-        return added(values, saved_folder, key, asked);
-    }
-    if PERSON_WIDENS.contains(&key) {
-        return asked
-            .as_str()
-            .is_some_and(|asked| crate::relay::delegation::Accept::widens(asked, now.as_ref()));
-    }
-    match key {
-        // One folder or Codex home, shared when it was not (or is not
-        // watched yet).
-        "claude_config_dir" | CODEX_HOME => {
-            on(asked.get("shared"))
-                && !on(watched(values, key, asked).and_then(|f| f.get("shared")))
-        }
-        // A harness given full access it did not have.
-        "spawn_harnesses" => asked
-            .as_object()
-            .into_iter()
-            .flatten()
-            .any(|(id, harness)| {
-                let had = values
-                    .get(key)
-                    .and_then(|harnesses| harnesses.get(id))
-                    .and_then(|harness| harness.get("full_access"));
-                on(harness.get("full_access")) && !on(had)
-            }),
-        _ => false,
-    }
-}
-
-/// The watched folder a one-folder change (`key`) names, as `set_shared`
-/// finds it: by its path trimmed, or the folder that path really is.
-fn watched<'a>(values: &'a Map<String, Value>, key: &str, asked: &Value) -> Option<&'a Value> {
-    let path = std::path::Path::new(asked.get("path")?.as_str()?.trim());
-    let real = |path: &std::path::Path| std::fs::canonicalize(path).ok();
-    values
-        .get(folder_list(key)?)?
-        .as_array()?
-        .iter()
-        .find(|folder| {
-            let Some(known) = folder.get("path").and_then(Value::as_str) else {
-                return false;
-            };
-            let known = std::path::Path::new(known);
-            known == path || real(known).is_some_and(|known| Some(known) == real(path))
-        })
-}
-
-/// Whether the list `asked` names an entry `key` does not have now: the
-/// folder list by the folders saved as added; a list of names or
-/// repositories trimmed and without case, as the trusted senders are saved.
-fn added(
-    values: &Map<String, Value>,
-    saved_folder: &dyn Fn(&str, &str) -> bool,
-    key: &str,
-    asked: &Value,
-) -> bool {
-    let now: Vec<&Value> = values
-        .get(key)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .collect();
-    let has = |entry: &str| match key {
-        "claude_config_dirs" | CODEX_HOMES => saved_folder(key, entry),
-        _ => now
-            .iter()
-            .filter_map(|known| known.as_str())
-            .any(|known| known.trim().eq_ignore_ascii_case(entry)),
-    };
-    asked
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .any(|entry| !entry.is_empty() && !has(entry))
-}
-
-/// The change as `settings.set` takes it: known settings only, at least one.
-fn checked(fields: Map<String, Value>) -> Result<Map<String, Value>, OutboundError> {
-    if fields.is_empty() {
-        return Err(OutboundError::new(
-            400,
-            "invalid_settings",
-            "Name at least one setting to change; GET /settings lists them.",
-        ));
-    }
-    if let Some(record) = fields.keys().find(|key| RECORDS.contains(&key.as_str())) {
-        return Err(OutboundError::new(
-            400,
-            "invalid_settings",
-            format!("{record} is a record, not a setting; it cannot be changed."),
-        ));
-    }
-    let change: SettingsChange = serde_json::from_value(Value::Object(fields)).map_err(|e| {
-        OutboundError::new(
-            400,
-            "invalid_settings",
-            format!("{e}. GET /settings lists each setting and its type."),
-        )
-    })?;
-    match serde_json::to_value(change) {
-        Ok(Value::Object(changes)) => Ok(changes),
-        _ => Ok(Map::new()),
-    }
-}
-
-/// Whether turning a tool setting on (or adding to it) widens something a
-/// refused batch's put-back must not widen again: data leaving this
-/// computer, consent, sharing, or who can reach or act in the person's
-/// sessions. Every setting a change takes that is not the store's (store
-/// settings are written last and never put back) is listed here; a test
-/// fails for one that is not, and an unlisted one counts as widening.
-const PUT_BACK: [(&str, Widens); 25] = [
-    // Sharing and data leaving this computer.
-    ("analytics_enabled", Widens::Yes),
-    (crate::relay::claude_dirs::CLOUD_SETTING, Widens::Yes),
-    ("claude_config_dirs", Widens::Yes),
-    ("claude_config_dir", Widens::Yes),
-    (CODEX_HOMES, Widens::Yes),
-    (CODEX_HOME, Widens::Yes),
-    // Routes into the person's sessions and tools (reach).
-    ("direct_delivery", Widens::Yes),
-    ("direct_delivery_default", Widens::Yes),
-    ("antigravity_direct_delivery", Widens::Yes),
-    ("cursor_direct_delivery", Widens::Yes),
-    ("devin_direct_delivery", Widens::Yes),
-    ("claude_session_hook", Widens::Yes),
-    ("codex_stop_hook", Widens::Yes),
-    ("hermes_agent", Widens::Yes),
-    ("openclaw_gateway", Widens::Yes),
-    ("opencode_plugin", Widens::Yes),
-    ("pi_extension", Widens::Yes),
-    (crate::relay::repositories::SETTING, Widens::Yes),
-    // Who may act as or like the person (access).
-    ("contractor_access", Widens::Yes),
-    ("grok_leader", Widens::Yes),
-    (crate::relay::trusted::SETTING, Widens::Yes),
-    (crate::relay::trusted::MEMBERS_SETTING, Widens::Yes),
-    // Which shared login a spawn naming none starts on; it leaves nothing.
-    ("spawn_account_most_usage_claude", Widens::No),
-    ("spawn_account_most_usage_codex", Widens::No),
-    // How long session history is kept here; it leaves nothing.
-    (
-        crate::relay::contract::agents::history_retention::SETTING,
-        Widens::No,
-    ),
-];
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Widens {
-    Yes,
-    No,
-}
-
-fn widens_on_put_back(key: &str) -> bool {
-    PUT_BACK
-        .iter()
-        .find(|(known, _)| *known == key)
-        .is_none_or(|(_, widens)| *widens == Widens::Yes)
-}
-
-/// Whether `value`, as a put-back would write it, turns nothing on: off,
-/// `"off"`, or a folder's choice unshared. A list or anything else may add
-/// entries back, so it is not.
-fn narrow_value(value: &Value) -> bool {
-    matches!(value, Value::Bool(false))
-        || value.as_str() == Some("off")
-        || value.get("shared") == Some(&Value::Bool(false))
-}
-
-/// The part of `restore` whose setting still holds, in `now`, the value
-/// `changes` (this batch) wrote: a setting another writer changed since
-/// keeps that writer's value. Read under the batch's `writing()` lock,
-/// right before the put-back is written. A setting whose written value
-/// cannot be told is left as it is.
-fn still_written(
-    restore: Map<String, Value>,
-    now: &Map<String, Value>,
-    changes: &Map<String, Value>,
-) -> Map<String, Value> {
-    restore
-        .into_iter()
-        .filter(|(key, _)| {
-            let (asked_key, now_key) = match key.as_str() {
-                "direct_delivery" if !changes.contains_key("direct_delivery") => {
-                    ("direct_delivery_default", "direct_delivery")
-                }
-                key => (key, key),
-            };
-            let Some(asked) = changes.get(asked_key) else {
-                return false;
-            };
-            match key.as_str() {
-                "claude_config_dir" | CODEX_HOME => {
-                    let list = match key.as_str() {
-                        CODEX_HOME => CODEX_HOMES,
-                        _ => "claude_config_dirs",
-                    };
-                    let path = asked["path"].as_str().map(str::trim);
-                    now.get(list)
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .find(|folder| folder["path"].as_str() == path)
-                        .is_some_and(|folder| folder["shared"] == asked["shared"])
-                }
-                _ => now.get(now_key) == Some(asked),
-            }
-        })
-        .collect()
-}
-
-/// The change that puts back each applied setting, in the shape a change
-/// takes: the folder list as the added folders' paths, one folder by its
-/// path and sharing, the first-run default as direct delivery itself. A
-/// setting that widens ([`PUT_BACK`]) is put back only when that turns
-/// nothing on, so the batch's own narrowing, and another process's since,
-/// stays and is named as staying changed; every other setting is put back
-/// as it was.
-fn restoring(before: &Map<String, Value>, applied: &[AgentSettingsChange]) -> Map<String, Value> {
-    let mut restore = Map::new();
-    for change in applied {
-        let key = change.key.as_str();
-        let entry = match key {
-            "claude_config_dirs" | CODEX_HOMES => before.get(key).map(|folders| {
-                let added: Vec<Value> = folders
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|folder| folder["origin"] == "added")
-                    .filter_map(|folder| folder.get("path").cloned())
-                    .collect();
-                (key, Value::Array(added))
-            }),
-            "claude_config_dir" | CODEX_HOME => change
-                .from
-                .as_deref()
-                .and_then(|from| serde_json::from_str::<Value>(from).ok())
-                .map(|folder| {
-                    let back = json!({"path": folder["path"], "shared": folder["shared"]});
-                    (key, back)
-                }),
-            "direct_delivery_default" => before
-                .get("direct_delivery")
-                .map(|value| ("direct_delivery", value.clone())),
-            _ => before.get(key).map(|value| (key, value.clone())),
-        };
-        if let Some((key, value)) = entry {
-            if widens_on_put_back(key) && !narrow_value(&value) {
-                continue;
-            }
-            restore.insert(key.to_string(), value);
-        }
-    }
-    restore
 }
 
 /// A refusal from `settings.set` as the socket reports it: a value or a
@@ -649,20 +275,6 @@ fn refused(
         }
     }
     OutboundError::new(status, code, message)
-}
-
-/// What a requested key changes, as `settings.get` shows it: a command that
-/// changes part of another setting reads that part. `None` when nothing
-/// observable stands for it.
-fn observed(values: &Map<String, Value>, key: &str, asked: &Value) -> Option<Value> {
-    match key {
-        // One folder of `claude_config_dirs` or `codex_homes`, by path.
-        // Matched as `set_shared` finds it: trimmed, or by its real path.
-        "claude_config_dir" | CODEX_HOME => watched(values, key, asked).cloned(),
-        // The first-run default changes direct delivery itself.
-        "direct_delivery_default" => values.get("direct_delivery").cloned(),
-        _ => values.get(key).cloned(),
-    }
 }
 
 /// What changed among the settings named in `changes`, as `settings.get`
@@ -703,6 +315,7 @@ fn activity_line(change: &AgentSettingsChange) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::contract::agents::SettingsChange;
 
     fn map(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()

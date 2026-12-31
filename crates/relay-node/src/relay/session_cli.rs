@@ -14,9 +14,11 @@
 //! the rest), and `socket-request` stays, without a rule, for people
 //! and debugging.
 
-use crate::relay::daemon::SafeError;
-use crate::relay::outbound::{query_encode, shell_quote};
+mod request;
+
+use crate::relay::outbound::shell_quote;
 use anyhow::Result;
+use request::refuse;
 use std::path::Path;
 
 /// Who a `send` goes to.
@@ -204,50 +206,6 @@ pub const ALLOWED_SUBCOMMANDS: &[&str] = &[
     "subscribe-channel",
 ];
 
-/// The longest name, address, channel or id accepted.
-const MAX_FIELD: usize = 200;
-
-/// The longest `--owner-approval` accepted once percent-encoded, well
-/// inside the session socket's 64 KiB header limit.
-const MAX_ENCODED_OWNER_APPROVAL: usize = 48 * 1024;
-
-/// The longest channel topic accepted, in characters.
-const MAX_TOPIC: usize = 500;
-
-fn refuse(message: &str) -> anyhow::Error {
-    SafeError(message.to_string()).into()
-}
-
-/// A name or the machine part of an address: one word with nothing that
-/// means something in a URL path or query. Every value is percent-encoded
-/// anyway; this refuses early what no relay name holds.
-fn plain_word(value: &str) -> bool {
-    !value.is_empty()
-        && value.chars().count() <= MAX_FIELD
-        && !value
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || "/?#&=%\\@\"'`".contains(c))
-}
-
-/// An agent name as `--to` takes it: `alice` or `@alice`.
-fn valid_name(value: &str) -> bool {
-    plain_word(value.strip_prefix('@').unwrap_or(value))
-}
-
-/// `agent@machine`, as `links::Endpoint::parse` reads one: an `@` neither
-/// first nor last. Relaycast addresses may hold more than one
-/// (`x@ops@new-desk`); every part between them is a plain word.
-fn valid_address(value: &str) -> bool {
-    // Each part is bounded by `plain_word`; the whole is not, as Relaycast
-    // publishes long names' addresses.
-    value.contains('@') && value.split('@').all(plain_word)
-}
-
-/// A channel as a session writes it: `swarm` or `#swarm`.
-fn valid_channel(value: &str) -> bool {
-    plain_word(value.strip_prefix('#').unwrap_or(value))
-}
-
 pub(super) fn owner_question_key(value: &str) -> bool {
     !value.is_empty()
         && value.encode_utf16().count() <= 128
@@ -259,14 +217,6 @@ pub(super) fn owner_question_id(value: &str) -> bool {
     value.strip_prefix("huq_").is_some_and(|id| {
         (8..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })
-}
-
-fn owner_questions_route(connect: bool) -> &'static str {
-    if connect {
-        "/connect/owner/questions"
-    } else {
-        "/owner/questions"
-    }
 }
 
 impl SessionCommand {
@@ -306,201 +256,14 @@ impl SessionCommand {
     /// method and route are fixed by the command; only checked values reach
     /// the query.
     pub fn request(&self) -> Result<SessionRequest> {
-        match self {
-            SessionCommand::Send {
-                recipient,
-                reply_to,
-                thread,
-                owner_approval,
-                session_token,
-            } => send_request(
-                recipient,
-                reply_to.as_deref(),
-                thread.as_deref(),
-                owner_approval.as_deref(),
-                session_token.as_deref(),
-            ),
-            SessionCommand::Agents => Ok(SessionRequest {
-                method: "GET",
-                path: "/agents".into(),
-            }),
-            SessionCommand::End { .. } => {
-                self.typed_body()?;
-                Ok(SessionRequest {
-                    method: "POST",
-                    path: "/end".into(),
-                })
-            }
-            SessionCommand::Whoami => Ok(SessionRequest {
-                method: "GET",
-                path: "/whoami".into(),
-            }),
-            SessionCommand::Webhook { revoke } => Ok(SessionRequest {
-                method: if *revoke { "DELETE" } else { "POST" },
-                path: "/webhooks".into(),
-            }),
-            SessionCommand::Register { .. } => {
-                self.typed_body()?;
-                Ok(SessionRequest {
-                    method: "POST",
-                    path: "/register".into(),
-                })
-            }
-            SessionCommand::Relink { workspace } => {
-                let workspace = crate::relay::cloud_login::valid_workspace_id(workspace)
-                    .ok_or_else(|| {
-                        refuse("Use the intended Cloud workspace UUID for --workspace.")
-                    })?;
-                Ok(SessionRequest {
-                    method: "POST",
-                    path: format!("/relink?workspace={}", query_encode(&workspace)),
-                })
-            }
-            SessionCommand::Read { message_ref } => {
-                if message_ref.len() != 12 || !message_ref.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(refuse(
-                        "Name the message by the 12-character ref on its first line.",
-                    ));
-                }
-                Ok(SessionRequest {
-                    method: "GET",
-                    path: format!("/messages?ref={message_ref}"),
-                })
-            }
-            SessionCommand::SentDeliveries { message_id } => {
-                if !crate::relay::delivery::policy::is_plain_id(message_id) {
-                    return Err(refuse("Use a sent message ID."));
-                }
-                Ok(SessionRequest {
-                    method: "GET",
-                    path: format!("/messages?sent_message_id={message_id}"),
-                })
-            }
-            SessionCommand::FetchAttachment { file_id } => {
-                if !crate::relay::delivery::policy::is_plain_id(file_id) {
-                    return Err(refuse("Name the file by the id its message gave."));
-                }
-                Ok(SessionRequest {
-                    method: "POST",
-                    path: format!("/attachments/fetch?file_id={}", query_encode(file_id)),
-                })
-            }
-            SessionCommand::ConnectSend { to } => match to {
-                None => Ok(SessionRequest {
-                    method: "POST",
-                    path: "/connect/send".into(),
-                }),
-                Some(name) if valid_name(name) => Ok(SessionRequest {
-                    method: "POST",
-                    path: format!("/connect/send?to={}", query_encode(name)),
-                }),
-                Some(_) => Err(refuse(
-                    "--to takes one participant name, with no spaces or URL characters.",
-                )),
-            },
-            SessionCommand::AskOwnerQuestion { connect, .. } => {
-                // Checked as the core will check it, with a stand-in question.
-                self.owner_question_body("?")?;
-                Ok(SessionRequest {
-                    method: "POST",
-                    path: owner_questions_route(*connect).into(),
-                })
-            }
-            SessionCommand::GetOwnerQuestion {
-                request_id,
-                connect,
-            } => {
-                if !owner_question_id(request_id) {
-                    return Err(refuse("Use the request ID returned by ask-owner-question."));
-                }
-                Ok(SessionRequest {
-                    method: "GET",
-                    path: format!(
-                        "{}?request_id={request_id}",
-                        owner_questions_route(*connect)
-                    ),
-                })
-            }
-            SessionCommand::SubscribeChannel { channel, remove } => {
-                if !valid_channel(channel) {
-                    return Err(refuse("Name one channel, with no spaces."));
-                }
-                Ok(SessionRequest {
-                    method: if *remove { "DELETE" } else { "POST" },
-                    path: format!("/channels/subscribe?channel={}", query_encode(channel)),
-                })
-            }
-            SessionCommand::CreateChannel { channel, topic } => {
-                if !valid_channel(channel) {
-                    return Err(refuse("Name one channel, with no spaces."));
-                }
-                let mut path = format!("/channels?channel={}", query_encode(channel));
-                if let Some(topic) = topic {
-                    let plain = !topic.trim().is_empty()
-                        && topic.chars().count() <= MAX_TOPIC
-                        && !topic.chars().any(char::is_control);
-                    if !plain {
-                        return Err(refuse(
-                            "--topic takes 1–500 characters, without control characters.",
-                        ));
-                    }
-                    path.push_str(&format!("&topic={}", query_encode(topic)));
-                }
-                Ok(SessionRequest {
-                    method: "POST",
-                    path,
-                })
-            }
-        }
+        request::command_request(self)
     }
 
     /// A body constructed solely from this command's typed fields. No
     /// caller-supplied JSON, session id, target or process id is accepted:
     /// the server identifies the session from the kernel peer PID and UID.
     pub fn typed_body(&self) -> Result<Option<Vec<u8>>> {
-        if let SessionCommand::End { name, approval_ref } = self {
-            if crate::relay::spawn::wire::valid_name(Some(name)).as_deref() != Some(name.as_str())
-                || !crate::relay::delegation::is_approval_id(approval_ref)
-            {
-                return Err(refuse("Name one agent and a valid --approval-ref."));
-            }
-            return Ok(Some(serde_json::to_vec(&serde_json::json!({
-                "name": name,
-                "owner_approval": {"approval_ref": approval_ref}
-            }))?));
-        }
-        let SessionCommand::Register {
-            name,
-            description,
-            mcp,
-        } = self
-        else {
-            return Ok(None);
-        };
-        let mut fields = serde_json::Map::new();
-        if let Some(name) = name {
-            if crate::relay::agents::normalize_name(name).is_none() {
-                return Err(refuse(
-                    "Use 2–48 lowercase letters, digits and single dashes for --name.",
-                ));
-            }
-            fields.insert("name".into(), name.clone().into());
-        }
-        if let Some(description) = description {
-            if description.len() > 4096 || description.contains('\0') {
-                return Err(refuse(
-                    "--description takes at most 4096 bytes, without NUL characters.",
-                ));
-            }
-            fields.insert("description".into(), description.clone().into());
-        }
-        if let Some(mcp) = mcp {
-            if !crate::relay::hosted_mcp::valid_declaration(mcp) {
-                return Err(refuse("--mcp takes agent-relay-sessions or none."));
-            }
-            fields.insert("mcp".into(), mcp.clone().into());
-        }
-        Ok(Some(serde_json::to_vec(&fields)?))
+        request::typed_body_for(self)
     }
 
     /// [`Self::arguments`], with an owner question's flags.
@@ -514,36 +277,7 @@ impl SessionCommand {
         else {
             return self.arguments().into_iter().map(str::to_string).collect();
         };
-        let mut args = vec![
-            "--severity".to_string(),
-            severity.clone(),
-            "--idempotency-key".into(),
-            idempotency_key.clone(),
-        ];
-        if options.yes_no {
-            args.push("--yes-no".into());
-        }
-        for choice in &options.choices {
-            args.extend(["--choice".into(), format!("{}={}", choice.id, choice.label)]);
-        }
-        for choice in &options.choices {
-            if let Some(description) = &choice.description {
-                args.extend(["--describe".into(), format!("{}={description}", choice.id)]);
-            }
-        }
-        if options.multi_select {
-            args.push("--multi-select".into());
-        }
-        if options.allow_other {
-            args.push("--allow-other".into());
-        }
-        if let Some(minutes) = options.expires_in_minutes {
-            args.extend(["--expires-in-minutes".into(), minutes.to_string()]);
-        }
-        if *connect {
-            args.push("--connect".into());
-        }
-        args
+        owner_question_arguments(severity, idempotency_key, *connect, options)
     }
 
     /// The `ask_owner_question` object for `question`, checked as the core
@@ -558,14 +292,7 @@ impl SessionCommand {
         else {
             return Err(refuse("Not an owner question."));
         };
-        let mut object = serde_json::json!({
-            "question": question,
-            "severity": severity,
-            "idempotency_key": idempotency_key,
-        });
-        options.fields(&mut object);
-        crate::relay::outbound::owner_question::ask_object(&object)
-            .map_err(|error| refuse(&error.message))
+        request::owner_question_object(severity, idempotency_key, options, question)
     }
 
     /// The arguments after `--socket <socket>`, as this command is typed.
@@ -577,86 +304,33 @@ impl SessionCommand {
                 thread,
                 owner_approval,
                 session_token,
-            } => {
-                let mut parts = match recipient {
-                    Recipient::To(name) => vec!["--to", name.as_str()],
-                    Recipient::Address(address) => vec!["--address", address.as_str()],
-                    Recipient::Channel(channel) => vec!["--channel", channel.as_str()],
-                };
-                if let Some(parent) = reply_to {
-                    parts.extend(["--reply-to", parent.as_str()]);
-                }
-                if let Some(thread) = thread {
-                    parts.extend(["--thread", thread.as_str()]);
-                }
-                if let Some(approval) = owner_approval {
-                    parts.extend(["--owner-approval", approval.as_str()]);
-                }
-                if let Some(token) = session_token {
-                    parts.extend(["--session-token", token.as_str()]);
-                }
-                parts
-            }
-            SessionCommand::Agents | SessionCommand::Whoami => Vec::new(),
+            } => send_arguments(recipient, reply_to, thread, owner_approval, session_token),
+            SessionCommand::Agents
+            | SessionCommand::Whoami
+            | SessionCommand::AskOwnerQuestion { .. } => Vec::new(),
             SessionCommand::End { name, approval_ref } => {
                 vec![name.as_str(), "--approval-ref", approval_ref.as_str()]
             }
             SessionCommand::Relink { workspace } => vec!["--workspace", workspace.as_str()],
-            SessionCommand::Webhook { revoke } => {
-                if *revoke {
-                    vec!["--revoke"]
-                } else {
-                    Vec::new()
-                }
-            }
+            SessionCommand::Webhook { revoke } => flag_if(*revoke, "--revoke"),
             SessionCommand::Register {
                 name,
                 description,
                 mcp,
-            } => {
-                let mut parts = Vec::new();
-                if let Some(name) = name {
-                    parts.extend(["--name", name.as_str()]);
-                }
-                if let Some(description) = description {
-                    parts.extend(["--description", description.as_str()]);
-                }
-                if let Some(mcp) = mcp {
-                    parts.extend(["--mcp", mcp.as_str()]);
-                }
-                parts
-            }
+            } => register_arguments(name, description, mcp),
             SessionCommand::Read { message_ref } => vec![message_ref.as_str()],
             SessionCommand::SentDeliveries { message_id } => vec![message_id.as_str()],
             SessionCommand::FetchAttachment { file_id } => vec![file_id.as_str()],
-            SessionCommand::ConnectSend { to } => match to {
-                Some(name) => vec!["--to", name.as_str()],
-                None => Vec::new(),
-            },
-            SessionCommand::AskOwnerQuestion { .. } => Vec::new(),
+            SessionCommand::ConnectSend { to } => opt_pair("--to", to),
             SessionCommand::GetOwnerQuestion {
                 request_id,
                 connect,
-            } => {
-                let mut args = vec![request_id.as_str()];
-                if *connect {
-                    args.push("--connect");
-                }
-                args
-            }
+            } => arg_with_flag(request_id.as_str(), *connect, "--connect"),
             SessionCommand::SubscribeChannel { channel, remove } => {
-                let mut parts = vec![channel.as_str()];
-                if *remove {
-                    parts.push("--remove");
-                }
-                parts
+                arg_with_flag(channel.as_str(), *remove, "--remove")
             }
             SessionCommand::CreateChannel { channel, topic } => {
-                let mut parts = vec![channel.as_str(), "--create"];
-                if let Some(topic) = topic {
-                    parts.extend(["--topic", topic.as_str()]);
-                }
-                parts
+                create_channel_arguments(channel, topic)
             }
         }
     }
@@ -693,83 +367,108 @@ impl SessionCommand {
     }
 }
 
-/// `send`: `POST /send` to one recipient, its query built only from
-/// validated words.
-fn send_request(
-    recipient: &Recipient,
-    reply_to: Option<&str>,
-    thread: Option<&str>,
-    owner_approval: Option<&str>,
-    session_token: Option<&str>,
-) -> Result<SessionRequest> {
-    let mut query = match recipient {
-        Recipient::To(name) if valid_name(name) => format!("to={}", query_encode(name)),
-        Recipient::To(_) => {
-            return Err(refuse(
-                "--to takes one agent name, with no spaces or URL characters.",
-            ))
+fn owner_question_arguments(
+    severity: &str,
+    idempotency_key: &str,
+    connect: bool,
+    options: &OwnerOptions,
+) -> Vec<String> {
+    let mut args = vec![
+        "--severity".to_string(),
+        severity.to_string(),
+        "--idempotency-key".into(),
+        idempotency_key.to_string(),
+    ];
+    if options.yes_no {
+        args.push("--yes-no".into());
+    }
+    for choice in &options.choices {
+        args.extend(["--choice".into(), format!("{}={}", choice.id, choice.label)]);
+    }
+    for choice in &options.choices {
+        if let Some(description) = &choice.description {
+            args.extend(["--describe".into(), format!("{}={description}", choice.id)]);
         }
-        Recipient::Address(address) if valid_address(address) => {
-            format!("address={}", query_encode(address))
-        }
-        Recipient::Address(_) => return Err(refuse("--address takes one agent@machine address.")),
-        Recipient::Channel(channel) if valid_channel(channel) => {
-            format!("channel={}", query_encode(channel))
-        }
-        Recipient::Channel(_) => {
-            return Err(refuse("--channel takes one channel name, with no spaces."))
-        }
+    }
+    if options.multi_select {
+        args.push("--multi-select".into());
+    }
+    if options.allow_other {
+        args.push("--allow-other".into());
+    }
+    if let Some(minutes) = options.expires_in_minutes {
+        args.extend(["--expires-in-minutes".into(), minutes.to_string()]);
+    }
+    if connect {
+        args.push("--connect".into());
+    }
+    args
+}
+
+fn push_opt<'a>(parts: &mut Vec<&'a str>, flag: &'a str, value: &'a Option<String>) {
+    if let Some(value) = value {
+        parts.extend([flag, value.as_str()]);
+    }
+}
+
+fn send_arguments<'a>(
+    recipient: &'a Recipient,
+    reply_to: &'a Option<String>,
+    thread: &'a Option<String>,
+    owner_approval: &'a Option<String>,
+    session_token: &'a Option<String>,
+) -> Vec<&'a str> {
+    let mut parts = match recipient {
+        Recipient::To(name) => vec!["--to", name.as_str()],
+        Recipient::Address(address) => vec!["--address", address.as_str()],
+        Recipient::Channel(channel) => vec!["--channel", channel.as_str()],
     };
-    let channel = matches!(recipient, Recipient::Channel(_));
-    if let Some(parent) = reply_to {
-        if channel {
-            return Err(refuse("A channel post takes --thread, not --reply-to."));
-        }
-        if !crate::relay::delivery::policy::is_plain_id(parent) {
-            return Err(refuse("--reply-to takes the id of the message to answer."));
-        }
-        query.push_str(&format!("&reply_to={}", query_encode(parent)));
+    push_opt(&mut parts, "--reply-to", reply_to);
+    push_opt(&mut parts, "--thread", thread);
+    push_opt(&mut parts, "--owner-approval", owner_approval);
+    push_opt(&mut parts, "--session-token", session_token);
+    parts
+}
+
+fn register_arguments<'a>(
+    name: &'a Option<String>,
+    description: &'a Option<String>,
+    mcp: &'a Option<String>,
+) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    push_opt(&mut parts, "--name", name);
+    push_opt(&mut parts, "--description", description);
+    push_opt(&mut parts, "--mcp", mcp);
+    parts
+}
+
+fn flag_if(enabled: bool, flag: &'static str) -> Vec<&'static str> {
+    if enabled {
+        vec![flag]
+    } else {
+        Vec::new()
     }
-    if let Some(thread) = thread {
-        if !channel {
-            return Err(refuse("--thread needs --channel."));
-        }
-        if !crate::relay::delivery::policy::is_plain_id(thread) {
-            return Err(refuse("--thread takes the id of the thread to answer in."));
-        }
-        query.push_str(&format!("&thread_id={}", query_encode(thread)));
+}
+
+fn opt_pair<'a>(flag: &'a str, value: &'a Option<String>) -> Vec<&'a str> {
+    match value {
+        Some(value) => vec![flag, value.as_str()],
+        None => Vec::new(),
     }
-    if let Some(approval) = owner_approval {
-        if reply_to.is_some() || thread.is_some() {
-            return Err(refuse(
-                "--owner-approval goes on a direct message or channel post, not a reply.",
-            ));
-        }
-        crate::relay::delegation::owner_approval_json(approval)
-            .map_err(|reason| refuse(&reason))?;
-        // Sent exactly as given: the core and Relaycast never alter it. It
-        // rides in the request line, so its encoded form must fit the
-        // socket's header limit with room to spare.
-        let encoded = query_encode(approval);
-        if encoded.len() > MAX_ENCODED_OWNER_APPROVAL {
-            return Err(refuse(
-                "--owner-approval is too large once encoded; send it compact (no extra whitespace).",
-            ));
-        }
-        query.push_str(&format!("&owner_approval={encoded}"));
+}
+
+fn arg_with_flag<'a>(arg: &'a str, enabled: bool, flag: &'a str) -> Vec<&'a str> {
+    let mut parts = vec![arg];
+    if enabled {
+        parts.push(flag);
     }
-    if let Some(token) = session_token {
-        if !crate::relay::session_tokens::well_formed(token) {
-            return Err(refuse(
-                "--session-token takes the token your reply command names.",
-            ));
-        }
-        query.push_str(&format!("&{}={token}", crate::relay::session_tokens::QUERY));
-    }
-    Ok(SessionRequest {
-        method: "POST",
-        path: format!("/send?{query}"),
-    })
+    parts
+}
+
+fn create_channel_arguments<'a>(channel: &'a str, topic: &'a Option<String>) -> Vec<&'a str> {
+    let mut parts = vec![channel, "--create"];
+    push_opt(&mut parts, "--topic", topic);
+    parts
 }
 
 /// Runs `command` against `socket`: its one request, with `body` (or, for

@@ -115,6 +115,25 @@ pub enum GatewayError {
     NoResponse,
 }
 
+impl std::fmt::Display for GatewayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GatewayError::Unreachable => f.write_str("OpenClaw Gateway is unreachable"),
+            GatewayError::Busy => f.write_str("OpenClaw Gateway is busy"),
+            GatewayError::Rejected { code, message } => {
+                if message.is_empty() {
+                    write!(f, "OpenClaw Gateway rejected request ({code})")
+                } else {
+                    write!(f, "OpenClaw Gateway rejected request ({code}): {message}")
+                }
+            }
+            GatewayError::NoResponse => f.write_str("OpenClaw Gateway did not respond"),
+        }
+    }
+}
+
+impl std::error::Error for GatewayError {}
+
 type Socket = tungstenite::WebSocket<TcpStream>;
 
 pub struct Connection {

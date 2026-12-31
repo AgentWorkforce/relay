@@ -1,0 +1,10 @@
+{
+  "number": 2618,
+  "title": "fix(relay-node): stop re-verifying the Antigravity app's signature on every discovery pass",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-31T01:27:46Z",
+  "mergeCommit": "bcd31ef4c7d2b03416b159a3846f038a10b59e2a",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
