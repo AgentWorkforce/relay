@@ -189,21 +189,32 @@ no independently selected node version or separate node release workflow.
 
 ### Version stamping
 
-`build.rs` stamps `agent_relay_node::VERSION` (what the daemon reports in its
-bridge handshake, telemetry and Relaycast `origin_version`):
+The library is compiled without a version. An executable stamps one at
+start-up, before anything reads it (`agent_relay_node::build_info::stamp`),
+and `agent_relay_node::version()` is what the daemon then reports in its
+bridge handshake, telemetry and Relaycast `origin_version`. The version and
+the Git revision change with every release and commit, so they live in the
+small `agent-relay-build-info` crate (`build-info/`), which only executables
+depend on: a version-only change rebuilds that crate and relinks the
+executables, and reuses the library's build output. `agent-relay-node` stamps
+itself from it (the `production-binaries` feature). A crate that embeds the
+library alone, as relay-desktop does, builds without that feature and stamps
+its own version; a process that never stamps reports `0.0.0-dev+unstamped`.
+
+`build-info/build.rs` stamps `agent_relay_build_info::VERSION`:
 
 | Build                                                              | `VERSION`                                                                                                                                                                          |
 | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AGENT_RELAY_PROBE_VERSION=X` set                                  | `X` exactly: a relay release passes the relay version, relay-desktop passes its CalVer (`2026.10.58`)                                                                              |
+| `AGENT_RELAY_PROBE_VERSION=X` set                                  | `X` exactly: a relay release passes the relay version                                                                                                                              |
 | unset, `AGENT_RELAY_PROBE_BASE_VERSION=B` set                      | `B-dev+<git revision>`: development cores still order below the builder's next release                                                                                             |
-| unset, no `B`, `AGENT_RELAY_PROBE_CHANGELOG=P` (absolute path) set | `<newest non-empty "## v" heading of P>-dev+<git revision>`: relay-desktop sets this from `.cargo/config.toml`; an unreadable `P`, or one with no release heading, fails the build |
+| unset, no `B`, `AGENT_RELAY_PROBE_CHANGELOG=P` (absolute path) set | `<newest non-empty "## v" heading of P>-dev+<git revision>`: for a builder whose own releases order its builds; an unreadable `P`, or one with no release heading, fails the build |
 | none of these                                                      | `<crate version>-dev+<git revision>`                                                                                                                                               |
 
 The revision comes from the builder's checkout when `AGENT_RELAY_PROBE_GIT_DIR`
-names one (relay-desktop's, from `.cargo/config.toml`), else from this crate's.
+names one, else from this crate's.
 The internal Cargo package version is never reported as a release on its
 own. On Windows, `AGENT_RELAY_WINDOWS_ICON` additionally embeds an icon and
-version resource.
+version resource in this package's own executables.
 
 ### The bridge contract
 

@@ -1,40 +1,14 @@
 mod build_site;
+// The library is not stamped with the build's version or Git revision, so
+// its output is reused from one version to the next: executables stamp it
+// at start-up (`src/build_info.rs`). This script reads the version only for
+// this package's own Windows executables (`windows_resources`).
+#[path = "build-info/build_version.rs"]
 mod build_version;
+#[path = "build-info/stamp.rs"]
+mod stamp;
 
 use std::{env, fs, path::PathBuf, process::Command};
-
-/// Git in the builder's repository: AGENT_RELAY_PROBE_GIT_DIR when a crate
-/// building this one as a dependency names its own checkout (relay-desktop
-/// does), else this crate's.
-fn git(args: &[&str]) -> Option<String> {
-    let mut command = Command::new("git");
-    if let Some(dir) = env::var_os("AGENT_RELAY_PROBE_GIT_DIR").filter(|dir| !dir.is_empty()) {
-        command.arg("-C").arg(dir);
-    }
-    let output = command.args(args).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-/// A Git file's absolute path, which Cargo needs for its watch: relative
-/// answers are relative to the directory git ran in, not this crate. Git
-/// before 2.31 has no `--path-format`, so its answer is made absolute here.
-fn git_path(name: &str) -> Option<PathBuf> {
-    if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", name]) {
-        return Some(PathBuf::from(path));
-    }
-    let path = PathBuf::from(git(&["rev-parse", "--git-path", name])?);
-    if path.is_absolute() {
-        return Some(path);
-    }
-    let base = env::var_os("AGENT_RELAY_PROBE_GIT_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::current_dir().ok())?;
-    Some(base.join(path))
-}
 
 /// 8 MB of stack for a Windows program's main thread, as on macOS and Linux;
 /// the default there is 1 MB. Without optimization the function clap derives to
@@ -54,81 +28,15 @@ fn main_stack() {
 }
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=AGENT_RELAY_PROBE_VERSION");
-    println!("cargo:rerun-if-env-changed=AGENT_RELAY_PROBE_BASE_VERSION");
-    println!("cargo:rerun-if-env-changed=AGENT_RELAY_PROBE_CHANGELOG");
-    println!("cargo:rerun-if-env-changed=AGENT_RELAY_PROBE_GIT_DIR");
     println!("cargo:rerun-if-env-changed=AGENT_RELAY_SITE_URL");
     println!("cargo:rerun-if-env-changed=AGENT_RELAY_URL_SCHEME");
     println!("cargo:rerun-if-changed=build_site.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
-    println!("cargo:rerun-if-changed=build_version.rs");
+    println!("cargo:rerun-if-changed=build-info/stamp.rs");
+    println!("cargo:rerun-if-changed=build-info/build_version.rs");
     main_stack();
-    // The revision depends on HEAD and its ref, not the staging index.
-    // Resolve through git so linked worktrees also track their own HEAD.
-    if let Some(path) = git_path("HEAD") {
-        println!("cargo:rerun-if-changed={}", path.display());
-    }
-    if let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        if let Some(path) = git_path(&reference) {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
-    }
-    let revision = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    // A release passes its full version in AGENT_RELAY_PROBE_VERSION (relay
-    // releases pass the relay version; relay-desktop passes its CalVer). A
-    // development build is `<base>-dev+<revision>`: the base is
-    // AGENT_RELAY_PROBE_BASE_VERSION, or the newest release in
-    // AGENT_RELAY_PROBE_CHANGELOG, when the builder orders its own builds,
-    // else the crate version. The Git revision is build metadata only: hashes have no
-    // chronological ordering.
-    // AGENT_RELAY_PROBE_CHANGELOG names, by absolute path, a changelog whose
-    // newest non-empty `## v` heading is that base, read on every build that
-    // changes it, so a builder whose own builds are ordered by its releases
-    // (relay-desktop's CalVer) need not keep a version in step by hand. A
-    // configured changelog that cannot be read, or names no release, fails
-    // the build rather than stamping a version that orders below them all.
-    // Read only when no override supplies the version: an override must
-    // build whatever the changelog holds.
-    let overridden = [
-        "AGENT_RELAY_PROBE_VERSION",
-        "AGENT_RELAY_PROBE_BASE_VERSION",
-    ]
-    .iter()
-    .any(|key| env::var(key).is_ok_and(|value| !value.trim().is_empty()));
-    let changelog_base = env::var_os("AGENT_RELAY_PROBE_CHANGELOG")
-        .filter(|path| !path.is_empty() && !overridden)
-        .map(PathBuf::from)
-        .map(|path| {
-            println!("cargo:rerun-if-changed={}", path.display());
-            let text = fs::read_to_string(&path).unwrap_or_else(|error| {
-                panic!("AGENT_RELAY_PROBE_CHANGELOG {}: {error}", path.display())
-            });
-            text.lines()
-                .filter_map(|line| line.strip_prefix("## v"))
-                .map(str::trim)
-                .find(|heading| !heading.is_empty())
-                .unwrap_or_else(|| {
-                    panic!(
-                        "AGENT_RELAY_PROBE_CHANGELOG {} has no `## v<version>` release heading",
-                        path.display()
-                    )
-                })
-                .to_owned()
-        });
-    let base = env::var("AGENT_RELAY_PROBE_BASE_VERSION")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or(changelog_base)
-        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap());
-    let version = env::var("AGENT_RELAY_PROBE_VERSION")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| build_version::development_version(&base, &revision));
-    println!("cargo:rustc-env=RELAY_DESKTOP_VERSION={version}");
-    println!("cargo:rustc-env=RELAY_DESKTOP_REVISION={revision}");
     built_in_site();
-    windows_resources(&version);
+    windows_resources();
 }
 
 /// The Cloud site and link scheme this build is made for, fixed here and
@@ -171,7 +79,7 @@ fn built_in_site() {
 /// `scripts/build-windows.sh` does: Explorer, the Start menu shortcut and the
 /// taskbar show the icon, and Properties › Details the version. Without it the
 /// executables build as before, with no resources.
-fn windows_resources(version: &str) {
+fn windows_resources() {
     println!("cargo:rerun-if-env-changed=AGENT_RELAY_WINDOWS_ICON");
     println!("cargo:rerun-if-env-changed=WINDRES");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -187,6 +95,15 @@ fn windows_resources(version: &str) {
         icon.display()
     );
     println!("cargo:rerun-if-changed={}", icon.display());
+    // Only this package's own executables take the resources, and they are
+    // built with `production-binaries`. A crate that embeds the library and
+    // sets the icon for its own executables must not make this script, and
+    // so the library, depend on the version.
+    if env::var_os("CARGO_FEATURE_PRODUCTION_BINARIES").is_none() {
+        return;
+    }
+    let version = stamp::identity().version;
+    let version = version.as_str();
 
     // FILEVERSION takes four 16-bit numbers: 2026.10.9-rc.1 is 2026,10,9,0.
     let mut numbers: Vec<u16> = version

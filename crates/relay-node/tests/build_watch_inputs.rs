@@ -1,4 +1,4 @@
-//! Exercise the actual build script without compiling the relay dependency graph.
+//! Exercise the actual version stamp (`build-info/build.rs`) without compiling the relay dependency graph.
 
 use std::{
     fs,
@@ -165,7 +165,7 @@ fn index_changes_preserve_identity_and_commits_update_it() {
     successful(
         Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
             .arg("--edition=2021")
-            .arg(manifest.join("build.rs"))
+            .arg(manifest.join("build-info/build.rs"))
             .arg("-o")
             .arg(&executable),
     );

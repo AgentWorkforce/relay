@@ -206,6 +206,26 @@ fn the_headless_service_preserves_the_apps_login_entry_and_stops_on_sigterm() {
     }
 }
 
+/// The library has no version of its own (`build_info`): the shipped binary
+/// stamps this build's before anything reads it, so `--version` and the
+/// running core's status both report the stamp.
+#[test]
+fn the_binary_reports_the_stamped_version_and_revision() {
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-relay-node"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("agent-relay-node {}\n", agent_relay_build_info::VERSION)
+    );
+    assert_ne!(
+        agent_relay_build_info::VERSION,
+        agent_relay_node::build_info::UNSTAMPED.version
+    );
+}
+
 #[test]
 fn local_model_proxy_command_is_removed() {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-relay-node"))
