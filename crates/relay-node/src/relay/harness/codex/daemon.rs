@@ -216,7 +216,7 @@ impl CodexAdapter {
             .config_for(thread_id)
             .ok_or_else(|| HOME_NOT_SHARED.to_string())?;
         let other = !same_codex_home(&config.home, &self.codex.home);
-        let cli = self.codex.executable.clone();
+        let cli = self.codex.executable().map(Path::to_path_buf);
         // A terminal Codex is not the daemon. Start the package when no
         // app-server is up, then proxy with that package rather than the CLI.
         // Started whenever it can be, as a launch does: a running

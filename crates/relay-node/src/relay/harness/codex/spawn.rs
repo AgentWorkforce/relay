@@ -10,7 +10,7 @@ use crate::relay::inject::{InjectOutcome, NativeAdmission};
 use crate::relay::local::same_codex_home;
 use crate::relay::spawn::launch::{Launch, LaunchError, Launched, Message, Started, TaskHandoff};
 use crate::relay::store::{SessionKind, Target};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 struct LaunchTarget {
     cli: PathBuf,
@@ -28,7 +28,7 @@ fn with_daemon(daemon: &Option<String>, message: String) -> String {
 
 impl CodexAdapter {
     fn resolve_launch_target(&self, launch: &Launch) -> Result<LaunchTarget, LaunchError> {
-        let Some(cli) = self.codex.executable.clone() else {
+        let Some(cli) = self.codex.executable().map(Path::to_path_buf) else {
             return Err(LaunchError::Unavailable(
                 "Codex is not installed on this computer".into(),
             ));

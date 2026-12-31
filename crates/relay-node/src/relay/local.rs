@@ -166,7 +166,7 @@ impl LocalConfig {
             pi: crate::relay::pi::PiConfig::from_env(env, home),
             omp: crate::relay::pi::PiConfig::omp_from_env(env, home),
             spawned_grok: None,
-            codex: CodexConfig::from_env(env, home),
+            codex: CodexConfig::for_startup(env, home),
             codex_homes: crate::relay::codex_dirs::CodexHomes::from_env(
                 env,
                 home,
@@ -687,6 +687,7 @@ mod tests {
             omp: crate::relay::pi::PiConfig::omp_from_env(&|_| None, home),
             spawned_grok: None,
             codex: CodexConfig {
+                startup_executable: None,
                 home: home.join(".codex"),
                 sqlite_home: home.join(".codex"),
                 executable: None,
@@ -762,6 +763,7 @@ mod tests {
         write(&original, THREAD, "original-turn");
         write(&replacement, THREAD, "replacement-turn");
         let original_config = CodexConfig {
+            startup_executable: None,
             home: original.clone(),
             sqlite_home: world._temp.path().join("original-sqlite"),
             executable: None,
@@ -850,6 +852,7 @@ mod tests {
         let config = |name: &str| {
             let home = world._temp.path().join(name);
             CodexConfig {
+                startup_executable: None,
                 home: home.clone(),
                 sqlite_home: home.join("sqlite"),
                 executable: None,

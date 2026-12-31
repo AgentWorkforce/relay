@@ -582,6 +582,7 @@ pub(crate) mod tests {
         CodexConfig {
             home: home.to_path_buf(),
             sqlite_home: home.to_path_buf(),
+            startup_executable: None,
             executable: None,
             ipc_socket: home.join("ipc/ipc.sock"),
         }

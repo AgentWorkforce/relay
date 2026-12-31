@@ -299,9 +299,10 @@ impl CodexRoutes for SystemCodexRoutes {
             .or_else(|| processes::codex_app_executable(table, self.uid, thread));
         let executable = host
             .iter()
-            .chain(self.config.executable.iter())
+            .map(PathBuf::as_path)
+            .chain(self.config.executable())
             .find(|path| self.supports_queue(path))
-            .cloned()
+            .map(Path::to_path_buf)
             .or_else(|| self.terminal_queue_executable(thread))
             .ok_or(QueueError::NotInstalled)?;
         match self.runner.run_in_home(
@@ -350,8 +351,7 @@ impl SystemCodexRoutes {
             return None;
         }
         let executable = proof.terminal_executable(table, self.uid, &home)?;
-        if self.config.executable.as_deref() == Some(executable) || !self.supports_queue(executable)
-        {
+        if self.config.executable() == Some(executable) || !self.supports_queue(executable) {
             return None;
         }
         // The support probe may have taken seconds.

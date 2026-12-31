@@ -1241,6 +1241,7 @@ fn a_home_that_became_the_default_is_no_other_home_after_a_restart() {
     // The core restarts with `CODEX_HOME=~/.codex-2`.
     let mut promoted = config;
     promoted.codex = CodexConfig {
+        startup_executable: None,
         home: second.clone(),
         sqlite_home: second.clone(),
         ..promoted.codex

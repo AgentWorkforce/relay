@@ -19,6 +19,7 @@
 
 pub mod app_server;
 pub mod compact;
+mod config;
 pub mod follower;
 pub mod hidden_order;
 mod install;
@@ -29,6 +30,8 @@ pub mod rollout;
 pub mod router;
 pub mod runner;
 pub mod stall;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod startup;
 pub mod stop_hook;
 mod t3;
 pub mod threads;
@@ -36,9 +39,10 @@ pub mod turn_hook;
 // Exact-binding check for Cloud's post-send voice attestation.
 pub(crate) mod voice;
 
+pub use config::{default_home, CodexConfig};
+pub use install::executable_candidates;
 #[cfg(target_os = "linux")]
 pub(crate) use install::mise_data_dir;
-pub use install::{default_home, executable_candidates};
 pub use processes::CodexProcessSession;
 pub use router::{CodexRouter, CodexRoutes, QueueError, SystemCodexRoutes};
 pub use threads::CodexThread;
@@ -78,19 +82,6 @@ use std::collections::BTreeSet;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
-
-/// Where this computer's Codex keeps its state and command line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CodexConfig {
-    /// Codex home: `CODEX_HOME`, else `~/.codex`.
-    pub home: PathBuf,
-    /// Codex's SQLite home: `CODEX_SQLITE_HOME`, else `CODEX_HOME`.
-    pub sqlite_home: PathBuf,
-    /// The `codex` command line that runs `codex queue`, when installed.
-    pub executable: Option<PathBuf>,
-    /// The Codex desktop app's window router socket.
-    pub ipc_socket: PathBuf,
-}
 
 /// How many threads discovery lists.
 pub const DISCOVERY_LIMIT: usize = 40;

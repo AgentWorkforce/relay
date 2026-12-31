@@ -498,6 +498,7 @@ mod windows_tests {
             systemd_run: None,
             antigravity: None,
             opencode_owner_socket: None,
+            codex: None,
         };
         let adapter = OpenCodeAdapter::new(&cx);
         let sentence = "OpenCode is not available on Windows.".to_string();

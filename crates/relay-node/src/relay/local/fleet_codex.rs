@@ -298,6 +298,7 @@ pub(super) fn verified_fleet_codex_binding(
         pid: *pid,
         start: process.start,
         config: CodexConfig {
+            startup_executable: None,
             ipc_socket: home.join("ipc/ipc.sock"),
             home,
             sqlite_home,

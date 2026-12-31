@@ -220,6 +220,7 @@ impl Injector for LocalInjector {
                 if self.input_store_allowed(home, sqlite_home) =>
             {
                 CodexConfig {
+                    startup_executable: None,
                     home: home.clone(),
                     sqlite_home: sqlite_home.clone(),
                     executable: None,
