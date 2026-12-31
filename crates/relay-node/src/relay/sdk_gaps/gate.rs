@@ -344,6 +344,7 @@ async fn call(
                 return Ok(Value::Null);
             }
             crate::relay::node_credential::broker_data(status, &bytes, request_id, retry_after_ms)
+                .map_err(|error| *error)
         },
     )
     .await;

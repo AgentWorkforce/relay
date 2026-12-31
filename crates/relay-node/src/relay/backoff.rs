@@ -146,7 +146,7 @@ impl RelaycastBackoff {
 
     fn remaining_keys(&self, keys: &[&str]) -> Option<Duration> {
         let now = Instant::now();
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         // Check every gate before claiming any probe. A blocked write must
         // not consume the workspace's otherwise-available read recheck.
         if let Some(delay) = keys
@@ -244,7 +244,7 @@ impl RelaycastBackoff {
     /// Records a successful recheck. An already-running request cannot clear
     /// a newer limit before the gate's retry time.
     pub fn record_success(&self, workspace: &WorkspaceScope) {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries
             .get(&workspace.key)
             .is_some_and(|entry| entry.retry_at <= Instant::now() && entry.probe_until.is_some())
@@ -277,7 +277,7 @@ impl RelaycastBackoff {
             // A completed recheck that is no longer a pacing response ends
             // the old limit even when this particular call failed for a
             // different reason.
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if entries.get(&workspace.key).is_some_and(|entry| {
                 entry.retry_at <= Instant::now() && entry.probe_until.is_some()
             }) {
@@ -327,7 +327,7 @@ impl RelaycastBackoff {
         cap: Duration,
         keep_later: bool,
     ) -> Option<BackoffNotice> {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let attempts = entries
             .get(&workspace.key)
             .map_or(1, |entry| entry.attempts.saturating_add(1));
@@ -363,10 +363,10 @@ impl RelaycastBackoff {
                 limit,
             },
         );
-        notify.then(|| match limit {
-            Limit::Plan { reset_at_ms } => BackoffNotice::PlanLimit { reset_at_ms },
-            Limit::Transient => unreachable!(),
-        })
+        match limit {
+            Limit::Plan { reset_at_ms } if notify => Some(BackoffNotice::PlanLimit { reset_at_ms }),
+            Limit::Plan { .. } | Limit::Transient => None,
+        }
     }
 }
 

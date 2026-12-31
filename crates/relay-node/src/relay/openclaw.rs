@@ -287,6 +287,14 @@ impl Unavailable {
     }
 }
 
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason())
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
 /// Reads the Gateway's port and secret from `openclaw.json` (JSON5).
 /// The core's environment resolves `${VAR}` values and the `OPENCLAW_GATEWAY_TOKEN` and
 /// `OPENCLAW_GATEWAY_PASSWORD` overrides, as OpenClaw's own CLI does.

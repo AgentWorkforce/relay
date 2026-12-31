@@ -3166,3 +3166,33 @@ fn unknown_parents_are_refused_and_old_stores_stay_readable() {
         serde_json::json!({"agentID": "a1", "messageID": "m"})
     );
 }
+
+#[test]
+fn registration_credential_for_binds_registration_and_token_to_one_target() {
+    let former = target(THREAD);
+    let successor = target("01a0c221-6806-7210-af25-97e104b15050");
+    let mut store = Store {
+        registrations: vec![registration("worker", former.clone())],
+        tokens: BTreeMap::from([("worker".into(), token("at_former"))]),
+        ..Store::default()
+    };
+
+    let (reg, tok) = store.registration_credential_for(&former).unwrap();
+    assert_eq!(reg.target, former);
+    assert_eq!(tok, Some(token("at_former")));
+
+    // Remove the former registration and reassign its name to a new session.
+    store.registrations = vec![registration("worker", successor.clone())];
+    store.tokens.insert("worker".into(), token("at_successor"));
+
+    assert_eq!(store.registration_credential_for(&former), None);
+    let (reg, tok) = store.registration_credential_for(&successor).unwrap();
+    assert_eq!(reg.target, successor);
+    assert_eq!(tok, Some(token("at_successor")));
+
+    // A registration without its own token never borrows a token by name alone.
+    store.tokens.remove("worker");
+    let (reg, tok) = store.registration_credential_for(&successor).unwrap();
+    assert_eq!(reg.target, successor);
+    assert_eq!(tok, None);
+}

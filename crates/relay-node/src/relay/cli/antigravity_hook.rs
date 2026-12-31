@@ -60,18 +60,8 @@ pub fn antigravity_hook(development: bool, profile: Option<&str>, event: &str) -
         return Ok(());
     };
     if event == crate::relay::antigravity::QUESTION_FLAG {
-        // The core bounds the proof and the question by this, the moment
-        // this hook stops waiting, so a question it sends always reaches
-        // the hook before Antigravity gives up on it.
-        value["relayQuestionDeadlineMs"] = json!(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis()
-                + QUESTION_WAIT.as_millis()
-        );
-        return ask_once(&socket, &value, QUESTION_WAIT, |answer| {
-            answer["decision"] == "deny"
-        });
+        let answer = run_question_hook(&socket, &mut value)?;
+        return write_answer(&answer);
     }
     if event == crate::relay::antigravity::call::CALL_FLAG {
         return ask_once(&socket, &value, CALL_WAIT, |answer| {
@@ -79,74 +69,9 @@ pub fn antigravity_hook(development: bool, profile: Option<&str>, event: &str) -
         });
     }
     let wait = event == "stop" && value["terminationReason"].as_str() == Some("NO_TOOL_CALL");
-    let transcript = wait.then(|| transcript_size(&value)).flatten();
-    // Stop hooks are synchronous in Antigravity: a long poll leaves the chat
-    // showing "Working" after it has already answered. Keep a short idle
-    // window, while giving an in-flight poll enough time to return any
-    // message the core has already handed to this hook.
-    let until = std::time::Instant::now() + Duration::from_secs(if wait { 5 } else { 0 });
-    for poll in 0u64.. {
-        if poll > 0 && std::time::Instant::now() >= until {
-            break;
-        }
-        // The core logs a waiting stop hook's decision on its first poll only.
-        value["relayPoll"] = json!(poll);
-        let timeout = match event {
-            "start" => Duration::from_secs(18),
-            "stop" if wait => {
-                stop_poll_timeout(until.saturating_duration_since(std::time::Instant::now()))
-            }
-            "stop" => Duration::from_secs(5),
-            _ => Duration::from_secs(8),
-        };
-        // The server's blocking claim may resume after this socket poll has
-        // timed out. Leave a small response margin and fence the claim on the
-        // server while its journal lock is held.
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis();
-        value["relayClaimDeadlineMs"] = json!(
-            now_ms
-                + timeout
-                    .saturating_sub(Duration::from_millis(500))
-                    .as_millis()
-        );
-        let body = serde_json::to_vec(&value)?;
-        let Ok((status, bytes)) =
-            socket_response(&socket, "POST", "/antigravity/hook", &body, timeout)
-        else {
-            break;
-        };
-        if status != 200 {
-            break;
-        }
-        let Some(mut answer) = parse_answer(&bytes) else {
-            break;
-        };
-        let wait_allowed = answer
-            .as_object_mut()
-            .and_then(|o| o.remove("relayWait"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if answer.as_object().is_some_and(|o| !o.is_empty()) {
-            let mut stdout = std::io::stdout();
-            stdout.write_all(serde_json::to_string(&answer)?.as_bytes())?;
-            stdout.write_all(b"\n")?;
-            stdout.flush()?;
-            return Ok(());
-        }
-        if !wait || !wait_allowed || std::time::Instant::now() >= until {
-            break;
-        }
-        if let Some((ref path, start_len)) = transcript {
-            if std::fs::metadata(path).is_ok_and(|m| m.len() != start_len) {
-                break;
-            }
-        }
-        std::thread::sleep(
-            Duration::from_millis(1000)
-                .min(until.saturating_duration_since(std::time::Instant::now())),
-        );
+    let transcript = transcript_snapshot(&value, wait);
+    if let Some(answer) = poll_loop(&socket, &mut value, event, wait, &transcript)? {
+        return write_answer(&answer);
     }
     std::io::stdout().write_all(b"{}\n")?;
     Ok(())
@@ -167,20 +92,137 @@ fn ask_once(
         .and_then(|(_, bytes)| parse_answer(&bytes))
         .filter(usable)
         .unwrap_or_else(|| json!({}));
-    let mut line = serde_json::to_vec(&answer)?;
-    line.push(b'\n');
-    std::io::stdout().write_all(&line)?;
-    Ok(())
+    write_answer(&answer)
 }
 
-/// The conversation's transcript and its size, which grows with a new turn.
-fn transcript_size(value: &Value) -> Option<(std::path::PathBuf, u64)> {
-    let path = std::path::PathBuf::from(value["transcriptPath"].as_str()?);
-    if !path.is_absolute() || !path.is_file() {
+fn poll_loop(
+    socket: &std::path::Path,
+    value: &mut Value,
+    event: &str,
+    wait: bool,
+    transcript: &Option<(std::path::PathBuf, u64)>,
+) -> Result<Option<Value>> {
+    // Stop hooks are synchronous in Antigravity: a long poll leaves the chat
+    // showing "Working" after it has already answered. Keep a short idle
+    // window, while giving an in-flight poll enough time to return any
+    // message the core has already handed to this hook.
+    let until = std::time::Instant::now() + Duration::from_secs(if wait { 5 } else { 0 });
+    for poll in 0u64.. {
+        let remaining = until.saturating_duration_since(std::time::Instant::now());
+        if poll > 0 && remaining.is_zero() {
+            break;
+        }
+        let timeout = poll_timeout(event, wait, remaining);
+        match poll_once(socket, value, poll, timeout)? {
+            PollReply::Answer(answer) => return Ok(Some(answer)),
+            PollReply::Break => break,
+            PollReply::Continue { wait_allowed } => {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if !wait || !wait_allowed || left.is_zero() || transcript_changed(transcript) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1000).min(left));
+            }
+        }
+    }
+    Ok(None)
+}
+
+enum PollReply {
+    Break,
+    Continue { wait_allowed: bool },
+    Answer(Value),
+}
+
+fn run_question_hook(socket: &std::path::Path, value: &mut Value) -> Result<Value> {
+    // The core bounds the proof and the question by this, the moment
+    // this hook stops waiting, so a question it sends always reaches
+    // the hook before Antigravity gives up on it.
+    value["relayQuestionDeadlineMs"] = json!(now_ms()? + QUESTION_WAIT.as_millis());
+    Ok(serde_json::to_vec(value)
+        .ok()
+        .and_then(|body| {
+            socket_response(socket, "POST", "/antigravity/hook", &body, QUESTION_WAIT).ok()
+        })
+        .filter(|(status, _)| *status == 200)
+        .and_then(|(_, bytes)| parse_answer(&bytes))
+        .filter(|answer| answer["decision"] == "deny")
+        .unwrap_or_else(|| json!({})))
+}
+
+fn transcript_snapshot(value: &Value, wait: bool) -> Option<(std::path::PathBuf, u64)> {
+    if !wait {
         return None;
     }
-    let size = std::fs::metadata(&path).ok()?.len();
-    Some((path, size))
+    value["transcriptPath"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file())
+        .and_then(|p| std::fs::metadata(&p).ok().map(|m| (p, m.len())))
+}
+
+fn transcript_changed(transcript: &Option<(std::path::PathBuf, u64)>) -> bool {
+    transcript.as_ref().is_some_and(|(path, start_len)| {
+        std::fs::metadata(path).is_ok_and(|m| m.len() != *start_len)
+    })
+}
+
+fn poll_timeout(event: &str, wait: bool, remaining: Duration) -> Duration {
+    match event {
+        "start" => Duration::from_secs(18),
+        "stop" if wait => stop_poll_timeout(remaining),
+        "stop" => Duration::from_secs(5),
+        _ => Duration::from_secs(8),
+    }
+}
+
+fn now_ms() -> Result<u128> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis())
+}
+
+fn poll_once(
+    socket: &std::path::Path,
+    value: &mut Value,
+    poll: u64,
+    timeout: Duration,
+) -> Result<PollReply> {
+    // The core logs a waiting stop hook's decision on its first poll only.
+    value["relayPoll"] = json!(poll);
+    // The server's blocking claim may resume after this socket poll has
+    // timed out. Leave a small response margin and fence the claim on the
+    // server while its journal lock is held.
+    let margin = timeout.saturating_sub(Duration::from_millis(500));
+    value["relayClaimDeadlineMs"] = json!(now_ms()? + margin.as_millis());
+    let body = serde_json::to_vec(value)?;
+    let Ok((status, bytes)) = socket_response(socket, "POST", "/antigravity/hook", &body, timeout)
+    else {
+        return Ok(PollReply::Break);
+    };
+    if status != 200 {
+        return Ok(PollReply::Break);
+    }
+    let Some(mut answer) = parse_answer(&bytes) else {
+        return Ok(PollReply::Break);
+    };
+    let wait_allowed = answer
+        .as_object_mut()
+        .and_then(|o| o.remove("relayWait"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if answer.as_object().is_some_and(|o| !o.is_empty()) {
+        return Ok(PollReply::Answer(answer));
+    }
+    Ok(PollReply::Continue { wait_allowed })
+}
+
+fn write_answer(answer: &Value) -> Result<()> {
+    let mut stdout = std::io::stdout();
+    stdout.write_all(serde_json::to_string(answer)?.as_bytes())?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
 }
 
 fn stop_poll_timeout(remaining: Duration) -> Duration {

@@ -35,7 +35,7 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 mod provider_hook;
-pub(crate) use provider_hook::provider_hook_target;
+pub(crate) use provider_hook::{provider_hook_target, ProviderHookTarget};
 
 /// The environment variable that names the session socket outright.
 pub const SOCKET_ENV: &str = "AGENT_RELAY_SOCKET";

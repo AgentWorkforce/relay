@@ -145,6 +145,118 @@ impl CodexRuntimeProof {
     }
 }
 
+fn trusted_codex_process(
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+    trusted: &mut BTreeMap<PathBuf, bool>,
+) -> Option<(ProcessInfo, PathBuf)> {
+    let process = table.process(pid).filter(|p| p.uid == uid)?;
+    if table.zombie(pid) {
+        return None;
+    }
+    let executable = table.executable(pid)?;
+    let is_trusted = *trusted
+        .entry(executable.clone())
+        .or_insert_with(|| table.is_trusted_codex(&executable));
+    is_trusted.then_some((process, executable))
+}
+
+struct PidEvidence<'a> {
+    process: ProcessInfo,
+    executable: &'a Path,
+    locks: &'a BTreeMap<String, &'a OpenedFile>,
+    headers: &'a BTreeMap<String, RolloutProof>,
+    before: &'a [OpenedFile],
+    after: &'a [OpenedFile],
+}
+
+fn held_path(files: &[OpenedFile], path: &Path, birth: Option<i128>) -> bool {
+    files
+        .iter()
+        .any(|f| f.path.as_path() == path && f.birth_ns == birth)
+}
+
+fn proof_for_rollout(evidence: &PidEvidence<'_>, path: PathBuf) -> Option<CodexRuntimeProof> {
+    let thread = rollout_thread_of_path(&path)?;
+    if evidence.headers.get(&thread) != Some(&RolloutProof::Root) {
+        return None;
+    }
+    let rollout = path.canonicalize().ok()?;
+    let birth = file_birth_ns(&rollout)?;
+    let lock = evidence.locks.get(&thread)?;
+    if !held_path(evidence.after, &lock.path, lock.birth_ns)
+        || !held_path(evidence.after, &path, Some(birth))
+        || !held_path(evidence.before, &path, Some(birth))
+    {
+        return None;
+    }
+    let rollout_key = file_key(&rollout);
+    let lock_key = file_key(&lock.path);
+    #[cfg(unix)]
+    if rollout_key.is_none() || lock_key.is_none() {
+        return None;
+    }
+    Some(CodexRuntimeProof {
+        process: evidence.process,
+        executable: evidence.executable.to_path_buf(),
+        thread,
+        rollout_key,
+        rollout,
+        birth,
+        lock: lock.path.clone(),
+        lock_birth: lock.birth_ns,
+        lock_key,
+    })
+}
+
+fn proofs_for_process(
+    table: &dyn ProcessTable,
+    process: ProcessInfo,
+    executable: &Path,
+    home: &Path,
+) -> Vec<CodexRuntimeProof> {
+    let before = table.opened_files(process.pid);
+    let locks: BTreeMap<_, _> = before
+        .iter()
+        .filter(|f| lock_in_home(&f.path, home))
+        .filter_map(|f| Some((codex_thread_of_lock(&f.path)?, f)))
+        .collect();
+    if locks.is_empty() {
+        return Vec::new();
+    }
+    let mut paths: Vec<_> = before
+        .iter()
+        .filter_map(|f| {
+            let thread = rollout_thread_of_path(&f.path)?;
+            let birth = f.birth_ns?;
+            (locks.contains_key(&thread)
+                && f.path.canonicalize().ok()?.starts_with(home)
+                && file_birth_ns(&f.path) == Some(birth))
+            .then(|| f.path.clone())
+        })
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let headers = open_rollout_proofs(&paths);
+    let after = table.opened_files(process.pid);
+    if table.process(process.pid) != Some(process) {
+        return Vec::new();
+    }
+    let evidence = PidEvidence {
+        process,
+        executable,
+        locks: &locks,
+        headers: &headers,
+        before: &before,
+        after: &after,
+    };
+    paths
+        .into_iter()
+        .filter_map(|path| proof_for_rollout(&evidence, path))
+        .collect()
+}
+
 /// Enumerate hosts, not shell descendants bearing inherited thread tags.
 pub(crate) fn codex_runtime_proofs(
     table: &dyn ProcessTable,
@@ -158,91 +270,12 @@ pub(crate) fn codex_runtime_proofs(
     let mut ambiguous = BTreeSet::new();
     let mut trusted = BTreeMap::new();
     for pid in table.all_pids() {
-        let Some(process) = table.process(pid).filter(|p| p.uid == uid) else {
+        let Some((process, executable)) = trusted_codex_process(table, pid, uid, &mut trusted)
+        else {
             continue;
         };
-        if table.zombie(pid) {
-            continue;
-        }
-        let Some(executable) = table.executable(pid) else {
-            continue;
-        };
-        if !*trusted
-            .entry(executable.clone())
-            .or_insert_with(|| table.is_trusted_codex(&executable))
-        {
-            continue;
-        }
-        let before = table.opened_files(pid);
-        let locks: BTreeMap<_, _> = before
-            .iter()
-            .filter(|f| lock_in_home(&f.path, &home))
-            .filter_map(|f| Some((codex_thread_of_lock(&f.path)?, f)))
-            .collect();
-        if locks.is_empty() {
-            continue;
-        }
-        let mut paths: Vec<_> = before
-            .iter()
-            .filter_map(|f| {
-                let thread = rollout_thread_of_path(&f.path)?;
-                let birth = f.birth_ns?;
-                (locks.contains_key(&thread)
-                    && f.path.canonicalize().ok()?.starts_with(&home)
-                    && file_birth_ns(&f.path) == Some(birth))
-                .then(|| f.path.clone())
-            })
-            .collect();
-        paths.sort();
-        paths.dedup();
-        let headers = open_rollout_proofs(&paths);
-        let after = table.opened_files(pid);
-        if table.process(pid) != Some(process) {
-            continue;
-        }
-        for path in paths {
-            let Some(thread) = rollout_thread_of_path(&path) else {
-                continue;
-            };
-            if headers.get(&thread) != Some(&RolloutProof::Root) {
-                continue;
-            }
-            let Some(rollout) = path.canonicalize().ok() else {
-                continue;
-            };
-            let Some(birth) = file_birth_ns(&rollout) else {
-                continue;
-            };
-            let lock = locks[&thread];
-            if !after
-                .iter()
-                .any(|f| f.path == lock.path && f.birth_ns == lock.birth_ns)
-                || !after
-                    .iter()
-                    .any(|f| f.path == path && f.birth_ns == Some(birth))
-                || !before
-                    .iter()
-                    .any(|f| f.path == path && f.birth_ns == Some(birth))
-            {
-                continue;
-            }
-            let rollout_key = file_key(&rollout);
-            let lock_key = file_key(&lock.path);
-            #[cfg(unix)]
-            if rollout_key.is_none() || lock_key.is_none() {
-                continue;
-            }
-            let proof = CodexRuntimeProof {
-                process,
-                executable: executable.clone(),
-                thread: thread.clone(),
-                rollout_key,
-                rollout,
-                birth,
-                lock: lock.path.clone(),
-                lock_birth: lock.birth_ns,
-                lock_key,
-            };
+        for proof in proofs_for_process(table, process, &executable, &home) {
+            let thread = proof.thread.clone();
             if found.insert(thread.clone(), proof).is_some() {
                 ambiguous.insert(thread);
             }

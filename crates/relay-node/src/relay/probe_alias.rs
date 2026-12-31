@@ -107,7 +107,7 @@ pub struct ProbeAlias {
 impl ProbeAlias {
     /// The core's link for `real`, under `home`, recorded in `app_data_dir`;
     /// the hints name it while it is kept.
-    pub fn system(
+    pub(crate) fn system(
         real: PathBuf,
         home: &Path,
         app_data_dir: &Path,

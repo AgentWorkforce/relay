@@ -227,6 +227,14 @@ pub enum CapacityRefusal {
     },
 }
 
+impl std::fmt::Display for CapacityRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for CapacityRefusal {}
+
 impl CapacityRefusal {
     pub fn slots(&self) -> SpawnSlots {
         match self {

@@ -11,32 +11,31 @@
 //! read them. Extension methods read ahead fail without running once their
 //! extensions were told.
 
-use crate::relay::contract::connection::{HelloResult, Stopping, Subscribed, Unsubscribed};
 use crate::relay::contract::{self, answer, method};
 use crate::relay::daemon::{CallContext, Core};
 use crate::relay::observer::OpenConnection;
 use crate::relay::peer::current_uid;
-use crate::relay::protocol::{
-    ErrorKind, Event, Request, Response, RpcError, Topic, BRIDGE_VERSION, MAX_FRAME_BYTES,
-};
+use crate::relay::protocol::{ErrorKind, Response, RpcError, Topic, MAX_FRAME_BYTES};
 use crate::relay::transport::{CoreListener, CoreStream};
 use crate::relay::{local_methods, methods};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::sync::{mpsc, watch};
 
 mod closed;
+mod dispatch;
 mod frames;
 
 use closed::Closed;
+use dispatch::{forward_events, handle_line, to_line};
 use frames::{Frame, Frames, HungUp};
 
 /// Accepts connections until shutdown. Another user's connection is closed
 /// without a reply.
-pub async fn accept_loop(
+pub(crate) async fn accept_loop(
     mut listener: CoreListener,
     core: Arc<Core>,
     mut stop: watch::Receiver<bool>,
@@ -101,6 +100,109 @@ struct Session {
     closed: bool,
 }
 
+async fn next_line<R: AsyncRead + Unpin>(
+    frames: &mut Frames<R>,
+    stop: &mut watch::Receiver<bool>,
+    lines: &mpsc::Sender<String>,
+) -> Option<Vec<u8>> {
+    let frame = tokio::select! {
+        frame = frames.next() => frame,
+        _ = stop.wait_for(|stop| *stop) => return None,
+        // The writer ends only when a write failed: the client is gone.
+        () = lines.closed() => return None,
+    };
+    match frame {
+        Frame::Line(line) => Some(line),
+        Frame::End => None,
+        Frame::TooLarge => {
+            let _ = lines.try_send(too_large());
+            None
+        }
+    }
+}
+
+/// Requests stay one at a time: lines that arrive meanwhile are only read
+/// ahead, to see the connection end while the call is in flight.
+async fn run_in_flight<R: AsyncRead + Unpin>(
+    core: &Arc<Core>,
+    session: &mut Session,
+    line: &[u8],
+    frames: &mut Frames<R>,
+    lines: &mpsc::Sender<String>,
+    stop: &mut watch::Receiver<bool>,
+    closed: &mut Closed,
+) -> (Option<Response>, Option<Ending>) {
+    let mut handling = std::pin::pin!(handle_line(core, session, line));
+    let ending = tokio::select! {
+        biased;
+        response = &mut handling => Ok(response),
+        reason = frames.hung_up() => Err(Ending::Read(reason)),
+        () = lines.closed() => Err(Ending::Gone),
+        _ = stop.wait_for(|stop| *stop) => Err(Ending::Stopping),
+    };
+    match ending {
+        Ok(response) => (response, None),
+        Err(ending) => {
+            // Extensions hear now rather than when the call returns
+            // (a long poll waits up to its timeout), and may use
+            // that to wake it. The call is never cancelled, so an
+            // effect it admitted is still recorded.
+            closed.fire();
+            (handling.await, Some(ending))
+        }
+    }
+}
+
+fn ending_error(ending: Ending) -> Option<Response> {
+    match ending {
+        Ending::Read(HungUp::Overflow) => Some(Response::err(
+            Value::Null,
+            RpcError::new(
+                ErrorKind::InvalidRequest,
+                "Too many requests were sent before the previous one was answered.",
+            ),
+        )),
+        Ending::Read(HungUp::TooLarge) => Some(Response::err(
+            Value::Null,
+            RpcError::new(ErrorKind::InvalidRequest, TOO_LARGE),
+        )),
+        Ending::Read(HungUp::Eof) | Ending::Stopping | Ending::Gone => None,
+    }
+}
+
+/// The connection ends: what was read ahead is still answered, in order,
+/// while the client can read; extension methods among it fail without running,
+/// as their extension was told the connection closed.
+async fn finish_ending<R: AsyncRead + Unpin>(
+    core: &Arc<Core>,
+    session: &mut Session,
+    frames: &mut Frames<R>,
+    lines: &mpsc::Sender<String>,
+    stop: &mut watch::Receiver<bool>,
+    ending: Ending,
+) {
+    while let Some(line) = frames.take_queued() {
+        let response = {
+            let mut handling = std::pin::pin!(handle_line(core, session, &line));
+            tokio::select! {
+                biased;
+                response = &mut handling => Some(response),
+                () = lines.closed() => {
+                    let _ = handling.await;
+                    None
+                }
+            }
+        };
+        let Some(response) = response else {
+            break;
+        };
+        if !answer_line(lines, stop, response).await {
+            break;
+        }
+    }
+    let _ = answer_line(lines, stop, ending_error(ending)).await;
+}
+
 async fn connection(
     stream: CoreStream,
     _open: OpenConnection,
@@ -120,7 +222,7 @@ async fn connection(
         let _ = write.shutdown().await;
     });
 
-    let session = Session {
+    let mut session = Session {
         greeted: false,
         topics: Arc::new(Mutex::new(HashSet::new())),
         context,
@@ -130,7 +232,7 @@ async fn connection(
     // reply can be missed; the topic set filters what is forwarded.
     let events = core.hub().subscribe();
     let (greeted_tx, greeted_rx) = watch::channel(false);
-    let forwarder = tokio::spawn(forward_events(
+    let mut forwarder = tokio::spawn(forward_events(
         core.clone(),
         events,
         session.topics.clone(),
@@ -140,45 +242,17 @@ async fn connection(
 
     let mut frames = Frames::new(read, MAX_FRAME_BYTES);
     let mut closed = Closed::new(core.clone(), context);
-    let mut session = session;
-    loop {
-        let frame = tokio::select! {
-            frame = frames.next() => frame,
-            _ = stop.wait_for(|stop| *stop) => break,
-            // The writer ends only when a write failed: the client is gone.
-            () = lines.closed() => break,
-        };
-        let line = match frame {
-            Frame::Line(line) => line,
-            Frame::End => break,
-            Frame::TooLarge => {
-                let _ = lines.try_send(too_large());
-                break;
-            }
-        };
-        // Requests stay one at a time: lines that arrive meanwhile are only
-        // read ahead, to see the connection end while the call is in flight.
-        let (response, ending) = {
-            let mut handling = std::pin::pin!(handle_line(&core, &mut session, &line));
-            let ending = tokio::select! {
-                biased;
-                response = &mut handling => Ok(response),
-                reason = frames.hung_up() => Err(Ending::Read(reason)),
-                () = lines.closed() => Err(Ending::Gone),
-                _ = stop.wait_for(|stop| *stop) => Err(Ending::Stopping),
-            };
-            match ending {
-                Ok(response) => (response, None),
-                Err(ending) => {
-                    // Extensions hear now rather than when the call returns
-                    // (a long poll waits up to its timeout), and may use
-                    // that to wake it. The call is never cancelled, so an
-                    // effect it admitted is still recorded.
-                    closed.fire();
-                    (handling.await, Some(ending))
-                }
-            }
-        };
+    while let Some(line) = next_line(&mut frames, &mut stop, &lines).await {
+        let (response, ending) = run_in_flight(
+            &core,
+            &mut session,
+            &line,
+            &mut frames,
+            &lines,
+            &mut stop,
+            &mut closed,
+        )
+        .await;
         if session.greeted {
             let _ = greeted_tx.send(true);
         }
@@ -193,52 +267,14 @@ async fn connection(
         if !answer_line(&lines, &mut stop, response).await {
             break;
         }
-        let Some(ending) = ending else {
-            continue;
-        };
-        // The connection ends: what was read ahead is still answered, in
-        // order, while the client can read; extension methods among it fail
-        // without running, as their extension was told the connection closed.
-        while let Some(line) = frames.take_queued() {
-            let response = {
-                let mut handling = std::pin::pin!(handle_line(&core, &mut session, &line));
-                tokio::select! {
-                    biased;
-                    response = &mut handling => Some(response),
-                    () = lines.closed() => {
-                        let _ = handling.await;
-                        None
-                    }
-                }
-            };
-            let Some(response) = response else {
-                break;
-            };
-            if !answer_line(&lines, &mut stop, response).await {
-                break;
-            }
+        if let Some(ending) = ending {
+            finish_ending(&core, &mut session, &mut frames, &lines, &mut stop, ending).await;
+            break;
         }
-        let error = match ending {
-            Ending::Read(HungUp::Overflow) => Some(Response::err(
-                Value::Null,
-                RpcError::new(
-                    ErrorKind::InvalidRequest,
-                    "Too many requests were sent before the previous one was answered.",
-                ),
-            )),
-            Ending::Read(HungUp::TooLarge) => Some(Response::err(
-                Value::Null,
-                RpcError::new(ErrorKind::InvalidRequest, TOO_LARGE),
-            )),
-            Ending::Read(HungUp::Eof) | Ending::Stopping | Ending::Gone => None,
-        };
-        let _ = answer_line(&lines, &mut stop, error).await;
-        break;
     }
     let stopping = *stop.borrow();
     // After shutdown, the forwarder delivers the shutdown event and ends; a
     // client that is not reading gets no longer than the flush allows.
-    let mut forwarder = forwarder;
     if !stopping
         || tokio::time::timeout(CLOSE_FLUSH, &mut forwarder)
             .await
@@ -296,186 +332,6 @@ async fn finish_writer(mut writer: tokio::task::JoinHandle<()>, limit: Duration)
         writer.abort();
         let _ = writer.await;
     }
-}
-
-/// Sends subscribed events, a fresh snapshot after lagging, and the shutdown
-/// event to every greeted client. Sending waits for room in the client's
-/// queue, so a client that stops reading lags instead of buffering events.
-async fn forward_events(
-    core: Arc<Core>,
-    mut events: broadcast::Receiver<Event>,
-    topics: Arc<Mutex<HashSet<Topic>>>,
-    greeted: watch::Receiver<bool>,
-    lines: mpsc::Sender<String>,
-) {
-    loop {
-        let event = match events.recv().await {
-            Ok(event) => event,
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                // Skip the stale backlog: the snapshot replaces all of it,
-                // and the new receiver resumes right after it.
-                let (resumed, snapshot) = core.hub().resync();
-                events = resumed;
-                if !topics.lock().unwrap().contains(&Topic::Status) {
-                    continue;
-                }
-                snapshot
-            }
-            Err(broadcast::error::RecvError::Closed) => return,
-        };
-        let shutdown = event.topic == Topic::Shutdown;
-        let wanted = if shutdown {
-            *greeted.borrow()
-        } else {
-            topics.lock().unwrap().contains(&event.topic)
-        };
-        if wanted && lines.send(event.notification().to_string()).await.is_err() {
-            return;
-        }
-        if shutdown {
-            return;
-        }
-    }
-}
-
-async fn handle_line(core: &Arc<Core>, session: &mut Session, line: &[u8]) -> Option<Response> {
-    let value: Value = match serde_json::from_slice(line) {
-        Ok(value) => value,
-        Err(_) => {
-            return Some(Response::err(
-                Value::Null,
-                RpcError::new(ErrorKind::ParseError, "The request is not JSON."),
-            ))
-        }
-    };
-    let id_of = |value: &Value| value.get("id").cloned().unwrap_or(Value::Null);
-    // A present `id`, `null` included, asks for a response; only an absent
-    // one makes a notification.
-    let id = value.get("id").cloned();
-    let request: Request = match serde_json::from_value(value.clone()) {
-        Ok(request) => request,
-        Err(_) => {
-            return Some(Response::err(
-                id_of(&value),
-                RpcError::new(
-                    ErrorKind::InvalidRequest,
-                    "The request is not a JSON-RPC 2.0 request.",
-                ),
-            ))
-        }
-    };
-    if request.jsonrpc != "2.0" {
-        return Some(Response::err(
-            id_of(&value),
-            RpcError::new(
-                ErrorKind::InvalidRequest,
-                "Only JSON-RPC 2.0 is spoken here.",
-            ),
-        ));
-    }
-    let result = dispatch(core, session, &request.method, request.params).await;
-    // A request without an id is a notification: executed, never answered.
-    let id = id?;
-    Some(match result {
-        Ok(result) => Response::ok(id, result),
-        Err(error) => Response::err(id, error),
-    })
-}
-
-async fn dispatch(
-    core: &Arc<Core>,
-    session: &mut Session,
-    name: &str,
-    raw: Value,
-) -> Result<Value, RpcError> {
-    if name == method::Hello::NAME {
-        return answer::<method::Hello, _>(raw, |hello| async move {
-            if hello.bridge_version != BRIDGE_VERSION {
-                return Err(RpcError::new(
-                    ErrorKind::BridgeVersionMismatch,
-                    format!(
-                        "This Agent Relay core speaks bridge version {BRIDGE_VERSION}; update the app or the core so they match."
-                    ),
-                ));
-            }
-            core.connect_lifetime.adopt();
-            session.greeted = true;
-            let status = core.status();
-            Ok(HelloResult {
-                bridge_version: BRIDGE_VERSION,
-                daemon_version: status.daemon.version,
-                pid: status.daemon.pid,
-                methods: all_method_names(core)
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
-                topics: contract::topics(),
-            })
-        })
-        .await;
-    }
-    // A client that cannot speak this daemon's bridge version may still
-    // retire it, so an upgraded app can replace a daemon left running.
-    if name == method::DaemonShutdown::NAME {
-        return answer::<method::DaemonShutdown, _>(raw, |_| async {
-            core.request_shutdown();
-            Ok(Stopping { stopping: true })
-        })
-        .await;
-    }
-    if !session.greeted {
-        return Err(RpcError::new(
-            ErrorKind::HandshakeRequired,
-            "Send hello before any other request.",
-        ));
-    }
-    if *core.shutdown_requested().borrow() {
-        return Err(RpcError::new(
-            ErrorKind::ShuttingDown,
-            "Agent Relay core is stopping.",
-        ));
-    }
-    if !crate::relay::observer::admits(core, name) {
-        return Err(no_such_method());
-    }
-    if session.closed && is_extension_method(core, name) {
-        return Err(RpcError::new(
-            ErrorKind::InvalidRequest,
-            "The connection is closing; this request was not run.",
-        ));
-    }
-    match name {
-        method::Subscribe::NAME => {
-            answer::<method::Subscribe, _>(raw, |request| async move {
-                let mut topics = session.topics.lock().unwrap();
-                topics.extend(request.topics);
-                Ok(Subscribed {
-                    topics: sorted(&topics),
-                    status: core.status(),
-                })
-            })
-            .await
-        }
-        method::Unsubscribe::NAME => {
-            answer::<method::Unsubscribe, _>(raw, |request| async move {
-                let mut topics = session.topics.lock().unwrap();
-                for topic in request.topics {
-                    topics.remove(&topic);
-                }
-                Ok(Unsubscribed {
-                    topics: sorted(&topics),
-                })
-            })
-            .await
-        }
-        _ => call_from(core, &session.context, name, raw).await,
-    }
-}
-
-fn sorted(topics: &HashSet<Topic>) -> Vec<Topic> {
-    let mut subscribed: Vec<Topic> = topics.iter().copied().collect();
-    subscribed.sort_by_key(|topic| format!("{topic:?}"));
-    subscribed
 }
 
 /// Answers a method that needs no connection state: everything but
@@ -613,10 +469,6 @@ async fn extension_call(
         }
     }
     None
-}
-
-fn to_line(response: &Response) -> String {
-    serde_json::to_string(response).unwrap()
 }
 
 #[cfg(test)]

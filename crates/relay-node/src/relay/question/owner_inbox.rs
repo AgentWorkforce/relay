@@ -368,10 +368,7 @@ fn typed_beside(view: &Value, ids: &[String], labels: &[String]) -> Option<Strin
     (!other.is_empty()).then_some(other)
 }
 
-/// The answer an answered `view` gives `question`: its chosen options by
-/// id, plus any words typed beside them, or else its words when the
-/// question takes words.
-fn answered(question: &Question, view: &Value) -> Option<Answer> {
+fn choice_ids(view: &Value) -> Vec<String> {
     let mut ids: Vec<String> = view["choice_ids"]
         .as_array()
         .into_iter()
@@ -383,52 +380,111 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
             ids.push(id.to_string());
         }
     }
-    if !ids.is_empty() && has_choices(question) {
-        let mut chosen: Vec<usize> = Vec::new();
-        for id in &ids {
-            let index =
-                (0..question.options.len()).find(|&index| choice_id(question, index) == *id)?;
-            if !chosen.contains(&index) {
-                chosen.push(index);
-            }
+    ids
+}
+
+fn answer_from_choice_ids(question: &Question, view: &Value, ids: &[String]) -> Option<Answer> {
+    let mut chosen: Vec<usize> = Vec::new();
+    for id in ids {
+        let index = (0..question.options.len()).find(|&index| choice_id(question, index) == *id)?;
+        if !chosen.contains(&index) {
+            chosen.push(index);
         }
-        if chosen.len() > 1 && !question.multi {
-            return None;
-        }
-        let mut values: Vec<String> = chosen
+    }
+    if chosen.len() > 1 && !question.multi {
+        return None;
+    }
+    let mut values: Vec<String> = chosen
+        .iter()
+        .map(|&index| question.options[index].label.clone())
+        .collect();
+    let mut shown = chosen
+        .iter()
+        .zip(&values)
+        .map(|(index, label)| format!("{}. {label}", index + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The choices by number alone, from the ids chosen (never from
+    // labels, which two options may share), for a line too long to
+    // name them.
+    let mut brief = numbered(chosen.iter().map(|index| index + 1));
+    // Words typed beside the choices (`allow_other` with `multi_select`)
+    // are part of the answer: a condition such as "only after a backup"
+    // must reach the session, not be dropped for the labels.
+    if question.free && question.multi {
+        let held: Vec<String> = chosen
             .iter()
-            .map(|&index| question.options[index].label.clone())
+            .map(|&index| choice_id(question, index))
             .collect();
-        let mut shown = chosen
-            .iter()
-            .zip(&values)
-            .map(|(index, label)| format!("{}. {label}", index + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
-        // The choices by number alone, from the ids chosen (never from
-        // labels, which two options may share), for a line too long to
-        // name them.
-        let mut brief = numbered(chosen.iter().map(|index| index + 1));
-        // Words typed beside the choices (`allow_other` with `multi_select`)
-        // are part of the answer: a condition such as "only after a backup"
-        // must reach the session, not be dropped for the labels.
-        if question.free && question.multi {
-            let held: Vec<String> = chosen
-                .iter()
-                .map(|&index| choice_id(question, index))
-                .collect();
-            if let Some(other) = typed_beside(view, &held, &values) {
-                let other = cut(&other, MAX_QUESTION);
-                shown = format!("{shown}, {other}");
-                brief = with_typed(&brief, &other);
-                values.push(other);
-            }
+        if let Some(other) = typed_beside(view, &held, &values) {
+            let other = cut(&other, MAX_QUESTION);
+            shown = format!("{shown}, {other}");
+            brief = with_typed(&brief, &other);
+            values.push(other);
         }
-        return Some(Answer {
-            values,
-            shown,
-            brief: Some(brief),
-        });
+    }
+    Some(Answer {
+        values,
+        shown,
+        brief: Some(brief),
+    })
+}
+
+fn answer_from_numbers(question: &Question, words: &str) -> Option<Answer> {
+    let numbers: Vec<usize> = words
+        .split(',')
+        .map(|number| number.trim().parse::<usize>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let valid = numbers
+        .iter()
+        .all(|&number| (1..=question.options.len()).contains(&number))
+        && (question.multi || numbers.len() == 1);
+    if !valid {
+        return None;
+    }
+    let mut chosen: Vec<usize> = Vec::new();
+    for number in numbers {
+        if !chosen.contains(&number) {
+            chosen.push(number);
+        }
+    }
+    let values: Vec<String> = chosen
+        .iter()
+        .map(|&number| question.options[number - 1].label.clone())
+        .collect();
+    let shown = chosen
+        .iter()
+        .zip(&values)
+        .map(|(number, label)| format!("{number}. {label}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(Answer {
+        values,
+        shown,
+        brief: Some(numbered(chosen.iter().copied())),
+    })
+}
+
+fn answer_from_label(question: &Question, words: &str) -> Option<Answer> {
+    let index = question
+        .options
+        .iter()
+        .position(|option| option.label.eq_ignore_ascii_case(words))?;
+    let label = question.options[index].label.clone();
+    Some(Answer {
+        shown: format!("{}. {label}", index + 1),
+        values: vec![label],
+        brief: Some(numbered(std::iter::once(index + 1))),
+    })
+}
+
+/// The answer an answered `view` gives `question`: its chosen options by
+/// id, plus any words typed beside them, or else its words when the
+/// question takes words.
+fn answered(question: &Question, view: &Value) -> Option<Answer> {
+    let ids = choice_ids(view);
+    if !ids.is_empty() && has_choices(question) {
+        return answer_from_choice_ids(question, view, &ids);
     }
     let words = view["answer"].as_str().unwrap_or_default().trim();
     if words.is_empty() {
@@ -436,51 +492,13 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
     }
     // Options listed in words are answered by their numbers.
     if !question.options.is_empty() && !has_choices(question) {
-        let numbers: Option<Vec<usize>> = words
-            .split(',')
-            .map(|number| number.trim().parse::<usize>().ok())
-            .collect();
-        if let Some(numbers) = numbers.filter(|numbers| {
-            numbers
-                .iter()
-                .all(|&number| (1..=question.options.len()).contains(&number))
-                && (question.multi || numbers.len() == 1)
-        }) {
-            let mut chosen: Vec<usize> = Vec::new();
-            for number in numbers {
-                if !chosen.contains(&number) {
-                    chosen.push(number);
-                }
-            }
-            let values: Vec<String> = chosen
-                .iter()
-                .map(|&number| question.options[number - 1].label.clone())
-                .collect();
-            let shown = chosen
-                .iter()
-                .zip(&values)
-                .map(|(number, label)| format!("{number}. {label}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Some(Answer {
-                values,
-                shown,
-                brief: Some(numbered(chosen.iter().copied())),
-            });
+        if let Some(answer) = answer_from_numbers(question, words) {
+            return Some(answer);
         }
     }
     // Words that name an option exactly are that option.
-    if let Some(index) = question
-        .options
-        .iter()
-        .position(|option| option.label.eq_ignore_ascii_case(words))
-    {
-        let label = question.options[index].label.clone();
-        return Some(Answer {
-            shown: format!("{}. {label}", index + 1),
-            values: vec![label],
-            brief: Some(numbered(std::iter::once(index + 1))),
-        });
+    if let Some(answer) = answer_from_label(question, words) {
+        return Some(answer);
     }
     if !question.free && !question.options.is_empty() {
         return None;
