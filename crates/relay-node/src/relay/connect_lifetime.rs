@@ -15,7 +15,11 @@ struct State {
 pub(crate) struct RequestGuard(ConnectLifetime);
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        let mut state = self.0 .0.lock().unwrap();
+        let mut state = self
+            .0
+             .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.requests -= 1;
         state.touched = Instant::now();
     }
@@ -33,7 +37,10 @@ impl Default for ConnectLifetime {
 }
 impl ConnectLifetime {
     pub fn enter(&self) -> Option<RequestGuard> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.closed {
             return None;
         }
@@ -41,10 +48,16 @@ impl ConnectLifetime {
         Some(RequestGuard(self.clone()))
     }
     pub fn adopt(&self) {
-        self.0.lock().unwrap().adopted = true;
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .adopted = true;
     }
     pub fn retire_if_idle(&self, active_rooms: bool, shared: bool, now: Instant) -> bool {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.adopted |= shared;
         if state.adopted || state.closed {
             return false;

@@ -2,8 +2,8 @@ use super::*;
 use crate::relay::process::{FakeProcess, FakeProcesses};
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Write},
-    os::unix::fs::PermissionsExt,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},

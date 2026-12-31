@@ -16,7 +16,6 @@ impl LocalSessions {
         let table = &*self.table;
         let uid = self.config.uid;
         let claude = claude::registry(&self.config.claude, table);
-        let several = |held: Vec<Target>| if held.len() > 1 { held } else { Vec::new() };
         let mut current = pid;
         for _ in 0..MAX_ANCESTRY {
             if current <= 1 {
@@ -26,75 +25,85 @@ impl LocalSessions {
                 return Vec::new();
             };
             if process.uid == uid {
-                if claude.sessions.iter().any(|s| s.pid == current)
-                    || claude.unreadable.iter().any(|f| f.pid == current)
-                {
-                    return Vec::new();
-                }
-                if crate::relay::antigravity::proof::is_antigravity_process(table, current, uid) {
-                    let held = crate::relay::antigravity::proof::attributable(
-                        &self.config.antigravity,
-                        table,
-                        current,
-                        uid,
-                    )
-                    .into_iter()
-                    .map(|sid| Target::new(SessionKind::Antigravity, sid))
-                    .collect();
-                    return several(held);
-                }
-                if cursor_cli::editor::is_editor_host(table, current) {
-                    let held = cursor_cli::editor::sessions(&self.config.cursor, table, uid)
-                        .into_iter()
-                        .filter(|session| session.host_pid == current)
-                        .map(|session| Target::new(SessionKind::CursorCli, session.session_id))
-                        .collect();
-                    return several(held);
-                }
-                if crate::relay::opencode::is_opencode_process(table, current) {
-                    return several(self.opencode_held(current));
-                }
-                let codex = table
-                    .executable(current)
-                    .is_some_and(|exe| table.is_trusted_codex(&exe));
-                if codex {
-                    let app_server = table
-                        .arguments(current)
-                        .iter()
-                        .any(|argument| argument == "app-server");
-                    if !app_server {
-                        return Vec::new();
-                    }
-                    let held = codex_locked_threads(table, current)
-                        .into_iter()
-                        .map(|thread| Target::new(SessionKind::Codex, thread))
-                        .collect();
-                    return several(held);
-                }
-                let other_agent = !cursor_cli::editor::is_editor_worker(table, current)
-                    && (grok_caller::is_verified_leader(table, current)
-                        || crate::relay::existing_session::grok::is_leader(
-                            &table.arguments(current),
-                        )
-                        || crate::relay::muse::is_muse_process(table, current)
-                        || devin::is_devin_process(table, current)
-                        || crate::relay::aside::is_daemon(table, current)
-                        || cursor_cli::is_cursor_process(table, current)
-                        || crate::relay::hook_agents::is_copilot_process(table, current)
-                        || super::pi_caller::is_holder(&self.config, table, current)
-                        || crate::relay::droid::caller(
-                            &crate::relay::droid::DroidConfig::from_local(&self.config),
-                            table,
-                            current,
-                        )
-                        .is_some());
-                if other_agent {
-                    return Vec::new();
+                if let Some(held) = self.held_at_process(table, &claude, current, uid) {
+                    return held;
                 }
             }
             current = process.parent;
         }
         Vec::new()
+    }
+
+    fn held_at_process(
+        &self,
+        table: &dyn ProcessTable,
+        claude: &claude::Registry,
+        current: i32,
+        uid: u32,
+    ) -> Option<Vec<Target>> {
+        if claude.sessions.iter().any(|s| s.pid == current)
+            || claude.unreadable.iter().any(|f| f.pid == current)
+        {
+            return Some(Vec::new());
+        }
+        if crate::relay::antigravity::proof::is_antigravity_process(table, current, uid) {
+            return Some(several_targets(self.antigravity_held(table, current, uid)));
+        }
+        if cursor_cli::editor::is_editor_host(table, current) {
+            return Some(several_targets(
+                self.cursor_editor_held(table, current, uid),
+            ));
+        }
+        if crate::relay::opencode::is_opencode_process(table, current) {
+            return Some(several_targets(self.opencode_held(current)));
+        }
+        if let Some(held) = codex_app_server_held(table, current) {
+            return Some(several_targets(held));
+        }
+        if self.is_non_host_agent(table, current) {
+            return Some(Vec::new());
+        }
+        None
+    }
+
+    fn antigravity_held(&self, table: &dyn ProcessTable, current: i32, uid: u32) -> Vec<Target> {
+        crate::relay::antigravity::proof::attributable(
+            &self.config.antigravity,
+            table,
+            current,
+            uid,
+        )
+        .into_iter()
+        .map(|sid| Target::new(SessionKind::Antigravity, sid))
+        .collect()
+    }
+
+    fn cursor_editor_held(&self, table: &dyn ProcessTable, current: i32, uid: u32) -> Vec<Target> {
+        cursor_cli::editor::sessions(&self.config.cursor, table, uid)
+            .into_iter()
+            .filter(|session| session.host_pid == current)
+            .map(|session| Target::new(SessionKind::CursorCli, session.session_id))
+            .collect()
+    }
+
+    fn is_non_host_agent(&self, table: &dyn ProcessTable, current: i32) -> bool {
+        if cursor_cli::editor::is_editor_worker(table, current) {
+            return false;
+        }
+        grok_caller::is_verified_leader(table, current)
+            || crate::relay::existing_session::grok::is_leader(&table.arguments(current))
+            || crate::relay::muse::is_muse_process(table, current)
+            || devin::is_devin_process(table, current)
+            || crate::relay::aside::is_daemon(table, current)
+            || cursor_cli::is_cursor_process(table, current)
+            || crate::relay::hook_agents::is_copilot_process(table, current)
+            || super::pi_caller::is_holder(&self.config, table, current)
+            || crate::relay::droid::caller(
+                &crate::relay::droid::DroidConfig::from_local(&self.config),
+                table,
+                current,
+            )
+            .is_some()
     }
 
     /// The sessions the OpenCode process `holder` holds: a managed server's
@@ -125,4 +134,33 @@ impl LocalSessions {
             .map(|session| Target::new(SessionKind::OpenCodeOpen, session.session_id))
             .collect()
     }
+}
+
+fn several_targets(held: Vec<Target>) -> Vec<Target> {
+    if held.len() > 1 {
+        held
+    } else {
+        Vec::new()
+    }
+}
+
+fn codex_app_server_held(table: &dyn ProcessTable, current: i32) -> Option<Vec<Target>> {
+    let codex = table
+        .executable(current)
+        .is_some_and(|exe| table.is_trusted_codex(&exe));
+    if !codex {
+        return None;
+    }
+    let app_server = table
+        .arguments(current)
+        .iter()
+        .any(|argument| argument == "app-server");
+    if !app_server {
+        return Some(Vec::new());
+    }
+    let held = codex_locked_threads(table, current)
+        .into_iter()
+        .map(|thread| Target::new(SessionKind::Codex, thread))
+        .collect();
+    Some(held)
 }
