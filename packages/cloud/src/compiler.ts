@@ -418,7 +418,7 @@ export function compileAgentPermissions(input: CompileInput): CompiledAgentPermi
     const canRead = explicitYamlGrant || presetRead || presetWrite;
     const readonly =
       inherited &&
-      ((!dotDenied && !yamlWrite && matchesAny(policyPath, dotReadonlyMatcher)) ||
+      ((!yamlWrite && !matchesAny(policyPath, dotDenyMatcher) && matchesAny(policyPath, dotReadonlyMatcher)) ||
         (link && matchesAny(relativePath, dotReadonlyMatcher)));
     const canWrite = !readonly && (yamlWrite || presetWrite);
 
