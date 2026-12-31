@@ -26,18 +26,16 @@ struct PollLanes<'a> {
 }
 
 fn refusal_settlement_reason(store: &Store, id: &str) -> Option<String> {
-    let reason = match &store.pending_refusal_settlements {
-        // An explicit journal is authoritative: a stale queue read must not
-        // submit another failure after settlement removed this entry.
-        Some(pending) => pending
-            .iter()
-            .find(|p| p.delivery_id == id)?
-            .reason
-            .as_deref(),
-        // Older stores only retained the no-reinjection marker. They still
-        // need their first non-retryable settlement, without a saved reason.
-        None => None,
-    };
+    if store.was_refusal_settled(id) {
+        return None;
+    }
+    let reason = store
+        .pending_refusal_settlements
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|entry| entry.delivery_id == id)
+        .and_then(|entry| entry.reason.as_deref());
     Some(
         reason
             .map(|reason| format!("refused by the session: {reason}"))
@@ -157,7 +155,7 @@ impl Core {
             )
             .await
         {
-            let _ = self.store.update(|s| s.settle_refusal(id));
+            let _ = self.store.update(|s| s.confirm_refusal_settlement(id));
             true
         } else {
             false
