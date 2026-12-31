@@ -403,9 +403,8 @@ export function compileAgentPermissions(input: CompileInput): CompiledAgentPermi
     const yamlRead = matchesAny(policyPath, fileReadMatcher);
     const yamlWrite = matchesAny(policyPath, fileWriteMatcher);
     const explicitYamlGrant = yamlRead || yamlWrite;
-    const denied =
-      matchesAny(policyPath, fileDenyMatcher) ||
-      (inherited && !explicitYamlGrant && matchesAny(policyPath, dotDenyMatcher));
+    const dotDenied = inherited && matchesAny(policyPath, dotDenyMatcher);
+    const denied = matchesAny(policyPath, fileDenyMatcher) || (dotDenied && !explicitYamlGrant);
     const linkDenied =
       link &&
       (matchesAny(relativePath, fileDenyMatcher) || (inherited && matchesAny(relativePath, dotDenyMatcher)));
@@ -419,7 +418,7 @@ export function compileAgentPermissions(input: CompileInput): CompiledAgentPermi
     const canRead = explicitYamlGrant || presetRead || presetWrite;
     const readonly =
       inherited &&
-      ((!yamlWrite && matchesAny(policyPath, dotReadonlyMatcher)) ||
+      ((!dotDenied && !yamlWrite && matchesAny(policyPath, dotReadonlyMatcher)) ||
         (link && matchesAny(relativePath, dotReadonlyMatcher)));
     const canWrite = !readonly && (yamlWrite || presetWrite);
 

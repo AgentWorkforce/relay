@@ -457,3 +457,22 @@ test.skipIf(process.platform === 'win32')(
     }
   }
 );
+
+test('an explicit read restores the preset when both inherited dotfiles match', async () => {
+  const workspace = await createWorkspace({
+    '.agentignore': 'settings.json\n',
+    '.agentreadonly': 'settings.json\n',
+    'settings.json': '{}',
+  });
+  try {
+    const compiled = compileAgentScopes({
+      agentName: 'builder',
+      workspace: 'relay-test',
+      projectDir: workspace.dir,
+      permissions: { access: 'readwrite', files: { read: ['settings.json'] } },
+    });
+    assert.ok(compiled.scopes.includes('relayfile:fs:write:/settings.json'));
+  } finally {
+    await workspace.cleanup();
+  }
+});
