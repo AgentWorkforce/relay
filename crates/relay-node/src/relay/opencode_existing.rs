@@ -35,6 +35,7 @@ mod v2;
 #[cfg(test)]
 use auth::exact_process_credentials;
 pub use auth::route_authorization;
+pub(crate) use auth::{prove_route_authorization, RouteProofFailure};
 #[cfg(test)]
 use http::parse_http_response;
 pub use http::SystemHttp;
@@ -931,7 +932,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let held = listener.try_clone().unwrap();
         let (mut child, binding, table) = claimed_server(listener, false);
-        let squatted = exact_process_credentials(&table, &binding);
+        let squatted = exact_process_credentials(&table, &binding).map_err(Failure::from);
         let _ = child.kill();
         let _ = child.wait();
         drop(held);

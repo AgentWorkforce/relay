@@ -34,6 +34,7 @@ mod rollout;
 mod snapshot;
 mod start_clock;
 mod table;
+mod watch;
 
 #[cfg(test)]
 use codex_caller::codex_tagged_caller_diagnostic;
@@ -71,6 +72,7 @@ pub use snapshot::ProcessSnapshot;
 pub(crate) use start_clock::start_epoch_ms;
 pub use start_clock::StartClock;
 pub use table::{OpenFilesError, OpenedFile, ProcessInfo, ProcessTable};
+pub(crate) use watch::ProcessWatch;
 #[cfg(any(target_os = "macos", windows, test))]
 mod signature_cache;
 #[cfg(windows)]

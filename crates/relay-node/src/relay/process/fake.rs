@@ -125,6 +125,21 @@ impl FakeProcesses {
             .insert(executable.into());
     }
 
+    #[cfg(test)]
+    fn replace_after_read(
+        &self,
+        pid: i32,
+        replacements: &std::sync::Mutex<HashMap<i32, FakeProcess>>,
+    ) {
+        let next = replacements
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+        if let Some(next) = next {
+            self.insert(pid, next);
+        }
+    }
+
     fn with<T>(&self, pid: i32, read: impl FnOnce(&FakeProcess) -> T) -> Option<T> {
         self.processes
             .lock()
@@ -172,24 +187,21 @@ impl ProcessTable for FakeProcesses {
         pids
     }
     fn executable(&self, pid: i32) -> Option<PathBuf> {
-        if let Some(sequence) = self
+        let scripted = self
             .executable_sequence
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(&pid)
-        {
-            if sequence.len() > 1 {
-                return Some(sequence.remove(0));
-            }
-            if let Some(last) = sequence.first() {
-                return Some(last.clone());
-            }
-        }
-        let executable = self.with(pid, |p| p.executable.clone()).flatten();
+            .and_then(|sequence| {
+                if sequence.len() > 1 {
+                    Some(sequence.remove(0))
+                } else {
+                    sequence.first().cloned()
+                }
+            });
+        let executable = scripted.or_else(|| self.with(pid, |p| p.executable.clone()).flatten());
         #[cfg(test)]
-        if let Some(next) = self.replace_after_executable.lock().unwrap().remove(&pid) {
-            self.insert(pid, next);
-        }
+        self.replace_after_read(pid, &self.replace_after_executable);
         executable
     }
     fn is_trusted_codex(&self, executable: &Path) -> bool {
@@ -388,9 +400,7 @@ impl ProcessTable for FakeProcesses {
             })
             .unwrap_or(false);
         #[cfg(test)]
-        if let Some(next) = self.replace_after_listener.lock().unwrap().remove(&pid) {
-            self.insert(pid, next);
-        }
+        self.replace_after_read(pid, &self.replace_after_listener);
         owns
     }
     fn terminal_path(&self, pid: i32) -> Option<PathBuf> {

@@ -36,7 +36,11 @@ pub struct OpenProcess {
 /// Whether the kernel's executable for `pid` is OpenCode: `opencode`, or
 /// the `opencode.exe` the npm package installs and execs.
 pub(crate) fn is_opencode_process(table: &dyn ProcessTable, pid: i32) -> bool {
-    table.executable(pid).is_some_and(|executable| {
+    opencode_executable(table, pid).is_some()
+}
+
+pub(crate) fn opencode_executable(table: &dyn ProcessTable, pid: i32) -> Option<PathBuf> {
+    table.executable(pid).filter(|executable| {
         executable
             .file_name()
             .and_then(|name| name.to_str())
