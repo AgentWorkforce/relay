@@ -252,6 +252,19 @@ impl Store {
             .find(|(registration, _)| registration.name == name)
     }
 
+    /// The registration and its own token for `target`, resolved from one
+    /// store snapshot so a removal and name reassignment cannot mix sessions.
+    pub fn registration_credential_for(
+        &self,
+        target: &Target,
+    ) -> Option<(Registration, Option<Secret>)> {
+        let registration = self.registration_for(target)?;
+        match self.own_credential(registration) {
+            Some((registration, token)) => Some((registration, Some(token))),
+            None => Some((registration.clone(), None)),
+        }
+    }
+
     /// A registration with its own token. A launched agent registered at
     /// relaygate ([`Store::launch_gates`]) acts there with its `rg_` token,
     /// renewed by refresh.

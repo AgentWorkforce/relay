@@ -176,21 +176,18 @@ impl Outbound {
         &self,
         session: DiscoveredSession,
     ) -> Result<(DiscoveredSession, Registration, Secret), OutboundError> {
-        let registration = self
+        let (registration, token) = self
             .core
-            .once_spawns_save(|store| store.registration_for(&session.target).cloned())
+            .once_spawns_save(|store| store.registration_credential_for(&session.target))
             .await
             .ok_or_else(|| OutboundError::not_registered())?;
-        let (registration, token) =
-            self.core
-                .agent_credential(&registration.name)
-                .ok_or_else(|| {
-                    OutboundError::new(
-                        403,
-                        "not_a_relay_session",
-                        format!("@{} has no token in this app.", registration.name),
-                    )
-                })?;
+        let token = token.ok_or_else(|| {
+            OutboundError::new(
+                403,
+                "not_a_relay_session",
+                format!("@{} has no token in this app.", registration.name),
+            )
+        })?;
         Ok((session, registration, token))
     }
 
