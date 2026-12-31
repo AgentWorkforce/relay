@@ -385,8 +385,7 @@ mod macos {
                 && macos_signing::trusted_antigravity_process(pid)
         }
         fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
-            self.antigravity_signatures
-                .trusted_antigravity_bundle(bundle)
+            self.antigravity_signatures.trusted_antigravity_bundle(bundle)
         }
         fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
             self.antigravity_cli_signatures
