@@ -1112,6 +1112,13 @@ mod tests {
             text.starts_with("[via Agent Relay — from @alice to @claude · "),
             "{text}"
         );
+        // Nor is an agent named for it: the bare label is the core's alone,
+        // which is what `message_pointer` and `compact` go by.
+        let text = injected_text(&event("webhook", "hi"), "claude", false, None);
+        assert!(
+            text.starts_with("[via Agent Relay — from @webhook to @claude · "),
+            "{text}"
+        );
     }
 
     // testEverythingPostedToTheAgentsOwnWebhookIsInjected.

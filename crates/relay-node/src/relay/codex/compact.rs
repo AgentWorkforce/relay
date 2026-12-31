@@ -337,6 +337,7 @@ pub fn attribution_line(text: &str, prefixes: &[&str]) -> Option<String> {
         delegate_approval_line, unverified_approval_line, WEBHOOK_LABEL,
     };
 
+    const PEER_PREFIX: &str = crate::relay::delivery::policy::RELAYED_PREFIXES[0];
     let reference = MessageRef::in_text(text)?;
     let first = text.lines().next()?;
     let prefix = prefixes
@@ -354,10 +355,12 @@ pub fn attribution_line(text: &str, prefixes: &[&str]) -> Option<String> {
                 .min()
                 .unwrap_or(rest.len());
             // A webhook's event stands where a sender's address would, and
-            // is all that says what the message is: it stays.
+            // is all that says what the message is: it stays. Only under the
+            // core's own header, where the core writes the sender; a Relay
+            // Connect participant picks its own name.
             let event = rest[end..]
                 .strip_prefix(" (")
-                .filter(|_| rest[..end].trim() == WEBHOOK_LABEL)
+                .filter(|_| prefix == PEER_PREFIX && rest[..end].trim() == WEBHOOK_LABEL)
                 .and_then(|after| after.find(')'))
                 .map_or(end, |close| end + " (".len() + close + 1);
             rest[..event].trim()
@@ -470,6 +473,24 @@ mod tests {
             line("@alice (alice@laptop)"),
             format!("[via Agent Relay — from @alice · ref {REF}]")
         );
+    }
+
+    #[test]
+    fn a_connect_participant_named_webhook_is_not_given_an_event() {
+        let line = |from: &str| {
+            visible_line(&format!("[Relay Connect — from {from} · ref {REF}]\n\nhi")).unwrap()
+        };
+        for name in [
+            "webhook",
+            "webhook (GitHub pull_request.opened)",
+            "webhook (x y)",
+        ] {
+            assert_eq!(
+                line(name),
+                format!("[Relay Connect — from webhook · ref {REF}]"),
+                "{name}"
+            );
+        }
     }
 
     // Bugbot #510: a sender's name may have spaces.

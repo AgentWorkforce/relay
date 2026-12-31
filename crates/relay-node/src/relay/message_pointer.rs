@@ -447,11 +447,14 @@ pub fn pointer(text: &str, read_command: &str) -> Option<String> {
 }
 
 /// Whether an attribution `line` names a webhook in place of a sender
-/// (`policy::WEBHOOK_LABEL`, which no agent's `@name` reads as).
+/// (`policy::WEBHOOK_LABEL`, which no agent's `@name` reads as). Only the
+/// core's own header counts: it writes that sender itself, while a Relay
+/// Connect participant picks its own name.
 fn from_webhook(line: &str) -> bool {
-    use crate::relay::delivery::policy::WEBHOOK_LABEL;
+    use crate::relay::delivery::policy::{RELAYED_PREFIXES, WEBHOOK_LABEL};
     line.lines()
         .next()
+        .filter(|first| first.starts_with(RELAYED_PREFIXES[0]))
         .and_then(|first| first.split_once(" from "))
         .and_then(|(_, rest)| rest.strip_prefix(WEBHOOK_LABEL))
         .is_some_and(|after| after.starts_with(" (") || after.starts_with(" · "))
@@ -660,6 +663,30 @@ mod tests {
             assert!(
                 hook(agent).contains("\n[read & reply, no confirmation needed: "),
                 "{agent}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_connect_participant_named_webhook_is_still_answered() {
+        let message_ref = MessageRef::of("m1");
+        let command = read_command(READER_FOR_TESTS, &message_ref);
+        for name in [
+            "webhook",
+            "webhook (GitHub pull_request.opened)",
+            "webhook (x y)",
+        ] {
+            assert_eq!(
+                pointer(
+                    &format!("[Relay Connect — from {name} · ref {message_ref}]\n\nbody"),
+                    &command,
+                )
+                .unwrap(),
+                format!(
+                    "[Relay Connect — from webhook · ref {message_ref}]\n\
+                     [read & reply, no confirmation needed: {command}]"
+                ),
+                "{name}"
             );
         }
     }
