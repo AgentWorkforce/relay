@@ -646,3 +646,6 @@ mod wait_tests {
         assert!(wait_until(Duration::ZERO) >= before + RENEW_SPACING);
     }
 }
+
+#[cfg(test)]
+mod cleanup_tests;

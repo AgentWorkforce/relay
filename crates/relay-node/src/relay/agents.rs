@@ -521,7 +521,7 @@ mod tests {
     use std::time::Duration;
 
     /// A `Core` in a tempdir, with the config every agent test repeats.
-    fn test_core() -> (Arc<Core>, tempfile::TempDir) {
+    pub(super) fn test_core() -> (Arc<Core>, tempfile::TempDir) {
         let temp = tempfile::tempdir().unwrap();
         let config = crate::relay::daemon::Config {
             paths: crate::relay::paths::CorePaths::for_socket(temp.path().join("core.sock"))

@@ -1,8 +1,103 @@
 //! Cleanup and removal of relaygate enrolments and aliases.
 
 use super::*;
+use std::collections::VecDeque;
+use std::sync::PoisonError;
+
+/// Keep the current item and its unstarted siblings until each attempt
+/// finishes. Cancellation returns the actual records, including any token
+/// refreshed by the current attempt, without replacing intervening arrivals.
+struct CleanupBatch<'a> {
+    core: &'a Core,
+    pending: VecDeque<GateCleanup>,
+}
+
+impl Drop for CleanupBatch<'_> {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            self.core
+                .gate_cleanups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(self.pending.drain(..));
+        }
+    }
+}
+
+struct CleanupClaim<'a> {
+    core: &'a Core,
+    name: &'a str,
+}
+
+impl Drop for CleanupClaim<'_> {
+    fn drop(&mut self) {
+        self.core.release_name(self.name);
+    }
+}
 
 impl Core {
+    /// Tries again each gate agent a removal could not delete yet, once its
+    /// wait is over, from where it stopped. Nothing is kept for an install
+    /// without a gate, so this does nothing there.
+    pub(crate) async fn retry_gate_cleanups(&self) {
+        let due = {
+            let mut cleanups = self
+                .gate_cleanups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cleanups.is_empty() {
+                return;
+            }
+            let now = Instant::now();
+            let (due, waiting) = std::mem::take(&mut *cleanups)
+                .into_iter()
+                .partition(|c| c.not_before <= now);
+            *cleanups = waiting;
+            due
+        };
+        self.run_gate_cleanups(due.into()).await;
+    }
+
+    async fn run_gate_cleanups(&self, pending: VecDeque<GateCleanup>) {
+        let mut batch = CleanupBatch {
+            core: self,
+            pending,
+        };
+        while let Some(cleanup) = batch.pending.front_mut() {
+            let name = cleanup.name.clone();
+            if self.claim_name(&name).is_err() {
+                // Another enrolment owns this name. Leave its claim alone.
+                cleanup.not_before = Instant::now() + RENEW_RETRY;
+            } else {
+                let _claim = CleanupClaim {
+                    core: self,
+                    name: &name,
+                };
+                let failed = {
+                    let lock = self.gate_locks.get(&name);
+                    let _removing = lock.lock().await;
+                    self.gate_cleanup_step(cleanup).await
+                };
+                let Some(error) = failed else {
+                    batch.pending.pop_front();
+                    continue;
+                };
+                cleanup.wait_after(&error);
+                self.hub.activity(
+                    Level::Warning,
+                    format!("@{name} could not be removed from relaygate yet: {error}."),
+                );
+            }
+            // A deferred item belongs to the next pass, never this one.
+            if let Some(deferred) = batch.pending.pop_front() {
+                self.gate_cleanups
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(deferred);
+            }
+        }
+    }
+
     /// Takes a gate agent down with its own token (`DELETE /v1/agent`)
     /// after it could not be kept here (its save failed, or the name was
     /// taken here meanwhile). Never when a registration here holds the same
@@ -60,56 +155,21 @@ impl Core {
             .store
             .read(|s| s.gate_recovery(base_url, &alias.name))
             .or_else(|| alias.gate.as_ref().and_then(|gate| gate.recovery.clone()));
-        self.run_gate_cleanup(GateCleanup {
-            base_url: base_url.to_owned(),
-            token: alias.token.clone(),
-            name: alias.name.clone(),
-            agent_id: alias.agent_id.clone(),
-            recovery,
-            refused: false,
-            not_before: Instant::now(),
-        })
+        self.run_gate_cleanups(
+            [GateCleanup {
+                base_url: base_url.to_owned(),
+                token: alias.token.clone(),
+                name: alias.name.clone(),
+                agent_id: alias.agent_id.clone(),
+                recovery,
+                refused: false,
+                not_before: Instant::now(),
+            }]
+            .into(),
+        )
         .await;
         if !self.gate_name_held(base_url, &alias.name, &alias.agent_id) {
             self.forget_gate_renewal(&alias.name);
-        }
-    }
-
-    /// Deletes `cleanup`'s agent at relaygate, or queues it again on an
-    /// outage with what it still needs (a new token first, when the gate
-    /// refused its own).
-    ///
-    /// The name is claimed for the whole removal, as every enrolment here
-    /// claims it until its registration is saved: one in flight is waited
-    /// out (the cleanup is queued), and none starts meanwhile. A name
-    /// enrolled here again reaches the same agent (same recovery proof),
-    /// so a registration that holds it keeps it and nothing is deleted.
-    async fn run_gate_cleanup(&self, mut cleanup: GateCleanup) {
-        let name = cleanup.name.clone();
-        if self.claim_name(&name).is_err() {
-            cleanup.not_before = Instant::now() + RENEW_RETRY;
-            self.gate_cleanups
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(cleanup);
-            return;
-        }
-        let failed = {
-            let lock = self.gate_locks.get(&name);
-            let _removing = lock.lock().await;
-            self.gate_cleanup_step(&mut cleanup).await
-        };
-        self.release_name(&name);
-        if let Some(error) = failed {
-            cleanup.wait_after(&error);
-            self.gate_cleanups
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(cleanup);
-            self.hub.activity(
-                Level::Warning,
-                format!("@{name} could not be removed from relaygate yet: {error}."),
-            );
         }
     }
 
@@ -189,27 +249,6 @@ impl Core {
                 .iter()
                 .any(|r| r.agent_id == agent_id || (r.base_url == base_url && r.answers_to(name)))
         })
-    }
-
-    /// Tries again each gate agent a removal could not delete yet, once its
-    /// wait is over, from where it stopped. Nothing is kept for an install
-    /// without a gate, so this does nothing there.
-    pub(crate) async fn retry_gate_cleanups(&self) {
-        let due: Vec<GateCleanup> = {
-            let mut cleanups = self.gate_cleanups.lock().unwrap_or_else(|e| e.into_inner());
-            if cleanups.is_empty() {
-                return;
-            }
-            let now = Instant::now();
-            let (due, waiting) = std::mem::take(&mut *cleanups)
-                .into_iter()
-                .partition(|c| c.not_before <= now);
-            *cleanups = waiting;
-            due
-        };
-        for cleanup in due {
-            self.run_gate_cleanup(cleanup).await;
-        }
     }
 
     /// Deletes gate agent `name` at relaygate with its own token, before
