@@ -98,7 +98,7 @@ impl Reply {
         {
             return None;
         }
-        if delivery.sender.as_deref() == Some("__relay_webhook__") {
+        if delivery.sender.as_deref() == Some(crate::relay::delivery::policy::WEBHOOK_SENDER) {
             return None;
         }
         let destination = match delivery.thread_id.as_deref().filter(|t| !t.is_empty()) {

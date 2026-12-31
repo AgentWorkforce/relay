@@ -333,7 +333,9 @@ pub fn visible_line(text: &str) -> Option<String> {
 
 /// `visible_line` for text starting with one of `prefixes`.
 pub fn attribution_line(text: &str, prefixes: &[&str]) -> Option<String> {
-    use crate::relay::delivery::policy::{delegate_approval_line, unverified_approval_line};
+    use crate::relay::delivery::policy::{
+        delegate_approval_line, unverified_approval_line, WEBHOOK_LABEL,
+    };
 
     let reference = MessageRef::in_text(text)?;
     let first = text.lines().next()?;
@@ -351,7 +353,14 @@ pub fn attribution_line(text: &str, prefixes: &[&str]) -> Option<String> {
                 .filter_map(|mark| rest.find(mark))
                 .min()
                 .unwrap_or(rest.len());
-            rest[..end].trim()
+            // A webhook's event stands where a sender's address would, and
+            // is all that says what the message is: it stays.
+            let event = rest[end..]
+                .strip_prefix(" (")
+                .filter(|_| rest[..end].trim() == WEBHOOK_LABEL)
+                .and_then(|after| after.find(')'))
+                .map_or(end, |close| end + " (".len() + close + 1);
+            rest[..event].trim()
         })
         .filter(|sender| !sender.is_empty());
     let mut visible = match sender {
@@ -441,6 +450,29 @@ mod tests {
     }
 
     // Bugbot #510: a sender's name may have spaces.
+    #[test]
+    fn the_visible_line_keeps_a_webhooks_event() {
+        let line = |from: &str| {
+            visible_line(&format!(
+                "[via Agent Relay — from {from} to @claude · message m1 · ref {REF}]\n\nhi"
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            line("webhook (GitHub pull_request.opened)"),
+            format!("[via Agent Relay — from webhook (GitHub pull_request.opened) · ref {REF}]")
+        );
+        assert_eq!(
+            line("webhook"),
+            format!("[via Agent Relay — from webhook · ref {REF}]")
+        );
+        // An agent's address is still left out.
+        assert_eq!(
+            line("@alice (alice@laptop)"),
+            format!("[via Agent Relay — from @alice · ref {REF}]")
+        );
+    }
+
     #[test]
     fn the_visible_line_keeps_a_sender_whose_name_has_spaces() {
         for (header, sender) in [
