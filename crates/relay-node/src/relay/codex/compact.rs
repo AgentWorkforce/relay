@@ -449,7 +449,6 @@ mod tests {
         assert_eq!(after_injection("01a0f207-cccc", "post-1", &text), text);
     }
 
-    // Bugbot #510: a sender's name may have spaces.
     #[test]
     fn the_visible_line_keeps_a_webhooks_event() {
         let line = |from: &str| {
@@ -473,6 +472,7 @@ mod tests {
         );
     }
 
+    // Bugbot #510: a sender's name may have spaces.
     #[test]
     fn the_visible_line_keeps_a_sender_whose_name_has_spaces() {
         for (header, sender) in [

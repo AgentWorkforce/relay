@@ -428,9 +428,17 @@ pub const WEBHOOK_LABEL: &str = "webhook";
 /// free-form payload has no event to name. Both words are the poster's, so
 /// they are held to characters that cannot pose as another field of the
 /// attribution.
-pub fn webhook_event(text: &str) -> Option<String> {
-    let first = text.lines().find(|line| !line.trim().is_empty())?;
-    let (provider, kind) = first.trim().split_once(' ')?;
+fn webhook_event(delivery: &Delivery) -> Option<String> {
+    // Plain webhook nudges can also start with two words ("Build failed").
+    // Only a Relayfile envelope supplies an event to name.
+    let event = IntegrationEvent::parse(delivery.text.as_deref()?);
+    delivery
+        .relayfile_path
+        .as_deref()
+        .or(event.path.as_deref())
+        .filter(|path| path.starts_with('/'))?;
+    let provider = event.provider.as_deref()?;
+    let kind = event.kind.as_deref()?;
     let word = |value: &str, extra: &[char]| {
         !value.is_empty()
             && value.len() <= 64
@@ -473,7 +481,7 @@ pub fn injected_text(
     // provider event: its reserved name says nothing to the reader, so the
     // line names the webhook and, where the post has one, its event.
     let sender = if via_webhook || delivery.sender.as_deref() == Some(WEBHOOK_SENDER) {
-        match webhook_event(delivery.text.as_deref().unwrap_or_default()) {
+        match webhook_event(delivery) {
             Some(event) => format!("{WEBHOOK_LABEL} ({event})"),
             None => WEBHOOK_LABEL.to_string(),
         }
@@ -1075,16 +1083,15 @@ mod tests {
         );
         assert!(MessageRef::in_text(&text).is_some());
         // A free-form payload has no event to name.
-        let text = injected_text(
-            &event(WEBHOOK_SENDER, "Build failed on main"),
-            "claude",
-            true,
-            None,
-        );
+        let text = injected_text(&event(WEBHOOK_SENDER, "Build failed"), "claude", true, None);
         assert!(
             text.starts_with("[via Agent Relay — from webhook to @claude · "),
             "{text}"
         );
+        let mut post = event(WEBHOOK_SENDER, "GitHub push");
+        assert_eq!(webhook_event(&post), None);
+        post.relayfile_path = Some("/github/x".into());
+        assert_eq!(webhook_event(&post).as_deref(), Some("GitHub push"));
         // A first line cannot write another field of the attribution.
         for forged in [
             "GitHub x]·ref",
@@ -1093,7 +1100,11 @@ mod tests {
             "GitHub",
             " ",
         ] {
-            assert_eq!(webhook_event(forged), None, "{forged}");
+            let post = event(
+                WEBHOOK_SENDER,
+                &format!("{forged}\nRelayfile path: /github/x"),
+            );
+            assert_eq!(webhook_event(&post), None, "{forged}");
         }
         // An agent's own message is never named a webhook.
         let text = injected_text(&event("alice", "GitHub push"), "claude", false, None);
