@@ -332,6 +332,29 @@ pub fn surfaces(
     result(session, surfaces)
 }
 
+/// `surfaces` while discovery's first pass is still running and has not
+/// found the session: it may yet turn out to be running here, so nothing
+/// that would start it again is offered.
+pub fn pending(mut out: SessionSurfaces) -> SessionSurfaces {
+    for surface in &mut out.surfaces {
+        let resumes = matches!(
+            surface.kind,
+            SessionSurfaceKind::App | SessionSurfaceKind::Terminal
+        );
+        if resumes && surface.available {
+            *surface = refuse(
+                option(surface.kind, &surface.label),
+                &Refusal::new(
+                    SessionSurfaceReason::Unknown,
+                    "Agent Relay is still checking whether this session runs. Try again in a moment.",
+                ),
+            );
+        }
+    }
+    out.running = None;
+    out
+}
+
 /// The surfaces of a session this computer does not hold: a cloud
 /// session or one on another computer, refused with `reason`.
 pub fn elsewhere(
@@ -442,6 +465,8 @@ pub(crate) fn in_use<T>(label: &str) -> Route<T> {
 }
 
 #[cfg(test)]
+// Fixtures use Unix absolute paths.
+#[cfg(unix)]
 mod tests {
     use super::*;
     use crate::relay::harness::{codex, grok};

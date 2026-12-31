@@ -90,6 +90,12 @@ pub(super) async fn surfaces(
             },
         },
     };
+    // Read before the rows' use: a session the first pass has not reached
+    // may still be running.
+    let discovering = core
+        .session_snapshot
+        .discovering
+        .load(std::sync::atomic::Ordering::SeqCst);
     let focus = focus(core, &target, discovered.as_ref()).await;
     let row = discovered.clone();
     let spawner = core.plugins.spawner.clone();
@@ -106,7 +112,12 @@ pub(super) async fn surfaces(
             }
         };
         let answer = harness::surface_answer(&cx, &session, &installed);
-        surface::surfaces(&session, answer, focus.clone())
+        let out = surface::surfaces(&session, answer, focus.clone());
+        if discovering && row.is_none() {
+            surface::pending(out)
+        } else {
+            out
+        }
     })
     .await
     .map_err(|_| {
@@ -308,7 +319,7 @@ mod tests {
                 &home.join("app"),
                 Arc::new(crate::relay::process::FakeProcesses::default()),
             );
-            Core::with_plugins(
+            let core = Core::with_plugins(
                 Config {
                     paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
                     home: home.into(),
@@ -325,7 +336,12 @@ mod tests {
                     ..Plugins::default()
                 },
             )
-            .0
+            .0;
+            // As after discovery's first pass, which these tests do not run.
+            core.session_snapshot
+                .discovering
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            core
         }
 
         async fn ask(core: &Arc<Core>, source: &str, id: &str) -> Value {
@@ -393,6 +409,23 @@ mod tests {
             } else {
                 assert_eq!(terminal["reason"], "not_installed");
             }
+        }
+
+        #[tokio::test]
+        async fn a_session_the_first_pass_has_not_reached_is_not_resumed_yet() {
+            let home = tempfile::tempdir().unwrap();
+            codex_thread(home.path(), 0);
+            let core = core(home.path());
+            core.session_snapshot
+                .discovering
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let out = ask(&core, "codex", THREAD).await;
+            for surface in out["surfaces"].as_array().unwrap() {
+                assert_eq!(surface["available"], false, "{surface}");
+                assert!(surface.get("command").is_none() && surface.get("url").is_none());
+            }
+            assert_eq!(out["surfaces"][0]["reason"], "unknown");
+            assert_eq!(out["running"], Value::Null);
         }
 
         #[tokio::test]
