@@ -28,10 +28,11 @@ pub struct BuildInfo {
 }
 
 /// What a process that never stamped reports: this crate's own tests, and an
-/// embedder's. It orders below every release, and no executable ships it:
+/// embedder's. It is the crate version as a development build with no
+/// revision, so it orders below every release, and no executable ships it:
 /// each one's `--version` is tested against its stamp.
 pub const UNSTAMPED: BuildInfo = BuildInfo {
-    version: "0.0.0-dev+unstamped",
+    version: concat!(env!("CARGO_PKG_VERSION"), "-dev+unstamped"),
     revision: "unstamped",
 };
 
@@ -85,7 +86,7 @@ mod tests {
     #[test]
     fn an_unstamped_process_reports_the_placeholder_and_refuses_a_late_stamp() {
         assert_eq!(get(), UNSTAMPED);
-        assert_eq!(crate::version(), "0.0.0-dev+unstamped");
+        assert_eq!(crate::version(), "0.1.0-dev+unstamped");
         assert_eq!(crate::build_revision(), "unstamped");
         assert_eq!(stamp(UNSTAMPED), Ok(()));
         let late = BuildInfo {
@@ -96,7 +97,7 @@ mod tests {
         assert_eq!(refused.held, UNSTAMPED);
         assert_eq!(
             refused.to_string(),
-            "this process already reports version 0.0.0-dev+unstamped (unstamped)"
+            "this process already reports version 0.1.0-dev+unstamped (unstamped)"
         );
         assert_eq!(get(), UNSTAMPED);
     }

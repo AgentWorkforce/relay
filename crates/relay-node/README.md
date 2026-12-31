@@ -199,7 +199,7 @@ depend on: a version-only change rebuilds that crate and relinks the
 executables, and reuses the library's build output. `agent-relay-node` stamps
 itself from it (the `production-binaries` feature). A crate that embeds the
 library alone, as relay-desktop does, builds without that feature and stamps
-its own version; a process that never stamps reports `0.0.0-dev+unstamped`.
+its own version; a process that never stamps reports `<crate version>-dev+unstamped`.
 
 `build-info/build.rs` stamps `agent_relay_build_info::VERSION`:
 
