@@ -1,0 +1,10 @@
+{
+  "number": 2453,
+  "title": "fix(relay-node): preserve retry backoff count across channel batch failures",
+  "author": "crubn",
+  "mergedAt": "2026-12-31T18:43:25Z",
+  "mergeCommit": "4eefa2bff6bd0be5dfbebf8b810a32fca969f74f",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): preserve retry backoff count across channel batch failures (#2453, crubn, 2026-12-31)
 - fix(relay-node): prevent integer overflow panic in OpenCode chunked HTTP parser (#2452, crubn, 2026-12-31)
 - fix(relay-node): retain pending Gate cleanups when a retry pass is cancelled (#2617, N-NeelPatel, 2026-12-31)
 - fix(relay-node): keep OpenCode and Grok startup tied to the launched process (#2635, willwashburn, 2026-12-31)
