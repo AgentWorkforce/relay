@@ -98,7 +98,10 @@ impl Core {
         // them, so an organization's policy applying now sees this pass's
         // writes or none of them.
         let _writing = crate::relay::settings_registry::writing();
-        let _changing = self.integration_settings.lock().unwrap();
+        let _changing = self
+            .integration_settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.workspace().is_none() || !self.store.read(Store::connects_detected_tools) {
             return;
         }

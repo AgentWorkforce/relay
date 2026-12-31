@@ -1,0 +1,10 @@
+{
+  "number": 2610,
+  "title": "fix: dispatch verified native text through existing session authority",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-30T14:30:37Z",
+  "mergeCommit": "a533a365c3eb29a84bd43c870fd714121898b10a",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

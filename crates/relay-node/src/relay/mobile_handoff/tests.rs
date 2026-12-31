@@ -446,7 +446,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     forged.agent_id = "not-a-member-of-this-session".into();
     assert!(core.mobile_handoff_binding(&forged).await.is_none());
     forged = alias_view.clone();
-    forged.workspace_key = Some(Secret::new("rk_live_anotherworkspace"));
+    forged.workspace_key = Some(Secret::new("rk_live_another_workspace"));
     assert!(core.mobile_handoff_binding(&forged).await.is_none());
     assert_eq!(
         bridge.handle(4100, uid, &poll).await.unwrap(),
@@ -1726,6 +1726,18 @@ async fn the_doorbell_rings_once_per_queued_message_and_carries_nothing() {
 
     let target = registration.target.clone();
     assert!(!core.mobile_claude_plugins.plugin_seen(&target));
+    let mut door = crate::relay::transport::CoreStream::connect(&socket_path)
+        .await
+        .unwrap();
+    // A request that claims an Aside chat never gets this session's doorbell.
+    door.write_all(
+        b"GET /claude/mobile-handoff/watch HTTP/1.1\r\nHost: relay\r\nX-Relay-Aside-Session: yowN_0123-abcdeF\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut refused = String::new();
+    read_until(&mut door, &mut refused, "aside_route_not_allowed").await;
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
     let mut door = crate::relay::transport::CoreStream::connect(&socket_path)
         .await
         .unwrap();

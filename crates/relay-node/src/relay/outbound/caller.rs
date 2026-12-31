@@ -23,7 +23,10 @@ pub(crate) async fn caller_session(core: &Core, pid: i32) -> Result<DiscoveredSe
     let directory = core.plugins.sessions.clone();
     tokio::task::spawn_blocking(move || directory.caller(pid))
         .await
-        .unwrap_or(Err(CallerMiss::NotASession))
+        .unwrap_or_else(|_| {
+            crate::relay::diagnostics::attribution_refused(pid, "socket_caller_lookup_failed");
+            Err(CallerMiss::NotASession)
+        })
 }
 
 /// The session of a caller found contested, looked up again until it no longer
@@ -34,12 +37,16 @@ pub(super) async fn settled(
     mut contest: Contest,
     give_up: Instant,
 ) -> Result<DiscoveredSession, CallerMiss> {
+    let pid = contest.caller.pid;
     let settles = async {
         loop {
             tokio::time::sleep(RETRY).await;
             let directory = directory.clone();
             let look = tokio::task::spawn_blocking(move || directory.caller_again(&contest));
-            match look.await.unwrap_or(Err(CallerMiss::Unattributed)) {
+            match look.await.unwrap_or_else(|_| {
+                crate::relay::diagnostics::attribution_refused(pid, "socket_caller_recheck_failed");
+                Err(CallerMiss::Unattributed)
+            }) {
                 Err(CallerMiss::Contested(still)) => contest = *still,
                 found => return found,
             }
@@ -47,7 +54,13 @@ pub(super) async fn settled(
     };
     tokio::time::timeout_at(give_up, settles)
         .await
-        .unwrap_or(Err(CallerMiss::Unattributed))
+        .unwrap_or_else(|_| {
+            crate::relay::diagnostics::attribution_refused(
+                pid,
+                "socket_contested_lookup_timed_out",
+            );
+            Err(CallerMiss::Unattributed)
+        })
 }
 
 #[cfg(test)]

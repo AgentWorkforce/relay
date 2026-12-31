@@ -1,0 +1,10 @@
+{
+  "number": 2563,
+  "title": "fix(relay-node): native owner approvals, replies and caller diagnostics",
+  "author": "kjgbot",
+  "mergedAt": "2026-12-25T11:58:21Z",
+  "mergeCommit": "ffe58df5ccfcfd7dbedeb346e5bf63c0afc15f0a",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

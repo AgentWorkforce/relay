@@ -15,6 +15,48 @@ console.log(client.hello.daemon_version, client.hello.methods);
 const status = await client.call('status.get');
 ```
 
+## Watching sessions
+
+`watchSessions` follows this computer's coding-agent sessions and what each is
+doing. There is nothing to set up: it uses the Agent Relay core that is
+already running, and otherwise starts a small read-only observer that
+sends no messages and changes no settings.
+
+```ts
+import { watchSessions } from '@agent-relay/core-bridge';
+
+const watcher = watchSessions();
+watcher.onSessions((sessions) => {
+  for (const session of sessions) console.log(session.title, session.work_status?.state ?? 'unknown');
+});
+watcher.onCore((core) => console.log(core.state));
+```
+
+`watcher.navigation(session.target)` says how to bring one of those sessions to
+the front: a link to open, or a terminal to focus. Call `watcher.close()` when
+done; until then the watcher keeps the process running.
+
+- `core: 'auto'` (default) reads from the running core when it reports session
+  states, else from an observer shared by every tool that needs one, and moves
+  to such a core when one starts. `'existing'` never starts anything.
+  `'private'` uses an observer of its own, which stops with it.
+- It reconnects by itself and never throws for a missing core: `onCore` reports
+  `starting`, `installing`, `connected` or `unavailable` with a `reason`. While
+  unavailable, `sessions` keeps the last list, so show it as out of date
+  rather than as sessions that ended.
+- It runs `agent-relay-node observe`, from `binary`, `AGENT_RELAY_NODE_PATH`, or
+  the one `agent-relay init` installed if it is at least as new as this package.
+  Otherwise it **downloads and runs** a program: this package's release of
+  `agent-relay-node`, tens of megabytes, from GitHub. It checks its
+  SHA-256 and keeps it in `observe/` under the install root
+  (`~/.agentworkforce/relay`, or `AGENT_RELAY_INSTALL_DIR` or `AGENT_RELAY_HOME`
+  when set), apart from the binary that delivers messages. `install: false` turns the download off.
+  A file that fails the check or does not run is not downloaded again until your
+  program restarts; one that could not be saved is, after 10 minutes.
+
+Other languages can run `agent-relay-node observe` directly: it prints JSON lines.
+See `crates/relay-node/docs/observe.md` in the repository.
+
 ## Connecting
 
 - `connectCore(opts?)` resolves the socket, checks it (see Security), connects,

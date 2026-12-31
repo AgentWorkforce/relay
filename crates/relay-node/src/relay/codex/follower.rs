@@ -25,6 +25,24 @@ pub enum Error {
     Refused,
 }
 
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Error::Unavailable => "follower unavailable",
+            Error::Disconnected => "follower disconnected",
+            Error::TimedOut => "follower timed out",
+            Error::InvalidFrame => "invalid follower frame",
+            Error::InvalidState => "invalid follower state",
+            Error::UnsupportedVersion => "unsupported follower version",
+            Error::OwnerChanged => "follower owner changed",
+            Error::Refused => "follower refused request",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for Error {}
+
 /// Bounded JSON frames; implementations must honor the absolute deadline.
 pub trait Transport {
     fn send(&mut self, message: &Value) -> Result<(), Error>;

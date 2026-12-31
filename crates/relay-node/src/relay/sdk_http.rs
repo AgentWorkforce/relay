@@ -30,7 +30,7 @@ fn transport_for(
     base_url: &str,
 ) -> relaycast::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .use_preconfigured_tls((*tls).clone())
+        .tls_backend_preconfigured((*tls).clone())
         .default_headers(super::cf_access::reqwest_headers(access, base_url))
         .redirect(super::cf_access::reqwest_redirect_policy())
         .timeout(Duration::from_secs(30))
@@ -51,7 +51,7 @@ pub fn client(options: ClientOptions) -> relaycast::Result<HttpClient> {
 /// The transport [`client`] builds for `options`, under the same checks, for
 /// a call the SDK cannot decode ([`super::diagnostic_http::HttpClient::get_broker`]).
 pub(crate) fn guarded_transport(options: &ClientOptions) -> relaycast::Result<reqwest::Client> {
-    super::node_credential::check_destination(options)?;
+    super::node_credential::check_destination(options).map_err(|error| *error)?;
     environment_is_safe()?;
     transport_for(
         super::websocket_tls::client_config(),
@@ -76,7 +76,7 @@ mod tests {
             ))
             .unwrap();
         Arc::new(
-            rustls::ClientConfig::builder()
+            crate::relay::websocket_tls::client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         )
@@ -89,7 +89,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/platform-tls/localhost-key.der").to_vec(),
         );
         let config = Arc::new(
-            rustls::ServerConfig::builder()
+            crate::relay::websocket_tls::server_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key.into())
                 .unwrap(),

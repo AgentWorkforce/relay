@@ -1,0 +1,10 @@
+{
+  "number": 2143,
+  "title": "fix(relay-node): stop quadratic process scans on Windows",
+  "author": "tcaselli",
+  "mergedAt": "2026-12-29T16:03:21Z",
+  "mergeCommit": "c1d5c69d60c59946743bf0f4ed5c4424e30cd0b2",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

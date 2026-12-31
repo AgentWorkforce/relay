@@ -1,0 +1,10 @@
+{
+  "number": 2586,
+  "title": "docs(readme): make session capabilities scannable",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-28T20:39:48Z",
+  "mergeCommit": "1bbc03b1f8399a8bd346bfe95d2351ab5f508958",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -68,6 +68,45 @@ impl Core {
         }
     }
 
+    fn auto_activation_pause_reason(&self, candidate: &AutomaticCandidate) -> Option<String> {
+        let workspace = self.workspace()?;
+        let scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
+        if !self.relaycast_write_allowed(&scope) {
+            return Some(
+                "Relaycast writes to the workspace are paused after an earlier failure."
+                    .to_string(),
+            );
+        }
+        // A pending Desktop owner pauses before admission. A gate 401
+        // happens after admission and still spends the budget.
+        let Err(error) = self.desktop_registration_owner(&workspace) else {
+            return None;
+        };
+        // Grok's saved sign-in may have a bound Cloud account before its
+        // install attaches. Its Cloud lookup happens inside the admitted
+        // attempt, so failed lookups spend the rate budget.
+        if candidate.session.target.kind == SessionKind::GrokOpen
+            && self.grok_open_fallback_account(&workspace).is_some()
+        {
+            return None;
+        }
+        Some(error.message)
+    }
+
+    fn refund_auto_activation_event(&self, now_text: &str) {
+        let _ = self.store.update(|store| {
+            let Some(events) = store.auto_activation_events.as_mut() else {
+                return;
+            };
+            if let Some(index) = events.iter().rposition(|event| event == now_text) {
+                events.remove(index);
+            }
+            if events.is_empty() {
+                store.auto_activation_events = None;
+            }
+        });
+    }
+
     /// One auto-activation attempt: the write-pause check, the durable
     /// admission record, then the registration itself — refunding the
     /// admission when the fleet was never reached.
@@ -76,14 +115,8 @@ impl Core {
         candidate: &AutomaticCandidate,
         now_text: &str,
     ) -> ActivationAttempt {
-        if self.workspace().is_some_and(|workspace| {
-            let scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
-            !self.relaycast_write_allowed(&scope)
-        }) {
-            return ActivationAttempt::Paused(
-                "Relaycast writes to the workspace are paused after an earlier failure."
-                    .to_string(),
-            );
+        if let Some(reason) = self.auto_activation_pause_reason(candidate) {
+            return ActivationAttempt::Paused(reason);
         }
         if let Err(error) = self.store.update(|store| {
             store
@@ -112,17 +145,7 @@ impl Core {
                 // registration was attempted, so it must not spend the
                 // outbound admission budget while a broker is unavailable.
                 if error.data.kind == ErrorKind::FleetUnavailable {
-                    let _ = self.store.update(|store| {
-                        if let Some(events) = store.auto_activation_events.as_mut() {
-                            if let Some(index) = events.iter().rposition(|event| event == now_text)
-                            {
-                                events.remove(index);
-                            }
-                            if events.is_empty() {
-                                store.auto_activation_events = None;
-                            }
-                        }
-                    });
+                    self.refund_auto_activation_event(now_text);
                 }
                 ActivationAttempt::Attempted(Err(error.message))
             }

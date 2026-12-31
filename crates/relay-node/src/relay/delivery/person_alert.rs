@@ -88,6 +88,14 @@ impl Malformed {
     }
 }
 
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for Malformed {}
+
 /// The marker in a message's metadata: `None` when there is none, else
 /// whether it is valid.
 pub fn parse_marker(metadata: &Value) -> Option<Result<Alert, Malformed>> {
@@ -291,12 +299,12 @@ impl Core {
         let Some(message_id) = string(&frame["msg_id"]).or_else(|| string(&message["id"])) else {
             return;
         };
-        let admission = self.delivery.lock().unwrap().person_alerts.admit(
-            &identity.agent_id,
-            sender,
-            message_id,
-            now_ms(),
-        );
+        let admission = self
+            .delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .person_alerts
+            .admit(&identity.agent_id, sender, message_id, now_ms());
         match admission {
             Admission::Notify => {
                 let body = body_preview(message["text"].as_str().unwrap_or_default());

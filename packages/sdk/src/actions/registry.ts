@@ -99,6 +99,14 @@ export class InMemoryAgentRelayActions implements AgentRelayActions {
         at: new Date().toISOString(),
         error: message,
       });
+      // `input` is typed as the parsed input, so rejected input is left out.
+      this.emitListenerEvent({
+        type: 'action.failed',
+        action: name,
+        caller: context.caller,
+        error: message,
+        at: new Date().toISOString(),
+      });
       return { action: name, ok: false, error: { code: 'invalid_input', message } };
     }
 
@@ -138,6 +146,14 @@ export class InMemoryAgentRelayActions implements AgentRelayActions {
           caller: context.caller.name,
           at: new Date().toISOString(),
           error: message,
+        });
+        this.emitListenerEvent({
+          type: 'action.failed',
+          action: name,
+          caller: context.caller,
+          input: actionInput,
+          error: message,
+          at: new Date().toISOString(),
         });
         return { action: name, ok: false, error: { code: 'invalid_output', message } };
       }

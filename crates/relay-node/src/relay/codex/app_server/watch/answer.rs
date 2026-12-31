@@ -88,35 +88,12 @@ impl AnswerTap {
     /// item in the armed turn. Reasoning, tool output, plan and unknown-phase
     /// messages are never copied into the backlog.
     pub fn observe(&mut self, message: &Value) {
+        let Some(method) = message["method"].as_str() else {
+            return;
+        };
         let params = &message["params"];
-        match message["method"].as_str() {
-            Some("thread/status/changed")
-                if matches!(
-                    params["status"]["type"].as_str(),
-                    Some("idle" | "notLoaded" | "systemError")
-                ) =>
-            {
-                if let Some(thread) = uuid_value(&params["threadId"]) {
-                    self.active.retain(|(candidate, _), _| candidate != &thread);
-                }
-                return;
-            }
-            Some("thread/closed" | "thread/archived") => {
-                if let Some(thread) = uuid_value(&params["threadId"]) {
-                    self.active.retain(|(candidate, _), _| candidate != &thread);
-                }
-                return;
-            }
-            Some("turn/completed") => {
-                if let (Some(thread), Some(turn)) = (
-                    uuid_value(&params["threadId"]),
-                    uuid_value(&params["turn"]["id"]),
-                ) {
-                    self.active.remove(&(thread, turn));
-                }
-                return;
-            }
-            _ => {}
+        if self.observe_lifecycle(method, params) {
+            return;
         }
         let (Some(thread), Some(turn)) = (
             uuid_value(&params["threadId"]),
@@ -125,71 +102,111 @@ impl AnswerTap {
             return;
         };
         let key = (thread, turn);
-        match message["method"].as_str() {
-            Some("item/started") => {
-                let Some(active) = self.active.get_mut(&key) else {
-                    return;
-                };
-                let item = &params["item"];
-                let Some(item_id) = item["id"].as_str().filter(|id| plain_id(id)) else {
-                    return;
-                };
-                if !active.answer_items.contains_key(item_id)
-                    && active.answer_items.len() >= MAX_ITEMS_PER_TURN
-                {
-                    self.active.remove(&key);
-                    return;
-                }
-                let is_answer = item["type"] == "agentMessage"
-                    && matches!(
-                        item["phase"].as_str(),
-                        Some("partial_answer" | "final_answer")
-                    );
-                active.answer_items.insert(item_id.into(), is_answer);
-            }
-            Some("item/completed") => {
-                if let Some(active) = self.active.get_mut(&key) {
-                    if let Some(item_id) = params["item"]["id"].as_str() {
-                        active.answer_items.remove(item_id);
-                    }
-                }
-            }
-            Some("item/agentMessage/delta") => {
-                let Some(active) = self.active.get_mut(&key) else {
-                    return;
-                };
-                let Some(item_id) = params["itemId"].as_str() else {
-                    return;
-                };
-                if active.answer_items.get(item_id) != Some(&true) {
-                    return;
-                }
-                let Some(text) = params["delta"].as_str().filter(|text| !text.is_empty()) else {
-                    return;
-                };
-                let chunks = split_utf16(text);
-                if active.bytes.saturating_add(text.len()) > MAX_ANSWER_BYTES
-                    || self.backlog.len().saturating_add(chunks.len()) > MAX_BACKLOG
-                {
-                    // Stop advisory streaming on overflow; the durable DM
-                    // remains the only complete answer source.
-                    self.active.remove(&key);
-                    return;
-                }
-                active.bytes += text.len();
-                for chunk in chunks {
-                    active.seq += 1;
-                    self.backlog.push_back(AnswerDelta {
-                        thread_id: key.0.clone(),
-                        turn_id: key.1.clone(),
-                        message_id: active.message_id.clone(),
-                        request_id: active.request_id.clone(),
-                        seq: active.seq,
-                        text: chunk.into(),
-                    });
-                }
-            }
+        match method {
+            "item/started" => self.observe_item_started(key, params),
+            "item/completed" => self.observe_item_completed(&key, params),
+            "item/agentMessage/delta" => self.observe_delta(key, params),
             _ => {}
+        }
+    }
+
+    fn observe_lifecycle(&mut self, method: &str, params: &Value) -> bool {
+        match method {
+            "thread/status/changed"
+                if matches!(
+                    params["status"]["type"].as_str(),
+                    Some("idle" | "notLoaded" | "systemError")
+                ) =>
+            {
+                self.forget_thread(&params["threadId"]);
+                true
+            }
+            "thread/closed" | "thread/archived" => {
+                self.forget_thread(&params["threadId"]);
+                true
+            }
+            "turn/completed" => {
+                if let (Some(thread), Some(turn)) = (
+                    uuid_value(&params["threadId"]),
+                    uuid_value(&params["turn"]["id"]),
+                ) {
+                    self.active.remove(&(thread, turn));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn forget_thread(&mut self, thread_value: &Value) {
+        if let Some(thread) = uuid_value(thread_value) {
+            self.active.retain(|(candidate, _), _| candidate != &thread);
+        }
+    }
+
+    fn observe_item_started(&mut self, key: (String, String), params: &Value) {
+        let Some(active) = self.active.get_mut(&key) else {
+            return;
+        };
+        let item = &params["item"];
+        let Some(item_id) = item["id"].as_str().filter(|id| plain_id(id)) else {
+            return;
+        };
+        if !active.answer_items.contains_key(item_id)
+            && active.answer_items.len() >= MAX_ITEMS_PER_TURN
+        {
+            self.active.remove(&key);
+            return;
+        }
+        let is_answer = item["type"] == "agentMessage"
+            && matches!(
+                item["phase"].as_str(),
+                Some("partial_answer" | "final_answer")
+            );
+        active.answer_items.insert(item_id.into(), is_answer);
+    }
+
+    fn observe_item_completed(&mut self, key: &(String, String), params: &Value) {
+        if let Some(active) = self.active.get_mut(key) {
+            if let Some(item_id) = params["item"]["id"].as_str() {
+                active.answer_items.remove(item_id);
+            }
+        }
+    }
+
+    fn observe_delta(&mut self, key: (String, String), params: &Value) {
+        let Some(active) = self.active.get_mut(&key) else {
+            return;
+        };
+        let Some(item_id) = params["itemId"].as_str() else {
+            return;
+        };
+        if active.answer_items.get(item_id) != Some(&true) {
+            return;
+        }
+        let Some(text) = params["delta"].as_str().filter(|text| !text.is_empty()) else {
+            return;
+        };
+        let chunks = split_utf16(text);
+        if active.bytes.saturating_add(text.len()) > MAX_ANSWER_BYTES
+            || self.backlog.len().saturating_add(chunks.len()) > MAX_BACKLOG
+        {
+            // Stop advisory streaming on overflow; the durable DM
+            // remains the only complete answer source.
+            self.active.remove(&key);
+            return;
+        }
+        active.bytes += text.len();
+        for chunk in chunks {
+            active.seq += 1;
+            self.backlog.push_back(AnswerDelta {
+                thread_id: key.0.clone(),
+                turn_id: key.1.clone(),
+                message_id: active.message_id.clone(),
+                request_id: active.request_id.clone(),
+                seq: active.seq,
+                text: chunk.into(),
+            });
         }
     }
 
