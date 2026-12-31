@@ -5,6 +5,7 @@ use super::*;
 use crate::relay::harness::reports::{Reports, Samples};
 use crate::relay::harness::sessions::display_order as partition_order;
 use crate::relay::sessions::SessionPartition;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{LockResult, Mutex, MutexGuard};
 use std::time::Duration;
@@ -12,7 +13,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant as Deadline;
 
 /// How long `discovering` may wait for the slowest provider.
-const FIRST_PASS_LIMIT: Duration = Duration::from_secs(15);
+pub(super) const FIRST_PASS_LIMIT: Duration = Duration::from_secs(15);
 
 /// Completed provider rows, for the core's lifetime. Reads are answered from
 /// them; only the watch's own cadence runs discovery.
@@ -22,10 +23,29 @@ pub(crate) struct PresentationSnapshot {
     rows: Mutex<(u64, Vec<DiscoveredSession>)>,
     /// The first pass over every provider is still running.
     pub(super) discovering: std::sync::atomic::AtomicBool,
+    /// The providers whose sessions are not in `rows` yet. Unlike
+    /// `discovering`, no time limit clears one: a missing row says nothing of
+    /// a session whose provider is here.
+    awaited: Mutex<HashSet<SessionPartition>>,
 }
 impl PresentationSnapshot {
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, (u64, Vec<DiscoveredSession>)>> {
         self.rows.lock()
+    }
+
+    /// Starts the first pass over `partitions`.
+    pub(super) fn begin(&self, partitions: Vec<SessionPartition>) {
+        *self.awaited.lock().unwrap_or_else(|e| e.into_inner()) = partitions.into_iter().collect();
+        self.discovering.store(true, SeqCst);
+    }
+
+    /// The providers still to report. Read before the rows: they hold the
+    /// sessions of every provider not in it.
+    pub(super) fn awaited(&self) -> HashSet<SessionPartition> {
+        self.awaited
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -240,6 +260,18 @@ fn publish(
         snapshot
             .1
             .sort_by_key(|row| partition_order(SessionPartition::for_target(&row.target)));
+    }
+    // Only an answer now in the rows counts. An unavailable provider, or one
+    // whose answer a launch outdated, is asked again on the next pass.
+    let reported = verified
+        && partition.is_some_and(|partition| {
+            core.session_snapshot
+                .awaited
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&partition)
+        });
+    if changed || reported {
         core.hub.invalidated(Listing::Sessions);
     }
     let partition = partition?;

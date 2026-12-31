@@ -107,6 +107,22 @@ fn timestamp_only_updates_keep_the_current_presentation_and_order() {
     assert_eq!(core.session_snapshot.lock().unwrap().1, vec![claude, codex]);
 }
 
+#[test]
+fn a_provider_has_reported_only_once_its_answer_is_in_the_rows() {
+    let home = tempfile::tempdir().unwrap();
+    let core = core(home.path());
+    let awaited = || core.session_snapshot.awaited();
+    core.session_snapshot
+        .begin(vec![SessionPartition::Claude, SessionPartition::Codex]);
+    complete(&core, 0, None);
+    assert_eq!(awaited().len(), 2, "unavailable is no answer");
+    core.session_snapshot.lock().unwrap().0 = 1;
+    complete(&core, 0, Some(vec![]));
+    assert_eq!(awaited().len(), 2, "an outdated answer is not kept");
+    complete(&core, 1, Some(vec![]));
+    assert_eq!(awaited(), [SessionPartition::Codex].into());
+}
+
 /// A provider whose answer waits for the test.
 struct Held {
     asked: std::sync::atomic::AtomicBool,

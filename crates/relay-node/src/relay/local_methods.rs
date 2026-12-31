@@ -456,8 +456,7 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
 pub fn watch(core: Arc<Core>) -> impl std::future::Future<Output = ()> {
     // Set here, not when the task first runs: a client may ask before it does.
     core.session_snapshot
-        .discovering
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+        .begin(core.plugins.sessions.presentation_partitions());
     discovery::watch(core)
 }
 
