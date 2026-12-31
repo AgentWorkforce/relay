@@ -46,4 +46,26 @@ describe('CLI auth config', () => {
     // A successful login must be detected from the CLI's terminal output.
     expect(daytona.successPatterns.some((p) => p.test('Logged in as user@example.com'))).toBe(true);
   });
+
+  it('does not treat an SSH last-login banner as provider success', () => {
+    const banner = 'Last successful login: Mon Dec 7 12:00:00 2026 from 10.0.0.1';
+    for (const [name, config] of Object.entries(CLI_AUTH_CONFIG)) {
+      expect(
+        config.successPatterns.some((pattern) => pattern.test(banner)),
+        name
+      ).toBe(false);
+    }
+    expect(
+      CLI_AUTH_CONFIG.anthropic.successPatterns.some((pattern) => pattern.test('Login successful'))
+    ).toBe(true);
+    expect(
+      CLI_AUTH_CONFIG.anthropic.successPatterns.some((pattern) => pattern.test('Login was successful'))
+    ).toBe(true);
+    expect(
+      CLI_AUTH_CONFIG.copilot.successPatterns.some((pattern) => pattern.test('Authentication successful'))
+    ).toBe(true);
+    expect(
+      CLI_AUTH_CONFIG.copilot.successPatterns.some((pattern) => pattern.test('Authentication was successful'))
+    ).toBe(true);
+  });
 });

@@ -68,6 +68,7 @@
     "tar": "^8.2.0"
   },
   "optionalDependencies": {
+    "node-pty": "^1.1.0",
     "ssh2": "^1.17.0"
   },
   "devDependencies": {
