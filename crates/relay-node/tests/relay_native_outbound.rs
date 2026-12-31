@@ -11,12 +11,16 @@ use agent_relay_node::relay::store::{Destination, Reply};
 use agent_relay_node::relay::{outbound::VerifiedNativeSend, sessions::DiscoveredSession};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+type CheckHook = Box<dyn Fn(&Core, &mut DiscoveredSession) + Send + Sync>;
+
 struct Proof {
     session: DiscoveredSession,
     request: Map<String, Value>,
     key: String,
     checks: Arc<AtomicUsize>,
     refuse_at: usize,
+    /// Change the session or its registration at one specific authority check.
+    at_check: Option<(usize, CheckHook)>,
     /// Runs as authority is refused: what happened meanwhile.
     at_refusal: Option<Box<dyn Fn(&Core) + Send + Sync>>,
 }
@@ -27,10 +31,8 @@ impl VerifiedNativeSend for Proof {
         request: &Map<String, Value>,
         key: &str,
     ) -> Result<DiscoveredSession, OutboundError> {
-        if self.checks.fetch_add(1, Ordering::SeqCst) >= self.refuse_at
-            || request != &self.request
-            || key != self.key
-        {
+        let check = self.checks.fetch_add(1, Ordering::SeqCst);
+        if check >= self.refuse_at || request != &self.request || key != self.key {
             if let Some(meanwhile) = &self.at_refusal {
                 meanwhile(core);
             }
@@ -40,7 +42,13 @@ impl VerifiedNativeSend for Proof {
                 "Native call no longer current.",
             ));
         }
-        Ok(self.session.clone())
+        let mut session = self.session.clone();
+        if let Some((at, hook)) = &self.at_check {
+            if check == *at {
+                hook(core, &mut session);
+            }
+        }
+        Ok(session)
     }
 }
 fn proof(
@@ -57,6 +65,7 @@ fn proof(
             key: key.into(),
             checks: checks.clone(),
             refuse_at,
+            at_check: None,
             at_refusal: None,
         },
         checks,
@@ -255,6 +264,114 @@ fn queue_answer(h: &Harness, name: &str, peer: &str, claimed: Option<bool>) -> V
 
 fn answers(core: &Core) -> Vec<Reply> {
     core.store.read(|s| s.replies.clone().unwrap_or_default())
+}
+
+#[tokio::test]
+async fn native_proof_requires_a_live_initial_session() {
+    let h = Harness::start().await;
+    h.fake.seed_agent("peer", "agent", json!({}));
+    let chat = native(&h, CHAT, "native-a").await;
+    let before = queue_answer(&h, "native-a", "peer", None);
+    let request = json!({"to":"peer","text":"synthetic"});
+    let (mut proof, checks) = proof(&chat, &request, "key", usize::MAX);
+    // Only the initial check returns a non-live session; a later recheck
+    // would succeed if authorization were allowed to proceed.
+    proof.at_check = Some((0, Box::new(|_, session| session.live = false)));
+    let error = h
+        .outbound
+        .send_verified_native(proof, request.as_object().unwrap(), "key".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 409);
+    assert_eq!(error.code, "native_send_authority_changed");
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    assert_eq!(answers(&h.core), before, "nothing claimed");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn native_target_change_before_send_restores_claim() {
+    let h = Harness::start().await;
+    h.fake.seed_agent("peer", "agent", json!({}));
+    let chat = native(&h, CHAT, "native-a").await;
+    let other = native(&h, "cse_01BCDEFGHJKMNPQRSTVWXYZ02", "native-b").await;
+    let before = queue_answer(&h, "native-a", "peer", None);
+    let request = json!({"to":"peer","text":"synthetic"});
+    let (mut proof, checks) = proof(&chat, &request, "key", usize::MAX);
+    // The fifth check is after the claim and before dispatch. The other
+    // session is also live, so this exercises target equality alone.
+    proof.at_check = Some((
+        4,
+        Box::new(move |core, session| {
+            assert_eq!(answers(core)[0].claimed, Some(true), "claimed first");
+            session.target = other.target.clone();
+        }),
+    ));
+    let error = h
+        .outbound
+        .send_verified_native(proof, request.as_object().unwrap(), "key".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 409);
+    assert_eq!(error.code, "native_send_authority_changed");
+    assert_eq!(checks.load(Ordering::SeqCst), 5);
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    assert_eq!(
+        answers(&h.core),
+        before,
+        "the automatic answer is the fallback again"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn native_changed_registration_before_send_restores_claim() {
+    let h = Harness::start().await;
+    h.fake.seed_agent("peer", "agent", json!({}));
+    let chat = native(&h, CHAT, "native-a").await;
+    let before = queue_answer(&h, "native-a", "peer", None);
+    let request = json!({"to":"peer","text":"synthetic"});
+    let (mut proof, checks) = proof(&chat, &request, "key", usize::MAX);
+    // Simulate a fresh registration of the same live target after its
+    // original credential was captured and the answer was claimed.
+    proof.at_check = Some((
+        4,
+        Box::new(|core, _| {
+            assert_eq!(answers(core)[0].claimed, Some(true), "claimed first");
+            core.store
+                .update(|store| {
+                    let mut registration = store.registration_named("native-a").unwrap().clone();
+                    assert_ne!(registration.registered_at, "2026-11-06T01:00:00Z");
+                    registration.registered_at = "2026-11-06T01:00:00Z".into();
+                    store.update(registration);
+                })
+                .unwrap();
+            assert_eq!(
+                core.store.read(|store| store
+                    .credential_named("native-a")
+                    .unwrap()
+                    .0
+                    .registered_at),
+                "2026-11-06T01:00:00Z"
+            );
+        }),
+    ));
+    let error = h
+        .outbound
+        .send_verified_native(proof, request.as_object().unwrap(), "key".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 409);
+    assert_eq!(error.code, "native_send_authority_changed");
+    assert_eq!(checks.load(Ordering::SeqCst), 5);
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    assert_eq!(
+        answers(&h.core),
+        before,
+        "the automatic answer is the fallback again"
+    );
+    h.stop().await;
 }
 
 #[tokio::test]
