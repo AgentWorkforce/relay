@@ -41,6 +41,7 @@ function registerSandboxCommand(overrides: {
   materializeCloudRelayfileRepository?: ReturnType<typeof vi.fn>;
   ensureCloudFleetSandbox: ReturnType<typeof vi.fn>;
   warn?: ReturnType<typeof vi.fn>;
+  error?: ReturnType<typeof vi.fn>;
   remove?: ReturnType<typeof vi.fn>;
   placement?: ReturnType<typeof vi.fn>;
   attachCloudFleetSandboxRelayfile?: ReturnType<typeof vi.fn>;
@@ -90,7 +91,7 @@ function registerSandboxCommand(overrides: {
       createWorkspaceRelay: createWorkspaceRelay as never,
       createWorkspace: vi.fn() as never,
       log: vi.fn(),
-      error: vi.fn(),
+      error: overrides.error ?? vi.fn(),
       exit: vi.fn(() => {
         throw new Error('__exit__');
       }) as never,
@@ -158,19 +159,21 @@ describe('fleet sandbox command regressions', () => {
       const projectRoot = temporaryDirectory('relay-resume-');
       const before = process.listeners(signal);
       const warn = vi.fn();
+      const error = vi.fn();
       const ensure = vi.fn(async (_input, options) => {
         options.onPreparationIdentity(REPLAY_SANDBOX_ID, true);
         const handler = process.listeners(signal).find((listener) => !before.includes(listener));
         expect(handler).toBeDefined();
         handler?.(signal);
         expect(process.listeners(signal)).toEqual(before);
-        options.signal.throwIfAborted();
+        throw new Error('The operation was aborted');
       });
       const program = registerSandboxCommand({
         projectRoot,
         resolveSandboxRepository: vi.fn(),
         ensureCloudFleetSandbox: ensure,
         warn,
+        error,
       });
       await expect(
         program.parseAsync(
@@ -190,7 +193,9 @@ describe('fleet sandbox command regressions', () => {
       ).rejects.toThrow('__exit__');
       expect(ensure).toHaveBeenCalledOnce();
       expect(ensure.mock.calls[0][1].signal.aborted).toBe(true);
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`--sandbox-id ${REPLAY_SANDBOX_ID}`));
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('--sandbox-id'));
+      expect(error).toHaveBeenCalledOnce();
+      expect(error).toHaveBeenCalledWith(expect.stringContaining(`--sandbox-id ${REPLAY_SANDBOX_ID}`));
       expect(process.listeners(signal)).toEqual(before);
     }
   );

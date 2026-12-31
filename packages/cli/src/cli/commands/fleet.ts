@@ -969,7 +969,6 @@ export function registerFleetCommands(
               const message = resumeId
                 ? `Sandbox preparation interrupted. Resume this command with --sandbox-id ${resumeId}.`
                 : 'Sandbox preparation interrupted before allocation. Re-run the same command to resume.';
-              deps.warn(message);
               shouldCleanupSandbox = false;
               controller.abort(new Error(message));
             };
@@ -1015,11 +1014,16 @@ export function registerFleetCommands(
                   );
                 },
               });
+            } catch (error) {
+              // The SDK command wrapper prints the error once. Preserve the
+              // resume ID even when the transport throws a generic AbortError.
               controller.signal.throwIfAborted();
+              throw error;
             } finally {
               process.off('SIGINT', interrupt);
               process.off('SIGTERM', interrupt);
             }
+            controller.signal.throwIfAborted();
           } else {
             sandbox = await deps.ensureCloudFleetSandbox(ensureInput);
           }
