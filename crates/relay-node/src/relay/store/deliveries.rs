@@ -1,4 +1,7 @@
-use super::{Store, PENDING_REFUSAL_MARKER, REFUSED_DELIVERY_MARKER, REMEMBERED_DELIVERIES};
+use super::{
+    Store, PENDING_REFUSAL_MARKER, REFUSED_DELIVERY_MARKER, REMEMBERED_DELIVERIES,
+    SETTLED_REFUSAL_MARKER,
+};
 use crate::relay::workspace::Secret;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -86,6 +89,22 @@ impl Store {
         self.in_doubt_delivery_ids
             .iter()
             .any(|id| id == delivery_id)
+    }
+
+    /// Confirmed HTTP settlement is per delivery, not inferred from an absent
+    /// pending row: older stores can hold several unjournaled refusals.
+    pub(crate) fn was_refusal_settled(&self, delivery_id: &str) -> bool {
+        self.injected_delivery_ids
+            .iter()
+            .any(|id| id.strip_prefix(SETTLED_REFUSAL_MARKER) == Some(delivery_id))
+    }
+
+    pub(super) fn settled_refusal_ids(&self) -> HashSet<String> {
+        self.injected_delivery_ids
+            .iter()
+            .filter_map(|id| id.strip_prefix(SETTLED_REFUSAL_MARKER))
+            .map(str::to_owned)
+            .collect()
     }
 
     pub fn was_refused(&self, delivery_id: &str) -> bool {
@@ -182,10 +201,13 @@ impl Store {
         );
     }
 
-    /// Rehydrate only when an older writer omitted the new journal.
-    /// Explicit Some(empty) remains authoritative after confirmed settlement.
+    /// Rehydrate pending rows only when an older writer omitted the journal.
+    /// An explicit empty journal does not restore old rows; per-delivery
+    /// confirmation markers independently prevent settled work reappearing.
     pub(super) fn restore_pending_refusals(&mut self) {
-        if self.pending_refusal_settlements.is_some() {
+        let settled = self.settled_refusal_ids();
+        if let Some(pending) = &mut self.pending_refusal_settlements {
+            pending.retain(|entry| !settled.contains(&entry.delivery_id));
             return;
         }
         let mut seen = HashSet::new();
@@ -194,7 +216,7 @@ impl Store {
             .iter()
             .filter_map(|id| id.strip_prefix(PENDING_REFUSAL_MARKER))
             .filter_map(|id| serde_json::from_str::<PendingRefusal>(id).ok())
-            .filter(|p| seen.insert(p.delivery_id.clone()))
+            .filter(|p| !settled.contains(&p.delivery_id) && seen.insert(p.delivery_id.clone()))
             .collect();
         if !pending.is_empty() {
             self.pending_refusal_settlements = Some(pending);
@@ -236,6 +258,17 @@ impl Store {
         self.trim_injected_history();
     }
 
+    /// Only the caller that received a successful non-retryable HTTP
+    /// settlement records confirmation. Credential retirement is not one.
+    pub(crate) fn confirm_refusal_settlement(&mut self, delivery_id: &str) {
+        if self.was_refused(delivery_id) && !self.was_refusal_settled(delivery_id) {
+            self.record_refused(delivery_id);
+            self.injected_delivery_ids
+                .push(format!("{SETTLED_REFUSAL_MARKER}{delivery_id}"));
+        }
+        self.settle_refusal(delivery_id);
+    }
+
     pub fn settle_refusal(&mut self, delivery_id: &str) {
         self.pending_refusal_settlements
             .get_or_insert_with(Vec::new)
@@ -252,3 +285,7 @@ fn remember(list: &mut Vec<String>, id: &str) {
         list.drain(..list.len() - REMEMBERED_DELIVERIES);
     }
 }
+
+#[cfg(test)]
+#[path = "deliveries/refusal_settlement_tests.rs"]
+mod refusal_settlement_tests;

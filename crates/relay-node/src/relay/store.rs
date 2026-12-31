@@ -109,6 +109,7 @@ pub const REMEMBERED_DELIVERIES: usize = 1_000;
 // Legacy store writers retain the established injectedDeliveryIDs strings.
 const REFUSED_DELIVERY_MARKER: &str = "local-refusal:v1:";
 const PENDING_REFUSAL_MARKER: &str = "local-pending-refusal:v1:";
+const SETTLED_REFUSAL_MARKER: &str = "local-settled-refusal:v1:";
 
 /// How many archived agents the store keeps a record of.
 pub const ARCHIVED_SESSIONS_KEPT: usize = 50;
@@ -486,8 +487,12 @@ impl fmt::Debug for Store {
 
 impl Store {
     /// Independent windows: 1,000 ordinary injections and 1,000 refusals
-    /// (two compatibility entries each), plus every unsettled refusal.
+    /// (up to three compatibility entries each), plus every unsettled refusal.
     pub(super) fn trim_injected_history(&mut self) {
+        let settled = self.settled_refusal_ids();
+        if let Some(pending) = &mut self.pending_refusal_settlements {
+            pending.retain(|entry| !settled.contains(&entry.delivery_id));
+        }
         if self.refused_delivery_ids.is_empty()
             && self
                 .pending_refusal_settlements
@@ -495,7 +500,9 @@ impl Store {
                 .unwrap_or_default()
                 .is_empty()
             && !self.injected_delivery_ids.iter().any(|id| {
-                id.starts_with(REFUSED_DELIVERY_MARKER) || id.starts_with(PENDING_REFUSAL_MARKER)
+                id.starts_with(REFUSED_DELIVERY_MARKER)
+                    || id.starts_with(PENDING_REFUSAL_MARKER)
+                    || id.starts_with(SETTLED_REFUSAL_MARKER)
             })
         {
             if self.injected_delivery_ids.len() > REMEMBERED_DELIVERIES {
@@ -548,6 +555,7 @@ impl Store {
             .filter(|id| {
                 !id.starts_with(REFUSED_DELIVERY_MARKER)
                     && !id.starts_with(PENDING_REFUSAL_MARKER)
+                    && !id.starts_with(SETTLED_REFUSAL_MARKER)
                     && !seen.contains(*id)
             })
             .cloned()
@@ -558,6 +566,9 @@ impl Store {
         for id in refusals {
             ordinary.push(id.clone());
             ordinary.push(format!("{REFUSED_DELIVERY_MARKER}{id}"));
+            if settled.contains(&id) {
+                ordinary.push(format!("{SETTLED_REFUSAL_MARKER}{id}"));
+            }
         }
         for pending in self
             .pending_refusal_settlements
