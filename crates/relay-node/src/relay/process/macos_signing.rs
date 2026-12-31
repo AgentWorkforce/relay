@@ -1,7 +1,7 @@
 //! macOS code-signature checks for the process table, cached per file.
 
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One file's identity: replacing or changing the file changes it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -264,31 +264,84 @@ fn trusted_bundle(bundle: &Path, signer: &str, identifier: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Seal([u8; 32]);
 
+/// What a seal records of one entry, never following a link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp([u64; 4], [i64; 4]);
+
+impl Stamp {
+    fn of(m: &std::fs::Metadata) -> Self {
+        Self(
+            [m.dev(), m.ino(), u64::from(m.mode()), m.size()],
+            [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()],
+        )
+    }
+}
+
+/// A sealed bundle with every entry the seal covers, the bundle's own folder
+/// included.
+struct Sealed {
+    seal: Seal,
+    entries: Vec<(PathBuf, Stamp)>,
+}
+
+impl Sealed {
+    /// Whether a new walk would give this seal again. Adding, removing or
+    /// renaming an entry changes the folder that holds it, and every folder
+    /// is an entry here, so entries that all stand as recorded are all there
+    /// is. Unlike the walk, this opens no folder.
+    fn holds(&self) -> bool {
+        // The first entry is the bundle itself, which the walk follows a
+        // link to; no other entry is followed.
+        self.entries
+            .iter()
+            .enumerate()
+            .all(|(index, (path, stamp))| {
+                let now = match index {
+                    0 => std::fs::metadata(path),
+                    _ => std::fs::symlink_metadata(path),
+                };
+                now.is_ok_and(|m| Stamp::of(&m) == *stamp)
+            })
+    }
+}
+
 /// More entries than any app bundle holds. A folder past it has no seal, and
 /// its signature is verified every time.
 const SEAL_ENTRIES: usize = 200_000;
 
-/// The seal of `bundle`, or none when any of it cannot be read. Links are
-/// recorded, never followed, so the walk stays inside the bundle.
+#[cfg(test)]
 fn seal(bundle: &Path) -> Option<Seal> {
+    walk(bundle).map(|sealed| sealed.seal)
+}
+
+/// The seal of `bundle` with its entries, or none when any of it cannot be
+/// read. Links are recorded, never followed, so the walk stays inside the
+/// bundle.
+fn walk(bundle: &Path) -> Option<Sealed> {
     use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
     let mut digest = Sha256::new();
-    let mut record = |name: &[u8], m: &std::fs::Metadata| {
+    let mut entries = Vec::new();
+    let mut record = |path: PathBuf, m: &std::fs::Metadata| {
+        let name = path.strip_prefix(bundle).ok()?.as_os_str().as_bytes();
+        let stamp = Stamp::of(m);
         digest.update((name.len() as u64).to_le_bytes());
         digest.update(name);
-        for field in [m.dev(), m.ino(), u64::from(m.mode()), m.size()] {
+        for field in stamp.0 {
             digest.update(field.to_le_bytes());
         }
-        for field in [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()] {
+        for field in stamp.1 {
             digest.update(field.to_le_bytes());
         }
+        entries.push((path, stamp));
+        Some(())
     };
     let root = std::fs::metadata(bundle).ok()?;
     if !root.is_dir() {
         return None;
     }
-    record(b"", &root);
-    let mut entries = 0;
+    record(bundle.to_path_buf(), &root)?;
+    let mut count = 0;
     let mut folders = vec![bundle.to_path_buf()];
     while let Some(folder) = folders.pop() {
         let mut found = std::fs::read_dir(&folder)
@@ -298,33 +351,61 @@ fn seal(bundle: &Path) -> Option<Seal> {
             .ok()?;
         // The order a folder lists its entries in is not part of its state.
         found.sort();
-        entries += found.len();
-        if entries > SEAL_ENTRIES {
+        count += found.len();
+        if count > SEAL_ENTRIES {
             return None;
         }
         for path in found {
-            use std::os::unix::ffi::OsStrExt;
             let m = std::fs::symlink_metadata(&path).ok()?;
-            record(path.strip_prefix(bundle).ok()?.as_os_str().as_bytes(), &m);
             if m.is_dir() {
-                folders.push(path);
+                folders.push(path.clone());
             }
+            record(path, &m)?;
         }
     }
-    Some(Seal(digest.finalize().into()))
+    Some(Sealed {
+        seal: Seal(digest.finalize().into()),
+        entries,
+    })
 }
 
 /// Verifying a whole bundle hashes every file in it: about 0.3 seconds for an
 /// app of a few hundred megabytes. Its verdict is kept while the bundle's
 /// files stay as they were (`Seal`), and for no longer than a single file's.
+///
+/// Sealing a bundle opens every folder in it, which is most of what a seal
+/// costs, and a caller asks several times a second. So the last walk of each
+/// bundle is kept, and its seal is given again while its entries hold.
 #[derive(Default)]
-struct BundleCache(super::signature_cache::Cache<Seal>);
+struct BundleCache {
+    verdicts: super::signature_cache::Cache<Seal>,
+    walks: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Sealed>>>,
+}
 
 impl BundleCache {
     fn trusted(&self, bundle: &Path, verify: impl Fn(&Path) -> bool) -> bool {
-        self.0.trusted(bundle, seal, &verify)
+        self.verdicts.trusted(bundle, |bundle| self.seal(bundle), &verify)
             // A bundle that cannot be sealed is verified each time, as before.
-            || (seal(bundle).is_none() && verify(bundle))
+            || (self.seal(bundle).is_none() && verify(bundle))
+    }
+
+    fn seal(&self, bundle: &Path) -> Option<Seal> {
+        let walks = || self.walks.lock().unwrap_or_else(|p| p.into_inner());
+        let last = walks().get(bundle).cloned();
+        if let Some(last) = last.filter(|last| last.holds()) {
+            return Some(last.seal);
+        }
+        match walk(bundle) {
+            Some(sealed) => {
+                let seal = sealed.seal;
+                walks().insert(bundle.to_path_buf(), sealed.into());
+                Some(seal)
+            }
+            None => {
+                walks().remove(bundle);
+                None
+            }
+        }
     }
 }
 
@@ -486,6 +567,48 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_walk_gives_the_seal_a_new_walk_would_after_any_change() {
+        let (temp, bundle) = fixture_bundle();
+        let cache = BundleCache::default();
+        let app = bundle.join("Contents/Resources/app");
+        let changes: [&dyn Fn(); 9] = [
+            &|| drop(std::fs::read(app.join("main.js")).unwrap()),
+            &|| std::fs::write(app.join("main.js"), b"evil").unwrap(),
+            &|| std::fs::write(app.join("added.js"), b"").unwrap(),
+            &|| std::fs::rename(app.join("added.js"), app.join("moved.js")).unwrap(),
+            &|| std::fs::remove_file(app.join("moved.js")).unwrap(),
+            &|| std::fs::create_dir(app.join("deep")).unwrap(),
+            &|| std::os::unix::fs::symlink("/etc", app.join("deep/link")).unwrap(),
+            &|| {
+                let mode = std::fs::Permissions::from_mode(0o700);
+                std::fs::set_permissions(app.join("deep"), mode).unwrap()
+            },
+            // The whole bundle replaced by another at the same path.
+            &|| {
+                std::fs::rename(&bundle, temp.path().join("previous.app")).unwrap();
+                std::fs::create_dir_all(&app).unwrap();
+                std::fs::write(app.join("main.js"), b"evil").unwrap();
+            },
+        ];
+        let mut seals = vec![cache.seal(&bundle).unwrap()];
+        for change in changes {
+            change();
+            let kept = cache.seal(&bundle).unwrap();
+            assert!(Some(kept) == seal(&bundle));
+            seals.push(kept);
+        }
+        // Only the read left the seal as it was.
+        assert!(seals[0] == seals[1]);
+        for (index, seal) in seals.iter().enumerate().skip(2) {
+            assert!(!seals[..index].contains(seal));
+        }
+
+        std::fs::remove_dir_all(&bundle).unwrap();
+        assert!(cache.seal(&bundle).is_none());
+        assert!(cache.walks.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_missing_or_unreadable_bundle_has_no_seal() {
         let (temp, bundle) = fixture_bundle();
         assert!(seal(&temp.path().join("Absent.app")).is_none());
@@ -560,6 +683,8 @@ mod tests {
         let kept = time(&|| cache.trusted_antigravity_bundle(bundle));
         eprintln!("verify {verified:?}, seal {sealed:?}, kept verdict {kept:?}");
         assert!(kept < verified / 5);
+        // A kept verdict rechecks the last walk, and opens no folder.
+        assert!(kept < sealed);
     }
 
     #[test]
