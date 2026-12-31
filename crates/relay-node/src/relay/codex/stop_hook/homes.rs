@@ -193,6 +193,8 @@ impl CodexStopHookSettings {
             state_dir: Some(state_dir),
             alias: self.alias.clone(),
             checked: AtomicBool::new(false),
+            mutation: Mutex::new(()),
+            startup_discovery: self.startup_discovery.clone(),
             owns_alias: false,
             others: None,
             mcp_server: self.mcp_server.clone(),

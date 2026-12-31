@@ -39,14 +39,16 @@
 
 #[cfg(test)]
 use serde_json::json;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 mod homes;
 mod inbox;
 mod install;
 mod rules;
+mod settings;
 pub(crate) mod trust;
 
 pub use homes::HomeHooks;
@@ -173,6 +175,22 @@ const BACKUP_SUFFIX: &str = ".relay-desktop-backup";
 /// the file once nothing else is in it.
 const CONFIG_CREATED: &str = "codex-config-created";
 
+/// Selects the CLI for disk trust and refreshes any matching live app-server.
+#[derive(Clone, Copy)]
+pub(crate) struct HookRuntime {
+    pub(crate) select_cli: fn(Option<&Path>) -> Option<PathBuf>,
+    pub(crate) refresh_live: fn(&Path, &str) -> Result<(), String>,
+}
+
+impl Default for HookRuntime {
+    fn default() -> Self {
+        Self {
+            select_cli: trust::codex_for_hooks,
+            refresh_live: trust::live::refresh,
+        }
+    }
+}
+
 /// Adds, trusts and removes the hook in a Codex home.
 pub struct CodexStopHookSettings {
     /// `~/.codex`.
@@ -196,6 +214,9 @@ pub struct CodexStopHookSettings {
     /// Whether the start-up refresh (or a change) has run, so a hook not
     /// yet trusted again is still reported as on until it has.
     checked: AtomicBool,
+    /// Serializes hook files, trust, readiness and the saved choice within this core.
+    mutation: Mutex<()>,
+    startup_discovery: Option<std::sync::Arc<std::sync::OnceLock<Option<PathBuf>>>>,
     /// Whether taking the hook out lets the probe's link go: only the
     /// default home's settings do, as another home's rules name the same
     /// link while the default home's hook is on (`homes`).
@@ -214,25 +235,66 @@ impl CodexStopHookSettings {
         codex: Option<PathBuf>,
         inbox: std::sync::Arc<StopHookInbox>,
     ) -> CodexStopHookSettings {
-        let untrust_codex = codex.clone();
+        Self::with_cli_lookup(
+            codex_home,
+            command,
+            move || codex.clone(),
+            inbox,
+            HookRuntime::default(),
+        )
+    }
+
+    pub(crate) fn with_cli_lookup(
+        codex_home: PathBuf,
+        command: String,
+        installed: impl Fn() -> Option<PathBuf> + Send + Sync + Clone + 'static,
+        inbox: std::sync::Arc<StopHookInbox>,
+        runtime: HookRuntime,
+    ) -> Self {
+        let select = move || (runtime.select_cli)(installed().as_deref());
+        let select_for_untrust = select.clone();
         CodexStopHookSettings {
             codex_home,
             command,
             mcp_server: crate::relay::hosted_mcp::MCP.into(),
             inbox,
             trust: std::sync::Arc::new(move |home, command| {
-                trust::with_app_server(home, command, codex.as_deref())
+                trust::with_app_server(home, command, select().as_deref())
             }),
-            live_refresh: std::sync::Arc::new(trust::live::refresh),
+            live_refresh: std::sync::Arc::new(runtime.refresh_live),
             untrust: std::sync::Arc::new(move |home, command, edit| {
-                trust::untrust_with_app_server(home, command, untrust_codex.as_deref(), edit)
+                trust::untrust_with_app_server(home, command, select_for_untrust().as_deref(), edit)
             }),
             sandbox: None,
             state_dir: None,
             alias: None,
             checked: AtomicBool::new(false),
+            mutation: Mutex::new(()),
+            startup_discovery: None,
             owns_alias: true,
             others: None,
+        }
+    }
+
+    pub(crate) fn with_startup_discovery(
+        mut self,
+        discovery: Option<std::sync::Arc<std::sync::OnceLock<Option<PathBuf>>>>,
+    ) -> Self {
+        self.startup_discovery = discovery;
+        self
+    }
+
+    fn discovery_pending(&self) -> bool {
+        self.startup_discovery
+            .as_ref()
+            .is_some_and(|probe| probe.get().is_none())
+    }
+
+    fn try_mutation(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.mutation.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }
 
@@ -352,6 +414,12 @@ impl CodexStopHookSettings {
     /// is installed and trusted again in each, and taken out of one it was
     /// put in that is no longer shared.
     pub fn refresh(&self) {
+        self.refresh_after(|| {});
+    }
+
+    fn refresh_after(&self, before_lock: impl FnOnce()) {
+        before_lock();
+        let _mutation = self.mutation.lock().unwrap_or_else(|err| err.into_inner());
         self.refresh_here();
         self.reconcile_other_homes(true);
     }
@@ -368,83 +436,7 @@ impl CodexStopHookSettings {
     }
 }
 
-impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
-    fn get(&self) -> Map<String, Value> {
-        let mut values = Map::new();
-        if self.applies() {
-            // On only while it works: an entry Codex does not trust never
-            // runs, so it reads as off and turning it on tries again.
-            let working = self.inbox.is_ready() || !self.checked.load(Ordering::SeqCst);
-            values.insert(SETTING.into(), Value::Bool(self.hook_enabled() && working));
-        } else if self.other_homes_apply() {
-            // No default home, but another shared one: the choice, while
-            // the hook works in one of them.
-            let working = self.other_homes_ready() || !self.checked.load(Ordering::SeqCst);
-            values.insert(SETTING.into(), Value::Bool(self.wanted() && working));
-        }
-        values
-    }
-
-    fn set(&self, key: &str, value: &Value) -> Option<Result<(), String>> {
-        if key != SETTING {
-            return None;
-        }
-        let Some(enabled) = value.as_bool() else {
-            return Some(Err(format!("{SETTING} must be true or false.")));
-        };
-        // With no default home, only the other shared homes take the hook.
-        let here = self.applies() || !self.other_homes_apply();
-        let outcome = if !here {
-            Ok(())
-        } else if enabled {
-            self.install()
-        } else {
-            self.remove()
-        };
-        // Off is kept even when taking the entries out failed; On only once
-        // the hook is in, so a failed install is not retried every tick.
-        if !enabled || outcome.is_ok() {
-            self.desired().save(enabled);
-        }
-        self.inbox.set_ready(here && enabled && outcome.is_ok());
-        self.checked.store(true, Ordering::SeqCst);
-        // Every other shared home follows the choice now in force.
-        self.reconcile_other_homes(true);
-        Some(outcome)
-    }
-
-    /// A hook this build has on that is no longer current for every event
-    /// (another build rewrote or took out one copy, or another process
-    /// took out every entry) is installed again; one turned off stays off.
-    /// Writes and trusts nothing while it is current or off, so it is cheap
-    /// enough for every rediscovery tick.
-    fn reclaim(&self) {
-        if self.applies() && self.wanted() && !self.current() {
-            self.refresh_here();
-        }
-        // A home shared since gets the hook; one unshared loses it.
-        self.reconcile_other_homes(false);
-    }
-
-    fn default_on(&self) -> Vec<&'static str> {
-        // A choice already made is not a default to apply. With no default
-        // home, a shared other home is where it would go.
-        let offered = if self.applies() {
-            !self.hook_enabled()
-        } else {
-            self.other_homes_apply()
-        };
-        if offered && self.desired().load().is_none() {
-            vec![SETTING]
-        } else {
-            Vec::new()
-        }
-    }
-}
-
-/// The program at the start of a hook command, quoted for the shell Codex
-/// runs it with: POSIX single quotes on Unix, double quotes for `cmd.exe`
-/// on Windows (a Windows path cannot contain a double quote).
+/// Shell quoting on Unix; Windows paths cannot contain a double quote.
 #[cfg(unix)]
 fn quoted_program(executable: &Path) -> String {
     crate::relay::outbound::shell_quote(&executable.to_string_lossy())
@@ -718,6 +710,129 @@ mod tests {
         }
         files.sort();
         files
+    }
+
+    #[test]
+    fn periodic_reclaim_does_not_wait_for_a_busy_hook_mutation() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        let (settings, _, _) = settings(home.path());
+        std::thread::scope(|scope| {
+            let held = settings.mutation.lock().unwrap();
+            let (done, finished) = std::sync::mpsc::channel();
+            let settings_ref = &settings;
+            let maintenance = scope.spawn(move || {
+                settings_ref.reclaim();
+                done.send(()).unwrap();
+            });
+            let progressed = finished.recv_timeout(std::time::Duration::from_secs(2));
+            drop(held);
+            maintenance.join().unwrap();
+            assert!(
+                progressed.is_ok(),
+                "busy hook work must not block periodic maintenance"
+            );
+        });
+    }
+
+    #[test]
+    fn off_while_discovery_is_pending_is_saved_and_late_refresh_keeps_it_off() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        let pending = std::sync::Arc::new(std::sync::OnceLock::new());
+        let (settings, trusted, inbox) = settings(home.path());
+        let settings = settings.with_state_dir(home.path().join("app-data"));
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+        let settings = settings
+            .with_startup_discovery(Some(pending.clone()))
+            .with_trust(|_, _| Err("fixture initial trust unavailable".into()));
+        settings.refresh();
+        assert!(
+            !inbox.is_ready(),
+            "pending is not evidence of runtime readiness"
+        );
+        assert_eq!(settings.get()[SETTING], json!(true));
+        assert!(settings.default_on().is_empty());
+        settings.reclaim();
+        use crate::relay::daemon::{Config, Core, Plugins};
+        use crate::relay::settings_policy::SettingsPolicy;
+        let settings = std::sync::Arc::new(settings);
+        let (core, _) = Core::with_plugins(
+            Config {
+                paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock"))
+                    .unwrap(),
+                home: home.path().into(),
+                app_data_dir: home.path().join("core-data"),
+                env: Default::default(),
+                version: "fixture".into(),
+                host_name: "test.local".into(),
+                rediscover_every: std::time::Duration::from_secs(3600),
+                push_timing: Default::default(),
+                delivery_timing: Default::default(),
+            },
+            Plugins {
+                settings: vec![settings.clone()],
+                ..Default::default()
+            },
+        );
+        // Exercise the real policy comparison/write path: false must differ
+        // from the pending On and be saved, not discarded as a no-op.
+        core.apply_settings_policy(Some(SettingsPolicy {
+            locked: serde_json::Map::from_iter([(SETTING.into(), json!(false))]),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(settings.desired().load(), Some(false));
+        assert_eq!(settings.get()[SETTING], json!(false));
+        pending.set(None).unwrap();
+        settings.refresh();
+        assert_eq!(settings.get()[SETTING], json!(false));
+        assert!(!home.path().join(".codex/hooks.json").exists());
+        assert!(!inbox.is_ready());
+        assert_eq!(trusted.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_refresh_overlapping_off_leaves_the_hook_off() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join(".codex");
+        std::fs::create_dir(&codex_home).unwrap();
+        let deadline = std::time::Duration::from_secs(5);
+        let (entered, removing) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        let (settings, trusted, inbox) = settings(home.path());
+        let settings = settings
+            .with_state_dir(home.path().join("app-data"))
+            .with_untrust(move |_, _, edit| {
+                entered.send(()).unwrap();
+                blocked.lock().unwrap().recv_timeout(deadline).unwrap();
+                edit()
+            });
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+
+        std::thread::scope(|scope| {
+            let off = scope.spawn(|| settings.set(SETTING, &json!(false)));
+            removing.recv_timeout(deadline).unwrap();
+            let (starting, started) = std::sync::mpsc::channel();
+            let settings_ref = &settings;
+            let refresh = scope.spawn(move || {
+                settings_ref.refresh_after(|| starting.send(()).unwrap());
+            });
+            let start = started.recv_timeout(deadline);
+            let off_holds_lock = settings.mutation.try_lock().is_err();
+            release.send(()).unwrap();
+            start.unwrap();
+            assert!(off_holds_lock);
+            assert_eq!(off.join().unwrap(), Some(Ok(())));
+            refresh.join().unwrap();
+        });
+
+        assert_eq!(settings.desired().load(), Some(false));
+        assert_eq!(settings.get()[SETTING], json!(false));
+        assert!(!codex_home.join("hooks.json").exists());
+        assert!(!inbox.is_ready());
+        assert_eq!(trusted.lock().unwrap().len(), 1);
     }
 
     // The relay init end-to-end run on 2026-10-29: --uninstall left an empty

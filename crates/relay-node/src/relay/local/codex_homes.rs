@@ -95,7 +95,7 @@ struct IndexState {
 /// with the same homes and socket by path or real path.
 fn same_config(left: &CodexConfig, right: &CodexConfig) -> bool {
     left == right
-        || (left.executable == right.executable
+        || (left.executable() == right.executable()
             && same_home(&left.home, &right.home)
             && same_home(&left.sqlite_home, &right.sqlite_home)
             && same_home(&left.ipc_socket, &right.ipc_socket))

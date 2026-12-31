@@ -112,6 +112,7 @@ pub(super) struct HookContext<'a> {
     pub(super) development: bool,
     pub(super) probe: &'a Path,
     pub(super) relay_send_socket: &'a Path,
+    pub(super) hook_runtime: codex::stop_hook::HookRuntime,
     pub(super) probe_alias: Arc<crate::relay::probe_alias::ProbeAlias>,
 }
 
@@ -128,17 +129,20 @@ pub(super) fn build_stop_hook_settings(
     } else {
         crate::relay::hook_program::stable(ctx.probe, &ctx.config.app_data_dir)
     };
+    let hook_codex = ctx.local.codex.clone();
     let stop_hook_settings = Arc::new(
-        codex::stop_hook::CodexStopHookSettings::new(
+        codex::stop_hook::CodexStopHookSettings::with_cli_lookup(
             ctx.local.codex.home.clone(),
             codex::stop_hook::CodexStopHookSettings::command_for_build(
                 &hook_program,
                 ctx.build,
                 ctx.relay_send_socket,
             ),
-            ctx.local.codex.executable.clone(),
+            move || hook_codex.executable().map(Path::to_path_buf),
             stop_hook_inbox,
+            ctx.hook_runtime,
         )
+        .with_startup_discovery(ctx.local.codex.startup_executable.clone())
         .with_mcp_server(crate::relay::hosted_mcp::server_for(ctx.config))
         .with_sandbox_rules(codex::stop_hook::SandboxRules {
             probe: ctx.probe.to_path_buf(),
@@ -151,9 +155,19 @@ pub(super) fn build_stop_hook_settings(
     );
     if !ctx.development {
         let stop_hook_settings = stop_hook_settings.clone();
+        let discovery = ctx.local.codex.startup_executable.clone();
         let _ = std::thread::Builder::new()
             .name("codex-stop-hook".into())
-            .spawn(move || stop_hook_settings.refresh());
+            .spawn(move || {
+                // Conductor's preferred bundled CLI may already be usable even
+                // while an unrelated generic CLI directory probe is stalled.
+                stop_hook_settings.refresh();
+                if let Some(probe) = discovery {
+                    let _ = probe.wait();
+                    // Every result, including None, can change the selection.
+                    stop_hook_settings.refresh();
+                }
+            });
     } else {
         stop_hook_settings.reconcile_probe_alias();
     }

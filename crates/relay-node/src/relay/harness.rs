@@ -223,6 +223,8 @@ pub struct HarnessContext {
     pub antigravity: Option<crate::relay::antigravity::AntigravityConfig>,
     /// The core's session socket for OpenCode's managed owner-inbox tools.
     pub opencode_owner_socket: Option<PathBuf>,
+    /// CLI discovery shared with the core plugins.
+    pub codex: Option<crate::relay::codex::CodexConfig>,
 }
 
 impl HarnessContext {
@@ -244,6 +246,7 @@ impl HarnessContext {
             systemd_run: crate::relay::spawn::launch::systemd_run(&lookup, &|path| path.exists()),
             antigravity: None,
             opencode_owner_socket: None,
+            codex: None,
         }
     }
 
@@ -276,6 +279,9 @@ impl HarnessContext {
 /// One harness. Facets are optional: a harness without one is known (its
 /// descriptor is published) but not offered for it.
 pub trait HarnessAdapter: Send + Sync {
+    /// Connects deferred availability to the core, without waiting for discovery.
+    fn attach(&self, _core: &std::sync::Arc<crate::relay::daemon::Core>) {}
+
     fn descriptor(&self) -> &'static Descriptor;
     /// Whether it is installed and usable here. Files and `PATH` only:
     /// whether it happens to be running must not change what is offered.

@@ -617,6 +617,7 @@ mod tests {
                 config: CodexConfig {
                     home,
                     sqlite_home,
+                    startup_executable: None,
                     executable: None,
                     ipc_socket: PathBuf::new(),
                 },

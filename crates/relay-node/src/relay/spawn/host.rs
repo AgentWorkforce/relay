@@ -174,6 +174,9 @@ impl Core {
     /// the workspace.
     pub async fn sync_spawn_node(&self) {
         let mut running = self.spawn_node.lock().await;
+        if self.stopping() {
+            return;
+        }
         // Read the desired state only after this reconciliation owns the
         // lock. A pass that snapshots an old workspace before waiting here
         // must not replace the node a newer pass just started.

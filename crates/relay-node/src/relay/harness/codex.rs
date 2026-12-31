@@ -103,7 +103,10 @@ pub struct CodexAdapter {
 impl CodexAdapter {
     pub fn new(cx: &HarnessContext) -> CodexAdapter {
         let env = |key: &str| cx.var(key);
-        let codex = CodexConfig::from_env(&env, &cx.home);
+        let codex = cx
+            .codex
+            .clone()
+            .unwrap_or_else(|| CodexConfig::for_startup(&env, &cx.home));
         let relay_home = crate::relay::workspace::relay_home(&env, &cx.home);
         let index = CodexHomeIndex::default();
         index.attach(
@@ -231,12 +234,16 @@ impl CodexAdapter {
 }
 
 impl HarnessAdapter for CodexAdapter {
+    fn attach(&self, core: &Arc<crate::relay::daemon::Core>) {
+        crate::relay::codex::startup_sync::attach(&self.codex, core);
+    }
+
     fn descriptor(&self) -> &'static Descriptor {
         &DESCRIPTOR
     }
 
     fn detect(&self) -> Installed {
-        match &self.codex.executable {
+        match self.codex.executable() {
             None => Installed::No,
             Some(_) if !codex_daemon_possible(&self.codex.home) => {
                 Installed::Unusable(CODEX_NO_DAEMON.into())
@@ -277,7 +284,7 @@ impl SpawnFacet for CodexAdapter {
     /// watched and shared, or whose sharing choice cannot be read
     /// (`CodexHomes::watched`), is not.
     fn spawnable_in(&self, account: &Path) -> bool {
-        self.codex.executable.is_some()
+        self.codex.executable().is_some()
             && self.shared_home(account).is_some_and(|(_, config)| {
                 codex_daemon_possible(&config.home) || codex_daemon_possible(&self.codex.home)
             })

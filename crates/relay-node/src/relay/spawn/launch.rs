@@ -129,6 +129,9 @@ impl LaunchError {
 /// Starts and watches spawned agents; the seam that keeps tests from
 /// running Codex or Claude.
 pub trait Spawner: Send + Sync {
+    /// Connects deferred local availability to its core without blocking startup.
+    fn attach(&self, _core: &std::sync::Arc<crate::relay::daemon::Core>) {}
+
     fn supports_effort(&self, _harness: HarnessId) -> bool {
         true
     }
@@ -343,6 +346,12 @@ use directory::directory_error;
 pub(super) use directory::{check_directory, DirectoryError};
 
 impl Spawner for RegistrySpawner {
+    fn attach(&self, core: &std::sync::Arc<crate::relay::daemon::Core>) {
+        for adapter in self.0.adapters() {
+            adapter.attach(core);
+        }
+    }
+
     fn supports_effort(&self, harness: HarnessId) -> bool {
         self.0
             .get(harness)
