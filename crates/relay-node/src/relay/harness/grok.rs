@@ -18,7 +18,7 @@
 
 mod credentials;
 mod diagnostics;
-mod fork;
+pub(crate) mod fork;
 mod idle;
 mod install;
 mod launch;

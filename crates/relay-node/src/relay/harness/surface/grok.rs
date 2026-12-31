@@ -38,6 +38,8 @@ pub(crate) struct GrokSurface {
     pub grok: GrokConfig,
     pub table: Arc<dyn ProcessTable>,
     pub uid: u32,
+    /// The user's home folder, whose `.grok` is Grok's default home.
+    pub user_home: PathBuf,
 }
 
 /// Grok's facet on `cx` (`Registration::surface`).
@@ -48,6 +50,7 @@ pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn SurfaceFacet> {
         grok,
         table: cx.table.clone(),
         uid: cx.uid,
+        user_home: cx.home.clone(),
     })
 }
 
@@ -67,12 +70,24 @@ impl SurfaceFacet for GrokSurface {
                 ..SurfacePlan::default()
             };
         }
-        let Some(cwd) = session.directory.filter(|d| Path::new(d).is_absolute()) else {
+        // Discovery's folder, else the one Grok's saved summary names: a
+        // closed session leaves discovery but keeps its summary.
+        let saved = || {
+            crate::relay::harness::grok::fork::saved_directory(&self.grok.home, id)
+                .and_then(|path| path.to_str().map(str::to_string))
+        };
+        let Some(cwd) = session
+            .directory
+            .filter(|d| Path::new(d).is_absolute())
+            .map(str::to_string)
+            .or_else(saved)
+        else {
             return SurfacePlan::refused(
                 SessionSurfaceReason::Unknown,
                 "Grok keeps sessions by folder, and Agent Relay does not know this one's.",
             );
         };
+        let cwd = cwd.as_str();
         let terminal = match record(&self.grok, cwd, id) {
             Record::Session => Route::Available(ResumeCommand {
                 argv: vec![
@@ -81,7 +96,7 @@ impl SurfaceFacet for GrokSurface {
                     id.clone(),
                 ],
                 directory: Some(PathBuf::from(cwd)),
-                env: home_env(&self.grok),
+                env: self.home_env(),
             }),
             Record::Subagent => Route::refused(
                 SessionSurfaceReason::NoResume,
@@ -103,15 +118,18 @@ impl SurfaceFacet for GrokSurface {
     }
 }
 
-/// `GROK_HOME`, when Grok's home is not the default `~/.grok`.
-fn home_env(config: &GrokConfig) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    if config.home.file_name().is_some_and(|n| n != ".grok") {
-        if let Some(home) = config.home.to_str() {
-            env.insert("GROK_HOME".to_string(), home.to_string());
+impl GrokSurface {
+    /// `GROK_HOME`, when Grok's home is not the default `~/.grok` (another
+    /// folder named `.grok` included).
+    fn home_env(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        if self.grok.home != self.user_home.join(".grok") {
+            if let Some(home) = self.grok.home.to_str() {
+                env.insert("GROK_HOME".to_string(), home.to_string());
+            }
         }
+        env
     }
-    env
 }
 
 /// What Grok's store records for `id` in `cwd`.
@@ -186,7 +204,6 @@ mod tests {
     fn a_recorded_session_resumes_and_a_subagent_does_not() {
         let (_home, config) = store(Some(summary(None)));
         assert_eq!(record(&config, CWD, ID), Record::Session);
-        assert_eq!(home_env(&config), BTreeMap::new());
         let (_home, config) = store(Some(summary(Some("subagent"))));
         assert_eq!(record(&config, CWD, ID), Record::Subagent);
     }
@@ -202,14 +219,60 @@ mod tests {
         assert_eq!(record(&config, CWD, ID), Record::Unreadable);
     }
 
+    fn facet(user_home: &Path, grok: GrokConfig) -> GrokSurface {
+        GrokSurface {
+            executable: Some(PathBuf::from("/opt/bin/grok")),
+            grok,
+            table: Arc::new(crate::relay::process::FakeProcesses::default()),
+            uid: 501,
+            user_home: user_home.to_path_buf(),
+        }
+    }
+
     #[test]
-    fn a_home_elsewhere_is_named_to_the_resumed_process() {
-        let config = GrokConfig {
-            home: PathBuf::from("/accounts/grok-work"),
+    fn a_home_other_than_the_default_is_named_to_the_resumed_process() {
+        let user = Path::new("/Users/example");
+        let named = |home: &str| {
+            facet(
+                user,
+                GrokConfig {
+                    home: PathBuf::from(home),
+                },
+            )
+            .home_env()
+            .get("GROK_HOME")
+            .cloned()
         };
+        assert_eq!(named("/Users/example/.grok"), None);
         assert_eq!(
-            home_env(&config).get("GROK_HOME").map(String::as_str),
+            named("/accounts/grok-work").as_deref(),
             Some("/accounts/grok-work")
         );
+        // Another folder named `.grok` is still not the default.
+        assert_eq!(
+            named("/accounts/work/.grok").as_deref(),
+            Some("/accounts/work/.grok")
+        );
+    }
+
+    #[test]
+    fn a_closed_session_resumes_in_the_folder_its_summary_saved() {
+        let (home, config) = store(Some(summary(None)));
+        let target = Target::new(SessionKind::Grok, ID);
+        let plan = facet(home.path(), config).plan(&SurfaceSession {
+            target: &target,
+            directory: None,
+            running: false,
+            discovered: false,
+            holder: None,
+            host: None,
+        });
+        match plan.terminal {
+            Some(Route::Available(command)) => {
+                assert_eq!(command.directory, Some(PathBuf::from(CWD)));
+                assert_eq!(command.env, BTreeMap::new());
+            }
+            other => panic!("expected a resume, got {other:?}"),
+        }
     }
 }

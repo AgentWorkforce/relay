@@ -33,9 +33,20 @@ pub(super) async fn surfaces(
             None,
         ));
     }
+    let cx = HarnessContext::system(
+        &core.config.env,
+        &core.config.home,
+        &core.config.app_data_dir,
+        core.plugins.processes.clone(),
+    );
     let discovered = discovered_sessions(core)
         .into_iter()
-        .filter(|s| s.target.kind.source() == source && s.target.id == session_id)
+        .filter(|s| s.target.kind.source() == source)
+        // The id as asked, or another id its harness gives the same session.
+        .filter(|s| {
+            s.target.id == session_id
+                || harness::names_session(&cx, &s.target, s.host.as_deref(), &session_id)
+        })
         // A dated report is no evidence of a session here.
         .find(|s| SessionPartition::for_target(&s.target) != SessionPartition::Reports);
     let registered = || {
@@ -66,12 +77,6 @@ pub(super) async fn surfaces(
     let focus = focus(core, &target, discovered.as_ref()).await;
     let row = discovered.clone();
     let spawner = core.plugins.spawner.clone();
-    let cx = HarnessContext::system(
-        &core.config.env,
-        &core.config.home,
-        &core.config.app_data_dir,
-        core.plugins.processes.clone(),
-    );
     let answer = tokio::task::spawn_blocking(move || {
         let session = session(&target, row.as_ref(), &focus);
         // Installed as spawning reports it: the adapters' own `detect()`.
@@ -109,6 +114,7 @@ fn session<'a>(
         target,
         directory: row.and_then(|r| r.directory.as_deref()),
         running: row.is_some_and(|r| r.live) || matches!(focus, Focus::Available { .. }),
+        discovered: row.is_some(),
         holder: row.and_then(|r| r.holder),
         host: row.and_then(|r| r.host.as_deref()),
     }

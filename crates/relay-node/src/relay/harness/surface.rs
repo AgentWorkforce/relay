@@ -37,6 +37,8 @@ pub struct SurfaceSession<'a> {
     pub directory: Option<&'a str>,
     /// Discovery found it running on this computer now.
     pub running: bool,
+    /// Discovery lists it now, running or not.
+    pub discovered: bool,
     /// What holds its transcript, where its harness says.
     pub holder: Option<SessionHolder>,
     /// The app hosting it when that is not the harness's own
@@ -113,6 +115,11 @@ pub trait SurfaceFacet: Send + Sync {
     fn handles(&self, target: &Target) -> bool;
     /// Where `session` can be reached.
     fn plan(&self, session: &SurfaceSession<'_>) -> SurfacePlan;
+    /// Whether `id` names the session discovery lists as `target` (hosted
+    /// by `host`): a harness that calls one session by two ids says so.
+    fn names(&self, target: &Target, _host: Option<&str>, id: &str) -> bool {
+        target.id == id
+    }
 }
 
 /// How a `BUILTINS` line names its surface facet (`Registration::surface`).
@@ -142,6 +149,10 @@ impl SurfaceFacet for Shared {
 
     fn plan(&self, session: &SurfaceSession<'_>) -> SurfacePlan {
         self.0.plan(session)
+    }
+
+    fn names(&self, target: &Target, host: Option<&str>, id: &str) -> bool {
+        self.0.names(target, host, id)
     }
 }
 
@@ -327,10 +338,15 @@ pub fn unknown(detail: &str) -> SessionSurfaces {
 }
 
 fn result(session: &SurfaceSession<'_>, surfaces: Vec<SessionSurface>) -> SessionSurfaces {
+    // A session its harness places elsewhere (Claude web, Devin Cloud) is
+    // not this computer's to call running or stopped.
+    let remote = surfaces
+        .iter()
+        .any(|surface| surface.reason == Some(SessionSurfaceReason::Remote));
     SessionSurfaces {
         surfaces,
-        running: Some(session.running),
-        holder: session.holder,
+        running: (!remote).then_some(session.running),
+        holder: session.holder.filter(|_| !remote),
     }
 }
 
@@ -396,6 +412,7 @@ mod tests {
             target,
             directory: Some("/work"),
             running,
+            discovered: false,
             holder: None,
             host: None,
         }
@@ -547,5 +564,29 @@ mod tests {
         assert_eq!(out.surfaces[0].reason, Some(SessionSurfaceReason::Remote));
         assert_eq!(out.surfaces[1].kind, SessionSurfaceKind::Web);
         assert!(out.surfaces[1].available);
+    }
+
+    #[test]
+    fn a_session_its_harness_places_elsewhere_is_not_called_running_here() {
+        let target = Target::new(SessionKind::ClaudeCloud, "session_01AbCdEfGhIjKlMn");
+        let remote = Refusal::new(SessionSurfaceReason::Remote, "Runs on claude.ai.");
+        let answer = Answer {
+            descriptor: None,
+            installed: None,
+            plan: SurfacePlan {
+                app: Some(Route::Unavailable(remote.clone())),
+                terminal: Some(Route::Unavailable(remote)),
+                web: Some(Route::Available("https://claude.ai/code/x".into())),
+            },
+        };
+        let out = surfaces(&session(&target, true), Some(answer), Focus::NotRunning);
+        assert_eq!(out.running, None);
+        assert_eq!(out.holder, None);
+        assert!(out
+            .surfaces
+            .iter()
+            .any(|s| s.kind == SessionSurfaceKind::Web && s.available));
+        let local = surfaces(&session(&target, true), None, Focus::NotRunning);
+        assert_eq!(local.running, Some(true));
     }
 }

@@ -33,6 +33,7 @@ enum Found {
     Archived,
     Missing,
     Unreadable,
+    Ambiguous,
 }
 
 /// Codex's facet: the default home and the other homes the core watches.
@@ -92,6 +93,13 @@ impl SurfaceFacet for CodexSurface {
                     "Agent Relay could not read Codex's thread catalog.",
                 )
             }
+            // As Codex discovery does: the id no longer names one thread.
+            Found::Ambiguous => {
+                return both(
+                    SessionSurfaceReason::Unknown,
+                    "This thread is in more than one Codex home, so Agent Relay cannot tell which one to resume.",
+                )
+            }
         };
         let mut env = BTreeMap::new();
         if let Some(home) = home.to_str() {
@@ -127,15 +135,19 @@ fn both(reason: SessionSurfaceReason, detail: &str) -> SurfacePlan {
     }
 }
 
-/// The shared home whose catalog holds `id`. An unarchived row anywhere
-/// wins; an unreadable catalog leaves the answer unknown rather than
-/// missing.
+/// The one shared home whose catalog holds `id` unarchived. Two such homes
+/// are ambiguous; an unreadable catalog leaves the answer unknown rather
+/// than missing.
 fn find(configs: &[(PathBuf, CodexConfig)], id: &str) -> Found {
     let mut archived = false;
     let mut unreadable = false;
+    let mut unarchived = Vec::new();
     for (home, config) in configs {
         match threads::contains_unarchived(config, id) {
-            Some(true) => return Found::Unarchived(home.clone()),
+            Some(true) => {
+                unarchived.push(home.clone());
+                continue;
+            }
             Some(false) => {}
             None => {
                 unreadable = true;
@@ -147,6 +159,11 @@ fn find(configs: &[(PathBuf, CodexConfig)], id: &str) -> Found {
             Some(false) => {}
             None => unreadable = true,
         }
+    }
+    match unarchived.len() {
+        0 => {}
+        1 => return Found::Unarchived(unarchived.remove(0)),
+        _ => return Found::Ambiguous,
     }
     if archived {
         Found::Archived
@@ -216,6 +233,17 @@ mod tests {
             find(&configs, ID),
             Found::Unarchived(two.path().to_path_buf())
         );
+    }
+
+    #[test]
+    fn a_thread_unarchived_in_two_homes_is_ambiguous() {
+        let (one, first) = catalog(&[(ID, 0)]);
+        let (two, second) = catalog(&[(ID, 0)]);
+        let configs = [
+            (one.path().to_path_buf(), first),
+            (two.path().to_path_buf(), second),
+        ];
+        assert_eq!(find(&configs, ID), Found::Ambiguous);
     }
 
     #[test]

@@ -33,6 +33,8 @@ use std::sync::Arc;
 pub(crate) struct ClaudeSurface {
     pub claude: ClaudeConfig,
     pub table: Arc<dyn ProcessTable>,
+    /// The user's home folder, whose `.claude` is Claude's default login.
+    pub user_home: PathBuf,
 }
 
 /// Claude's facet on `cx` (`Registration::surface`).
@@ -40,10 +42,21 @@ pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn SurfaceFacet> {
     Arc::new(ClaudeSurface {
         claude: ClaudeConfig::from_env(&|key| cx.var(key), &cx.home),
         table: cx.table.clone(),
+        user_home: cx.home.clone(),
     })
 }
 
 impl SurfaceFacet for ClaudeSurface {
+    /// claude.ai calls one web session `session_<body>` and `cse_<body>`;
+    /// only a web-backed row answers to both.
+    fn names(&self, target: &Target, host: Option<&str>, id: &str) -> bool {
+        use crate::relay::claude_web::{same_session, HOST};
+        target.id == id
+            || (target.kind == SessionKind::ClaudeCloud
+                && host == Some(HOST)
+                && same_session(&target.id) == same_session(id))
+    }
+
     fn handles(&self, target: &Target) -> bool {
         matches!(
             target.kind,
@@ -93,8 +106,14 @@ impl SurfaceFacet for ClaudeSurface {
         // Discovery's folder, else the one the transcript recorded.
         let recorded = transcript.as_ref().and_then(|(path, _)| recorded_cwd(path));
         let directory = session.directory.or(recorded.as_deref());
+        // The login whose `projects` holds the transcript, which may be
+        // another shared login than the core's own.
+        let login = transcript
+            .as_ref()
+            .and_then(|(path, _)| config_home(path))
+            .unwrap_or_else(|| self.claude.home.clone());
         let terminal = match directory.filter(|d| Path::new(d).is_absolute()) {
-            Some(directory) => Route::Available(self.resume_command(&target.id, directory)),
+            Some(directory) => Route::Available(self.resume_command(&target.id, directory, &login)),
             None => Route::refused(
                 SessionSurfaceReason::Unknown,
                 "Claude resumes a session only in its own folder, which Agent Relay does not know.",
@@ -150,11 +169,12 @@ impl ClaudeSurface {
         crate::relay::harness::claude::runtimes::desktop_id(&root, cli_id)
     }
 
-    fn resume_command(&self, id: &str, directory: &str) -> ResumeCommand {
+    fn resume_command(&self, id: &str, directory: &str, login: &Path) -> ResumeCommand {
         let mut env = BTreeMap::new();
-        // `~/.claude` is the default; a config folder elsewhere is named.
-        if self.claude.home.file_name().is_some_and(|n| n != ".claude") {
-            if let Some(home) = self.claude.home.to_str() {
+        // `~/.claude` is the default; any other login folder is named, as
+        // Claude keeps a named folder's sign-in apart from the default's.
+        if login != self.user_home.join(".claude") {
+            if let Some(home) = login.to_str() {
                 env.insert("CLAUDE_CONFIG_DIR".to_string(), home.to_string());
             }
         }
@@ -168,6 +188,13 @@ impl ClaudeSurface {
             env,
         }
     }
+}
+
+/// The login folder a transcript at `<login>/projects/<slug>/<id>.jsonl`
+/// belongs to.
+fn config_home(transcript: &Path) -> Option<PathBuf> {
+    let projects = transcript.parent()?.parent()?;
+    (projects.file_name()? == "projects").then(|| projects.parent().map(Path::to_path_buf))?
 }
 
 /// How much of a transcript's head is read for its folder.
@@ -232,6 +259,7 @@ mod tests {
         let adapter = ClaudeSurface {
             claude,
             table: Arc::new(FakeProcesses::default()),
+            user_home: home.path().to_path_buf(),
         };
         World {
             app_root: app.join("claude-code-sessions"),
@@ -269,6 +297,7 @@ mod tests {
             target,
             directory: Some("/work"),
             running,
+            discovered: false,
             holder: None,
             host,
         })
@@ -352,6 +381,7 @@ mod tests {
             target: &target,
             directory: None,
             running: false,
+            discovered: false,
             holder: None,
             host: None,
         });
@@ -378,6 +408,7 @@ mod tests {
             target: &target,
             directory: None,
             running: false,
+            discovered: false,
             holder: None,
             host: None,
         });
@@ -409,13 +440,39 @@ mod tests {
     }
 
     #[test]
-    fn a_config_folder_elsewhere_is_named_to_the_resumed_process() {
-        let mut world = world();
-        world.adapter.claude.home = PathBuf::from("/accounts/work-claude");
-        let command = world.adapter.resume_command(ID, "/work");
-        assert_eq!(
-            command.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
-            Some("/accounts/work-claude")
-        );
+    fn a_web_session_answers_to_both_of_its_ids() {
+        let world = world();
+        let web = Target::new(SessionKind::ClaudeCloud, "session_01AbCdEfGhIjKlMn");
+        let host = Some(crate::relay::claude_web::HOST);
+        assert!(world.adapter.names(&web, host, "cse_01AbCdEfGhIjKlMn"));
+        assert!(world.adapter.names(&web, host, "session_01AbCdEfGhIjKlMn"));
+        // An app chat that is not web-backed answers to its own id only.
+        assert!(!world.adapter.names(&web, None, "cse_01AbCdEfGhIjKlMn"));
+        assert!(!world.adapter.names(&web, host, "cse_01Other"));
+    }
+
+    #[test]
+    fn the_login_holding_the_transcript_is_named_to_the_resumed_process() {
+        let world = world();
+        // A second login's transcript names that login, even one whose
+        // folder is also called `.claude`.
+        for login in ["/accounts/work-claude", "/accounts/work/.claude"] {
+            let path = Path::new(login)
+                .join("projects")
+                .join("-work")
+                .join(format!("{ID}.jsonl"));
+            let login = config_home(&path).unwrap();
+            let command = world.adapter.resume_command(ID, "/work", &login);
+            assert_eq!(
+                command.env.get("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+                Some(login)
+            );
+        }
+        // The default login is left to Claude's own default.
+        let command = world
+            .adapter
+            .resume_command(ID, "/work", &world.claude_home);
+        assert_eq!(command.env.get("CLAUDE_CONFIG_DIR"), None);
+        assert_eq!(config_home(Path::new("/elsewhere/-work/x.jsonl")), None);
     }
 }
