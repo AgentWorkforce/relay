@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(core): restore managed Claude Chat MCP startup (#2619, kjgbot, 2026-12-31)
 - fix(relay-node): bind socket registration and credential lookup to one target (#2621, Rythamo8055, 2026-12-31)
 - fix(relay-node): stop re-verifying the Antigravity app&#39;s signature on every discovery pass (#2618, willwashburn, 2026-12-31)
 - fix(relay-node): preserve OpenCode 2 successful retries (#2606, N-NeelPatel, 2026-12-30)
