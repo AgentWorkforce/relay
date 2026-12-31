@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- test(relay-node): catch a send that does not wake the Connect inbox (#2608, khaliqgant, 2026-12-31)
 - test(relay-node): cover verified native send rechecks (#2613, saswattulo, 2026-12-31)
 - test(relay-node): scope codex&#95;stop escalation-off counter to its own turn (#2625, Rythamo8055, 2026-12-31)
 - ci(relay-node): run unit and integration tests as parallel jobs to finish under 10 minutes (#2615, willwashburn, 2026-12-31)
