@@ -174,6 +174,10 @@ async fn native_spawner_input_is_on_by_default_and_other_agents_keep_peer_delive
             "payload":{"type":"dm.received", "data":{"message":queued["message"]}}
         })),
     );
+    // The prior drain may still be unwinding after `relaycast_fail`; its
+    // `finish_drain_work` drops concurrent pushes whose ID was in that read.
+    // Request a drain so the re-queued row is always read and settled again.
+    h.core.request_drain("child");
     eventually("uncertain redelivery failed without a resend", || {
         delivered(&h.fake, &uncertain).as_deref() == Some("failed")
     })
