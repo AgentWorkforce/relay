@@ -510,15 +510,15 @@ pub fn surface_answer(
     })
 }
 
-/// Whether `id` names the discovered session `target` (hosted by `host`),
-/// as the surface facet of the harness that handles it says.
-pub fn names_session(cx: &HarnessContext, target: &Target, host: Option<&str>, id: &str) -> bool {
-    BUILTINS.iter().any(|entry| {
-        entry.surface.as_ref().is_some_and(|surfaces| {
-            let facet = surfaces.facet(cx);
-            facet.handles(target) && facet.names(target, host, id)
-        })
-    })
+/// Builds every harness's facet once. Blocking: building one may read the
+/// harness's install.
+pub fn surface_facets(cx: &HarnessContext) -> surface::Facets {
+    surface::Facets::new(
+        BUILTINS
+            .iter()
+            .filter_map(|entry| entry.surface.as_ref().map(|surfaces| surfaces.facet(cx)))
+            .collect(),
+    )
 }
 
 /// The adapters of a computer, in order.

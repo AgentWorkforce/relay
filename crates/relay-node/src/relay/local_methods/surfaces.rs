@@ -40,16 +40,31 @@ pub(super) async fn surfaces(
         &core.config.app_data_dir,
         core.plugins.processes.clone(),
     );
-    let discovered = discovered_sessions(core)
+    let rows: Vec<DiscoveredSession> = discovered_sessions(core)
         .into_iter()
         .filter(|s| s.target.kind.source() == source)
-        // The id as asked, or another id its harness gives the same session.
-        .filter(|s| {
-            s.target.id == session_id
-                || harness::names_session(&cx, &s.target, s.host.as_deref(), &session_id)
-        })
         // A dated report is no evidence of a session here.
-        .find(|s| SessionPartition::for_target(&s.target) != SessionPartition::Reports);
+        .filter(|s| SessionPartition::for_target(&s.target) != SessionPartition::Reports)
+        .collect();
+    let exact = rows.iter().position(|s| s.target.id == session_id);
+    let discovered = match exact {
+        Some(index) => Some(rows[index].clone()),
+        // Else another id its harness gives the same session, with the
+        // facets built once and off the async thread.
+        None if rows.is_empty() => None,
+        None => {
+            let cx = cx.clone();
+            let id = session_id.clone();
+            tokio::task::spawn_blocking(move || {
+                let facets = harness::surface_facets(&cx);
+                rows.into_iter()
+                    .find(|s| facets.names(&s.target, s.host.as_deref(), &id))
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+    };
     let registered = || {
         core.store.read(|store| {
             store

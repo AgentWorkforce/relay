@@ -139,6 +139,23 @@ impl Surfaces {
     }
 }
 
+/// Every harness's facet, built once for one request (`surface_facets`).
+pub struct Facets(Vec<std::sync::Arc<dyn SurfaceFacet>>);
+
+impl Facets {
+    pub(super) fn new(facets: Vec<std::sync::Arc<dyn SurfaceFacet>>) -> Facets {
+        Facets(facets)
+    }
+
+    /// Whether `id` names the discovered session `target` (hosted by
+    /// `host`), as the facet that handles it says.
+    pub fn names(&self, target: &Target, host: Option<&str>, id: &str) -> bool {
+        self.0
+            .iter()
+            .any(|facet| facet.handles(target) && facet.names(target, host, id))
+    }
+}
+
 /// A static facet behind the same handle as a built one.
 struct Shared(&'static dyn SurfaceFacet);
 
