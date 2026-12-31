@@ -31,7 +31,7 @@ impl Spawner for Available {
     fn available(&self) -> Vec<HarnessId> {
         let mut available = self.registry.available();
         if self.other {
-            available.push(HarnessId("claude"));
+            available.push(crate::relay::harness::claude::ID);
         }
         available
     }
