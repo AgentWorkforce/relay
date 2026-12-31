@@ -1,6 +1,6 @@
 {
   "name": "@agent-relay/core-bridge",
-  "version": "18.25.0",
+  "version": "18.27.0",
   "engines": {
     "node": ">=22.0.0"
   },
@@ -12,6 +12,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./install": {
+      "types": "./dist/install.d.ts",
+      "import": "./dist/install.js"
     },
     "./package.json": "./package.json"
   },

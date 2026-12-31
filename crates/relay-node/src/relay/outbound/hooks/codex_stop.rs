@@ -15,6 +15,7 @@
 //! next relayed message for the running turn.
 
 use super::{Outbound, OutboundError};
+#[cfg(test)]
 use crate::relay::sessions::DiscoveredSession;
 use crate::relay::store::{SessionKind, Target};
 use serde_json::{json, Map, Value};
@@ -45,6 +46,8 @@ const COMPACT_SOURCE: &str = "compact";
 
 /// How often that wait looks again.
 const JOIN_POLL: Duration = Duration::from_millis(250);
+
+mod session_start;
 
 #[cfg(test)]
 #[path = "codex_stop/affinity.rs"]
@@ -104,52 +107,156 @@ mod question_hook_tests {
     }
 }
 
+fn codex_thread_id(fields: &Map<String, Value>) -> Result<String, OutboundError> {
+    fields
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_lowercase)
+        .filter(|thread| crate::relay::store::is_uuid(thread))
+        .ok_or_else(|| {
+            OutboundError::new(
+                400,
+                "invalid_session_id",
+                "session_id must be a Codex thread id.",
+            )
+        })
+}
+
+fn codex_post_tool_answer(
+    inbox: &crate::relay::codex::stop_hook::StopHookInbox,
+    thread: &str,
+    event: crate::relay::codex::turn_hook::HookEvent,
+    guidance: Option<Value>,
+    identity: Option<(String, String, String)>,
+) -> Value {
+    let answer = inbox.turns().answer(thread, event);
+    let Some(guidance) = guidance else {
+        return answer;
+    };
+    let take = match identity.as_ref() {
+        Some((_, address, _)) => inbox.take_registered_identity(thread, address),
+        None => inbox.take_registration_guidance(thread),
+    };
+    if !take {
+        return answer;
+    }
+    let Some(text) = answer
+        .pointer("/hookSpecificOutput/additionalContext")
+        .and_then(Value::as_str)
+    else {
+        return guidance;
+    };
+    let mut combined = guidance;
+    if let Some(context) = combined.pointer_mut("/hookSpecificOutput/additionalContext") {
+        *context = json!(format!(
+            "{}\n\n{text}",
+            context.as_str().unwrap_or_default()
+        ));
+    }
+    combined
+}
+
+fn codex_stop_answer(
+    core: &crate::relay::daemon::Core,
+    injector: &dyn crate::relay::inject::Injector,
+    inbox: &crate::relay::codex::stop_hook::StopHookInbox,
+    thread: &str,
+    turn: &str,
+    event: crate::relay::codex::turn_hook::HookEvent,
+    stop_hook_active: bool,
+) -> Value {
+    let target = Target::new(SessionKind::Codex, thread.to_string());
+    let shown = !turn.is_empty() && !injector.relay_started_turn(&target, turn);
+    let conductor = inbox.answer(
+        thread,
+        stop_hook_active,
+        shown,
+        &|message_ref| injector.codex_recorded(&target, message_ref),
+        &|message_ref| injector.final_answer(&target, message_ref),
+    );
+    let answer = if conductor != json!({}) {
+        conductor
+    } else {
+        inbox.turns().answer(thread, event)
+    };
+    // The build's turn-end advisory (`TurnEndAdvisories`), once, on
+    // a Stop that is not already continuing from a stop hook's block
+    // and whose turn the person sees. The hook has no write
+    // callback, so it is acknowledged as the answer is built.
+    if stop_hook_active || !shown {
+        return answer;
+    }
+    let Some(advisory) = core.take_turn_end_advisory(&target) else {
+        return answer;
+    };
+    let merged = crate::relay::turn_end_advisories::merge_stop(answer.clone(), &advisory.text);
+    if merged != answer {
+        core.turn_end_advisory_shown(&target, &advisory.ids);
+    }
+    merged
+}
+
 impl Outbound {
-    /// Agent Relay's Codex hook (`codex::stop_hook`), from a Codex turn after
-    /// a tool call (PostToolUse) or as it ends (Stop): the next relayed
-    /// message waiting for that turn (`codex::turn_hook`), or at a stop for
-    /// that thread's Conductor chat, else a recap of those delivered while
-    /// the chat was idle, else `{}`. A hook must match the active turn in
-    /// the requested thread's rollout held by its trusted Codex writer. A
-    /// hook for a thread with nothing waiting is answered before the slower
-    /// check, so a tool call is not held up.
-    pub(super) async fn codex_stop_hook(
+    fn codex_registered_identity(&self, target: &Target) -> Option<(String, String, String)> {
+        self.core.store.read(|store| {
+            store.registration_for(target).map(|r| {
+                (
+                    r.display_name().to_string(),
+                    r.current_address(&self.core.machine_prefix),
+                    r.link_address(&self.core.machine_prefix),
+                )
+            })
+        })
+    }
+
+    fn codex_post_tool_guidance(
+        &self,
+        target: &Target,
+        identity: Option<&(String, String, String)>,
+        inbox: &crate::relay::codex::stop_hook::StopHookInbox,
+        server: &str,
+    ) -> Option<Value> {
+        if let Some((name, address, link_address)) = identity {
+            if !inbox.needs_registered_identity(&target.id, address) {
+                return None;
+            }
+            let commands = self.codex_socket_commands(target)?;
+            return Some(json!({"hookSpecificOutput":{"hookEventName":"PostToolUse",
+                "additionalContext": self.codex_identity_text(
+                    target, server, Some((name, address, link_address)), &commands)}}));
+        }
+        let eligible = inbox.is_ready()
+            && self.core.workspace().is_some()
+            && self.core.allows_self_registration()
+            && inbox.needs_registration_guidance(&target.id);
+        if !eligible {
+            return None;
+        }
+        self.core
+            .plugins
+            .relay_send
+            .as_ref()
+            .and_then(|send| joining_context(&send.socket, server))
+    }
+
+    async fn dispatch_codex_special_event(
         &self,
         pid: i32,
-        uid: u32,
+        thread: &str,
+        event_name: Option<&str>,
         fields: &Map<String, Value>,
-    ) -> Result<Value, OutboundError> {
-        use crate::relay::codex::turn_hook::HookEvent;
-        if uid != self.uid {
-            return Err(OutboundError::not_this_user());
-        }
-        let Some(default_inbox) = self.core.plugins.codex_stop_hook.clone() else {
-            return Ok(json!({}));
-        };
-        let inbox = self.codex_hook_inbox(default_inbox, fields)?;
-        let thread = fields
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(str::to_lowercase)
-            .filter(|thread| crate::relay::store::is_uuid(thread))
-            .ok_or_else(|| {
-                OutboundError::new(
-                    400,
-                    "invalid_session_id",
-                    "session_id must be a Codex thread id.",
-                )
-            })?;
-        let event_name = fields.get("hook_event_name").and_then(Value::as_str);
+        inbox: &std::sync::Arc<crate::relay::codex::stop_hook::StopHookInbox>,
+    ) -> Option<Result<Value, OutboundError>> {
         if event_name == Some("RelayIdentityReceipt") {
             let confirmed = fields
                 .get("receipt")
                 .and_then(Value::as_str)
-                .is_some_and(|receipt| inbox.acknowledge_startup_identity(&thread, pid, receipt));
-            return if confirmed {
+                .is_some_and(|receipt| inbox.acknowledge_startup_identity(thread, pid, receipt));
+            return Some(if confirmed {
                 Ok(json!({}))
             } else {
                 Err(OutboundError::not_a_session())
-            };
+            });
         }
         if event_name == Some(SESSION_START) {
             let cwd = fields
@@ -160,72 +267,51 @@ impl Outbound {
             let compacted = fields.get("source").and_then(Value::as_str) == Some(COMPACT_SOURCE);
             // The registration wait runs from here, the home proof included.
             let deadline = tokio::time::Instant::now() + JOIN_WAIT;
-            if !self.codex_hook_home_allows(&inbox, &thread, true).await {
-                return Err(OutboundError::not_a_session());
+            if !self.codex_hook_home_allows(inbox, thread, true).await {
+                return Some(Err(OutboundError::not_a_session()));
             }
-            return self
-                .codex_session_start(pid, thread, cwd, compacted, &inbox, deadline)
-                .await;
+            return Some(
+                self.codex_session_start(pid, thread.to_string(), cwd, compacted, inbox, deadline)
+                    .await,
+            );
         }
         if event_name == Some(crate::relay::codex::stop_hook::QUESTION_EVENT) {
             // The question's budget runs from here, the home proof included.
             let arrived = std::time::Instant::now();
-            if !self.codex_hook_home_allows(&inbox, &thread, false).await {
-                return Err(OutboundError::not_a_session());
+            if !self.codex_hook_home_allows(inbox, thread, false).await {
+                return Some(Err(OutboundError::not_a_session()));
             }
-            return self
-                .codex_question_hook_within(pid, thread, fields, QUESTION_BUDGET, arrived)
-                .await;
-        }
-        let Some(event) = HookEvent::named(event_name) else {
-            return Ok(json!({}));
-        };
-        let target = crate::relay::store::Target::new(SessionKind::Codex, thread.clone());
-        let automatic = self.core.store.read(|s| s.auto_activate == Some(true));
-        let identity = self.core.store.read(|s| {
-            s.registration_for(&target).map(|r| {
-                (
-                    r.display_name().to_string(),
-                    r.current_address(&self.core.machine_prefix),
-                    r.link_address(&self.core.machine_prefix),
+            return Some(
+                self.codex_question_hook_within(
+                    pid,
+                    thread.to_string(),
+                    fields,
+                    QUESTION_BUDGET,
+                    arrived,
                 )
-            })
-        });
+                .await,
+            );
+        }
+        None
+    }
+
+    async fn codex_turn_hook_answer(
+        &self,
+        pid: i32,
+        thread: String,
+        event: crate::relay::codex::turn_hook::HookEvent,
+        fields: &Map<String, Value>,
+        inbox: std::sync::Arc<crate::relay::codex::stop_hook::StopHookInbox>,
+    ) -> Result<Value, OutboundError> {
+        use crate::relay::codex::turn_hook::HookEvent;
+        let target = Target::new(SessionKind::Codex, thread.clone());
+        let automatic = self.core.store.read(|s| s.auto_activate == Some(true));
+        let identity = self.codex_registered_identity(&target);
         let refresh = automatic && identity.is_none() && inbox.needs_discovery_refresh(&thread);
         let server = crate::relay::hosted_mcp::server_for(&self.core.config);
-        let guidance = if event == HookEvent::PostToolUse {
-            identity
-                .as_ref()
-                .filter(|(_, address, _)| inbox.needs_registered_identity(&thread, address))
-                .and_then(|(name, address, link_address)| {
-                    let commands = self.codex_socket_commands(&target)?;
-                    Some(json!({"hookSpecificOutput":{"hookEventName":"PostToolUse",
-                    "additionalContext": self.codex_identity_text(
-                        &target, &server, Some((name, address, link_address)), &commands)}}))
-                })
-        } else {
-            None
-        };
-        let guidance = guidance.or_else(|| {
-            (event == HookEvent::PostToolUse
-                && identity.is_none()
-                && inbox.is_ready()
-                && self.core.workspace().is_some()
-                && self.core.allows_self_registration()
-                && self
-                    .core
-                    .store
-                    .read(|store| store.registration_for(&target).is_none())
-                && inbox.needs_registration_guidance(&thread))
-            .then(|| {
-                self.core
-                    .plugins
-                    .relay_send
-                    .as_ref()
-                    .and_then(|send| joining_context(&send.socket, &server))
-            })
-            .flatten()
-        });
+        let guidance = (event == HookEvent::PostToolUse)
+            .then(|| self.codex_post_tool_guidance(&target, identity.as_ref(), &inbox, &server))
+            .flatten();
         if event == HookEvent::PostToolUse
             && !inbox.turns().has_offered(&thread)
             && guidance.is_none()
@@ -257,72 +343,59 @@ impl Outbound {
             if refresh && inbox.take_discovery_refresh(&thread) {
                 core.request_codex_discovery();
             }
-            if event == HookEvent::PostToolUse {
-                let mut answer = inbox.turns().answer(&thread, event);
-                if let Some(guidance) = guidance {
-                    let take = match identity.as_ref() {
-                        Some((_, address, _)) => inbox.take_registered_identity(&thread, address),
-                        None => inbox.take_registration_guidance(&thread),
-                    };
-                    if take {
-                        if let Some(text) = answer
-                            .pointer("/hookSpecificOutput/additionalContext")
-                            .and_then(Value::as_str)
-                        {
-                            let mut combined = guidance;
-                            if let Some(context) =
-                                combined.pointer_mut("/hookSpecificOutput/additionalContext")
-                            {
-                                *context = json!(format!(
-                                    "{}\n\n{text}",
-                                    context.as_str().unwrap_or_default()
-                                ));
-                            }
-                            answer = combined;
-                        } else {
-                            answer = guidance;
-                        }
-                    }
-                }
-                return Ok(answer);
-            }
-            let target = crate::relay::store::Target::new(SessionKind::Codex, thread.clone());
-            let shown = !turn.is_empty() && !injector.relay_started_turn(&target, &turn);
-            let conductor = inbox.answer(
-                &thread,
-                stop_hook_active,
-                shown,
-                &|message_ref| injector.codex_recorded(&target, message_ref),
-                &|message_ref| injector.final_answer(&target, message_ref),
-            );
-            let answer = if conductor != json!({}) {
-                conductor
+            Ok(if event == HookEvent::PostToolUse {
+                codex_post_tool_answer(&inbox, &thread, event, guidance, identity)
             } else {
-                inbox.turns().answer(&thread, event)
-            };
-            // The build's turn-end advisory (`TurnEndAdvisories`), once, on
-            // a Stop that is not already continuing from a stop hook's block
-            // and whose turn the person sees. The hook has no write
-            // callback, so it is acknowledged as the answer is built.
-            if stop_hook_active || !shown {
-                return Ok(answer);
-            }
-            match core.take_turn_end_advisory(&target) {
-                Some(advisory) => {
-                    let merged = crate::relay::turn_end_advisories::merge_stop(
-                        answer.clone(),
-                        &advisory.text,
-                    );
-                    if merged != answer {
-                        core.turn_end_advisory_shown(&target, &advisory.ids);
-                    }
-                    Ok(merged)
-                }
-                None => Ok(answer),
-            }
+                codex_stop_answer(
+                    &core,
+                    &*injector,
+                    &inbox,
+                    &thread,
+                    &turn,
+                    event,
+                    stop_hook_active,
+                )
+            })
         })
         .await
         .unwrap_or_else(|_| Ok(json!({})))
+    }
+
+    /// Agent Relay's Codex hook (`codex::stop_hook`), from a Codex turn after
+    /// a tool call (PostToolUse) or as it ends (Stop): the next relayed
+    /// message waiting for that turn (`codex::turn_hook`), or at a stop for
+    /// that thread's Conductor chat, else a recap of those delivered while
+    /// the chat was idle, else `{}`. A hook must match the active turn in
+    /// the requested thread's rollout held by its trusted Codex writer. A
+    /// hook for a thread with nothing waiting is answered before the slower
+    /// check, so a tool call is not held up.
+    pub(super) async fn codex_stop_hook(
+        &self,
+        pid: i32,
+        uid: u32,
+        fields: &Map<String, Value>,
+    ) -> Result<Value, OutboundError> {
+        use crate::relay::codex::turn_hook::HookEvent;
+        if uid != self.uid {
+            return Err(OutboundError::not_this_user());
+        }
+        let Some(default_inbox) = self.core.plugins.codex_stop_hook.clone() else {
+            return Ok(json!({}));
+        };
+        let inbox = self.codex_hook_inbox(default_inbox, fields)?;
+        let thread = codex_thread_id(fields)?;
+        let event_name = fields.get("hook_event_name").and_then(Value::as_str);
+        if let Some(result) = self
+            .dispatch_codex_special_event(pid, &thread, event_name, fields, &inbox)
+            .await
+        {
+            return result;
+        }
+        let Some(event) = HookEvent::named(event_name) else {
+            return Ok(json!({}));
+        };
+        self.codex_turn_hook_answer(pid, thread, event, fields, inbox)
+            .await
     }
 
     /// Agent Relay's Codex hook at PreToolUse, which `hooks.json` runs for
@@ -397,162 +470,6 @@ impl Outbound {
             .escalate_codex_hook_question(&registration, tool, input, cwd)
             .await;
         Ok(question_hook_answer(reason.as_deref()))
-    }
-
-    /// Agent Relay's Codex hook at SessionStart: the session's Agent Relay
-    /// preamble as `additionalContext`, which Codex adds to the session once
-    /// as it starts (and again after a resume, clear or compaction, when the
-    /// earlier context is gone), never on every prompt. A verified chat
-    /// eligible for manual self-registration receives join guidance even when
-    /// automatic activation is off; the context does not register it. With
-    /// no turn id at SessionStart, only a trusted
-    /// Codex writer holding this thread alone can authorize its context.
-    ///
-    /// A session starts before the core's next pass would put it on the
-    /// relay, so for one that activation admits the pass runs now, and the
-    /// answer waits briefly for its name. `cwd` is the folder Codex names in
-    /// the hook's input, which activation checks when the directory does
-    /// not know the thread yet. Its waits for a registration end at
-    /// `deadline`, [`JOIN_WAIT`] after the request arrived. After a
-    /// compaction (`compacted`) the context also
-    /// restores how to reply (`hosted_mcp::codex_compaction_rule`).
-    async fn codex_session_start(
-        &self,
-        pid: i32,
-        thread: String,
-        cwd: Option<String>,
-        compacted: bool,
-        inbox: &crate::relay::codex::stop_hook::StopHookInbox,
-        deadline: tokio::time::Instant,
-    ) -> Result<Value, OutboundError> {
-        let directory = self.core.plugins.sessions.clone();
-        let trusted_host =
-            tokio::task::spawn_blocking(move || directory.trusted_codex_discovery_signal(pid))
-                .await
-                .unwrap_or(false);
-        if trusted_host {
-            self.core.request_codex_discovery();
-        }
-        let directory = self.core.plugins.sessions.clone();
-        let session = tokio::task::spawn_blocking(move || {
-            if !directory.holds_codex_thread(pid, &thread) {
-                return None;
-            }
-            let target = Target::new(SessionKind::Codex, thread);
-            // The session as the directory names it (its folder decides
-            // whether activation admits it), else the thread alone.
-            Some(match directory.caller(pid) {
-                Ok(session) if session.target == target && session.directory.is_some() => session,
-                _ => DiscoveredSession {
-                    target,
-                    title: "Codex session".into(),
-                    directory: cwd,
-                    updated_at_ms: None,
-                    host: None,
-                    live: true,
-                    holder: None,
-                },
-            })
-        })
-        .await
-        .ok()
-        .flatten();
-        // A multiplexing host can request discovery without proving which
-        // chat will receive this response. Return no identity or context.
-        let Some(session) = session else {
-            return if trusted_host {
-                Ok(json!({}))
-            } else {
-                Err(OutboundError::not_a_session())
-            };
-        };
-        let Some(commands) = self.codex_socket_commands(&session.target) else {
-            return Ok(json!({}));
-        };
-        // Its one current name, as `GET /whoami` and its sends use: the
-        // alias once the session renamed itself.
-        let registered = || {
-            self.core.store.read(|store| {
-                store.registration_for(&session.target).map(|r| {
-                    (
-                        r.display_name().to_string(),
-                        r.current_address(&self.core.machine_prefix),
-                        r.link_address(&self.core.machine_prefix),
-                    )
-                })
-            })
-        };
-        let mut identity = registered();
-        // Whether a spawn here started this session: if the wait for the
-        // spawn's registration ends first, it is pending, not absent.
-        let mut spawn_pending = false;
-        if identity.is_none() && self.core.spawning_targets().contains(&session.target) {
-            spawn_pending = true;
-            // A thread a spawn here started is that spawn's agent: it waits
-            // for the spawn's registration, never one of its own.
-            identity = tokio::time::timeout_at(
-                deadline,
-                self.core.saved_spawn_registration(&session.target),
-            )
-            .await
-            .ok()
-            .flatten()
-            .and(registered());
-        } else if identity.is_none() {
-            if !self.setup.auto_activates(&session).await {
-                if self.core.workspace().is_none()
-                    || !self.core.allows_self_registration()
-                    || !inbox.is_ready()
-                {
-                    return Ok(json!({}));
-                }
-            } else {
-                // The pass that puts it on the relay, now rather than at the
-                // next poll. It goes on by itself if the answer stops waiting.
-                let core = self.core.clone();
-                tokio::spawn(async move { core.activate_new_sessions().await });
-                while identity.is_none() && tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(JOIN_POLL).await;
-                    identity = registered();
-                }
-            }
-        }
-        let text = match identity.as_ref() {
-            // A spawned agent's registration pending: never the join advice
-            // of a chat that is not on the relay, which it cannot follow.
-            None if spawn_pending => crate::relay::hosted_mcp::codex_pending_preamble(&commands),
-            identity => self.codex_identity_text(
-                &session.target,
-                &crate::relay::hosted_mcp::server_for(&self.core.config),
-                identity.map(|(name, address, link_address)| {
-                    (name.as_str(), address.as_str(), link_address.as_str())
-                }),
-                &commands,
-            ),
-        };
-        // An agent spawned here keeps its socket commands: the MCP may
-        // refuse it as an unsynced chat. Any other chat is told the route
-        // its MCP access leaves it (`Core::relay_mcp_access`).
-        let text = crate::relay::hosted_mcp::with_codex_compaction_rule(
-            text,
-            compacted && !spawn_pending && !self.core.is_spawned(&session.target),
-            cfg!(windows),
-            self.core.relay_mcp_access(&session.target),
-            &crate::relay::hosted_mcp::server_for(&self.core.config),
-        );
-        let mut answer = json!({"hookSpecificOutput": {
-            "hookEventName": SESSION_START,
-            "additionalContext": text,
-        }});
-        // Only the helper's receipt acknowledgement spends the fallback.
-        // A timeout or unreadable reply must leave later tool hooks able
-        // to supply identity. Resume/compaction still gets fresh context.
-        answer["relayIdentityReceipt"] = json!(match identity.as_ref() {
-            Some((_, address, _)) =>
-                inbox.startup_identity_receipt(&session.target.id, address, pid),
-            None => inbox.startup_join_receipt(&session.target.id, pid),
-        });
-        Ok(answer)
     }
 
     /// The hook inbox of the Codex home a hook call names in `codex_home`

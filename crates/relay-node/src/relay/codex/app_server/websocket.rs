@@ -50,6 +50,14 @@ pub struct Decoder {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Malformed;
 
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("malformed WebSocket frame")
+    }
+}
+
+impl std::error::Error for Malformed {}
+
 impl Decoder {
     pub fn is_upgraded(&self) -> bool {
         self.upgraded

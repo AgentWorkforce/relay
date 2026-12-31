@@ -660,6 +660,9 @@ impl FakeRelaycast {
         for delivery in shared.world.deliveries.values_mut().flatten() {
             if delivery.item["id"] == id {
                 delivery.state = state.into();
+                // The queue serves the row itself: one put back in the queue
+                // after it settled must not still read as settled.
+                delivery.item["status"] = json!(state);
             }
         }
     }
@@ -2193,7 +2196,7 @@ async fn socket(stream: TcpStream, target: String, shared: Arc<Mutex<Shared>>) {
         tokio::select! {
             command = command_rx.recv() => match command {
                 Some(SocketCommand::Send(frame)) => {
-                    if socket.send(Message::Text(frame.to_string())).await.is_err() {
+                    if socket.send(Message::Text(frame.to_string().into())).await.is_err() {
                         return;
                     }
                 }
@@ -2241,7 +2244,7 @@ async fn socket(stream: TcpStream, target: String, shared: Arc<Mutex<Shared>>) {
                         )
                     };
                     if let Some(reply) = reply {
-                        if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
                             return;
                         }
                     }
@@ -2282,7 +2285,7 @@ async fn socket(stream: TcpStream, target: String, shared: Arc<Mutex<Shared>>) {
     }
 }
 
-fn close_frame(code: u16) -> tokio_tungstenite::tungstenite::protocol::CloseFrame<'static> {
+fn close_frame(code: u16) -> tokio_tungstenite::tungstenite::protocol::CloseFrame {
     tokio_tungstenite::tungstenite::protocol::CloseFrame {
         code: code.into(),
         reason: "".into(),

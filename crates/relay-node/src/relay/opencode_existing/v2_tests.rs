@@ -92,6 +92,20 @@ fn session_v2() -> Value {
 }
 
 #[test]
+fn observed_status_keeps_exact_active_entries_and_unknown_types() {
+    let rows = json!({"ses_exact":{"type":"running"},"ses_unknown":{"type":"future"}});
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/active",
+        200,
+        json!({"data":rows}),
+    )]);
+    let status = ask(&server, "GET", "/session/observed-status", None);
+    assert_eq!(status.status, 200);
+    assert_eq!(json_of(&status), rows);
+}
+
+#[test]
 fn running_sessions_read_as_busy_and_others_are_absent() {
     let server = Server::with(vec![(
         "GET",
@@ -439,8 +453,62 @@ fn the_transcript_reads_oldest_first_with_parents_and_step_finishes() {
 }
 
 #[test]
+fn a_successful_retry_is_the_turns_reply_not_the_failed_attempt() {
+    let retried = json!({"data": [
+        {"id": "msg_idle", "type": "idle", "outcome": "succeeded", "time": {"created": 4}},
+        {"id": "msg_retry", "type": "assistant", "time": {"created": 3, "completed": 3},
+         "finish": "stop", "content": [{"type": "text", "text": "retried successfully"}]},
+        {"id": "msg_failed", "type": "assistant", "time": {"created": 2, "completed": 2},
+         "error": {"name": "ProviderError", "data": {"message": "stream reset"}}, "content": []},
+        {"id": "msg_u", "type": "user", "text": "hello", "time": {"created": 1}},
+    ]});
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/ses_exact/message?order=desc&limit=200",
+        200,
+        retried,
+    )]);
+    let body = ask(&server, "GET", "/session/ses_exact/message", None).body;
+    let messages: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        crate::relay::harness::opencode::first_response(&body),
+        Ok(true)
+    );
+    assert_eq!(
+        super::super::completion(&body, "ses_exact", "msg_u"),
+        Some(Ok("opencode:msg_retry".into()))
+    );
+    assert_eq!(
+        OpenCodeInjector::answer_for_user(&messages, "ses_exact", "msg_u").as_deref(),
+        Some("retried successfully")
+    );
+}
+
+#[test]
+fn an_errored_attempt_without_an_idle_marker_is_still_pending() {
+    let pending = json!({"data": [
+        {"id": "msg_failed", "type": "assistant", "time": {"created": 2, "completed": 2},
+         "error": {"name": "ProviderError", "data": {"message": "stream reset"}}, "content": []},
+        {"id": "msg_u", "type": "user", "text": "hello", "time": {"created": 1}},
+    ]});
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/ses_exact/message?order=desc&limit=200",
+        200,
+        pending,
+    )]);
+    let body = ask(&server, "GET", "/session/ses_exact/message", None).body;
+    assert_eq!(
+        crate::relay::harness::opencode::first_response(&body),
+        Ok(false)
+    );
+    assert_eq!(super::super::completion(&body, "ses_exact", "msg_u"), None);
+}
+
+#[test]
 fn a_failed_first_reply_is_an_error_in_opencode_1s_shape() {
     let failed = json!({"data": [
+        {"id": "msg_idle", "type": "idle", "outcome": "failed", "time": {"created": 3}},
         {"id": "msg_a", "type": "assistant", "time": {"created": 2},
          "error": {"name": "ProviderError", "data": {"message": "no credits"}}, "content": []},
         {"id": "msg_u", "type": "user", "text": "hello", "time": {"created": 1}},
@@ -463,6 +531,81 @@ fn a_failed_first_reply_is_an_error_in_opencode_1s_shape() {
 }
 
 #[test]
+fn the_last_failed_attempt_is_reported_only_for_its_own_turn() {
+    let failed = json!({"data": [
+        {"id": "msg_idle2", "type": "idle", "outcome": "failed", "time": {"created": 7}},
+        {"id": "msg_last", "type": "assistant", "time": {"created": 6, "completed": 6},
+         "error": {"name": "ProviderError", "data": {"message": "retry exhausted"}}, "content": []},
+        {"id": "msg_failed", "type": "assistant", "time": {"created": 5, "completed": 5},
+         "error": {"name": "ProviderError", "data": {"message": "stream reset"}}, "content": []},
+        {"id": "msg_u2", "type": "user", "text": "second", "time": {"created": 4}},
+        {"id": "msg_idle1", "type": "idle", "outcome": "succeeded", "time": {"created": 3}},
+        {"id": "msg_first", "type": "assistant", "time": {"created": 2, "completed": 2},
+         "finish": "stop", "content": [{"type": "text", "text": "first response"}]},
+        {"id": "msg_u1", "type": "user", "text": "first", "time": {"created": 1}},
+    ]});
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/ses_exact/message?order=desc&limit=200",
+        200,
+        failed,
+    )]);
+    let body = ask(&server, "GET", "/session/ses_exact/message", None).body;
+    let messages: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        super::super::completion(&body, "ses_exact", "msg_u1"),
+        Some(Ok("opencode:msg_first".into()))
+    );
+    assert_eq!(
+        super::super::completion(&body, "ses_exact", "msg_u2"),
+        Some(Err(super::super::Failure::ProviderRefused))
+    );
+    let errors: Vec<_> = messages
+        .iter()
+        .filter(|message| !message["info"]["error"].is_null())
+        .collect();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["info"]["id"], "msg_last");
+    assert_eq!(errors[0]["info"]["parentID"], "msg_u2");
+}
+
+#[test]
+fn an_interrupted_turn_ends_with_its_aborted_attempt() {
+    // OpenCode 2 settles the open assistant as aborted, in its own
+    // `{type, message}` error shape, and then writes the idle marker.
+    let interrupted = json!({"data": [
+        {"id": "msg_idle", "type": "idle", "outcome": "interrupted", "time": {"created": 4}},
+        {"id": "msg_cut", "type": "assistant", "time": {"created": 3, "completed": 4},
+         "finish": "error", "error": {"type": "aborted", "message": "Step interrupted"},
+         "content": [{"type": "text", "text": "partial"}]},
+        {"id": "msg_failed", "type": "assistant", "time": {"created": 2, "completed": 2},
+         "finish": "error", "error": {"type": "provider", "message": "stream reset"},
+         "content": []},
+        {"id": "msg_u", "type": "user", "text": "hello", "time": {"created": 1}},
+    ]});
+    let server = Server::with(vec![(
+        "GET",
+        "/api/session/ses_exact/message?order=desc&limit=200",
+        200,
+        interrupted,
+    )]);
+    let body = ask(&server, "GET", "/session/ses_exact/message", None).body;
+    let messages: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        super::super::completion(&body, "ses_exact", "msg_u"),
+        Some(Err(super::super::Failure::ProviderRefused))
+    );
+    let assistants: Vec<_> = messages
+        .iter()
+        .filter(|message| message["info"]["role"] == "assistant")
+        .collect();
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(assistants[0]["info"]["id"], "msg_cut");
+    assert_eq!(assistants[0]["info"]["error"]["type"], "aborted");
+    assert_eq!(assistants[0]["parts"][0]["text"], "partial");
+}
+
+#[test]
 fn one_message_reads_back_for_acceptance() {
     let server = Server::with(vec![(
         "GET",
@@ -481,20 +624,133 @@ fn one_message_reads_back_for_acceptance() {
     assert_eq!(message["parts"][0]["text"], "hello");
 }
 
+const FORMS: &str = "/api/form?location%5Bdirectory%5D=%2Fwork%2Fproject";
+
+/// The form OpenCode 2.5.1's question tool asks with, as the server lists it.
+fn question_form() -> Value {
+    json!({
+        "id": "frm_1",
+        "sessionID": "ses_exact",
+        "title": "Questions",
+        "metadata": {"kind": "question", "tool": {"messageID": "msg_1", "id": "call_1"}},
+        "fields": [
+            {"key": "q0", "title": "Deploy", "description": "Ship it?", "type": "string",
+             "options": [{"value": "Yes", "label": "Yes", "description": "go"}, {"value": "No", "label": "No"}],
+             "custom": true},
+            {"key": "q1", "title": "Checks", "description": "Which checks?", "type": "multiselect",
+             "options": [{"value": "Lint", "label": "Lint"}, {"value": "Test", "label": "Test"}],
+             "custom": true},
+        ],
+    })
+}
+
 #[test]
-fn questions_list_none_and_health_reports_the_version() {
+fn question_forms_are_listed_as_opencode_1_questions() {
+    let other = json!({"id": "frm_2", "sessionID": "ses_exact", "title": "Login",
+        "metadata": {"kind": "mcp"}, "fields": [{"key": "token", "type": "string"}]});
+    let server = Server::with(vec![(
+        "GET",
+        FORMS,
+        200,
+        json!({"location": {"directory": "/work/project"}, "data": [question_form(), other]}),
+    )]);
+    let questions = ask(&server, "GET", "/question", None);
+    assert_eq!(questions.status, 200);
+    assert_eq!(
+        json_of(&questions),
+        json!([{
+            "id": "frm_1",
+            "sessionID": "ses_exact",
+            "questions": [
+                {"question": "Ship it?", "header": "Deploy", "multiple": false, "custom": true,
+                 "options": [{"label": "Yes", "description": "go"}, {"label": "No"}]},
+                {"question": "Which checks?", "header": "Checks", "multiple": true, "custom": true,
+                 "options": [{"label": "Lint"}, {"label": "Test"}]},
+            ],
+            "tool": {"messageID": "msg_1", "callID": "call_1"},
+        }])
+    );
+    // What it lists is read by the question inbox as any OpenCode 1 question.
+    let read = crate::relay::question::text::opencode_questions(&json_of(&questions)[0]).unwrap();
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0].options.len(), 2);
+    assert!(read[1].multi);
+}
+
+#[test]
+fn a_question_reply_answers_its_form_in_one_request() {
+    let server = Server::with(vec![(
+        "POST",
+        "/api/session/ses_exact/form/frm_1/reply",
+        204,
+        Value::Null,
+    )]);
+    let hints = reply_hints(&v1_question(&question_form()).unwrap()).unwrap();
+    assert_eq!(
+        hints,
+        json!({"sessionID": "ses_exact", "multiple": [false, true]})
+    );
+    let reply = ask(
+        &server,
+        "POST",
+        "/question/frm_1/reply",
+        Some(json!({"answers": [["Yes"], ["Lint", "Test"]], "opencode2": hints})),
+    );
+    assert_eq!(reply.status, 200);
+    // Nothing is read first: the reply is the only request.
+    assert_eq!(
+        server.sent(),
+        vec![(
+            "POST".to_string(),
+            "/api/session/ses_exact/form/frm_1/reply".to_string(),
+            Some(json!({"answer": {"q0": "Yes", "q1": ["Lint", "Test"]}}))
+        )]
+    );
+
+    // Without what the form needs, or with answers that do not match its
+    // questions, nothing is sent.
+    for body in [
+        json!({"answers": [["Yes"], []]}),
+        json!({"answers": [["Yes"]], "opencode2": hints}),
+    ] {
+        assert_eq!(
+            ask(&server, "POST", "/question/frm_1/reply", Some(body)).status,
+            400
+        );
+    }
+    assert_eq!(server.sent().len(), 1);
+}
+
+#[test]
+fn a_settled_form_is_no_longer_pending() {
+    let server = Server::with(vec![(
+        "POST",
+        "/api/session/ses_exact/form/frm_1/reply",
+        409,
+        json!({"_tag": "FormAlreadySettledError", "id": "frm_1", "message": "settled"}),
+    )]);
+    let hints = reply_hints(&v1_question(&question_form()).unwrap()).unwrap();
+    let reply = ask(
+        &server,
+        "POST",
+        "/question/frm_1/reply",
+        Some(json!({"answers": [["No"], []], "opencode2": hints})),
+    );
+    assert_eq!(reply.status, 404);
+    assert_eq!(
+        server.sent().last().unwrap().2,
+        Some(json!({"answer": {"q0": "No"}}))
+    );
+}
+
+#[test]
+fn health_reports_the_version() {
     let server = Server::with(vec![(
         "GET",
         "/api/info",
         200,
         json!({"version": "2.5.1", "pid": 1, "urls": [], "paths": {"tmp": "/tmp"}}),
     )]);
-    let questions = ask(&server, "GET", "/question", None);
-    assert_eq!((questions.status, json_of(&questions)), (200, json!([])));
-    assert_eq!(
-        ask(&server, "POST", "/question/que_1/reply", Some(json!({}))).status,
-        404
-    );
     let health = json_of(&ask(&server, "GET", "/global/health", None));
     assert_eq!(health["version"], "2.5.1");
 }
@@ -544,4 +800,60 @@ fn an_opencode_1_binding_reads_and_writes_exactly_as_before() {
     assert_eq!(value["api"], "v2");
     let back: super::super::Binding = serde_json::from_value(value).unwrap();
     assert_eq!(back.api, Api::V2);
+}
+
+/// Against a real OpenCode 2 server whose question tool is waiting on a
+/// form (see docs/harnesses/opencode.md): lists the form as OpenCode 1's
+/// question and answers each question (its first option, or words), through the real HTTP
+/// transport.
+#[test]
+#[ignore = "needs a live OpenCode 2 server"]
+fn live_opencode_2_question_round_trip() {
+    use crate::relay::opencode_existing::SystemHttp;
+    let base = std::env::var("OPENCODE2_LIVE_URL").unwrap();
+    let directory = std::path::PathBuf::from(std::env::var("OPENCODE2_LIVE_DIR").unwrap());
+    let authorization = std::env::var("OPENCODE2_LIVE_AUTH").unwrap();
+    let http = V2Http { inner: &SystemHttp };
+    let send = |method: &str, path: &str, body: Option<Value>| {
+        let bytes = body.map(|body| serde_json::to_vec(&body).unwrap());
+        http.request(
+            method,
+            &format!("{base}{path}"),
+            &authorization,
+            &directory,
+            bytes.as_deref(),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+    };
+    let listed = send("GET", "/question", None);
+    assert_eq!(listed.status, 200);
+    let listed = json_of(&listed);
+    eprintln!("listed: {listed}");
+    let request = &listed[0];
+    let questions = crate::relay::question::text::opencode_questions(request).unwrap();
+    // One answer list per question: its first option, or words for a
+    // question without options.
+    let answers: Vec<Value> = questions
+        .iter()
+        .map(|question| match question.options.first() {
+            Some(option) => json!([option.label]),
+            None => json!(["live probe answer"]),
+        })
+        .collect();
+    let id = request["id"].as_str().unwrap();
+    let hints = reply_hints(request).unwrap();
+    let reply = send(
+        "POST",
+        &format!("/question/{id}/reply"),
+        Some(json!({"answers": answers, "opencode2": hints})),
+    );
+    assert_eq!(reply.status, 200);
+    // The answered form is gone; others in the folder may still wait.
+    let after = json_of(&send("GET", "/question", None));
+    assert!(after
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|request| request["id"].as_str() != Some(id)));
 }

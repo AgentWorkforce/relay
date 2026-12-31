@@ -21,7 +21,8 @@ pub(crate) fn initialize(home: &Path, data: &Path) {
 }
 
 fn directory(home: &Path, data: &Path, macos: bool) -> PathBuf {
-    if macos {
+    // An observer runs beside the core that owns the shared log.
+    if macos && !crate::relay::observer::is_data_dir(data) {
         let name = if data
             .file_name()
             .is_some_and(|name| name == "com.agentrelay.desktop.dev")
@@ -278,6 +279,8 @@ mod tests {
             home.join("Library/Logs/Agent Relay")
         );
         assert_eq!(directory(home, &data, false), data.join("logs"));
+        let observer = data.with_file_name(crate::relay::observer::DATA_DIR);
+        assert_eq!(directory(home, &observer, true), observer.join("logs"));
     }
 
     #[test]

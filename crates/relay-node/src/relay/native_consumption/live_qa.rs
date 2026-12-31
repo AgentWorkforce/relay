@@ -4,12 +4,13 @@
 use super::*;
 use crate::relay::{
     cloud_session::{AgentOwner, CloudAccess, CloudError},
-    daemon::{Config, Plugins},
+    daemon::{Config, Core, Plugins},
     delivery::policy::Delivery,
     local::{LocalConfig, LocalInjector},
     paths::CorePaths,
     process::SystemProcesses,
     push::PushTiming,
+    sdk_gaps,
     store::CloudWorkspace,
     workspace::Secret,
 };
@@ -39,12 +40,15 @@ impl CloudAccess for QaAccount {
         Box::pin(async { Err(CloudError::SignedOut) })
     }
 }
-fn read(path: &Path) -> Value {
-    serde_json::from_slice(&std::fs::read(path).expect("owned QA fixture missing"))
-        .expect("invalid QA fixture")
+fn read(path: &Path) -> Result<Value, String> {
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("owned QA fixture missing: {error}"))?;
+    serde_json::from_slice(&bytes).map_err(|error| format!("invalid QA fixture: {error}"))
 }
-fn word<'a>(value: &'a Value, key: &str) -> &'a str {
-    value[key].as_str().expect("missing QA fixture field")
+fn word<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    value[key]
+        .as_str()
+        .ok_or_else(|| format!("missing QA fixture field: {key}"))
 }
 fn claim_epoch(root: &Path) -> std::io::Result<()> {
     use std::io::Write;
@@ -64,17 +68,23 @@ fn claim_epoch(root: &Path) -> std::io::Result<()> {
         .open(root.join("test-claimed.marker"))?
         .write_all(b"claimed")
 }
-fn marker(root: &Path, name: &str, run: &str, challenge: &str) {
-    crate::platform::fs::write_atomic(
-        &root.join(name),
-        &serde_json::to_vec(&json!({"run_id":run,"challenge":challenge})).unwrap(),
-    )
-    .unwrap();
+fn marker(root: &Path, name: &str, run: &str, challenge: &str) -> Result<(), String> {
+    let bytes = json!({"run_id": run, "challenge": challenge})
+        .to_string()
+        .into_bytes();
+    crate::platform::fs::write_atomic(&root.join(name), &bytes)
+        .map_err(|error| format!("the owned QA folder is writable: {error}"))
 }
-fn acceptance_checkpoint(handled: bool, reservation: Option<&PendingNativeSettlement>) -> bool {
-    assert!(!handled || reservation.is_some(),
-        "delivery settled without native receipt reservation; inspect capability/admission diagnostics");
-    reservation.is_some_and(|row| row.confirmed)
+fn acceptance_checkpoint(
+    handled: bool,
+    reservation: Option<&PendingNativeSettlement>,
+) -> Result<bool, &'static str> {
+    if handled && reservation.is_none() {
+        return Err(
+            "delivery settled without native receipt reservation; inspect capability/admission diagnostics",
+        );
+    }
+    Ok(reservation.is_some_and(|row| row.confirmed))
 }
 
 #[test]
@@ -90,14 +100,14 @@ fn native_qa_acceptance_checkpoint_allows_pending_settlement_retry() {
         ready_to_submit: false,
     };
     assert!(
-        !acceptance_checkpoint(true, Some(&reservation)),
+        !acceptance_checkpoint(true, Some(&reservation)).unwrap(),
         "an accepted handover may still await HTTP confirmation"
     );
     reservation.confirmed = true;
-    assert!(acceptance_checkpoint(true, Some(&reservation)));
-    assert!(!acceptance_checkpoint(false, None));
+    assert!(acceptance_checkpoint(true, Some(&reservation)).unwrap());
+    assert!(!acceptance_checkpoint(false, None).unwrap());
     assert!(
-        std::panic::catch_unwind(|| acceptance_checkpoint(true, None)).is_err(),
+        acceptance_checkpoint(true, None).is_err(),
         "ordinary ACK fallback must still fail the native journey"
     );
 }
@@ -112,7 +122,8 @@ fn native_qa_checkpoint_publication_never_exposes_partial_json() {
         "accepted.marker",
         "run",
         &"initial".repeat(10_000),
-    );
+    )
+    .unwrap();
     let done = AtomicBool::new(false);
     let reads = AtomicUsize::new(0);
     let started = std::sync::Barrier::new(2);
@@ -139,7 +150,8 @@ fn native_qa_checkpoint_publication_never_exposes_partial_json() {
                 "accepted.marker",
                 "run",
                 &format!("{n}{}", "later".repeat(10_000)),
-            );
+            )
+            .unwrap();
         }
         done.store(true, Ordering::SeqCst);
     });
@@ -150,7 +162,12 @@ fn native_qa_checkpoint_publication_never_exposes_partial_json() {
 fn marker_matches(value: &Value, run: &str, challenge: &str) -> bool {
     value["run_id"] == run && value["challenge"] == challenge
 }
-async fn await_marker(root: &Path, name: &str, run: &str, challenge: &str) {
+async fn await_marker(
+    root: &Path,
+    name: &str,
+    run: &str,
+    challenge: &str,
+) -> Result<(), &'static str> {
     tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             if let Ok(bytes) = std::fs::read(root.join(name)) {
@@ -165,7 +182,7 @@ async fn await_marker(root: &Path, name: &str, run: &str, challenge: &str) {
         }
     })
     .await
-    .expect("owned sender operator did not reach current run checkpoint");
+    .map_err(|_| "owned sender operator did not reach current run checkpoint")
 }
 
 #[test]
@@ -200,11 +217,11 @@ async fn owned_native_consume_sender_reconnect_qa() {
     let root = PathBuf::from(
         std::env::var("RECEIPTS_NATIVE_QA_DIR").expect("owned QA directory required"),
     );
-    let engine = read(&root.join("engine.public.json"));
+    let engine = read(&root.join("engine.public.json")).unwrap();
     assert!(engine["loopback_only"] == true && engine["synthetic_actors"] == 3);
-    let fixture = read(&root.join("journey.private.json"));
-    let epoch = read(&root.join("active-run.public.json"));
-    let run = word(&epoch, "run_id");
+    let fixture = read(&root.join("journey.private.json")).unwrap();
+    let epoch = read(&root.join("active-run.public.json")).unwrap();
+    let run = word(&epoch, "run_id").unwrap();
     assert!(run.len() == 64 && run.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let checkpoints = root.join("runs").join(run);
     claim_epoch(&checkpoints).expect("native QA epoch already used; start a fresh observer run");
@@ -212,16 +229,22 @@ async fn owned_native_consume_sender_reconnect_qa() {
 
     let operator = &fixture["operator"];
     assert!(operator["ready"] == true);
-    let origin = word(&fixture, "origin");
+    let origin = word(&fixture, "origin").unwrap();
     assert!(origin.starts_with("http://127.0.0.1:"));
     let actor = &fixture["actors"]["recipient"];
-    let session = word(operator, "thread_id");
+    let session = word(operator, "thread_id").unwrap();
     let home = root.join("core");
     std::fs::create_dir_all(&home).unwrap();
     let mut env = BTreeMap::new();
     env.insert("PATH".into(), "/opt/homebrew/bin:/usr/bin:/bin".into());
-    env.insert("CODEX_HOME".into(), word(operator, "profile").into());
-    env.insert("CODEX_SQLITE_HOME".into(), word(operator, "profile").into());
+    env.insert(
+        "CODEX_HOME".into(),
+        word(operator, "profile").unwrap().into(),
+    );
+    env.insert(
+        "CODEX_SQLITE_HOME".into(),
+        word(operator, "profile").unwrap().into(),
+    );
     let config = Config {
         paths: CorePaths::for_socket(home.join("qa.sock")).unwrap(),
         home: home.clone(),
@@ -248,7 +271,7 @@ async fn owned_native_consume_sender_reconnect_qa() {
     ));
     let cloud = Arc::new(QaAccount(CloudAccount {
         site_url: origin.into(),
-        workspace_id: word(&fixture["workspace"], "workspace_id").into(),
+        workspace_id: word(&fixture["workspace"], "workspace_id").unwrap().into(),
         user_id: Some("owned-synthetic-qa".into()),
     }));
     let plugins = || Plugins {
@@ -266,14 +289,17 @@ async fn owned_native_consume_sender_reconnect_qa() {
     core.store
         .update(|store| {
             store.cloud = Some(CloudWorkspace {
-                key: Secret::new(word(&fixture, "key")),
+                key: Secret::new(word(&fixture, "key").unwrap()),
                 base_url: origin.into(),
                 ..Default::default()
             });
             store.mobile_native_continuation = Some(false);
             store.mobile_claude_handoff = Some(false);
             store.show_relay_messages = Some(true);
-            store.add(registration.clone(), Secret::new(word(actor, "token")));
+            store.add(
+                registration.clone(),
+                Secret::new(word(actor, "token").unwrap()),
+            );
         })
         .unwrap();
     assert!(core.rediscover_workspace());
@@ -281,7 +307,7 @@ async fn owned_native_consume_sender_reconnect_qa() {
     // Delivery in production receives this current authoritative store view.
     let (registration, token) = core
         .store
-        .read(|store| store.credential_for_agent_id(word(actor, "id")))
+        .read(|store| store.credential_for_agent_id(word(actor, "id").unwrap()))
         .expect("current QA recipient missing");
     assert!(registration.target.id == session && registration.base_url == origin);
     let http = sdk_gaps::http(origin, &token).unwrap();
@@ -297,7 +323,7 @@ async fn owned_native_consume_sender_reconnect_qa() {
     let delivery =
         Delivery::from_queue_item(&fixture["delivery"]).expect("recipient queue delivery missing");
     assert_eq!(
-        word(&epoch, "delivery_sha256"),
+        word(&epoch, "delivery_sha256").unwrap(),
         text_digest(&delivery.id),
         "observer epoch belongs to another delivery"
     );
@@ -308,7 +334,9 @@ async fn owned_native_consume_sender_reconnect_qa() {
         if acceptance_checkpoint(
             core.store.read(|store| store.was_handled(&delivery.id)),
             reservation.as_ref(),
-        ) {
+        )
+        .unwrap()
+        {
             break;
         }
         assert!(
@@ -325,8 +353,10 @@ async fn owned_native_consume_sender_reconnect_qa() {
         .read(|store| store.native_reads.as_ref().unwrap()[0]
             .consumption
             .is_none()));
-    marker(&checkpoints, "accepted.marker", run, &challenge);
-    await_marker(&checkpoints, "sender-disconnected.marker", run, &challenge).await;
+    marker(&checkpoints, "accepted.marker", run, &challenge).unwrap();
+    await_marker(&checkpoints, "sender-disconnected.marker", run, &challenge)
+        .await
+        .unwrap();
     // Restart only the owned recipient Core. The native provider is retained.
     drop(core);
     let (restarted, _) = Core::with_plugins(config, plugins());
@@ -357,8 +387,10 @@ async fn owned_native_consume_sender_reconnect_qa() {
         serde_json::to_vec(consumption).unwrap(),
     )
     .unwrap();
-    marker(&checkpoints, "consume-confirmed.marker", run, &challenge);
-    await_marker(&checkpoints, "sender-recovered.marker", run, &challenge).await;
+    marker(&checkpoints, "consume-confirmed.marker", run, &challenge).unwrap();
+    await_marker(&checkpoints, "sender-recovered.marker", run, &challenge)
+        .await
+        .unwrap();
     restarted.retry_native_consumptions().await;
     assert!(
         restarted

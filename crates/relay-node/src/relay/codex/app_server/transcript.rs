@@ -38,11 +38,22 @@
 //! chat for that one command, whose text the other chat chose; the other
 //! chat's own process is then refused.
 
+mod bind;
+mod command;
+mod js;
+
+#[cfg(test)]
+use bind::bound;
+use bind::{bind, retire};
+pub(crate) use command::{argv_runs, script_runs};
+pub(crate) use js::js_command_literals;
+#[cfg(test)]
+pub(crate) use js::js_string_literals;
+
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::watch::Spawned;
@@ -57,16 +68,6 @@ pub const MAX_TAIL: u64 = 8 * 1024 * 1024;
 const SETTLE_MS: i64 = 100;
 /// How often the rollouts are read again while no chat shows the command.
 const POLL: Duration = Duration::from_millis(50);
-/// The most commands remembered as bound.
-const MAX_BOUND: usize = 4096;
-/// How long a binding is kept before it may make room for another: longer
-/// than any command a call keeps running.
-const BOUND_KEEP: Duration = Duration::from_secs(24 * 3600);
-/// Codex's exact PowerShell wrapper for UTF-8 console output. The transcript
-/// records the requested script without it, while Windows exposes the
-/// wrapped script in the child process's command line.
-const POWERSHELL_UTF8_OUTPUT_PREFIX: &str =
-    "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
 
 /// One tool call a chat has made in its current turn and has no output for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,151 +112,6 @@ const EXEC_TOOLS: [&str; 5] = [
     "local_shell",
     "container.exec",
 ];
-
-/// Whether a process running `argv` runs the command array `announced`:
-/// exactly, or, when `announced` is `<shell> -c|-lc <script>` for a shell
-/// [`script_runs`] knows, as that script. Another program's `-c` source is
-/// never read as a shell script.
-pub(crate) fn argv_runs(announced: &[String], argv: &[String]) -> bool {
-    if announced.is_empty() || argv.is_empty() {
-        return false;
-    }
-    if announced == argv {
-        return true;
-    }
-    if powershell_wrapper_argv_runs(announced, argv) {
-        return true;
-    }
-    plain_shell_script(announced).is_some_and(|script| script_runs(script, argv))
-}
-
-/// A command line program's lower-case basename, without Windows' `.exe`.
-fn program_name(program: &str) -> String {
-    let program = program
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(program)
-        .to_ascii_lowercase();
-    program.strip_suffix(".exe").unwrap_or(&program).to_string()
-}
-
-/// Whether `program flag <script>` is how a non-PowerShell shell runs a
-/// script: `sh`, `bash`, `zsh`, `dash`, `ksh` or `fish` with `-c`/`-lc`, or
-/// `cmd /c`.
-fn is_plain_shell_flag(program: &str, flag: &str) -> bool {
-    let program = program_name(program);
-    let flag = flag.to_ascii_lowercase();
-    (matches!(
-        program.as_str(),
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
-    ) && matches!(flag.as_str(), "-c" | "-lc"))
-        || (program == "cmd" && flag == "/c")
-}
-
-/// The script a supported non-PowerShell shell invocation runs.
-fn plain_shell_script(argv: &[String]) -> Option<&str> {
-    let count = argv.len();
-    if count < 3 {
-        return None;
-    }
-    is_plain_shell_flag(&argv[0], &argv[count - 2]).then_some(&argv[count - 1])
-}
-
-/// The script in a PowerShell argv accepted by Codex's shared PowerShell
-/// parser. The command flag must immediately precede the final script; every
-/// earlier option is from the parser's closed, argument-free option set.
-fn powershell_script(argv: &[String]) -> Option<&str> {
-    let count = argv.len();
-    if count < 3 || !matches!(program_name(&argv[0]).as_str(), "powershell" | "pwsh") {
-        return None;
-    }
-    let command = argv[count - 2].to_ascii_lowercase();
-    if !matches!(command.as_str(), "-command" | "-c")
-        || !argv[1..count - 2].iter().all(|option| {
-            matches!(
-                option.to_ascii_lowercase().as_str(),
-                "-nologo" | "-noprofile"
-            )
-        })
-    {
-        return None;
-    }
-    Some(&argv[count - 1])
-}
-
-/// The two PowerShell argv shapes Codex 0.170 derives for a script literal:
-/// `[pwsh, -Command, script]` for a login shell, or
-/// `[pwsh, -NoProfile, -Command, script]` otherwise. Unlike an announced argv,
-/// a literal carries no options to compare, so accepting the shared parser's
-/// wider `-NoLogo`/`-c` grammar here would silently discard argv evidence.
-fn codex_powershell_script(argv: &[String]) -> Option<&str> {
-    if !matches!(
-        argv.first().map(|program| program_name(program)).as_deref(),
-        Some("powershell" | "pwsh")
-    ) {
-        return None;
-    }
-    match argv {
-        [_, command, script] if command.eq_ignore_ascii_case("-Command") => Some(script),
-        [_, profile, command, script]
-            if profile.eq_ignore_ascii_case("-NoProfile")
-                && command.eq_ignore_ascii_case("-Command") =>
-        {
-            Some(script)
-        }
-        _ => None,
-    }
-}
-
-/// Whether Codex's exact PowerShell UTF-8 wrapper turns `script` into
-/// `running`. No other prefix is ignored: the pending call still has to name
-/// the complete command Codex asked PowerShell to run.
-fn powershell_wrapper_runs(program: &str, script: &str, running: &str) -> bool {
-    matches!(program_name(program).as_str(), "powershell" | "pwsh")
-        && running.strip_prefix(POWERSHELL_UTF8_OUTPUT_PREFIX) == Some(script)
-}
-
-/// Whether Codex's PowerShell UTF-8 transform is the only difference between
-/// an announced argv and the process argv. Upstream copies every argument
-/// before the final script byte-for-byte, so the complete option sequence and
-/// command flag must match; parsing each side independently would erase that
-/// evidence.
-fn powershell_wrapper_argv_runs(announced: &[String], argv: &[String]) -> bool {
-    if announced.len() != argv.len() || announced.len() < 3 {
-        return false;
-    }
-    let Some(script) = powershell_script(announced) else {
-        return false;
-    };
-    let Some(running) = powershell_script(argv) else {
-        return false;
-    };
-    announced[..announced.len() - 1] == argv[..argv.len() - 1]
-        && powershell_wrapper_runs(&announced[0], script, running)
-}
-
-/// Whether a process running `argv` runs `script` as Codex runs a command:
-/// `<shell> -c|-lc <script>` (PowerShell's `-Command`, `cmd /c`), or the
-/// script's own words when the shell replaced itself with a lone command.
-/// On PowerShell, Codex's exact UTF-8 output wrapper may precede the script.
-pub(crate) fn script_runs(script: &str, argv: &[String]) -> bool {
-    if script.trim().is_empty() || argv.is_empty() {
-        return false;
-    }
-    if let Some(running) = codex_powershell_script(argv) {
-        if running == script || powershell_wrapper_runs(&argv[0], script, running) {
-            return true;
-        }
-    }
-    if plain_shell_script(argv) == Some(script) {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    if super::matches_retained_zsh_script(script, argv) {
-        return true;
-    }
-    shell_words::split(script).is_ok_and(|words| words == argv)
-}
 
 /// The tool calls the rollout at `path` shows pending in the chat's current
 /// turn, read from its end. `None` when that turn cannot be read in full, or
@@ -324,6 +180,15 @@ pub(crate) fn read_pending(path: &Path, birth_ns: Option<i128>) -> Result<Vec<Pe
 /// `whole`). `None` when the text does not reach back to the current turn's
 /// start, or a record in that turn does not parse.
 pub(crate) fn current_turn(text: &str, whole: bool) -> Option<Vec<Pending>> {
+    let records = turn_records(text, whole)?;
+    let mut pending: Vec<Pending> = Vec::new();
+    for record in &records {
+        apply_turn_record(&mut pending, record);
+    }
+    Some(pending)
+}
+
+fn turn_records(text: &str, whole: bool) -> Option<Vec<Value>> {
     // A partial first line (a cut mid-record) and an unfinished last line
     // (still being written) are not records.
     let body = if whole {
@@ -337,82 +202,100 @@ pub(crate) fn current_turn(text: &str, whole: bool) -> Option<Vec<Pending>> {
     };
     let lines: Vec<&str> = complete.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut records = Vec::with_capacity(lines.len());
-    let mut boundary = None;
+    let mut boundary = false;
     for line in lines.iter().rev() {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             // A broken record inside the current turn leaves it unknown.
-            if boundary.is_none() {
+            if !boundary {
                 return None;
             }
             break;
         };
         if is_turn_boundary(&record) {
-            boundary = Some(());
+            boundary = true;
             break;
         }
         records.push(record);
     }
-    if boundary.is_none() && !whole {
+    if !boundary && !whole {
         return None;
     }
     records.reverse();
-    let mut pending: Vec<Pending> = Vec::new();
-    for record in &records {
-        if record["type"] != "response_item" {
-            continue;
-        }
-        let payload = &record["payload"];
-        let Some(kind) = payload["type"].as_str() else {
-            continue;
-        };
-        let call = payload["call_id"].as_str().map(str::to_string);
-        match kind {
-            "custom_tool_call_output"
+    Some(records)
+}
+
+fn is_output_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "custom_tool_call_output"
             | "function_call_output"
             | "local_shell_call_output"
-            | "tool_search_output" => {
-                if let Some(call) = call {
-                    pending.retain(|p| p.call != call);
-                }
+            | "tool_search_output"
+    )
+}
+
+fn is_call_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "custom_tool_call" | "function_call" | "local_shell_call"
+    )
+}
+
+fn call_commands(kind: &str, payload: &Value) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut literals = Vec::new();
+    let mut argvs = Vec::new();
+    match kind {
+        "custom_tool_call" => {
+            if payload["name"] == "exec" {
+                literals = js_command_literals(payload["input"].as_str().unwrap_or(""));
             }
-            "custom_tool_call" | "function_call" | "local_shell_call" => {
-                let (Some(call), Some(recorded_ms)) = (call, record_ms(record)) else {
-                    continue;
-                };
-                let mut literals = Vec::new();
-                let mut argvs = Vec::new();
-                match kind {
-                    "custom_tool_call" => {
-                        if payload["name"] == "exec" {
-                            literals = js_command_literals(payload["input"].as_str().unwrap_or(""));
-                        }
-                    }
-                    "function_call" => {
-                        let exec = payload["name"]
-                            .as_str()
-                            .is_some_and(|name| EXEC_TOOLS.contains(&name));
-                        if let Some(arguments) = payload["arguments"]
-                            .as_str()
-                            .and_then(|a| serde_json::from_str::<Value>(a).ok())
-                            .filter(|_| exec)
-                        {
-                            command_fields(&arguments, &mut literals, &mut argvs);
-                        }
-                    }
-                    _ => command_fields(&payload["action"], &mut literals, &mut argvs),
-                }
-                pending.retain(|p| p.call != call);
-                pending.push(Pending {
-                    call,
-                    recorded_ms,
-                    literals,
-                    argvs,
-                });
-            }
-            _ => {}
         }
+        "function_call" => {
+            let exec = payload["name"]
+                .as_str()
+                .is_some_and(|name| EXEC_TOOLS.contains(&name));
+            if let Some(arguments) = payload["arguments"]
+                .as_str()
+                .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                .filter(|_| exec)
+            {
+                command_fields(&arguments, &mut literals, &mut argvs);
+            }
+        }
+        _ => command_fields(&payload["action"], &mut literals, &mut argvs),
     }
-    Some(pending)
+    (literals, argvs)
+}
+
+fn apply_turn_record(pending: &mut Vec<Pending>, record: &Value) {
+    if record["type"] != "response_item" {
+        return;
+    }
+    let payload = &record["payload"];
+    let Some(kind) = payload["type"].as_str() else {
+        return;
+    };
+    let call = payload["call_id"].as_str().map(str::to_string);
+    if is_output_kind(kind) {
+        if let Some(call) = call {
+            pending.retain(|p| p.call != call);
+        }
+        return;
+    }
+    if !is_call_kind(kind) {
+        return;
+    }
+    let (Some(call), Some(recorded_ms)) = (call, record_ms(record)) else {
+        return;
+    };
+    let (literals, argvs) = call_commands(kind, payload);
+    pending.retain(|p| p.call != call);
+    pending.push(Pending {
+        call,
+        recorded_ms,
+        literals,
+        argvs,
+    });
 }
 
 /// A record that starts or ends a turn: calls before it are no longer
@@ -457,279 +340,6 @@ fn command_fields(value: &Value, literals: &mut Vec<String>, argvs: &mut Vec<Vec
             _ => {}
         }
     }
-}
-
-/// The string literals a JS source gives as a `cmd` or `command` property
-/// (`{cmd: "…"}`, `{"command": '…'}`): what a code-mode script hands
-/// `tools.exec_command`. A command built any other way is not seen.
-pub(crate) fn js_command_literals(source: &str) -> Vec<String> {
-    js_literals(source)
-        .into_iter()
-        .filter(|(_, command)| *command)
-        .map(|(literal, _)| literal)
-        .collect()
-}
-
-/// Every string literal in a JS source, decoded.
-#[cfg(test)]
-pub(crate) fn js_string_literals(source: &str) -> Vec<String> {
-    js_literals(source)
-        .into_iter()
-        .map(|(literal, _)| literal)
-        .collect()
-}
-
-/// Whether the literal starting at `quote` is the value of a `cmd` or
-/// `command` property: `cmd:`, `"cmd":` or `'command':` right before it.
-fn is_command_value(chars: &[char], quote: usize) -> bool {
-    let mut at = quote;
-    let skip_space = |at: &mut usize| {
-        while *at > 0 && chars[*at - 1].is_whitespace() {
-            *at -= 1;
-        }
-    };
-    skip_space(&mut at);
-    if at == 0 || chars[at - 1] != ':' {
-        return false;
-    }
-    at -= 1;
-    skip_space(&mut at);
-    let mut end = at;
-    let quoted = at > 0 && matches!(chars[at - 1], '"' | '\'');
-    if quoted {
-        end -= 1;
-    }
-    let mut begin = end;
-    while begin > 0
-        && (chars[begin - 1].is_ascii_alphanumeric() || matches!(chars[begin - 1], '_' | '$'))
-    {
-        begin -= 1;
-    }
-    let key: String = chars[begin..end].iter().collect();
-    if key != "cmd" && key != "command" {
-        return false;
-    }
-    if quoted {
-        begin > 0 && chars[begin - 1] == chars[end]
-    } else {
-        begin == 0
-            || !(chars[begin - 1].is_ascii_alphanumeric()
-                || matches!(chars[begin - 1], '_' | '$' | '.'))
-    }
-}
-
-/// Reserved words after which a `/` starts a regular expression, not a
-/// division (not after a `.`, where they are property names). `await` is
-/// one too: a code-mode cell is a module with top-level `await`. `of` and
-/// `yield` can be identifiers, so they are not here.
-const REGEX_AFTER_WORDS: [&str; 11] = [
-    "return", "typeof", "case", "do", "else", "in", "void", "delete", "throw", "new", "await",
-];
-
-/// The string literals in a JS source, decoded, each with whether it is a
-/// `cmd`/`command` property's value: `"…"`, `'…'`, and template literals
-/// without substitutions. Comments and regular expression literals are
-/// skipped; a template with a `${…}` substitution is not a literal.
-fn js_literals(source: &str) -> Vec<(String, bool)> {
-    let chars: Vec<char> = source.chars().collect();
-    let mut literals = Vec::new();
-    // The last significant character outside literals and comments, and
-    // the word it ends, to tell a regular expression from a division.
-    let mut last: Option<char> = None;
-    let mut word = String::new();
-    // Whether that word follows a `.` (a property name).
-    let mut word_after_dot = false;
-    let mut at = 0;
-    while at < chars.len() {
-        let c = chars[at];
-        match c {
-            '/' if chars.get(at + 1) == Some(&'/') => {
-                while at < chars.len() && chars[at] != '\n' {
-                    at += 1;
-                }
-                continue;
-            }
-            '/' if chars.get(at + 1) == Some(&'*') => {
-                at += 2;
-                while at < chars.len() && !(chars[at] == '*' && chars.get(at + 1) == Some(&'/')) {
-                    at += 1;
-                }
-                at += 2;
-                continue;
-            }
-            '/' if last.is_none_or(|prev| "(,=:[!&|?{};+-*%<>~^".contains(prev))
-                || (last.is_some_and(|prev| prev.is_ascii_alphanumeric())
-                    && !word_after_dot
-                    && REGEX_AFTER_WORDS.contains(&word.as_str())) =>
-            {
-                at += 1;
-                let mut class = false;
-                while at < chars.len() && chars[at] != '\n' {
-                    match chars[at] {
-                        '\\' => at += 1,
-                        '[' => class = true,
-                        ']' => class = false,
-                        '/' if !class => break,
-                        _ => {}
-                    }
-                    at += 1;
-                }
-                at += 1;
-                last = Some('/');
-                word.clear();
-                continue;
-            }
-            quote @ ('"' | '\'' | '`') => {
-                let command = is_command_value(&chars, at);
-                let (literal, next) = js_literal(&chars, at + 1, quote);
-                if let Some(literal) = literal {
-                    literals.push((literal, command));
-                }
-                at = next;
-                last = Some(quote);
-                word.clear();
-                continue;
-            }
-            c if c.is_whitespace() => {}
-            c => {
-                let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
-                if ident(c) {
-                    if at == 0 || !ident(chars[at - 1]) {
-                        word.clear();
-                        word_after_dot = last == Some('.');
-                    }
-                    word.push(c);
-                } else {
-                    word.clear();
-                }
-                last = Some(c);
-            }
-        }
-        at += 1;
-    }
-    literals
-}
-
-/// One JS string literal whose body starts at `at`: its decoded text (`None`
-/// for a template with a substitution, or one left unterminated) and the
-/// index after its closing quote.
-fn js_literal(chars: &[char], mut at: usize, quote: char) -> (Option<String>, usize) {
-    let mut text = String::new();
-    let mut substituted = false;
-    while at < chars.len() {
-        let c = chars[at];
-        if c == quote {
-            return ((!substituted).then_some(text), at + 1);
-        }
-        if quote != '`' && c == '\n' {
-            return (None, at);
-        }
-        if quote == '`' && c == '$' && chars.get(at + 1) == Some(&'{') {
-            substituted = true;
-            // Skip the substitution, minding nested braces.
-            let mut depth = 0usize;
-            at += 1;
-            while at < chars.len() {
-                match chars[at] {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                at += 1;
-            }
-            at += 1;
-            continue;
-        }
-        if c != '\\' {
-            text.push(c);
-            at += 1;
-            continue;
-        }
-        at += 1;
-        let Some(&escaped) = chars.get(at) else {
-            break;
-        };
-        at += 1;
-        match escaped {
-            'n' => text.push('\n'),
-            'r' => text.push('\r'),
-            't' => text.push('\t'),
-            'b' => text.push('\u{8}'),
-            'f' => text.push('\u{c}'),
-            'v' => text.push('\u{b}'),
-            '0' if !chars.get(at).is_some_and(char::is_ascii_digit) => text.push('\0'),
-            '\r' => {
-                if chars.get(at) == Some(&'\n') {
-                    at += 1;
-                }
-            }
-            '\n' | '\u{2028}' | '\u{2029}' => {}
-            'x' => {
-                let hex: String = chars.iter().skip(at).take(2).collect();
-                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    Some(decoded) if hex.len() == 2 => {
-                        text.push(decoded);
-                        at += 2;
-                    }
-                    _ => return (None, skip_to(chars, at, quote)),
-                }
-            }
-            'u' => match decode_unicode_escape(chars, at) {
-                Some((decoded, next)) => {
-                    text.push_str(&decoded);
-                    at = next;
-                }
-                None => return (None, skip_to(chars, at, quote)),
-            },
-            other => text.push(other),
-        }
-    }
-    (None, chars.len())
-}
-
-/// After an undecodable escape: the index after the literal's closing quote.
-fn skip_to(chars: &[char], mut at: usize, quote: char) -> usize {
-    while at < chars.len() {
-        match chars[at] {
-            '\\' => at += 2,
-            c if c == quote => return at + 1,
-            _ => at += 1,
-        }
-    }
-    chars.len()
-}
-
-/// `\uXXXX` (pairing a surrogate with a following `\uXXXX`) or `\u{X…}`
-/// whose body starts at `at`: the text and the index after it.
-fn decode_unicode_escape(chars: &[char], at: usize) -> Option<(String, usize)> {
-    let hex = |from: usize, count: usize| -> Option<u32> {
-        let digits: String = chars.iter().skip(from).take(count).collect();
-        (digits.len() == count && digits.chars().all(|c| c.is_ascii_hexdigit()))
-            .then(|| u32::from_str_radix(&digits, 16).ok())
-            .flatten()
-    };
-    if chars.get(at) == Some(&'{') {
-        let close = (at + 1..chars.len().min(at + 9)).find(|&i| chars[i] == '}')?;
-        let digits: String = chars[at + 1..close].iter().collect();
-        let code = u32::from_str_radix(&digits, 16).ok()?;
-        return Some((char::from_u32(code)?.to_string(), close + 1));
-    }
-    let first = hex(at, 4)?;
-    if (0xD800..0xDC00).contains(&first)
-        && chars.get(at + 4) == Some(&'\\')
-        && chars.get(at + 5) == Some(&'u')
-    {
-        if let Some(second) = hex(at + 6, 4).filter(|s| (0xDC00..0xE000).contains(s)) {
-            let code = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
-            return Some((char::from_u32(code)?.to_string(), at + 10));
-        }
-    }
-    Some((char::from_u32(first)?.to_string(), at + 4))
 }
 
 /// What the held chats' transcripts say about one command.
@@ -948,77 +558,6 @@ pub fn vouch(
         }
         std::thread::sleep(POLL);
     }
-}
-
-/// One command a call asked for: (thread, call id, which of the call's
-/// requested commands).
-type CommandKey = (String, String, usize);
-
-/// The process each requested command has vouched for → (pid, kernel
-/// start). Every process form of one requested command (`zsh -c S`, `bash
-/// -c S`, `S`'s own words) shares its key, so only one process is ever named
-/// for it.
-#[derive(Default)]
-struct Bound {
-    by_command: HashMap<CommandKey, (i32, u64)>,
-    order: VecDeque<(CommandKey, Instant)>,
-}
-
-fn bound() -> &'static Mutex<Bound> {
-    static BOUND: OnceLock<Mutex<Bound>> = OnceLock::new();
-    BOUND.get_or_init(|| Mutex::new(Bound::default()))
-}
-
-/// Forgets the bindings of calls the chats in `live` (each held chat's
-/// pending calls) no longer have pending: a call with recorded output never
-/// asks again, so its binding can go.
-fn retire(live: &BTreeMap<String, BTreeSet<String>>) {
-    let mut bound = bound().lock().unwrap_or_else(|e| e.into_inner());
-    let over = |key: &CommandKey| {
-        live.get(&key.0)
-            .is_some_and(|pending| !pending.contains(&key.1))
-    };
-    bound.by_command.retain(|key, _| !over(key));
-    bound.order.retain(|(key, _)| !over(key));
-}
-
-/// Binds `spawned` to the first of `calls` (one chat's requested commands
-/// it runs) that it already holds or that is free. False when every one
-/// vouched for another process first.
-fn bind(thread: &str, calls: &[(String, usize)], spawned: &Spawned) -> bool {
-    let mut bound = bound().lock().unwrap_or_else(|e| e.into_inner());
-    let me = (spawned.pid, spawned.start);
-    let keys: Vec<CommandKey> = calls
-        .iter()
-        .map(|(call, which)| (thread.to_string(), call.clone(), *which))
-        .collect();
-    if keys
-        .iter()
-        .any(|key| bound.by_command.get(key) == Some(&me))
-    {
-        return true;
-    }
-    let Some(free) = keys
-        .into_iter()
-        .find(|key| !bound.by_command.contains_key(key))
-    else {
-        return false;
-    };
-    // Still full after `retire`: only a binding old enough that its command
-    // has surely ended makes room; otherwise nothing new is vouched for.
-    if bound.order.len() >= MAX_BOUND {
-        match bound.order.front() {
-            Some((_, at)) if at.elapsed() >= BOUND_KEEP => {
-                if let Some((oldest, _)) = bound.order.pop_front() {
-                    bound.by_command.remove(&oldest);
-                }
-            }
-            _ => return false,
-        }
-    }
-    bound.order.push_back((free.clone(), Instant::now()));
-    bound.by_command.insert(free, me);
-    true
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ impl OpenClawSettings {
     }
 
     /// Serves `tools` as `openclaw.relay_tools.*`.
-    pub fn with_tools(self, tools: Option<Arc<relay_tools::RelayTools>>) -> Self {
+    pub(crate) fn with_tools(self, tools: Option<Arc<relay_tools::RelayTools>>) -> Self {
         OpenClawSettings { tools, ..self }
     }
 }

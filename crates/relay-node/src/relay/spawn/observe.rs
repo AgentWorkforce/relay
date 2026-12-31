@@ -40,9 +40,13 @@ pub struct RegistryObserver(pub Registry);
 impl Observe for RegistryObserver {
     fn observe(&self, agents: &[Watched]) -> Vec<Observation> {
         let mut observed: Vec<Option<Observation>> = vec![None; agents.len()];
-        for (_, facet) in self.0.spawners() {
+        for (id, facet) in self.0.spawners() {
             let mine: Vec<usize> = (0..agents.len())
-                .filter(|i| observed[*i].is_none() && facet.owns(&agents[*i].target))
+                .filter(|i| {
+                    observed[*i].is_none()
+                        && id.allows(&agents[*i].target)
+                        && facet.owns(&agents[*i].target)
+                })
                 .collect();
             if mine.is_empty() {
                 continue;

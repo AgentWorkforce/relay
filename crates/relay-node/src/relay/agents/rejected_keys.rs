@@ -40,7 +40,7 @@ fn rejects_the_key(error: &relaycast::RelayError) -> bool {
 /// or `None` when that workspace has no agent of the name.
 async fn agent_id(current: &Workspace, name: &str) -> relaycast::Result<Option<String>> {
     // `GET /v1/agents/{name}`: brokered by Control for a node credential.
-    let workspace = sdk_gaps::workspace_http(current)?;
+    let workspace = sdk_gaps::workspace_http(current).map_err(|error| *error)?;
     let agent = sdk_gaps::get_agent(&workspace, name).await?;
     match agent {
         None => Ok(None),

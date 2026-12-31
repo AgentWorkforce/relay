@@ -1,6 +1,6 @@
 //! An already-open Grok session joins without a Cloud sign-in, and a signed-in
 //! session is bound to its person.
-use super::{open_grok_owner, AgentOwner, CloudAccount};
+use super::{open_grok_owner, AgentOwner, CloudAccount, NewRegistration};
 use crate::relay::cloud_session::{CloudAccess, CloudError};
 use crate::relay::daemon::{Config, Core, Plugins};
 use crate::relay::existing_session::enablement::OpenLeaderRequest;
@@ -531,16 +531,16 @@ async fn new_registration_returns_the_persisted_native_instance_generation() {
         .unwrap();
     let workspace = core.workspace().unwrap();
     let competing = core
-        .create_registration(
-            &OpenGrok::row(),
-            "round3-competing-registration",
-            None,
-            false,
-            false,
-            &workspace,
-            Some(REFERENCE.into()),
-            None,
-        )
+        .create_registration(NewRegistration {
+            session: &OpenGrok::row(),
+            name: "round3-competing-registration",
+            description: None,
+            added_by_session: false,
+            auto_activated: false,
+            workspace: &workspace,
+            route_binding: Some(REFERENCE.into()),
+            relink: None,
+        })
         .await
         .unwrap_err();
     assert_eq!(competing.data.kind, crate::relay::protocol::ErrorKind::Busy);
@@ -552,16 +552,16 @@ async fn new_registration_returns_the_persisted_native_instance_generation() {
     let mut distinct_session = OpenGrok::row();
     distinct_session.target.id = "01a190ab-f370-7331-9f9b-5a99d6fecfdb".into();
     let returned = core
-        .create_registration(
-            &distinct_session,
-            "round3-persisted-generation",
-            None,
-            false,
-            false,
-            &workspace,
-            Some(REFERENCE.into()),
-            None,
-        )
+        .create_registration(NewRegistration {
+            session: &distinct_session,
+            name: "round3-persisted-generation",
+            description: None,
+            added_by_session: false,
+            auto_activated: false,
+            workspace: &workspace,
+            route_binding: Some(REFERENCE.into()),
+            relink: None,
+        })
         .await
         .unwrap();
     let saved = core

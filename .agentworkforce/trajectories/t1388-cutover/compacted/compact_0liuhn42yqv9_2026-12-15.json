@@ -1,0 +1,37 @@
+{
+  "id": "compact_0liuhn42yqv9",
+  "version": 1,
+  "type": "compacted",
+  "compactedAt": "2026-12-15T08:17:03.281Z",
+  "sourceTrajectories": [
+    "traj_q6dgjzdjo2xl"
+  ],
+  "dateRange": {
+    "start": "2026-12-15T08:14:35.736Z",
+    "end": "2026-12-15T08:17:02.545Z"
+  },
+  "summary": {
+    "totalDecisions": 1,
+    "totalEvents": 1,
+    "uniqueAgents": [
+      "relay-changelog-writer"
+    ]
+  },
+  "decisionGroups": [
+    {
+      "category": "tooling",
+      "decisions": [
+        {
+          "question": "Recover pre-merge 18.22.0 and pending notes in an additive frozen cutover record",
+          "chosen": "Recover pre-merge 18.22.0 and pending notes in an additive frozen cutover record",
+          "reasoning": "Main CI verified the generator but compiled an earlier snapshot. Add the missing Markdown from the actual merge parent, keep the original seed and PR records immutable, and preview intentional rendering changes in PR CI.",
+          "fromTrajectory": "traj_q6dgjzdjo2xl"
+        }
+      ]
+    }
+  ],
+  "keyLearnings": [],
+  "keyFindings": [],
+  "filesAffected": [],
+  "commits": []
+}
