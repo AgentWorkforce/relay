@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): stop reading every process&#39;s environment in Codex host checks (#2626, willwashburn, 2026-12-31)
 - fix(core): confirm refusal settlement per delivery (#2629, kjgbot, 2026-12-31)
 - fix(core): restore managed Claude Chat MCP startup (#2619, kjgbot, 2026-12-31)
 - fix(relay-node): bind socket registration and credential lookup to one target (#2621, Rythamo8055, 2026-12-31)
