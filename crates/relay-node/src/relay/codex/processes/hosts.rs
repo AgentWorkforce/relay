@@ -1,6 +1,6 @@
 //! Host classification and executable lookup for live Codex processes.
 
-use super::{process_sessions, CodexProcessSession, Trust};
+use super::{collect_pid_sessions, CodexProcessSession, Trust};
 use crate::relay::process::{is_codex_tui, ProcessTable};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,29 @@ pub fn drains_queue(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
             && windows_local_app_data()
                 .is_some_and(|local| is_windows_orca_codex(table, uid, pid, &local)))
         || is_codex_app_codex(table, uid, pid)
+}
+
+/// `process_sessions` among this user's trusted Codex processes alone. A
+/// caller that keeps only such a process (`drains_queue` and every host
+/// check here need one) loses nothing, and its walk does not read the
+/// environment of everything else this user runs.
+pub(super) fn codex_sessions(
+    table: &dyn ProcessTable,
+    uid: u32,
+    threads: &BTreeSet<String>,
+) -> Vec<CodexProcessSession> {
+    let mut trust = Trust::default();
+    let mut found = Vec::new();
+    for pid in table.all_pids() {
+        let codex = table.process(pid).is_some_and(|p| p.uid == uid)
+            && table
+                .executable(pid)
+                .is_some_and(|exe| trust.trusted(table, &exe));
+        if codex {
+            collect_pid_sessions(table, uid, pid, threads, None, &mut trust, &mut found);
+        }
+    }
+    found
 }
 
 /// The helper Orca's native Chat starts its Codex under on macOS.
@@ -211,7 +234,7 @@ pub fn codex_app_executable(table: &dyn ProcessTable, uid: u32, thread: &str) ->
     if !crate::relay::store::is_uuid(&thread) {
         return None;
     }
-    process_sessions(table, uid, &BTreeSet::from([thread]))
+    codex_sessions(table, uid, &BTreeSet::from([thread]))
         .iter()
         .filter(|session| !session.authorizes_callers)
         .find(|session| is_codex_app_codex(table, uid, session.pid))
@@ -333,7 +356,7 @@ pub fn conductor_executable(table: &dyn ProcessTable, uid: u32, thread: &str) ->
     if !crate::relay::store::is_uuid(&thread) {
         return None;
     }
-    process_sessions(table, uid, &BTreeSet::from([thread]))
+    codex_sessions(table, uid, &BTreeSet::from([thread]))
         .iter()
         .filter(|session| !session.authorizes_callers)
         .find(|session| is_conductor_codex(table, uid, session.pid))
