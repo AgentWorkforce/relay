@@ -341,12 +341,10 @@ mod tests {
         let (other, _) = catalog(&[(ID, 0)]);
         let elsewhere = plan(&surface(&default, vec![other.path().to_path_buf()]), false);
         assert_eq!(reason(&elsewhere.app), Some(SessionSurfaceReason::NoResume));
-        match elsewhere.terminal {
-            Some(Route::Available(command)) => assert_eq!(
-                command.env.get("CODEX_HOME").map(PathBuf::from),
-                Some(other.path().to_path_buf())
-            ),
-            other => panic!("expected a resume command, got {other:?}"),
-        }
+        let home = match &elsewhere.terminal {
+            Some(Route::Available(command)) => command.env.get("CODEX_HOME").map(PathBuf::from),
+            _ => None,
+        };
+        assert_eq!(home, Some(other.path().to_path_buf()));
     }
 }

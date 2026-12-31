@@ -515,13 +515,13 @@ mod tests {
         let work = world.claude_home.with_file_name(".claude-work");
         std::fs::create_dir_all(work.join("sessions")).unwrap();
         transcript_in(&work, "{}\n");
-        match plan_in(&world, Some("/work")).terminal {
-            Some(Route::Available(command)) => assert_eq!(
-                command.env.get("CLAUDE_CONFIG_DIR").map(PathBuf::from),
-                Some(work)
-            ),
-            other => panic!("expected a resume command, got {other:?}"),
-        }
+        let login = match plan_in(&world, Some("/work")).terminal {
+            Some(Route::Available(command)) => {
+                command.env.get("CLAUDE_CONFIG_DIR").map(PathBuf::from)
+            }
+            _ => None,
+        };
+        assert_eq!(login, Some(work));
     }
 
     #[test]
