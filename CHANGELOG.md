@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- feat(relay-node): name a webhook and its event in a relayed message&#39;s header (#2622, willwashburn, 2026-12-31)
 - feat(relay-node): put Aside chats on the relay (#2532, willwashburn, 2026-12-30)
 
 ### Changed
