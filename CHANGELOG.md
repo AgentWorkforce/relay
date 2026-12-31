@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- refactor(relay-node): eliminate rust-oleum baseline exceptions (#2601, willwashburn, 2026-12-31)
 - test(relay-node): fix flaky idle Connect inbox test (#2605, khaliqgant, 2026-12-30)
 - test(relay-node): run the Antigravity live checks on Linux (#2607, khaliqgant, 2026-12-30)
 
