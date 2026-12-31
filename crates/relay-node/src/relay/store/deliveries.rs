@@ -43,6 +43,10 @@ pub struct PendingNativeSettlement {
     pub acceptance: Option<crate::relay::sdk_gaps::NativeDeliveryAcceptance>,
     #[serde(default)]
     pub confirmed: bool,
+    /// The server gave its final answer that it will never record this
+    /// evidence. Kept so the input is not offered again, never sent again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejected: bool,
     #[serde(default)]
     pub ready_to_submit: bool,
 }

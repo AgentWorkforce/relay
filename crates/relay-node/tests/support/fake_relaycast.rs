@@ -1722,6 +1722,9 @@ fn route(
                     return error(409, "evidence_conflict");
                 }
             }
+            if *action == "settle" && delivery.state != "queued" {
+                return error(409, "delivery_terminal");
+            }
             delivery.state = "settled".into();
             let mut record = body.clone();
             record["delivery_id"] = json!(id);

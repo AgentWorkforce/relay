@@ -231,7 +231,7 @@ impl ReadBinding {
 }
 
 fn expired_confirmation(attempt: &PendingNativeSettlement, reads: &[NativeRead], now: i64) -> bool {
-    if !attempt.confirmed {
+    if !attempt.confirmed && !attempt.rejected {
         return false;
     }
     let old = attempt
@@ -514,6 +514,7 @@ mod tests {
             message_id: accepted.message_id.clone(),
             acceptance: Some(accepted),
             confirmed: true,
+            rejected: false,
             ready_to_submit: false,
         };
         let owner =
@@ -757,8 +758,10 @@ mod tests {
             message_id: row.binding.accepted.message_id.clone(),
             acceptance: Some(row.binding.accepted.clone()),
             confirmed: true,
+            rejected: false,
             ready_to_submit: false,
         };
+        let mut rejected = attempt.clone();
         store.pending_native_settlements = Some(vec![attempt]);
         assert!(!store.has_expired_native_confirmations());
         store.native_reads.as_mut().unwrap()[0].confirmed = true;
@@ -773,6 +776,12 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(store.native_reads.as_ref().unwrap().is_empty());
+
+        // Evidence the server rejected for good ages out the same way.
+        rejected.confirmed = false;
+        assert!(!expired_confirmation(&rejected, &[], i64::MAX));
+        rejected.rejected = true;
+        assert!(expired_confirmation(&rejected, &[], i64::MAX));
     }
 
     #[test]
