@@ -43,6 +43,11 @@ pub struct FakeProcesses {
     pub trusted_hook_shells: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_native_read_helpers: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub executable_sequence: std::sync::Mutex<HashMap<i32, Vec<PathBuf>>>,
+    /// One-shot replacements after a read, to model PID reuse during a probe.
+    #[cfg(test)]
+    pub replace_after_executable: std::sync::Mutex<HashMap<i32, FakeProcess>>,
+    #[cfg(test)]
+    pub replace_after_listener: std::sync::Mutex<HashMap<i32, FakeProcess>>,
     /// Native open-file observations that change while identity is checked.
     pub opened_files_sequence: std::sync::Mutex<HashMap<i32, Vec<Vec<OpenedFile>>>>,
     /// Replaces the caller after an ancestry walk first reads it.
@@ -180,7 +185,12 @@ impl ProcessTable for FakeProcesses {
                 return Some(last.clone());
             }
         }
-        self.with(pid, |p| p.executable.clone()).flatten()
+        let executable = self.with(pid, |p| p.executable.clone()).flatten();
+        #[cfg(test)]
+        if let Some(next) = self.replace_after_executable.lock().unwrap().remove(&pid) {
+            self.insert(pid, next);
+        }
+        executable
     }
     fn is_trusted_codex(&self, executable: &Path) -> bool {
         // `codex`, or `codex.exe` on Windows.
@@ -369,13 +379,19 @@ impl ProcessTable for FakeProcesses {
         self.with(pid, |p| p.cwd.clone()).flatten()
     }
     fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {
-        self.with(pid, |process| {
-            process
-                .tcp_listeners
-                .iter()
-                .any(|listener| listener == &(host.to_string(), port))
-        })
-        .unwrap_or(false)
+        let owns = self
+            .with(pid, |process| {
+                process
+                    .tcp_listeners
+                    .iter()
+                    .any(|listener| listener == &(host.to_string(), port))
+            })
+            .unwrap_or(false);
+        #[cfg(test)]
+        if let Some(next) = self.replace_after_listener.lock().unwrap().remove(&pid) {
+            self.insert(pid, next);
+        }
+        owns
     }
     fn terminal_path(&self, pid: i32) -> Option<PathBuf> {
         self.with(pid, |p| p.terminal_path.clone()).flatten()

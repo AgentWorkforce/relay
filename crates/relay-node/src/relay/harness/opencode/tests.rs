@@ -733,6 +733,111 @@ fn a_server_running_another_binary_than_pinned_names_it() {
     assert_eq!(created, None);
 }
 
+/// A reused pid cannot explain a stale binding's binary or listener.
+#[test]
+fn a_reused_server_pid_does_not_name_the_replacement_binary() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, start) = provable_server(&table, folder.path(), 5);
+    let replacement = folder.path().join("replacement");
+    std::fs::write(&replacement, b"another process").unwrap();
+    let mut process = table.processes.lock().unwrap()[&4300].clone();
+    process.start = 6;
+    process.executable = Some(replacement);
+    process.tcp_listeners.clear();
+    table.insert(4300, process);
+    // A stale binding must not even inspect the replacement's executable.
+    table
+        .replace_after_executable
+        .lock()
+        .unwrap()
+        .insert(4300, FakeProcess::default());
+    let (server, http) = system_server(table.clone(), folder.path(), |_, _| None);
+    assert_eq!(
+        server.ready(&served, &start, &mut None),
+        Err(NotReady::Unproved("StaleServer".into()))
+    );
+    assert!(http.asked.lock().unwrap().is_empty(), "nothing is asked");
+    assert!(table
+        .replace_after_executable
+        .lock()
+        .unwrap()
+        .contains_key(&4300));
+}
+
+#[test]
+fn pid_reuse_after_the_executable_read_keeps_the_stale_server_reason() {
+    reuse_during_diagnostic(true);
+}
+
+#[test]
+fn owner_change_after_the_listener_read_keeps_the_stale_server_reason() {
+    reuse_during_diagnostic(false);
+}
+
+/// Replace the process between the diagnostic read and the identity recheck.
+fn reuse_during_diagnostic(binary_mismatch: bool) {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (mut served, start) = provable_server(&table, folder.path(), 5);
+    let pid = served.process.pid;
+    let mut process = table.process_record(pid).unwrap();
+    // A different owner makes route_authorization reject the server
+    // before inspecting its executable. The binding still matches it.
+    process.uid ^= 1;
+    served.process.uid = process.uid;
+    let mut replacement = process.clone();
+    if binary_mismatch {
+        let other = folder.path().join("other");
+        std::fs::write(&other, b"another binary").unwrap();
+        process.executable = Some(other);
+        replacement.start += 1;
+        table
+            .replace_after_executable
+            .lock()
+            .unwrap()
+            .insert(pid, replacement);
+    } else {
+        process.tcp_listeners.clear();
+        replacement.uid ^= 1;
+        table
+            .replace_after_listener
+            .lock()
+            .unwrap()
+            .insert(pid, replacement);
+    }
+    table.insert(pid, process);
+    let (server, http) = system_server(table.clone(), folder.path(), |_, _| None);
+    let mut created = None;
+    assert_eq!(
+        server.ready(&served, &start, &mut created),
+        Err(NotReady::Unproved("StaleServer".into())),
+        "binary mismatch: {binary_mismatch}"
+    );
+    assert_ne!(table.process(pid).unwrap(), served.process);
+    assert!(http.asked.lock().unwrap().is_empty());
+    assert_eq!(created, None);
+}
+
+#[test]
+fn a_default_http_port_is_still_checked_for_a_missing_listener() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (mut served, start) = provable_server(&table, folder.path(), 5);
+    served.endpoint = "http://127.0.0.1:80".into();
+    let mut process = table.process_record(4300).unwrap();
+    process.arguments.clear(); // Stale before the proof reaches the port check.
+    table.insert(4300, process);
+    let (server, http) = system_server(table, folder.path(), |_, _| None);
+    assert_eq!(
+        server.ready(&served, &start, &mut None),
+        Err(NotReady::Unproved(
+            "its process does not hold its port's listener".into()
+        ))
+    );
+    assert!(http.asked.lock().unwrap().is_empty());
+}
+
 #[test]
 fn a_server_without_its_listener_names_it() {
     let folder = tempfile::tempdir().unwrap();
