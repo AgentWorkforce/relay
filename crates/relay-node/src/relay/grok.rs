@@ -202,7 +202,13 @@ pub fn open_sessions(
     table: &dyn ProcessTable,
     uid: u32,
 ) -> Vec<ActiveSession> {
-    with_paseo_sessions(active_sessions(config, table, uid), table, uid, true)
+    with_paseo_sessions(
+        active_sessions(config, table, uid),
+        paseo_sessions(table, uid),
+        table,
+        uid,
+        true,
+    )
 }
 
 /// A single registry snapshot for rebinding. A failed read is not an absent
@@ -238,12 +244,15 @@ pub(crate) fn checked_open_sessions(
     }
     // Keep listed Paseo clients even while their socket is unavailable. Rebind
     // still proves the candidate socket before accepting any replacement.
-    let sessions: Vec<_> = with_paseo_sessions(eligible, table, uid, false)
+    let hosted = paseo_sessions(table, uid);
+    let hosted_session_known = hosted.iter().any(|row| &row.session_id == session_id);
+    let sessions: Vec<_> = with_paseo_sessions(eligible, hosted, table, uid, false)
         .into_iter()
         .filter(|row| &row.session_id == session_id)
         .collect();
     if missing
         && sessions.is_empty()
+        && !hosted_session_known
         && crate::relay::process::unified_grok_version(&binding.executable).is_some()
     {
         Err(())
@@ -254,6 +263,7 @@ pub(crate) fn checked_open_sessions(
 
 fn with_paseo_sessions(
     mut sessions: Vec<ActiveSession>,
+    hosted: Vec<ActiveSession>,
     table: &dyn ProcessTable,
     uid: u32,
     require_attached: bool,
@@ -262,8 +272,12 @@ fn with_paseo_sessions(
         .iter()
         .map(|session| session.session_id.clone())
         .collect();
-    sessions.extend(paseo_sessions(table, uid).into_iter().filter(|session| {
+    sessions.extend(hosted.into_iter().filter(|session| {
         !seen.contains(&session.session_id)
+            && !table
+                .arguments(session.pid)
+                .iter()
+                .any(|arg| arg == "--no-leader")
             && (!require_attached || client_reaches_leader(table, uid, session.pid))
     }));
     sessions

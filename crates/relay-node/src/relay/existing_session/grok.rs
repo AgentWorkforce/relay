@@ -1169,6 +1169,17 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
             authority.check_delivery(&binding),
             Err(Outcome::Refused(Failure::IdentityMismatch))
         );
+        // Explicit legacy Paseo detachment is absence for rebinding, including
+        // with no TUI registry. It must not become an endless unknown wait.
+        fs::remove_file(&registry).unwrap();
+        let probe = crate::relay::grok::GrokConfig {
+            home: home.join("desktop-probe"),
+        };
+        assert!(
+            crate::relay::grok::checked_open_sessions(&probe, &*table, &binding)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
