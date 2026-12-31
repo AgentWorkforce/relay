@@ -1,0 +1,10 @@
+{
+  "number": 2425,
+  "title": "fix(relay-node): recover historically owned Codex Desktop registrations",
+  "author": "AgentRelayBot",
+  "mergedAt": "2026-12-24T17:34:33Z",
+  "mergeCommit": "880ee6cf812a3e27275232c540685b325ce863dc",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

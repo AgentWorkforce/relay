@@ -255,23 +255,21 @@ describe('SessionClient', () => {
 
   it('announces an aged-out Relaycast boundary instead of returning a confident partial replay', async () => {
     const backend = relayhistoryBackend();
-    const bySessionRef = vi.fn(
-      async (sessionRef: string): Promise<SessionMessagesResult> => ({
-        sessionRef,
-        availability: 'aged_out',
-        reason: 'outside_retention_window',
-        retention: {
-          policy: 'window',
-          messageTtlDays: 30,
-          retainedSince: '2026-07-14T08:00:00.000Z',
-          source: 'deployment_default',
-        },
-        sessionStartedAt: '2026-06-01T08:00:00.000Z',
-        sessionLastMessageAt: '2026-06-01T09:00:00.000Z',
-        messages: [],
-        page: { nextCursor: null, hasMore: false },
-      })
-    );
+    const bySessionRef = vi.fn(async (sessionRef: string): Promise<SessionMessagesResult> => ({
+      sessionRef,
+      availability: 'aged_out',
+      reason: 'outside_retention_window',
+      retention: {
+        policy: 'window',
+        messageTtlDays: 30,
+        retainedSince: '2026-07-14T08:00:00.000Z',
+        source: 'deployment_default',
+      },
+      sessionStartedAt: '2026-06-01T08:00:00.000Z',
+      sessionLastMessageAt: '2026-06-01T09:00:00.000Z',
+      messages: [],
+      page: { nextCursor: null, hasMore: false },
+    }));
     const client = testClient(backend.fetch, { relaycast: { bySessionRef } });
     const session = await client.createSession({ cli: 'codex', node: 'origin-node', owner: OWNER });
 
@@ -464,6 +462,123 @@ describe('SessionClient', () => {
     await expect(client.getGitTrailers(created.sessionId)).rejects.toThrow(
       'is missing Relay identity metadata'
     );
+  });
+
+  it('orders replay entries within a millisecond and preserves ties across offsets', () => {
+    const conversation = retainedConversationPage({
+      messages: [
+        relaycastMessage({ id: 'last', createdAt: '2026-08-13T08:00:00.123456Z' }),
+        relaycastMessage({ id: 'first', createdAt: '2026-08-13T08:00:00.123Z' }),
+        relaycastMessage({ id: 'tied', createdAt: '2026-08-13T07:00:00.123000-01:00' }),
+        relaycastMessage({ id: 'padded', createdAt: '2026-08-13T08:00:00.123400Z' }),
+        relaycastMessage({ id: 'middle', createdAt: '2026-08-13T08:00:00.1234Z' }),
+      ],
+    });
+
+    expect(buildReplayTimeline([], conversation).map((entry) => entry.timestamp)).toEqual([
+      '2026-08-13T08:00:00.123Z',
+      '2026-08-13T07:00:00.123000-01:00',
+      '2026-08-13T08:00:00.123400Z',
+      '2026-08-13T08:00:00.1234Z',
+      '2026-08-13T08:00:00.123456Z',
+    ]);
+  });
+
+  it('orders long fractions by all their digits, including leading zeros', () => {
+    const prefix = '1970-01-01T00:00:00.';
+    const zeros = '0'.repeat(100_000);
+    const conversation = retainedConversationPage({
+      messages: [
+        relaycastMessage({ id: 'last', createdAt: `${prefix}013Z` }),
+        relaycastMessage({ id: 'tiny', createdAt: `${prefix}${zeros}123456789Z` }),
+        relaycastMessage({ id: 'middle', createdAt: `${prefix}0123456789Z` }),
+        relaycastMessage({ id: 'zero', createdAt: `${prefix}000Z` }),
+      ],
+    });
+
+    const timeline = buildReplayTimeline([], conversation);
+    expect(timeline.map((entry) => entry.source === 'relaycast' && entry.message.id)).toEqual([
+      'zero',
+      'tiny',
+      'middle',
+      'last',
+    ]);
+  });
+
+  it('ignores timestamp-like text in date comments and keeps invalid timestamps last', () => {
+    const commented = 'Thu, 01 Jan 1970 00:00:00 GMT (log 09:12:12.3456)';
+    const later = '1970-01-01 00:00:00.0001Z';
+    const timestamps = ['invalid-b', later, commented, 'invalid-a'];
+    const conversation = retainedConversationPage({
+      messages: timestamps.map((createdAt, index) => relaycastMessage({ id: String(index), createdAt })),
+    });
+
+    expect(buildReplayTimeline([], conversation).map((entry) => entry.timestamp)).toEqual([
+      commented,
+      later,
+      'invalid-a',
+      'invalid-b',
+    ]);
+  });
+
+  it.each(['00:0:00', '00:00:0', '0:0:0'])(
+    'orders submillisecond timestamps with an unpadded clock %s',
+    (clock) => {
+      const later = `Thu, 01 Jan 1970 ${clock}.0002 GMT`;
+      const earlier = `Thu, 01 Jan 1970 ${clock}.0001 GMT`;
+      const conversation = retainedConversationPage({
+        messages: [
+          relaycastMessage({ id: 'later', createdAt: later }),
+          relaycastMessage({ id: 'earlier', createdAt: earlier }),
+        ],
+      });
+      expect(buildReplayTimeline([], conversation).map((entry) => entry.timestamp)).toEqual([earlier, later]);
+    }
+  );
+
+  it('keeps fractional precision after leading and nested date comments', () => {
+    const later = '(UTC) Thu, 01 Jan 1970 00:00:00.0002 GMT';
+    const earlier = '(UTC) Thu, 01 Jan 1970 00:00:00.0001 GMT';
+    const middle = '(log (UTC) 09:12:12.3456) Thu, 01 Jan 1970 00:00:00.00015 GMT';
+    const conversation = retainedConversationPage({
+      messages: [
+        relaycastMessage({ id: 'later', createdAt: later }),
+        relaycastMessage({ id: 'earlier', createdAt: earlier }),
+        relaycastMessage({ id: 'middle', createdAt: middle }),
+      ],
+    });
+
+    expect(buildReplayTimeline([], conversation).map((entry) => entry.timestamp)).toEqual([
+      earlier,
+      middle,
+      later,
+    ]);
+  });
+
+  it('keeps pre-epoch ties in input order and the latest update in a short prompt', async () => {
+    const conversation = retainedConversationPage({
+      messages: [
+        relaycastMessage({ id: 'latest', createdAt: '1969-12-31T23:59:59.1204Z' }),
+        relaycastMessage({ id: 'tie', createdAt: '1970-01-01T00:59:59.12+01:00' }),
+        relaycastMessage({ id: 'first', createdAt: '1969-12-31T23:59:59.1Z' }),
+      ],
+    });
+    const client = testClient(relayhistoryBackend().fetch, {
+      now: () => new Date('1969-12-31T23:59:59.120Z'),
+      relaycast: { bySessionRef: async () => conversation },
+    });
+    const session = await client.createSession({ cli: 'claude', node: 'node-a', owner: OWNER });
+
+    const { timeline } = await client.replaySession(session.sessionId);
+    expect(timeline.map((entry) => entry.timestamp)).toEqual([
+      '1969-12-31T23:59:59.1Z',
+      '1969-12-31T23:59:59.120Z',
+      '1970-01-01T00:59:59.12+01:00',
+      '1969-12-31T23:59:59.1204Z',
+    ]);
+    const prompt = buildReplayContextPrompt(session, timeline, conversation, { maxReplayChars: 40 });
+    expect(prompt).toContain('"messageId":"latest"');
+    expect(prompt).toContain('3 replay entries omitted below');
   });
 
   it('buildReplayContextPrompt strips terminal-control characters from Relaycast-derived header fields', () => {
@@ -807,6 +922,45 @@ describe('SessionClient', () => {
       else process.env.RELAYHISTORY_URL = prevUrl;
       if (prevToken === undefined) delete process.env.RELAYHISTORY_TOKEN;
       else process.env.RELAYHISTORY_TOKEN = prevToken;
+    }
+  });
+
+  it('ignores unresolved launch URLs and tokens', async () => {
+    const fetch = vi.fn(async () => json({ sessionId: 'x', turns: [] }));
+    const previousUrl = process.env.RELAYHISTORY_URL;
+    const previousToken = process.env.RELAYHISTORY_TOKEN;
+    const previousAccessToken = process.env.RELAYHISTORY_ACCESS_TOKEN;
+    const previousAgentToken = process.env.RELAY_AGENT_TOKEN;
+    process.env.RELAYHISTORY_URL = '${RELAYHISTORY_URL}';
+    process.env.RELAYHISTORY_TOKEN = '${RELAYHISTORY_TOKEN}';
+    delete process.env.RELAYHISTORY_ACCESS_TOKEN;
+    delete process.env.RELAY_AGENT_TOKEN;
+    try {
+      const client = new SessionClient({
+        fetch: fetch as unknown as typeof globalThis.fetch,
+        randomUUID: () => '11111111-1111-4111-8111-111111111111',
+      });
+      await expect(client.createSession({ cli: 'claude', node: 'node-a', owner: OWNER })).rejects.toThrow();
+      expect(fetch).not.toHaveBeenCalled();
+      const explicit = new SessionClient({
+        baseUrl: 'https://explicit.example',
+        fetch: fetch as unknown as typeof globalThis.fetch,
+        randomUUID: () => '11111111-1111-4111-8111-111111111111',
+      });
+      await explicit.createSession({ cli: 'claude', node: 'node-a', owner: OWNER });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const [url, init] = (fetch.mock.calls as unknown as [string, RequestInit][])[0]!;
+      expect(url).toMatch(/^https:\/\/explicit\.example\//);
+      expect((init.headers as Record<string, string>).Authorization).toBeUndefined();
+    } finally {
+      if (previousUrl === undefined) delete process.env.RELAYHISTORY_URL;
+      else process.env.RELAYHISTORY_URL = previousUrl;
+      if (previousToken === undefined) delete process.env.RELAYHISTORY_TOKEN;
+      else process.env.RELAYHISTORY_TOKEN = previousToken;
+      if (previousAccessToken === undefined) delete process.env.RELAYHISTORY_ACCESS_TOKEN;
+      else process.env.RELAYHISTORY_ACCESS_TOKEN = previousAccessToken;
+      if (previousAgentToken === undefined) delete process.env.RELAY_AGENT_TOKEN;
+      else process.env.RELAY_AGENT_TOKEN = previousAgentToken;
     }
   });
 

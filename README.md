@@ -42,27 +42,67 @@ Define multi-step workflows in TypeScript with deterministic checks, required st
 
 [Learn how write a flow](https://github.com/agentworkforce/flows) (or lets be honest, show your agent how)
 
+## Supported session capabilities
+
+What Relay can do with a session depends on the harness and where it runs.
+
+✅ Full · 🟡 Partial · ❌ None
+
+| Harness                                                                                                                   | Messaging | Live work status | Approval waits | Questions | Focus session |
+| ------------------------------------------------------------------------------------------------------------------------- | :-------: | :--------------: | :------------: | :-------: | :-----------: |
+| <img src="docs/assets/harness-icons/claude.svg" width="20" align="absmiddle" alt=""> Claude Code · terminal               |    ✅     |        ✅        |       🟡       |    ✅     |      ✅       |
+| <img src="docs/assets/harness-icons/claude.svg" width="20" align="absmiddle" alt=""> Claude Code · local desktop          |    ✅     |        ✅        |       🟡       |    🟡     |      ✅       |
+| <img src="docs/assets/harness-icons/claude.svg" width="20" align="absmiddle" alt=""> Claude Code · Relay-managed          |    ✅     |        ✅        |       ✅       |    ✅     |      🟡       |
+| <img src="docs/assets/harness-icons/claude.svg" width="20" align="absmiddle" alt=""> Claude Code · cloud                  |    ✅     |        ❌        |       ❌       |    ❌     |      ❌       |
+| <img src="docs/assets/harness-icons/codex.svg" width="20" align="absmiddle" alt=""> Codex · terminal                      |    ✅     |        ✅        |       ❌       |    🟡     |      ✅       |
+| <img src="docs/assets/harness-icons/codex.svg" width="20" align="absmiddle" alt=""> Codex · desktop                       |    ✅     |        ✅        |       ❌       |    🟡     |      ✅       |
+| <img src="docs/assets/harness-icons/codex.svg" width="20" align="absmiddle" alt=""> Codex · Relay-managed                 |    ✅     |        ✅        |       ✅       |    🟡     |      🟡       |
+| <img src="docs/assets/harness-icons/grok.svg" width="20" align="absmiddle" alt=""> Grok Build · terminal                  |    ✅     |        ✅        |       🟡       |    🟡     |      🟡       |
+| <img src="docs/assets/harness-icons/grok.svg" width="20" align="absmiddle" alt=""> Grok Build · desktop (formerly Cursor) |    🟡     |        🟡        |       ❌       |    ❌     |      ❌       |
+| <img src="docs/assets/harness-icons/cursor.svg" width="20" align="absmiddle" alt=""> Cursor CLI                           |    🟡     |        🟡        |       ❌       |    ❌     |      🟡       |
+| <img src="docs/assets/harness-icons/opencode.svg" width="20" align="absmiddle" alt=""> OpenCode                           |    ✅     |        ✅        |       ❌       |    ✅     |      ❌       |
+| <img src="docs/assets/harness-icons/pi.svg" width="20" align="absmiddle" alt=""> Pi                                       |    ✅     |        ✅        |       ❌       |    ✅     |      ✅       |
+| Oh My Pi                                                                                                                  |    ✅     |        ✅        |       ❌       |    ✅     |      ✅       |
+| <img src="docs/assets/harness-icons/muse.svg" width="20" align="absmiddle" alt=""> Muse                                   |    ✅     |        ✅        |       ❌       |    ❌     |      🟡       |
+| <img src="docs/assets/harness-icons/devin.svg" width="20" align="absmiddle" alt=""> Devin                                 |    🟡     |        🟡        |       ❌       |    🟡     |      🟡       |
+| <img src="docs/assets/harness-icons/vscode.svg" width="20" align="absmiddle" alt=""> Copilot · VS Code                    |    🟡     |        ✅        |       ❌       |    🟡     |      ❌       |
+| <img src="docs/assets/harness-icons/copilot.svg" width="20" align="absmiddle" alt=""> Copilot · app                       |    🟡     |        ✅        |       ❌       |    🟡     |      ❌       |
+| <img src="docs/assets/harness-icons/antigravity.svg" width="20" align="absmiddle" alt=""> Antigravity · CLI               |    🟡     |        ✅        |       ❌       |    🟡     |      🟡       |
+| <img src="docs/assets/harness-icons/antigravity.svg" width="20" align="absmiddle" alt=""> Antigravity · desktop           |    🟡     |        ✅        |       ❌       |    ❌     |      ❌       |
+| Aside                                                                                                                     |    ✅     |        ✅        |       ❌       |    ❌     |      ❌       |
+| <img src="docs/assets/harness-icons/openclaw.svg" width="20" align="absmiddle" alt=""> OpenClaw                           |    🟡     |        ❌        |       ❌       |    ❌     |      ❌       |
+| <img src="docs/assets/harness-icons/hermes.svg" width="20" align="absmiddle" alt=""> Hermes                               |    🟡     |        ❌        |       ❌       |    ❌     |      ❌       |
+| Factory Droid                                                                                                             |    ❌     |        ❌        |       ❌       |    ❌     |      ❌       |
+
+See [supported harness capabilities](docs/supported-harness-capabilities.md) for what each rating means and the limits behind every 🟡. Some routes do not work on Windows.
+
 ## Getting Started
 
-The easiest way to get started is to use [Agent Relay Cloud](https://agentrelay.com/flows).
-
-You don't need a credit card and you can explore all the pieces without setting up any infrastructure.
-
-Kick the tires yourself by installing the CLI:
+In a project folder, with Node.js 22 or newer:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AgentWorkforce/relay/main/install.sh | bash
+npx -y agent-relay init
 ```
 
-Or install with npm:
+Open Claude Code or Codex there, then open a second session in another terminal. Each one joins Relay by itself. Run `npx -y agent-relay agent list` to see their names, then ask one agent to "DM `<name>` over Agent Relay".
 
-```bash
-npm install -g agent-relay
-```
+**With teammates:** one person runs `npx -y agent-relay init --hosted` and shares the `init --key` line it prints.
+
+More in the [getting started guide](https://agentrelay.com/docs/getting-started).
+
+**Upgrade:** the paid [Agent Relay desktop app](https://agentrelay.com/docs/quickstart) adds shared sessions and communication across more of your agents.
 
 ### Self Hosting
 
-Agent Relay has self hosting options for each primitive; start with the [self-hosting guide](docs/self-hosting/README.md). We're happy to help you set up the whole system on your environment, just reach out to our team hi(at)agentrelay.com and we'll walk you through it.
+Agent Relay has self hosting options for each primitive; start with the [self-hosting guide](https://agentrelay.com/docs/self-hosting). We're happy to help you set up the whole system on your environment, just reach out to our team hi(at)agentrelay.com and we'll walk you through it.
+If you want to jump right into the code (helm charts and terraform) take a look at our [infra repository](https://github.com/AgentWorkforce/infra).
+
+## Changelog
+
+Read the [generated changelog](CHANGELOG.md) for CLI, SDK, and core changes.
+For PRs targeting `main`, put the user-facing change in the title using the
+[changelog guidance](changelog.d/README.md). CI records and renders the entry
+after the PR merges.
 
 ## License
 

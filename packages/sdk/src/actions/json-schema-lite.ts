@@ -6,8 +6,7 @@
 function nodeCreateRequire(): ((path: string) => (id: string) => unknown) | undefined {
   const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
   const mod = proc?.getBuiltinModule?.('node:module') as
-    | { createRequire?: (path: string) => (id: string) => unknown }
-    | undefined;
+    { createRequire?: (path: string) => (id: string) => unknown } | undefined;
   return mod?.createRequire;
 }
 
@@ -186,18 +185,48 @@ function validateArray(
   }
 }
 
+function countCodePointsUpTo(value: string, limit: number): number {
+  let count = 0;
+  for (let i = 0; i < value.length && count < limit; count++) {
+    i += value.codePointAt(i)! > 0xffff ? 2 : 1;
+  }
+  return count;
+}
+
+function validateStringLength(
+  value: string,
+  { minLength = 0, maxLength = Infinity }: JsonSchemaLiteObject,
+  path: string,
+  state: ValidationState
+): void {
+  // Each code point takes one or two UTF-16 units. Only count when the
+  // possible lengths straddle a bound, stopping once both checks are decided.
+  const shortest = Math.ceil(value.length / 2);
+  let limit = 0;
+  if (shortest < minLength && minLength <= value.length) {
+    limit = minLength;
+  }
+  if (shortest <= maxLength && maxLength < value.length) {
+    limit = Math.max(limit, Math.floor(maxLength) + 1);
+  }
+  const length = limit ? countCodePointsUpTo(value, limit) : value.length;
+
+  if (length < minLength) {
+    addIssue(state, path, `expected length >= ${minLength}`);
+  }
+  if (length > maxLength) {
+    addIssue(state, path, `expected length <= ${maxLength}`);
+  }
+}
+
 function validateString(
   value: string,
   schema: JsonSchemaLiteObject,
   path: string,
   state: ValidationState
 ): void {
-  if (schema.minLength !== undefined && value.length < schema.minLength) {
-    addIssue(state, path, `expected length >= ${schema.minLength}`);
-  }
-
-  if (schema.maxLength !== undefined && value.length > schema.maxLength) {
-    addIssue(state, path, `expected length <= ${schema.maxLength}`);
+  if (schema.minLength !== undefined || schema.maxLength !== undefined) {
+    validateStringLength(value, schema, path, state);
   }
 
   if (schema.pattern !== undefined) {

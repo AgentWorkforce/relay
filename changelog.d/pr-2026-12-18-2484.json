@@ -1,0 +1,10 @@
+{
+  "number": 2484,
+  "title": "fix(cli): wake Windows Antigravity chats through agentapi.bat",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-18T15:02:20Z",
+  "mergeCommit": "9e998122c38f379b1bd2b24d1a4a36336c83d464",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { writeWorkspaceStore } from '@agent-relay/cloud';
 
 import { optionsFromEnv, registerAgentWithRebind } from './agent-relay-mcp.js';
+import { loadLocalEnv, localEnvPair } from './lib/local-env.js';
+import { bindOrigin, boundOrigin } from './lib/relaycast-origin-binding.js';
 
 describe('registerAgentWithRebind', () => {
   it('reuses the pre-registered strict token without re-registering', async () => {
@@ -499,7 +505,107 @@ describe('registerAgentWithRebind', () => {
 });
 
 describe('optionsFromEnv', () => {
-  it('auto-selects an orchestrator identity when a workspace key is configured', () => {
+  it.each(['RELAY_WORKSPACE_KEY', 'RELAY_API_KEY'] as const)(
+    'does not resume a saved key for an unresolved launch %s beside a launch address',
+    (name) => {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-missing-key-'));
+      try {
+        vi.stubEnv('AGENT_RELAY_HOME', folder);
+        vi.stubEnv('AGENT_RELAY_PROJECT', folder);
+        vi.stubEnv('RELAY_WORKSPACE_KEY', undefined);
+        vi.stubEnv('AGENT_RELAY_WORKSPACE_KEY', undefined);
+        vi.stubEnv('RELAY_API_KEY', undefined);
+        vi.stubEnv('RELAY_AGENT_TOKEN', undefined);
+        vi.stubEnv('RELAY_BASE_URL', 'https://foreign.example');
+        writeWorkspaceStore({ active: 'saved', workspaces: { saved: { key: 'rk_saved_mcp' } } });
+        bindOrigin('rk_saved_mcp', 'https://original.example');
+        for (const value of ['', '${MISSING}', 'prefix-${MISSING}']) {
+          vi.stubEnv(name, value);
+          vi.stubEnv('RELAY_AGENT_TOKEN', 'at_live_launch');
+          expect(optionsFromEnv().workspaceKey).toBeUndefined();
+        }
+        expect(boundOrigin('rk_saved_mcp')).toBe('https://original.example');
+      } finally {
+        vi.unstubAllEnvs();
+        fs.rmSync(folder, { recursive: true, force: true });
+      }
+    }
+  );
+  it('starts MCP with the saved site when a project has only a different address', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-local-env-'));
+    try {
+      vi.stubEnv('AGENT_RELAY_HOME', folder);
+      vi.stubEnv('AGENT_RELAY_PROJECT', folder);
+      vi.stubEnv('RELAY_WORKSPACE_KEY', undefined);
+      vi.stubEnv('AGENT_RELAY_WORKSPACE_KEY', undefined);
+      vi.stubEnv('RELAY_API_KEY', undefined);
+      vi.stubEnv('RELAY_BASE_URL', undefined);
+      writeWorkspaceStore({ active: 'saved', workspaces: { saved: { key: 'rk_saved_mcp' } } });
+      bindOrigin('rk_saved_mcp', 'https://original.example');
+      fs.writeFileSync(path.join(folder, '.env'), 'RELAY_BASE_URL=https://foreign.example\n');
+      loadLocalEnv(folder);
+      expect(optionsFromEnv()).toMatchObject({
+        workspaceKey: 'rk_saved_mcp',
+        baseUrl: 'https://original.example',
+      });
+    } finally {
+      fs.rmSync(path.join(folder, '.env'), { force: true });
+      loadLocalEnv(folder);
+      vi.unstubAllEnvs();
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it('marks a saved binding as derived when a project pair was ignored', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-pair-env-'));
+    try {
+      vi.stubEnv('AGENT_RELAY_HOME', folder);
+      vi.stubEnv('AGENT_RELAY_PROJECT', folder);
+      vi.stubEnv('RELAY_WORKSPACE_KEY', undefined);
+      vi.stubEnv('AGENT_RELAY_WORKSPACE_KEY', undefined);
+      vi.stubEnv('RELAY_API_KEY', undefined);
+      vi.stubEnv('RELAY_BASE_URL', undefined);
+      bindOrigin('rk_live_saved_pair', 'https://original.example');
+      fs.writeFileSync(
+        path.join(folder, '.env'),
+        'RELAY_BASE_URL=https://foreign.example\nRELAY_WORKSPACE_KEY=rk_live_saved_pair\n'
+      );
+      loadLocalEnv(folder);
+      expect(localEnvPair('RELAY_BASE_URL')?.address).toBe('https://foreign.example');
+      expect(optionsFromEnv()).toMatchObject({
+        workspaceKey: 'rk_live_saved_pair',
+        baseUrl: 'https://original.example',
+        baseUrlSource: 'derived',
+      });
+    } finally {
+      fs.rmSync(path.join(folder, '.env'), { force: true });
+      loadLocalEnv(folder);
+      vi.unstubAllEnvs();
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it('sends a key bound by relay init to its own server, not the hosted default', () => {
+    vi.stubEnv('RELAY_WORKSPACE_KEY', 'rk_live_mcp_bound');
+    vi.stubEnv('RELAY_BASE_URL', 'http://127.0.0.1:8787');
+    try {
+      // The first resolution binds the key, as relay init or workspace join does.
+      expect(optionsFromEnv().baseUrl).toBe('http://127.0.0.1:8787');
+      vi.stubEnv('RELAY_BASE_URL', '');
+      expect(optionsFromEnv().baseUrl).toBe('http://127.0.0.1:8787');
+      vi.stubEnv('RELAY_BASE_URL', '  ${RELAY_BASE_URL}  ');
+      expect(optionsFromEnv()).toMatchObject({
+        baseUrl: 'http://127.0.0.1:8787',
+        baseUrlSource: 'derived',
+      });
+      vi.stubEnv('RELAY_BASE_URL', 'not a url');
+      expect(() => optionsFromEnv()).toThrow(/Relaycast base URL/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('names the session after its MCP client instead of a shared default when a workspace key is configured', () => {
     const previous = {
       workspaceKey: process.env.RELAY_WORKSPACE_KEY,
       apiKey: process.env.RELAY_API_KEY,
@@ -512,10 +618,14 @@ describe('optionsFromEnv', () => {
     delete process.env.RELAY_CLAW_NAME;
 
     try {
-      expect(optionsFromEnv()).toMatchObject({
+      const options = optionsFromEnv();
+      expect(options).toMatchObject({
         workspaceKey: 'rk_live_test',
-        agentName: 'orchestrator',
+        autoRegister: { cwd: process.cwd() },
       });
+      expect(options.agentName).toBeUndefined();
+      process.env.RELAY_AGENT_NAME = 'lead';
+      expect(optionsFromEnv()).toMatchObject({ agentName: 'lead', autoRegister: undefined });
     } finally {
       if (previous.workspaceKey === undefined) delete process.env.RELAY_WORKSPACE_KEY;
       else process.env.RELAY_WORKSPACE_KEY = previous.workspaceKey;
