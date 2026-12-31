@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'vitest';
@@ -367,3 +367,93 @@ test('globToScopes normalizes and de-duplicates globs', () => {
     'relayfile:fs:write:/docs/**',
   ]);
 });
+
+test.skipIf(process.platform === 'win32')(
+  'in-tree links follow target permissions without bypassing restrictions on the link',
+  async () => {
+    const workspace = await createWorkspace({
+      'src/edit.ts': '',
+      'docs/read.md': '',
+      'private/key': '',
+      '.agentreadonly': 'links/limited\n',
+    });
+    try {
+      const links = path.join(workspace.dir, 'links');
+      await mkdir(links);
+      await symlink('../src/edit.ts', path.join(links, 'edit'));
+      await symlink('edit', path.join(links, 'chain'));
+      await symlink('edit', path.join(links, 'blocked'));
+      await symlink('edit', path.join(links, 'limited'));
+      await symlink('../docs/read.md', path.join(links, 'read'));
+      await symlink('../private/key', path.join(links, 'secret'));
+
+      const compiled = compileAgentScopes({
+        agentName: 'builder',
+        workspace: 'relay-test',
+        projectDir: workspace.dir,
+        permissions: {
+          access: 'restricted',
+          files: {
+            read: ['docs/**'],
+            write: ['src/**', 'links/read', 'links/secret'],
+            deny: ['private/**', 'links/blocked'],
+          },
+        },
+      });
+      assert.deepEqual(compiled.readwritePaths, ['links/chain', 'links/edit', 'src/edit.ts']);
+      assert.deepEqual(compiled.readonlyPaths, ['docs/read.md', 'links/limited', 'links/read']);
+      assert.deepEqual(compiled.deniedPaths, [
+        '.agentreadonly',
+        'links/blocked',
+        'links/secret',
+        'private/key',
+      ]);
+      assert.ok(!compiled.scopes.includes('relayfile:fs:write:/links/read'));
+    } finally {
+      await workspace.cleanup();
+    }
+  }
+);
+
+test.skipIf(process.platform === 'win32')(
+  'unresolved and unwalked targets remain visible to deny-only directory ACLs',
+  async () => {
+    const workspace = await createWorkspace({
+      'project/.git/state': '',
+      'project/src/ok': '',
+      'project-other/outside': '',
+    });
+    try {
+      const root = path.join(workspace.dir, 'project');
+      const links = path.join(root, 'links');
+      await mkdir(links);
+      await symlink('../../project-other/outside', path.join(links, 'escape'));
+      await symlink('../missing', path.join(links, 'missing'));
+      await symlink('cycle', path.join(links, 'cycle'));
+      await symlink('../.git/state', path.join(links, 'state'));
+      await symlink('../src', path.join(links, 'directory'), 'dir');
+      const alias = path.join(workspace.dir, 'alias');
+      await symlink(root, alias, 'dir');
+      await symlink('src/ok', path.join(root, 'local'));
+      const compiled = compileAgentScopes({
+        agentName: 'builder',
+        workspace: 'relay-test',
+        projectDir: alias,
+        permissions: { access: 'full' },
+      });
+      assert.deepEqual(compiled.readonlyPaths, []);
+      assert.deepEqual(compiled.readwritePaths, ['local', 'src/ok']);
+      assert.deepEqual(compiled.deniedPaths, [
+        'links/cycle',
+        'links/directory',
+        'links/escape',
+        'links/missing',
+        'links/state',
+      ]);
+      assert.deepEqual(compiled.acl['/links'], ['deny:agent:builder']);
+      assert.ok(compiled.scopes.every((scope) => !scope.includes('/links/')));
+    } finally {
+      await workspace.cleanup();
+    }
+  }
+);
