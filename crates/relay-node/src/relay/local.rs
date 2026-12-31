@@ -4690,6 +4690,116 @@ mod tests {
     }
 
     #[test]
+    fn grok_rebind_waits_when_the_registry_breaks_after_the_attachment_check() {
+        use crate::relay::existing_session::{grok::Authority, Binding};
+        use crate::relay::process::{CommandLine, FakeProcess, ProcessInfo, ProcessTable};
+        struct Yes;
+        impl Authority for Yes {
+            fn verify(&self, _: &Binding) -> bool {
+                true
+            }
+        }
+        struct RegistryChanges {
+            inner: Arc<FakeProcesses>,
+            registry: PathBuf,
+            client: i32,
+            changed: std::sync::atomic::AtomicBool,
+        }
+        impl ProcessTable for RegistryChanges {
+            fn process(&self, pid: i32) -> Option<ProcessInfo> {
+                self.inner.process(pid)
+            }
+            fn all_pids(&self) -> Vec<i32> {
+                self.inner.all_pids()
+            }
+            fn executable(&self, pid: i32) -> Option<PathBuf> {
+                let executable = self.inner.executable(pid);
+                if pid == self.client
+                    && !self.changed.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    std::fs::write(&self.registry, "{").unwrap();
+                }
+                executable
+            }
+            fn is_trusted_codex(&self, executable: &Path) -> bool {
+                self.inner.is_trusted_codex(executable)
+            }
+            fn command_line(&self, pid: i32) -> CommandLine {
+                self.inner.command_line(pid)
+            }
+            fn open_files(&self, pid: i32) -> Vec<PathBuf> {
+                self.inner.open_files(pid)
+            }
+            fn cwd(&self, pid: i32) -> Option<PathBuf> {
+                self.inner.cwd(pid)
+            }
+            fn start_clock(&self) -> StartClock {
+                self.inner.start_clock()
+            }
+        }
+        let world = grok_world();
+        let session = "01a0fe0c-8b26-7ec2-ad2f-bab882c091f4";
+        let mut binding = grok_binding(session);
+        binding.executable = "/Users/me/.grok/downloads/agent-host-2.0.31-linux-x86_64".into();
+        binding.credential_reference =
+            crate::relay::existing_session::grok::existing_reference(&binding);
+        world.table.insert(
+            binding.leader_pid,
+            FakeProcess {
+                uid: UID,
+                start: binding.leader_start + 1,
+                ..FakeProcess::default()
+            },
+        );
+        let bindings = enablement::Registry::open(&existing_grok_paths(&world).bindings).unwrap();
+        bindings.register(&binding, &Yes).unwrap();
+        let client = 777;
+        world.table.insert(
+            client,
+            FakeProcess {
+                uid: UID,
+                start: 7,
+                executable: Some("/Users/me/.grok/bin/grok-1.0.46".into()),
+                ..FakeProcess::default()
+            },
+        );
+        let config = world.sessions.config.clone();
+        std::fs::create_dir_all(&config.grok.home).unwrap();
+        let registry = config.grok.active_sessions();
+        std::fs::write(
+            &registry,
+            serde_json::json!([{
+                "session_id": session, "pid": client, "cwd": binding.cwd,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let table = Arc::new(RegistryChanges {
+            inner: world.table.clone(),
+            registry,
+            client,
+            changed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let injector = LocalInjector::new(
+            config,
+            table.clone(),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        assert!(matches!(
+            injector.inject_registered(
+                &grok_registration(session, &binding.credential_reference),
+                "d-1",
+                "m-1",
+                "test message"
+            ),
+            InjectOutcome::Waiting(_)
+        ));
+        assert!(table.changed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(bindings.stored(session).unwrap(), Some(binding));
+    }
+
+    #[test]
     fn the_daemon_refuses_an_unregistered_grok_session() {
         let world = grok_world();
         let routes = Arc::new(SystemCodexRoutes::new(

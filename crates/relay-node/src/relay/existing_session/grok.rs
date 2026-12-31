@@ -612,8 +612,13 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         leader_socket(arguments, default).as_deref() == Some(socket)
     }
 
-    #[test]
-    fn a_unified_leader_proves_the_daemon_socket_and_its_connected_client() {
+    fn unified_client_fixture() -> (
+        tempfile::TempDir,
+        std::os::unix::net::UnixListener,
+        Arc<FakeProcesses>,
+        Binding,
+        FakeProcess,
+    ) {
         use crate::relay::process::UnixSocketPaths;
 
         let (directory, _legacy_listener, table, mut binding) = real_leader(None);
@@ -648,7 +653,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
             },
         );
         let client_pid = binding.leader_pid + 1;
-        let mut client = FakeProcess {
+        let client = FakeProcess {
             uid: binding.owner_uid,
             start: 901,
             executable: Some(executable),
@@ -663,7 +668,14 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         table.insert(client_pid, client.clone());
         assert!(ExistingLeaderAuthority::new(table.clone()).verify(&binding));
         assert_eq!(socket_for_client(&*table, client_pid), Some(socket));
+        (directory, _listener, table, binding, client)
+    }
 
+    #[test]
+    fn a_unified_leader_proves_the_daemon_socket_and_its_connected_client() {
+        let (directory, _listener, table, binding, mut client) = unified_client_fixture();
+        let home = directory.path();
+        let client_pid = binding.leader_pid + 1;
         let config = crate::relay::grok::GrokConfig {
             home: home.to_path_buf(),
         };
@@ -780,6 +792,155 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         assert!(
             !marker.exists(),
             "the detached client's old leader must receive no prompt"
+        );
+    }
+
+    #[test]
+    fn unified_attachment_keeps_unreadable_client_identity_retryable() {
+        let (directory, _listener, table, binding, mut client) = unified_client_fixture();
+        let config = crate::relay::grok::GrokConfig {
+            home: directory.path().into(),
+        };
+        let pid = binding.leader_pid + 1;
+        fs::write(
+            config.active_sessions(),
+            serde_json::json!([{
+                "session_id": binding.session_id, "pid": pid, "cwd": binding.cwd,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let authority = AttachedClientAuthority::new(table.clone(), config);
+        client.executable = None;
+        table.insert(pid, client.clone());
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        table.remove(pid);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        table.gone.lock().unwrap().insert(pid);
+        assert!(authority.verify(&binding));
+        client.executable = Some("/usr/bin/another-program".into());
+        table.insert(pid, client);
+        assert!(authority.verify(&binding));
+    }
+
+    #[test]
+    fn unified_paseo_attachment_works_without_a_tui_registry_and_ignores_stale_rows() {
+        let (directory, _listener, table, binding, mut client) = unified_client_fixture();
+        let home = directory.path();
+        let pid = binding.leader_pid + 1;
+        let helper_pid = pid + 2;
+        let agent = "b90723ba-d4a3-4a9e-986d-a08ee7400fc4";
+        let paseo_home = home.join("paseo");
+        let record = paseo_home
+            .join("agents/cloud")
+            .join(format!("{agent}.json"));
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        fs::write(
+            record,
+            serde_json::json!({
+                "provider": "grok", "cwd": binding.cwd,
+                "runtimeInfo": {"sessionId": binding.session_id},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let client_config = crate::relay::grok::GrokConfig { home: home.into() };
+        fs::create_dir_all(
+            client_config.session_dir(binding.cwd.to_str().unwrap(), &binding.session_id),
+        )
+        .unwrap();
+        table.insert(helper_pid, FakeProcess {
+            uid: binding.owner_uid,
+            executable: Some("/Applications/Paseo.app/Contents/Frameworks/Paseo Helper.app/Contents/MacOS/Paseo Helper".into()),
+            ..FakeProcess::default()
+        });
+        client.parent = helper_pid;
+        client.arguments = ["grok", "agent", "stdio", "--leader"]
+            .map(String::from)
+            .to_vec();
+        client.environment.extend([
+            ("PASEO_HOME".into(), paseo_home.display().to_string()),
+            ("PASEO_AGENT_ID".into(), agent.into()),
+            ("PASEO_AGENT_CWD".into(), binding.cwd.display().to_string()),
+        ]);
+        table.insert(pid, client.clone());
+        assert_eq!(
+            crate::relay::grok::paseo_sessions(&*table, binding.owner_uid).len(),
+            1
+        );
+        // Desktop probes a different home; this stdio client writes no TUI registry.
+        let config = crate::relay::grok::GrokConfig {
+            home: home.join("desktop-probe"),
+        };
+        fs::create_dir(&config.home).unwrap();
+        let registry = config.active_sessions();
+        let authority = AttachedClientAuthority::new(table.clone(), config);
+        assert!(!registry.exists());
+        assert!(authority.verify(&binding));
+        // A present but malformed or unreadable registry remains unknown.
+        for invalid in ["{", "{}"] {
+            fs::write(&registry, invalid).unwrap();
+            assert_eq!(
+                authority.check_delivery(&binding),
+                Err(Outcome::Retry(Failure::EndpointUnavailable))
+            );
+        }
+        fs::remove_file(&registry).unwrap();
+        fs::create_dir(&registry).unwrap();
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        fs::remove_dir(&registry).unwrap();
+        client.unix_sockets.connected_to.clear();
+        table.insert(pid, client.clone());
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        // Proved-dead, wrong-user and recycled non-Grok rows do not hide Paseo.
+        let stale_pid = helper_pid + 1;
+        table.gone.lock().unwrap().insert(stale_pid);
+        fs::write(
+            &registry,
+            serde_json::json!([{
+                "session_id": binding.session_id, "pid": stale_pid, "cwd": binding.cwd,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        for stale in [
+            None,
+            Some(FakeProcess {
+                uid: binding.owner_uid + 1,
+                executable: client.executable.clone(),
+                ..FakeProcess::default()
+            }),
+            Some(FakeProcess {
+                uid: binding.owner_uid,
+                executable: Some("/usr/bin/another-program".into()),
+                ..FakeProcess::default()
+            }),
+        ] {
+            if let Some(stale) = stale {
+                table.insert(stale_pid, stale);
+            }
+            assert_eq!(
+                authority.check_delivery(&binding),
+                Err(Outcome::Retry(Failure::EndpointUnavailable))
+            );
+        }
+        client.arguments.push("--no-leader".into());
+        table.insert(pid, client);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
         );
     }
 

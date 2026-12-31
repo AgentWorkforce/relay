@@ -1,9 +1,7 @@
 //! Delivery distinguishes proved detachment from temporarily unreadable state.
-use super::{
-    attached_leader_socket, decode_active_sessions, is_grok_process, is_unified_client, GrokConfig,
-};
+use super::{attached_leader_socket, decode_active_sessions, ActiveSession, GrokConfig};
 use crate::relay::existing_session::Binding;
-use crate::relay::process::ProcessTable;
+use crate::relay::process::{is_grok_executable, unified_grok_version, ProcessTable};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientAttachment {
@@ -12,58 +10,85 @@ pub(crate) enum ClientAttachment {
     Unknown,
 }
 
+fn read_registry(config: &GrokConfig) -> Result<Option<Vec<ActiveSession>>, ()> {
+    let bytes = match std::fs::read(config.active_sessions()) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(serde_json::Value::Array(_)) => Ok(Some(decode_active_sessions(&bytes))),
+        _ => Err(()),
+    }
+}
+
 pub(crate) fn delivery_attachment(
     config: &GrokConfig,
     table: &dyn ProcessTable,
     binding: &Binding,
 ) -> ClientAttachment {
-    let records = std::fs::read(config.active_sessions())
-        .ok()
-        .and_then(|bytes| {
-            serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .filter(|value| value.is_array())
-                .map(|_| decode_active_sessions(&bytes))
-        });
-    let Some(mut records) = records else {
-        return if crate::relay::process::unified_grok_version(&binding.executable).is_some() {
-            ClientAttachment::Unknown
-        } else {
-            ClientAttachment::Attached
-        };
+    let unavailable = if unified_grok_version(&binding.executable).is_some() {
+        ClientAttachment::Unknown
+    } else {
+        ClientAttachment::Attached
     };
-    // As in open_sessions, a registry row takes precedence over a Paseo row.
-    if !records
+    let Ok(records) = read_registry(config) else {
+        return unavailable;
+    };
+    let mut states: Vec<_> = records
         .iter()
-        .any(|client| client.session_id == binding.session_id)
-    {
-        records.extend(
+        .flatten()
+        .filter(|client| client.session_id == binding.session_id)
+        .filter_map(|client| client_attachment(table, binding, client.pid, unavailable))
+        .collect();
+    // Only eligible registry clients take precedence over Paseo discovery.
+    // Paseo-only sessions need not have a TUI registry in Desktop's Grok home.
+    if states.is_empty() {
+        states.extend(
             super::paseo_sessions(table, binding.owner_uid)
                 .into_iter()
-                .filter(|client| client.session_id == binding.session_id),
+                .filter(|client| client.session_id == binding.session_id)
+                .filter_map(|client| client_attachment(table, binding, client.pid, unavailable)),
         );
     }
-    let mut result = ClientAttachment::Attached;
-    for client in records.into_iter().filter(|client| {
-        client.session_id == binding.session_id
-            && table
-                .process(client.pid)
-                .is_some_and(|process| process.uid == binding.owner_uid)
-            && is_grok_process(table, client.pid)
-            && is_unified_client(table, client.pid)
-    }) {
-        if table
-            .arguments(client.pid)
-            .iter()
-            .any(|arg| arg == "--no-leader")
-        {
-            return ClientAttachment::Detached;
-        }
-        match attached_leader_socket(table, client.pid) {
-            Some(socket) if socket != binding.socket_path => return ClientAttachment::Detached,
-            Some(_) => {}
-            None => result = ClientAttachment::Unknown,
-        }
+    if states.contains(&ClientAttachment::Detached) {
+        ClientAttachment::Detached
+    } else if states.contains(&ClientAttachment::Unknown) {
+        ClientAttachment::Unknown
+    } else if states.is_empty() && records.is_none() {
+        unavailable
+    } else {
+        ClientAttachment::Attached
     }
-    result
+}
+
+fn client_attachment(
+    table: &dyn ProcessTable,
+    binding: &Binding,
+    pid: i32,
+    unavailable: ClientAttachment,
+) -> Option<ClientAttachment> {
+    let Some(process) = table.process(pid) else {
+        return (!table.process_gone(pid)).then_some(unavailable);
+    };
+    if process.uid != binding.owner_uid {
+        return None;
+    }
+    let Some(executable) = table.executable(pid) else {
+        return Some(unavailable);
+    };
+    if !is_grok_executable(&executable) {
+        return None;
+    }
+    if unified_grok_version(&executable).is_none() {
+        return Some(ClientAttachment::Attached);
+    }
+    if table.arguments(pid).iter().any(|arg| arg == "--no-leader") {
+        return Some(ClientAttachment::Detached);
+    }
+    Some(match attached_leader_socket(table, pid) {
+        Some(socket) if socket != binding.socket_path => ClientAttachment::Detached,
+        Some(_) => ClientAttachment::Attached,
+        None => ClientAttachment::Unknown,
+    })
 }

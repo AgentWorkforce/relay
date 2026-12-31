@@ -459,19 +459,28 @@ impl LocalInjector {
         // Waiting is right only while a rebind can still happen: Grok
         // lists the session in the directory the binding was made in.
         let stored = self.stored_grok_binding(target);
-        if stored.as_ref().is_some_and(|binding| {
-            crate::relay::grok::delivery_attachment(&self.config.grok, &*self.table, binding)
-                == crate::relay::grok::ClientAttachment::Unknown
-        }) {
+        let attachment_unknown = || {
+            stored.as_ref().is_some_and(|binding| {
+                crate::relay::grok::delivery_attachment(&self.config.grok, &*self.table, binding)
+                    == crate::relay::grok::ClientAttachment::Unknown
+            })
+        };
+        if attachment_unknown() {
             return InjectOutcome::Waiting(
                 "The Grok client attachment cannot yet be verified.".into(),
             );
         }
-        let still_open =
-            stored.is_some_and(|binding| self.grok_session_open(&target.id, Some(&binding.cwd)));
+        let still_open = stored
+            .as_ref()
+            .is_some_and(|binding| self.grok_session_open(&target.id, Some(&binding.cwd)));
         match self.rebind_open_grok(target) {
             Ok(Some(_binding)) => {
                 self.deliver_existing_grok(target, delivery_id, message_id, text, pinned)
+            }
+            // Discovery and rebind read the registry again. Do not settle a
+            // message if either lookup raced an unreadable registry.
+            _ if attachment_unknown() => {
+                InjectOutcome::Waiting("The Grok client attachment cannot yet be verified.".into())
             }
             Ok(None) if still_open => InjectOutcome::Waiting(
                 "Grok's leader was replaced; waiting to rebind this session.".into(),
