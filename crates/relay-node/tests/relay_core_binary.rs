@@ -102,6 +102,14 @@ fn the_binary_serves_answers_calls_and_stops_with_its_host() {
     assert!(call.status.success(), "{call:?}");
     let answer: Value = serde_json::from_slice(&call.stdout).unwrap();
     assert_eq!(answer["bridge_version"], 1);
+    assert_eq!(
+        answer["result"]["daemon"]["version"],
+        agent_relay_build_info::VERSION
+    );
+    assert_eq!(
+        answer["result"]["daemon"]["build_revision"],
+        agent_relay_build_info::BUILD_REVISION
+    );
     assert_eq!(answer["result"]["workspace"]["state"], "missing");
     assert_eq!(answer["result"]["account"]["state"], "signed_out");
 
@@ -210,7 +218,7 @@ fn the_headless_service_preserves_the_apps_login_entry_and_stops_on_sigterm() {
 /// stamps this build's before anything reads it, so `--version` and the
 /// running core's status both report the stamp.
 #[test]
-fn the_binary_reports_the_stamped_version_and_revision() {
+fn the_binary_reports_the_stamped_version() {
     let output = Command::new(env!("CARGO_BIN_EXE_agent-relay-node"))
         .arg("--version")
         .output()

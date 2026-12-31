@@ -194,12 +194,14 @@ start-up, before anything reads it (`agent_relay_node::build_info::stamp`),
 and `agent_relay_node::version()` is what the daemon then reports in its
 bridge handshake, telemetry and Relaycast `origin_version`. The version and
 the Git revision change with every release and commit, so they live in the
-small `agent-relay-build-info` crate (`build-info/`), which only executables
-depend on: a version-only change rebuilds that crate and relinks the
-executables, and reuses the library's build output. `agent-relay-node` stamps
-itself from it (the `production-binaries` feature). A crate that embeds the
-library alone, as relay-desktop does, builds without that feature and stamps
-its own version; a process that never stamps reports `<crate version>-dev+unstamped`.
+small `agent-relay-build-info` crate (`build-info/`). The default
+`production-binaries` feature makes that crate a dependency of the whole
+package, so a stamp change can rebuild the library too.
+
+An embedder such as relay-desktop can reuse library build output across
+version changes by disabling default features, leaving `production-binaries`
+off and stamping its own version at start-up. A process that never stamps
+reports `<crate version>-dev+unstamped`.
 
 `build-info/build.rs` stamps `agent_relay_build_info::VERSION`:
 
