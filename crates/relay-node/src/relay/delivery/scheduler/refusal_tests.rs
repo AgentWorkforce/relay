@@ -87,3 +87,17 @@ fn retiring_an_unresolvable_refusal_is_not_http_confirmation() {
         Some("refused by the session, not resent")
     );
 }
+
+#[test]
+fn stale_queue_read_after_old_writer_trim_keeps_the_original_settlement() {
+    let mut store = Store::default();
+    store.queue_refusal_with_reason("delivery", "agent", Some("original reason"));
+    store.confirm_refusal_settlement("delivery");
+    // The old writer can evict only the injected-history copy of confirmation.
+    store
+        .injected_delivery_ids
+        .retain(|id| !id.starts_with("local-settled-refusal:v1:"));
+    let store = Store::decode(&store.encode(), "test-desk").unwrap().store;
+    assert!(store.was_refused("delivery"));
+    assert_eq!(refusal_settlement_reason(&store, "delivery"), None);
+}

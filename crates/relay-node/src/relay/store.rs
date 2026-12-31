@@ -382,15 +382,19 @@ pub struct Store {
     #[serde(rename = "inDoubtDeliveryIDs", default)]
     pub in_doubt_delivery_ids: Vec<String>,
     /// Explicitly refused: never offer the delivery to the session again;
-    /// redelivery retries only its non-retryable failure settlement.
+    /// redelivery retries only its non-retryable failure settlement. Confirmation
+    /// markers follow their IDs in this established field: current writers keep
+    /// 1,000 real refusals (at most 2,000 strings). Older writers retain only
+    /// 1,000 strings, potentially shortening confirmed history to 500 refusals.
     #[serde(
         rename = "refusedDeliveryIDs",
         default,
         skip_serializing_if = "Vec::is_empty"
     )]
     pub refused_delivery_ids: Vec<String>,
-    /// None is a legacy writer omitting the field; Some(empty) confirms
-    /// that all pending refusals settled. Keep credentials until settlement.
+    /// None is a legacy writer omitting the journal. An explicit journal can
+    /// coexist with unjournaled legacy refusals; confirmation is per delivery.
+    /// Keep credentials until settlement.
     #[serde(
         rename = "pendingRefusalSettlements",
         default,
@@ -489,6 +493,7 @@ impl Store {
     /// Independent windows: 1,000 ordinary injections and 1,000 refusals
     /// (up to three compatibility entries each), plus every unsettled refusal.
     pub(super) fn trim_injected_history(&mut self) {
+        self.trim_refusal_history();
         let settled = self.settled_refusal_ids();
         if let Some(pending) = &mut self.pending_refusal_settlements {
             pending.retain(|entry| !settled.contains(&entry.delivery_id));
@@ -528,17 +533,28 @@ impl Store {
             .injected_delivery_ids
             .iter()
             .filter_map(|id| id.strip_prefix(REFUSED_DELIVERY_MARKER))
+            .filter(|id| !id.starts_with(SETTLED_REFUSAL_MARKER))
             .filter(|id| {
                 !own.contains(id) && !pending.contains(id) && seen.insert((*id).to_owned())
             })
             .map(str::to_owned)
             .collect();
-        let legacy_capacity = REMEMBERED_DELIVERIES.saturating_sub(self.refused_delivery_ids.len());
+        let own_count = self
+            .refused_delivery_ids
+            .iter()
+            .filter(|id| !id.starts_with(SETTLED_REFUSAL_MARKER))
+            .count();
+        let legacy_capacity = REMEMBERED_DELIVERIES.saturating_sub(own_count);
         if legacy.len() > legacy_capacity {
             legacy.drain(..legacy.len() - legacy_capacity);
         }
         let mut refusals = legacy;
-        refusals.extend(self.refused_delivery_ids.iter().cloned());
+        refusals.extend(
+            self.refused_delivery_ids
+                .iter()
+                .filter(|id| !id.starts_with(SETTLED_REFUSAL_MARKER))
+                .cloned(),
+        );
         let mut seen: HashSet<String> = refusals.iter().cloned().collect();
         for pending in self
             .pending_refusal_settlements
