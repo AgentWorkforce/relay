@@ -25,8 +25,9 @@ pub struct SessionSurfaces {
     /// not, in the order an app offers them. A way its harness does not have
     /// at all (an app link for Grok) is left out.
     pub surfaces: Vec<SessionSurface>,
-    /// Whether discovery found the session running on this computer now;
-    /// `null` when it is not this computer's to say (a cloud session, one on
+    /// Whether the session is running on this computer now: discovery found
+    /// it running, or its facet found a process holding it (an `in_use`
+    /// surface); `null` when it is not this computer's to say (a cloud session, one on
     /// another computer).
     pub running: Option<bool>,
     /// What holds the session's transcript, where its harness says

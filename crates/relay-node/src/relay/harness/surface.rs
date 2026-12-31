@@ -412,9 +412,14 @@ fn result(session: &SurfaceSession<'_>, surfaces: Vec<SessionSurface>) -> Sessio
         // Nor is there a window of it here to bring forward.
         surfaces.retain(|surface| surface.kind != SessionSurfaceKind::Focus);
     }
+    // A facet that finds a process holding the session refuses it as
+    // `in_use`, though discovery may not have called it running.
+    let held = surfaces
+        .iter()
+        .any(|surface| surface.reason == Some(SessionSurfaceReason::InUse));
     SessionSurfaces {
         surfaces,
-        running: (!remote).then_some(session.running),
+        running: (!remote).then_some(session.running || held),
         holder: session.holder.filter(|_| !remote),
     }
 }
@@ -542,6 +547,23 @@ mod tests {
             assert!(surface.url.is_none() && surface.command.is_none());
         }
         assert_eq!(out.running, None);
+    }
+
+    #[test]
+    fn a_session_its_facet_finds_in_use_is_running() {
+        let target = Target::new(SessionKind::Codex, "t");
+        let answer = Answer {
+            descriptor: Some(&codex::DESCRIPTOR),
+            installed: Some(Installed::Yes),
+            plan: SurfacePlan {
+                app: Some(in_use("Codex")),
+                terminal: Some(in_use("Codex")),
+                web: None,
+            },
+        };
+        let out = surfaces(&session(&target, false), Some(answer), Focus::NotRunning);
+        assert_eq!(out.running, Some(true));
+        assert!(out.surfaces.iter().all(|s| !s.available));
     }
 
     #[test]

@@ -10,8 +10,9 @@
 //! The thread must have an unarchived row in a shared home's catalog: what
 //! the desktop shows for an archived thread, and what `codex resume` does
 //! with one, are unverified, so both refuse (`ended`). While the thread runs
-//! here, a desktop link would make the app-server a second writer, so the
-//! person goes to it instead.
+//! here, or a Codex process in its home holds it (a writer lock, or
+//! `resume <thread>`) even if discovery cannot message it, a resume would
+//! make a second writer, so the person goes to it instead.
 
 use super::{
     encode_component, executable_argv, in_use, ResumeCommand, Route, SurfaceFacet, SurfacePlan,
@@ -22,6 +23,7 @@ use crate::relay::codex_dirs::CodexHomes;
 use crate::relay::contract::agents::SessionSurfaceReason;
 use crate::relay::harness::codex::DESCRIPTOR;
 use crate::relay::harness::HarnessContext;
+use crate::relay::process::ProcessTable;
 use crate::relay::store::{is_uuid, SessionKind, Target};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,10 +39,13 @@ enum Found {
     Ambiguous,
 }
 
-/// Codex's facet: the default home and the other homes the core watches.
+/// Codex's facet: the default home, the other homes the core watches, and
+/// the process table that shows which threads a Codex process holds.
 pub(crate) struct CodexSurface {
     pub codex: CodexConfig,
     pub homes: CodexHomes,
+    pub table: Arc<dyn ProcessTable>,
+    pub uid: u32,
 }
 
 /// Codex's facet on `cx` (`Registration::surface`).
@@ -50,6 +55,8 @@ pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn SurfaceFacet> {
     Arc::new(CodexSurface {
         codex: CodexConfig::from_env(&env, &cx.home),
         homes: CodexHomes::from_env(&env, &cx.home, &relay_home),
+        table: cx.table.clone(),
+        uid: cx.uid,
     })
 }
 
@@ -102,6 +109,13 @@ impl SurfaceFacet for CodexSurface {
                 )
             }
         };
+        if self.held(id, &configs, &home) {
+            return SurfacePlan {
+                app: Some(in_use(DESCRIPTOR.label)),
+                terminal: Some(in_use(DESCRIPTOR.label)),
+                web: None,
+            };
+        }
         // Both the home and its catalog's folder, so an app that inherits
         // another home's `CODEX_SQLITE_HOME` still reads the catalog checked.
         let mut env = BTreeMap::new();
@@ -140,6 +154,17 @@ impl SurfaceFacet for CodexSurface {
 }
 
 impl CodexSurface {
+    /// Whether a Codex process of this user holds `id` in `home`, the home
+    /// whose catalog has it.
+    fn held(&self, id: &str, configs: &[(PathBuf, CodexConfig)], home: &Path) -> bool {
+        let Some((_, config)) = configs.iter().find(|(path, _)| path == home) else {
+            return false;
+        };
+        let homes = [(id.to_lowercase(), config.clone())].into();
+        !crate::relay::codex::processes::sessions_in_homes(self.table.as_ref(), self.uid, &homes)
+            .is_empty()
+    }
+
     /// Whether `home` is the default Codex home, the one the desktop app uses.
     fn is_default(&self, home: &Path) -> bool {
         home == self.codex.home
@@ -295,6 +320,8 @@ mod tests {
         CodexSurface {
             codex,
             homes: CodexHomes::at(None, others),
+            table: Arc::new(crate::relay::process::FakeProcesses::default()),
+            uid: 501,
         }
     }
 
@@ -323,6 +350,44 @@ mod tests {
         let running = plan(&surface(&config, Vec::new()), true);
         assert_eq!(reason(&running.app), Some(SessionSurfaceReason::InUse));
         assert_eq!(reason(&running.terminal), Some(SessionSurfaceReason::InUse));
+    }
+
+    // The lock is matched by its canonical Unix path.
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_a_codex_process_holds_is_in_use_though_discovery_cannot_message_it() {
+        use crate::relay::process::{FakeProcess, FakeProcesses};
+        let (home, config) = catalog(&[(ID, 0)]);
+        // A shared app-server holding the thread's writer lock in its home.
+        let locks = home
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("thread-writer-locks");
+        std::fs::create_dir_all(&locks).unwrap();
+        let lock = locks.join(format!("{ID}.lock"));
+        std::fs::write(&lock, "").unwrap();
+        let table = FakeProcesses::default();
+        table.trust("/opt/bin/codex");
+        table.insert(
+            42,
+            FakeProcess {
+                uid: 501,
+                start: 1,
+                executable: Some(PathBuf::from("/opt/bin/codex")),
+                arguments: vec!["/opt/bin/codex".into(), "app-server".into()],
+                open_files: vec![lock],
+                ..FakeProcess::default()
+            },
+        );
+        let mut held = surface(&config, Vec::new());
+        held.table = Arc::new(table);
+        let out = plan(&held, false);
+        assert_eq!(reason(&out.app), Some(SessionSurfaceReason::InUse));
+        assert_eq!(reason(&out.terminal), Some(SessionSurfaceReason::InUse));
+        // Nobody holds it: both are offered again.
+        let free = plan(&surface(&config, Vec::new()), false);
+        assert!(matches!(free.terminal, Some(Route::Available(_))));
     }
 
     #[test]
