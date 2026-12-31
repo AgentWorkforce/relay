@@ -1,4 +1,4 @@
-//! Opening a Claude session (`OpenFacet`). Behaviour verified against
+//! A Claude session's surfaces (`SurfaceFacet`). Behaviour verified against
 //! Claude.app 5.1231.2 and its bundled CLI 2.1.321 (relay-app
 //! `session-navigation`, native N1–N6):
 //!
@@ -15,11 +15,11 @@
 //! claude.ai/code session runs in the cloud and only its web page opens it.
 
 use super::{
-    encode_component, executable_argv, in_use, OpenFacet, OpenPlan, OpenSession, ResumeCommand,
-    Route,
+    encode_component, executable_argv, in_use, ResumeCommand, Route, SurfaceFacet, SurfacePlan,
+    SurfaceSession,
 };
 use crate::relay::claude::ClaudeConfig;
-use crate::relay::contract::agents::SessionOpenReason;
+use crate::relay::contract::agents::SessionSurfaceReason;
 use crate::relay::harness::claude::DESCRIPTOR;
 use crate::relay::harness::HarnessContext;
 use crate::relay::process::ProcessTable;
@@ -30,20 +30,20 @@ use std::sync::Arc;
 
 /// Claude's facet: its config folders and the process table its registry
 /// is checked against.
-pub(crate) struct ClaudeOpen {
+pub(crate) struct ClaudeSurface {
     pub claude: ClaudeConfig,
     pub table: Arc<dyn ProcessTable>,
 }
 
-/// Claude's facet on `cx` (`Registration::opens`).
-pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn OpenFacet> {
-    Arc::new(ClaudeOpen {
+/// Claude's facet on `cx` (`Registration::surface`).
+pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn SurfaceFacet> {
+    Arc::new(ClaudeSurface {
         claude: ClaudeConfig::from_env(&|key| cx.var(key), &cx.home),
         table: cx.table.clone(),
     })
 }
 
-impl OpenFacet for ClaudeOpen {
+impl SurfaceFacet for ClaudeSurface {
     fn handles(&self, target: &Target) -> bool {
         matches!(
             target.kind,
@@ -51,14 +51,14 @@ impl OpenFacet for ClaudeOpen {
         )
     }
 
-    fn plan(&self, session: &OpenSession<'_>) -> OpenPlan {
+    fn plan(&self, session: &SurfaceSession<'_>) -> SurfacePlan {
         let target = session.target;
         if target.kind == SessionKind::ClaudeCloud {
             return self.plan_app_chat(session);
         }
         if !is_uuid(&target.id) {
-            return OpenPlan::refused(
-                SessionOpenReason::Unknown,
+            return SurfacePlan::refused(
+                SessionSurfaceReason::Unknown,
                 "This Claude Code session has no valid id.",
             );
         }
@@ -66,7 +66,7 @@ impl OpenFacet for ClaudeOpen {
             crate::relay::claude::transcript::path(&self.claude, self.table.as_ref(), &target.id);
         // Held by a process now, by discovery or Claude Code's own registry.
         if session.running || transcript.as_ref().is_some_and(|(_, live)| live.is_some()) {
-            return OpenPlan {
+            return SurfacePlan {
                 app: Some(in_use(DESCRIPTOR.label)),
                 terminal: Some(in_use(DESCRIPTOR.label)),
                 web: None,
@@ -74,13 +74,13 @@ impl OpenFacet for ClaudeOpen {
         }
         let desktop = self.desktop_record(&target.id);
         if desktop.is_none() && transcript.is_none() {
-            return OpenPlan {
+            return SurfacePlan {
                 app: Some(Route::refused(
-                    SessionOpenReason::Ended,
+                    SessionSurfaceReason::Ended,
                     "Claude no longer has this session's transcript.",
                 )),
                 terminal: Some(Route::refused(
-                    SessionOpenReason::Ended,
+                    SessionSurfaceReason::Ended,
                     "Claude no longer has this session's transcript.",
                 )),
                 web: None,
@@ -96,11 +96,11 @@ impl OpenFacet for ClaudeOpen {
         let terminal = match directory.filter(|d| Path::new(d).is_absolute()) {
             Some(directory) => Route::Available(self.resume_command(&target.id, directory)),
             None => Route::refused(
-                SessionOpenReason::Unknown,
+                SessionSurfaceReason::Unknown,
                 "Claude resumes a session only in its own folder, which Agent Relay does not know.",
             ),
         };
-        OpenPlan {
+        SurfacePlan {
             app: Some(app),
             terminal: Some(terminal),
             web: None,
@@ -108,30 +108,30 @@ impl OpenFacet for ClaudeOpen {
     }
 }
 
-impl ClaudeOpen {
+impl ClaudeSurface {
     /// A Claude.app chat or a claude.ai/code session (`claude-cloud`).
-    fn plan_app_chat(&self, session: &OpenSession<'_>) -> OpenPlan {
+    fn plan_app_chat(&self, session: &SurfaceSession<'_>) -> SurfacePlan {
         let id = &session.target.id;
         if session.host == Some(crate::relay::claude_web::HOST) {
             let remote = "This session runs on claude.ai, not on this computer.";
-            return OpenPlan {
-                app: Some(Route::refused(SessionOpenReason::Remote, remote)),
-                terminal: Some(Route::refused(SessionOpenReason::Remote, remote)),
+            return SurfacePlan {
+                app: Some(Route::refused(SessionSurfaceReason::Remote, remote)),
+                terminal: Some(Route::refused(SessionSurfaceReason::Remote, remote)),
                 web: Some(Route::Available(format!(
                     "https://claude.ai/code/{}",
                     encode_component(id)
                 ))),
             };
         }
-        OpenPlan {
+        SurfacePlan {
             // No verified link reopens a Claude.app chat by this id: the
             // focus plan reaches one that runs.
             app: Some(Route::refused(
-                SessionOpenReason::Unknown,
+                SessionSurfaceReason::Unknown,
                 "Claude has no verified link that reopens this chat. Open it from Claude's sidebar.",
             )),
             terminal: Some(Route::refused(
-                SessionOpenReason::NoResume,
+                SessionSurfaceReason::NoResume,
                 "Claude app chats have no command that resumes them in a terminal.",
             )),
             web: None,
@@ -204,14 +204,14 @@ fn resume_link(cli_id: &str) -> Route<String> {
 mod tests {
     use super::*;
     use crate::relay::claude::ClaudeConfig;
-    use crate::relay::contract::agents::SessionOpenReason as R;
+    use crate::relay::contract::agents::SessionSurfaceReason as R;
     use crate::relay::process::FakeProcesses;
 
     const ID: &str = "0b5a3c1e-1111-4222-8333-444455556666";
 
     struct World {
         _home: tempfile::TempDir,
-        adapter: ClaudeOpen,
+        adapter: ClaudeSurface,
         claude_home: PathBuf,
         app_root: PathBuf,
     }
@@ -229,7 +229,7 @@ mod tests {
         claude.home = claude_home.clone();
         claude.executable = Some(PathBuf::from("/opt/bin/claude"));
         claude.app_sessions = Some(app.join("local-agent-mode-sessions"));
-        let adapter = ClaudeOpen {
+        let adapter = ClaudeSurface {
             claude,
             table: Arc::new(FakeProcesses::default()),
         };
@@ -264,8 +264,8 @@ mod tests {
         .unwrap();
     }
 
-    fn plan(world: &World, target: &Target, running: bool, host: Option<&str>) -> OpenPlan {
-        world.adapter.plan(&OpenSession {
+    fn plan(world: &World, target: &Target, running: bool, host: Option<&str>) -> SurfacePlan {
+        world.adapter.plan(&SurfaceSession {
             target,
             directory: Some("/work"),
             running,
@@ -348,7 +348,7 @@ mod tests {
         let world = world();
         transcript(&world);
         let target = Target::new(SessionKind::ClaudeTerminal, ID);
-        let plan = world.adapter.plan(&OpenSession {
+        let plan = world.adapter.plan(&SurfaceSession {
             target: &target,
             directory: None,
             running: false,
@@ -374,7 +374,7 @@ mod tests {
         )
         .unwrap();
         let target = Target::new(SessionKind::ClaudeTerminal, ID);
-        let plan = world.adapter.plan(&OpenSession {
+        let plan = world.adapter.plan(&SurfaceSession {
             target: &target,
             directory: None,
             running: false,

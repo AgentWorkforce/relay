@@ -1,4 +1,4 @@
-//! Opening an OpenCode session (`OpenFacet`). Behaviour verified against
+//! An OpenCode session's surfaces (`SurfaceFacet`). Behaviour verified against
 //! OpenCode desktop and CLI 2.2.6 (relay-app `session-navigation`, facts
 //! C–F and native N13–N14):
 //!
@@ -12,8 +12,10 @@
 //! While the session runs here a second TUI may interrupt a busy session or,
 //! at another version, replace the server, so the person goes to it.
 
-use super::{executable_argv, in_use, OpenFacet, OpenPlan, OpenSession, ResumeCommand, Route};
-use crate::relay::contract::agents::SessionOpenReason;
+use super::{
+    executable_argv, in_use, ResumeCommand, Route, SurfaceFacet, SurfacePlan, SurfaceSession,
+};
+use crate::relay::contract::agents::SessionSurfaceReason;
 use crate::relay::harness::opencode::{find_executable, DESCRIPTOR, SYSTEM_OPENCODE};
 use crate::relay::harness::HarnessContext;
 use crate::relay::opencode::OpenCodeConfig;
@@ -33,22 +35,22 @@ enum Record {
 }
 
 /// OpenCode's facet: its executable and its data folder.
-pub(crate) struct OpenCodeOpen {
+pub(crate) struct OpenCodeSurface {
     pub executable: Option<PathBuf>,
     pub opencode: OpenCodeConfig,
 }
 
-/// OpenCode's facet on `cx` (`Registration::opens`).
-pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn OpenFacet> {
+/// OpenCode's facet on `cx` (`Registration::surface`).
+pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn SurfaceFacet> {
     let env = |key: &str| cx.var(key);
     let system: Vec<PathBuf> = SYSTEM_OPENCODE.iter().map(PathBuf::from).collect();
-    Arc::new(OpenCodeOpen {
+    Arc::new(OpenCodeSurface {
         executable: find_executable(&env, &cx.home, &system),
         opencode: OpenCodeConfig::from_env(&env, &cx.home),
     })
 }
 
-impl OpenFacet for OpenCodeOpen {
+impl SurfaceFacet for OpenCodeSurface {
     fn handles(&self, target: &Target) -> bool {
         matches!(
             target.kind,
@@ -56,12 +58,12 @@ impl OpenFacet for OpenCodeOpen {
         )
     }
 
-    fn plan(&self, session: &OpenSession<'_>) -> OpenPlan {
+    fn plan(&self, session: &SurfaceSession<'_>) -> SurfacePlan {
         let id = &session.target.id;
         if session.running {
-            return OpenPlan {
+            return SurfacePlan {
                 terminal: Some(in_use(DESCRIPTOR.label)),
-                ..OpenPlan::default()
+                ..SurfacePlan::default()
             };
         }
         let terminal = match record(&self.opencode, id) {
@@ -81,31 +83,31 @@ impl OpenFacet for OpenCodeOpen {
                         env: BTreeMap::new(),
                     }),
                     None => Route::refused(
-                        SessionOpenReason::Unknown,
+                        SessionSurfaceReason::Unknown,
                         "OpenCode resumes a session in its own folder, which Agent Relay does not know.",
                     ),
                 }
             }
             Record::Child => Route::refused(
-                SessionOpenReason::NoResume,
+                SessionSurfaceReason::NoResume,
                 "This is a subagent's session; open the session that started it.",
             ),
             Record::Archived => Route::refused(
-                SessionOpenReason::Ended,
+                SessionSurfaceReason::Ended,
                 "This OpenCode session is archived.",
             ),
             Record::Missing => Route::refused(
-                SessionOpenReason::Ended,
+                SessionSurfaceReason::Ended,
                 "OpenCode no longer has this session.",
             ),
             Record::Unreadable => Route::refused(
-                SessionOpenReason::Unknown,
+                SessionSurfaceReason::Unknown,
                 "Agent Relay could not confirm this session exists, and opencode -s would create a new one.",
             ),
         };
-        OpenPlan {
+        SurfacePlan {
             terminal: Some(terminal),
-            ..OpenPlan::default()
+            ..SurfacePlan::default()
         }
     }
 }

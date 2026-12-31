@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 mod discovery;
-mod open_options;
+mod surfaces;
 pub(crate) use discovery::PresentationSnapshot;
 
 /// Answers `method`, or `None` when this module has no such method, for a
@@ -113,9 +113,9 @@ pub async fn call_from(
             })
             .await,
         ),
-        method::SessionsOpenOptions::NAME => Some(
-            answer::<method::SessionsOpenOptions, _>(raw, |params| async move {
-                open_options::open_options(core, params).await
+        method::SessionsSurfaces::NAME => Some(
+            answer::<method::SessionsSurfaces, _>(raw, |params| async move {
+                surfaces::surfaces(core, params).await
             })
             .await,
         ),

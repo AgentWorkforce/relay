@@ -1,5 +1,5 @@
-//! Opening a session in its own harness: the per-harness half of
-//! `sessions.open_options` (`OpenFacet`).
+//! A session's surfaces in its own harness: the per-harness half of
+//! `sessions.surfaces` (`SurfaceFacet`).
 //!
 //! A facet answers from what discovery already knows and the harness's own
 //! records, with plain data only: a deep link into its desktop app, the
@@ -8,9 +8,9 @@
 //! windows, choosing a terminal and starting the command belong to the
 //! native apps (relay-app), which recheck the session before acting.
 //!
-//! Each harness's facet sits in its own module here (`open::codex`), built
+//! Each harness's facet sits in its own module here (`surface::codex`), built
 //! on the computer's `HarnessContext` like its adapter, and its `BUILTINS`
-//! line names it (`Registration::opens`); a catalog that keeps nothing to
+//! line names it (`Registration::surface`); a catalog that keeps nothing to
 //! resume names a static `NoResume`. Adding a harness stays its modules plus
 //! that one line. Nothing shared names a harness.
 
@@ -22,8 +22,8 @@ pub mod opencode;
 
 use super::{Descriptor, HarnessContext, Installed};
 use crate::relay::contract::agents::{
-    SessionHolder, SessionOpenKind, SessionOpenOption, SessionOpenOptions, SessionOpenReason,
-    SessionResumeCommand,
+    SessionHolder, SessionResumeCommand, SessionSurface, SessionSurfaceKind, SessionSurfaceReason,
+    SessionSurfaces,
 };
 use crate::relay::store::{SessionKind, Target};
 use std::collections::BTreeMap;
@@ -31,7 +31,7 @@ use std::path::PathBuf;
 
 /// What the core knows of the session it is asked about.
 #[derive(Clone, Copy, Debug)]
-pub struct OpenSession<'a> {
+pub struct SurfaceSession<'a> {
     pub target: &'a Target,
     /// Its working directory, from discovery or its registration.
     pub directory: Option<&'a str>,
@@ -44,15 +44,15 @@ pub struct OpenSession<'a> {
     pub host: Option<&'a str>,
 }
 
-/// Why a way of opening a session cannot work.
+/// Why a surface of a session cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
-    pub reason: SessionOpenReason,
+    pub reason: SessionSurfaceReason,
     pub detail: Option<String>,
 }
 
 impl Refusal {
-    pub fn new(reason: SessionOpenReason, detail: impl Into<String>) -> Refusal {
+    pub fn new(reason: SessionSurfaceReason, detail: impl Into<String>) -> Refusal {
         Refusal {
             reason,
             detail: Some(detail.into()),
@@ -60,7 +60,7 @@ impl Refusal {
     }
 }
 
-/// One way of opening a session, as a harness has it.
+/// One surface of a session, as a harness has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route<T> {
     Available(T),
@@ -68,7 +68,7 @@ pub enum Route<T> {
 }
 
 impl<T> Route<T> {
-    pub fn refused(reason: SessionOpenReason, detail: impl Into<String>) -> Route<T> {
+    pub fn refused(reason: SessionSurfaceReason, detail: impl Into<String>) -> Route<T> {
         Route::Unavailable(Refusal::new(reason, detail))
     }
 }
@@ -84,10 +84,10 @@ pub struct ResumeCommand {
     pub env: BTreeMap<String, String>,
 }
 
-/// How a harness can open one session. `None` for a way it does not have
+/// Where a harness can surface one session. `None` for a surface it does not have
 /// at all; `Route::Unavailable` for one it has that cannot work now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct OpenPlan {
+pub struct SurfacePlan {
     /// A deep link into the harness's desktop app.
     pub app: Option<Route<String>>,
     /// Resuming it in a terminal.
@@ -96,51 +96,51 @@ pub struct OpenPlan {
     pub web: Option<Route<String>>,
 }
 
-impl OpenPlan {
-    /// The same refusal for every way: a session nothing can open.
-    pub fn refused(reason: SessionOpenReason, detail: impl Into<String>) -> OpenPlan {
-        OpenPlan {
+impl SurfacePlan {
+    /// The same refusal for every surface: a session nothing can bring back.
+    pub fn refused(reason: SessionSurfaceReason, detail: impl Into<String>) -> SurfacePlan {
+        SurfacePlan {
             terminal: Some(Route::refused(reason, detail)),
-            ..OpenPlan::default()
+            ..SurfacePlan::default()
         }
     }
 }
 
-/// Opening sessions of one harness. Reads its own records; never acts.
+/// The surfaces of one harness's sessions. Reads its own records; never acts.
 /// Methods may block briefly (a file or SQLite read).
-pub trait OpenFacet: Send + Sync {
+pub trait SurfaceFacet: Send + Sync {
     /// Whether `target` is one of this harness's sessions.
     fn handles(&self, target: &Target) -> bool;
-    /// How `session` can be opened.
-    fn plan(&self, session: &OpenSession<'_>) -> OpenPlan;
+    /// Where `session` can be reached.
+    fn plan(&self, session: &SurfaceSession<'_>) -> SurfacePlan;
 }
 
-/// How a `BUILTINS` line names its open facet (`Registration::opens`).
-pub enum Opens {
+/// How a `BUILTINS` line names its surface facet (`Registration::surface`).
+pub enum Surfaces {
     /// One that reads nothing of the computer.
-    Static(&'static dyn OpenFacet),
+    Static(&'static dyn SurfaceFacet),
     /// One built on the computer's context, reading the harness's records.
-    Built(fn(&HarnessContext) -> std::sync::Arc<dyn OpenFacet>),
+    Built(fn(&HarnessContext) -> std::sync::Arc<dyn SurfaceFacet>),
 }
 
-impl Opens {
-    pub(super) fn facet(&self, cx: &HarnessContext) -> std::sync::Arc<dyn OpenFacet> {
+impl Surfaces {
+    pub(super) fn facet(&self, cx: &HarnessContext) -> std::sync::Arc<dyn SurfaceFacet> {
         match self {
-            Opens::Static(facet) => std::sync::Arc::new(Shared(*facet)),
-            Opens::Built(build) => build(cx),
+            Surfaces::Static(facet) => std::sync::Arc::new(Shared(*facet)),
+            Surfaces::Built(build) => build(cx),
         }
     }
 }
 
 /// A static facet behind the same handle as a built one.
-struct Shared(&'static dyn OpenFacet);
+struct Shared(&'static dyn SurfaceFacet);
 
-impl OpenFacet for Shared {
+impl SurfaceFacet for Shared {
     fn handles(&self, target: &Target) -> bool {
         self.0.handles(target)
     }
 
-    fn plan(&self, session: &OpenSession<'_>) -> OpenPlan {
+    fn plan(&self, session: &SurfaceSession<'_>) -> SurfacePlan {
         self.0.plan(session)
     }
 }
@@ -152,13 +152,13 @@ pub struct NoResume {
     pub detail: &'static str,
 }
 
-impl OpenFacet for NoResume {
+impl SurfaceFacet for NoResume {
     fn handles(&self, target: &Target) -> bool {
         self.kinds.contains(&target.kind)
     }
 
-    fn plan(&self, _session: &OpenSession<'_>) -> OpenPlan {
-        OpenPlan::refused(SessionOpenReason::NoResume, self.detail)
+    fn plan(&self, _session: &SurfaceSession<'_>) -> SurfacePlan {
+        SurfacePlan::refused(SessionSurfaceReason::NoResume, self.detail)
     }
 }
 
@@ -168,7 +168,7 @@ pub struct Answer {
     pub descriptor: Option<&'static Descriptor>,
     /// Whether it is installed here; `None` when it has no adapter.
     pub installed: Option<Installed>,
-    pub plan: OpenPlan,
+    pub plan: SurfacePlan,
 }
 
 /// What `sessions.navigation` would do for the session right now.
@@ -183,45 +183,45 @@ pub enum Focus {
 }
 
 pub const FOCUS_LABEL: &str = "Go to session";
-pub const TERMINAL_LABEL: &str = "Open in the terminal";
-pub const WEB_LABEL: &str = "Open on the web";
+pub const TERMINAL_LABEL: &str = "Resume in the terminal";
+pub const WEB_LABEL: &str = "Resume on the web";
 
-/// `Open in Codex`: the app option's label, from the harness's descriptor.
+/// `Resume in Codex`: the app option's label, from the harness's descriptor.
 pub fn app_label(descriptor: &Descriptor) -> String {
-    format!("Open in {}", descriptor.label)
+    format!("Resume in {}", descriptor.label)
 }
 
-/// The options for a session on this computer, from its harness's answer
+/// The surfaces of a session on this computer, from its harness's answer
 /// (`None` when no harness claims it) and its focus plan. Pure.
-pub fn options(
-    session: &OpenSession<'_>,
+pub fn surfaces(
+    session: &SurfaceSession<'_>,
     answer: Option<Answer>,
     focus: Focus,
-) -> SessionOpenOptions {
-    let mut options = Vec::new();
+) -> SessionSurfaces {
+    let mut surfaces = Vec::new();
     match focus {
         Focus::NotRunning => {}
-        Focus::Available { url } => options.push(SessionOpenOption {
+        Focus::Available { url } => surfaces.push(SessionSurface {
             url,
-            ..option(SessionOpenKind::Focus, FOCUS_LABEL)
+            ..option(SessionSurfaceKind::Focus, FOCUS_LABEL)
         }),
-        Focus::Unavailable => options.push(refuse(
-            option(SessionOpenKind::Focus, FOCUS_LABEL),
+        Focus::Unavailable => surfaces.push(refuse(
+            option(SessionSurfaceKind::Focus, FOCUS_LABEL),
             &Refusal::new(
-                SessionOpenReason::Unknown,
+                SessionSurfaceReason::Unknown,
                 "Agent Relay found no verified way to bring this session's window forward.",
             ),
         )),
     }
     let Some(answer) = answer else {
-        options.push(refuse(
-            option(SessionOpenKind::Terminal, TERMINAL_LABEL),
+        surfaces.push(refuse(
+            option(SessionSurfaceKind::Terminal, TERMINAL_LABEL),
             &Refusal::new(
-                SessionOpenReason::Unknown,
+                SessionSurfaceReason::Unknown,
                 "Agent Relay does not know how to reopen this session.",
             ),
         ));
-        return result(session, options);
+        return result(session, surfaces);
     };
     // Only a harness that is not installed at all refuses a resume:
     // `Installed::Unusable` says why it cannot be spawned headless (a
@@ -233,15 +233,15 @@ pub fn options(
             .and_then(|(descriptor, installed)| {
                 (*installed == Installed::No).then(|| {
                     Refusal::new(
-                        SessionOpenReason::NotInstalled,
+                        SessionSurfaceReason::NotInstalled,
                         format!("{} is not installed on this computer.", descriptor.label),
                     )
                 })
             });
     if let (Some(route), Some(descriptor)) = (answer.plan.app, answer.descriptor) {
-        let base = option(SessionOpenKind::App, &app_label(descriptor));
-        options.push(match route {
-            Route::Available(url) => SessionOpenOption {
+        let base = option(SessionSurfaceKind::App, &app_label(descriptor));
+        surfaces.push(match route {
+            Route::Available(url) => SessionSurface {
                 url: Some(url),
                 ..base
             },
@@ -249,10 +249,10 @@ pub fn options(
         });
     }
     if let Some(route) = answer.plan.terminal {
-        let base = option(SessionOpenKind::Terminal, TERMINAL_LABEL);
-        options.push(match (route, &not_installed) {
+        let base = option(SessionSurfaceKind::Terminal, TERMINAL_LABEL);
+        surfaces.push(match (route, &not_installed) {
             (Route::Available(_), Some(refusal)) => refuse(base, refusal),
-            (Route::Available(command), None) => SessionOpenOption {
+            (Route::Available(command), None) => SessionSurface {
                 command: Some(SessionResumeCommand {
                     argv: command.argv,
                     directory: command
@@ -266,76 +266,76 @@ pub fn options(
         });
     }
     if let Some(route) = answer.plan.web {
-        let base = option(SessionOpenKind::Web, WEB_LABEL);
-        options.push(match route {
-            Route::Available(url) => SessionOpenOption {
+        let base = option(SessionSurfaceKind::Web, WEB_LABEL);
+        surfaces.push(match route {
+            Route::Available(url) => SessionSurface {
                 url: Some(url),
                 ..base
             },
             Route::Unavailable(refusal) => refuse(base, &refusal),
         });
     }
-    if options.is_empty() {
-        options.push(refuse(
-            option(SessionOpenKind::Terminal, TERMINAL_LABEL),
+    if surfaces.is_empty() {
+        surfaces.push(refuse(
+            option(SessionSurfaceKind::Terminal, TERMINAL_LABEL),
             &Refusal::new(
-                SessionOpenReason::Unknown,
+                SessionSurfaceReason::Unknown,
                 "Agent Relay does not know how to reopen this session.",
             ),
         ));
     }
-    result(session, options)
+    result(session, surfaces)
 }
 
-/// The options for a session this computer does not hold: a cloud
+/// The surfaces of a session this computer does not hold: a cloud
 /// session or one on another computer, refused with `reason`.
 pub fn elsewhere(
-    reason: SessionOpenReason,
+    reason: SessionSurfaceReason,
     detail: String,
     web: Option<String>,
-) -> SessionOpenOptions {
-    let mut options = vec![refuse(
-        option(SessionOpenKind::Terminal, TERMINAL_LABEL),
+) -> SessionSurfaces {
+    let mut surfaces = vec![refuse(
+        option(SessionSurfaceKind::Terminal, TERMINAL_LABEL),
         &Refusal {
             reason,
             detail: Some(detail),
         },
     )];
     if let Some(url) = web {
-        options.push(SessionOpenOption {
+        surfaces.push(SessionSurface {
             url: Some(url),
-            ..option(SessionOpenKind::Web, WEB_LABEL)
+            ..option(SessionSurfaceKind::Web, WEB_LABEL)
         });
     }
-    SessionOpenOptions {
-        options,
+    SessionSurfaces {
+        surfaces,
         running: None,
         holder: None,
     }
 }
 
 /// Nothing is known of the session: refuse rather than guess.
-pub fn unknown(detail: &str) -> SessionOpenOptions {
-    SessionOpenOptions {
-        options: vec![refuse(
-            option(SessionOpenKind::Terminal, TERMINAL_LABEL),
-            &Refusal::new(SessionOpenReason::Unknown, detail),
+pub fn unknown(detail: &str) -> SessionSurfaces {
+    SessionSurfaces {
+        surfaces: vec![refuse(
+            option(SessionSurfaceKind::Terminal, TERMINAL_LABEL),
+            &Refusal::new(SessionSurfaceReason::Unknown, detail),
         )],
         running: None,
         holder: None,
     }
 }
 
-fn result(session: &OpenSession<'_>, options: Vec<SessionOpenOption>) -> SessionOpenOptions {
-    SessionOpenOptions {
-        options,
+fn result(session: &SurfaceSession<'_>, surfaces: Vec<SessionSurface>) -> SessionSurfaces {
+    SessionSurfaces {
+        surfaces,
         running: Some(session.running),
         holder: session.holder,
     }
 }
 
-fn option(kind: SessionOpenKind, label: &str) -> SessionOpenOption {
-    SessionOpenOption {
+fn option(kind: SessionSurfaceKind, label: &str) -> SessionSurface {
+    SessionSurface {
         kind,
         label: label.to_string(),
         available: true,
@@ -346,8 +346,8 @@ fn option(kind: SessionOpenKind, label: &str) -> SessionOpenOption {
     }
 }
 
-fn refuse(base: SessionOpenOption, refusal: &Refusal) -> SessionOpenOption {
-    SessionOpenOption {
+fn refuse(base: SessionSurface, refusal: &Refusal) -> SessionSurface {
+    SessionSurface {
         available: false,
         reason: Some(refusal.reason),
         detail: refusal.detail.clone(),
@@ -381,7 +381,7 @@ pub(crate) fn executable_argv(executable: Option<&std::path::Path>, name: &str) 
 /// compete with the one holding it.
 pub(crate) fn in_use<T>(label: &str) -> Route<T> {
     Route::refused(
-        SessionOpenReason::InUse,
+        SessionSurfaceReason::InUse,
         format!("This session is open in {label} on this computer now. Go to it instead."),
     )
 }
@@ -391,8 +391,8 @@ mod tests {
     use super::*;
     use crate::relay::harness::{codex, grok};
 
-    fn session(target: &Target, running: bool) -> OpenSession<'_> {
-        OpenSession {
+    fn session(target: &Target, running: bool) -> SurfaceSession<'_> {
+        SurfaceSession {
             target,
             directory: Some("/work"),
             running,
@@ -415,28 +415,28 @@ mod tests {
         let answer = Answer {
             descriptor: Some(&codex::DESCRIPTOR),
             installed: Some(Installed::Yes),
-            plan: OpenPlan {
+            plan: SurfacePlan {
                 app: Some(Route::Available("codex://threads/t".into())),
                 terminal: Some(Route::Available(command())),
                 web: None,
             },
         };
-        let out = options(&session(&target, false), Some(answer), Focus::NotRunning);
+        let out = surfaces(&session(&target, false), Some(answer), Focus::NotRunning);
         assert_eq!(out.running, Some(false));
         assert_eq!(
-            serde_json::to_value(&out.options).unwrap(),
+            serde_json::to_value(&out.surfaces).unwrap(),
             serde_json::json!([
-                {"kind": "app", "label": "Open in Codex", "available": true,
+                {"kind": "app", "label": "Resume in Codex", "available": true,
                  "url": "codex://threads/t"},
-                {"kind": "terminal", "label": "Open in the terminal", "available": true,
+                {"kind": "terminal", "label": "Resume in the terminal", "available": true,
                  "command": {"argv": ["/bin/codex", "resume", "t"], "directory": "/work",
                              "env": {"CODEX_HOME": "/h"}}},
             ])
         );
     }
 
-    fn out_plan() -> OpenPlan {
-        OpenPlan {
+    fn out_plan() -> SurfacePlan {
+        SurfacePlan {
             app: Some(Route::Available("codex://threads/t".into())),
             terminal: Some(Route::Available(command())),
             web: None,
@@ -449,7 +449,7 @@ mod tests {
         let answer = Answer {
             descriptor: Some(&codex::DESCRIPTOR),
             installed: Some(Installed::No),
-            plan: OpenPlan {
+            plan: SurfacePlan {
                 app: Some(Route::Available("codex://threads/t".into())),
                 terminal: Some(Route::Available(command())),
                 web: None,
@@ -460,9 +460,9 @@ mod tests {
             plan: answer.plan.clone(),
             ..answer
         };
-        let out = options(&session(&target, false), Some(unusable), Focus::NotRunning);
+        let out = surfaces(&session(&target, false), Some(unusable), Focus::NotRunning);
         assert!(
-            out.options[1].available,
+            out.surfaces[1].available,
             "spawn limits do not refuse a resume"
         );
         let answer = Answer {
@@ -470,13 +470,16 @@ mod tests {
             installed: Some(Installed::No),
             plan: out_plan(),
         };
-        let out = options(&session(&target, false), Some(answer), Focus::NotRunning);
-        assert!(out.options[0].available);
-        assert!(!out.options[1].available);
-        assert_eq!(out.options[1].reason, Some(SessionOpenReason::NotInstalled));
-        assert_eq!(out.options[1].command, None);
+        let out = surfaces(&session(&target, false), Some(answer), Focus::NotRunning);
+        assert!(out.surfaces[0].available);
+        assert!(!out.surfaces[1].available);
         assert_eq!(
-            out.options[1].detail.as_deref(),
+            out.surfaces[1].reason,
+            Some(SessionSurfaceReason::NotInstalled)
+        );
+        assert_eq!(out.surfaces[1].command, None);
+        assert_eq!(
+            out.surfaces[1].detail.as_deref(),
             Some("Codex is not installed on this computer.")
         );
     }
@@ -487,22 +490,28 @@ mod tests {
         let answer = Answer {
             descriptor: Some(&grok::DESCRIPTOR),
             installed: Some(Installed::Yes),
-            plan: OpenPlan {
+            plan: SurfacePlan {
                 terminal: Some(in_use("Grok")),
-                ..OpenPlan::default()
+                ..SurfacePlan::default()
             },
         };
-        let out = options(
+        let out = surfaces(
             &session(&target, true),
             Some(answer),
             Focus::Available { url: None },
         );
-        assert_eq!(out.options[0].kind, SessionOpenKind::Focus);
-        assert!(out.options[0].available);
-        assert_eq!(out.options[1].reason, Some(SessionOpenReason::InUse));
-        let blind = options(&session(&target, true), None, Focus::Unavailable);
-        assert_eq!(blind.options[0].reason, Some(SessionOpenReason::Unknown));
-        assert_eq!(blind.options[1].reason, Some(SessionOpenReason::Unknown));
+        assert_eq!(out.surfaces[0].kind, SessionSurfaceKind::Focus);
+        assert!(out.surfaces[0].available);
+        assert_eq!(out.surfaces[1].reason, Some(SessionSurfaceReason::InUse));
+        let blind = surfaces(&session(&target, true), None, Focus::Unavailable);
+        assert_eq!(
+            blind.surfaces[0].reason,
+            Some(SessionSurfaceReason::Unknown)
+        );
+        assert_eq!(
+            blind.surfaces[1].reason,
+            Some(SessionSurfaceReason::Unknown)
+        );
     }
 
     #[test]
@@ -514,7 +523,7 @@ mod tests {
         let hermes = Target::new(SessionKind::Hermes, "default");
         assert!(facet.handles(&hermes));
         assert!(!facet.handles(&Target::new(SessionKind::Codex, "t")));
-        let out = options(
+        let out = surfaces(
             &session(&hermes, false),
             Some(Answer {
                 descriptor: None,
@@ -523,20 +532,20 @@ mod tests {
             }),
             Focus::NotRunning,
         );
-        assert_eq!(out.options.len(), 1);
-        assert_eq!(out.options[0].reason, Some(SessionOpenReason::NoResume));
+        assert_eq!(out.surfaces.len(), 1);
+        assert_eq!(out.surfaces[0].reason, Some(SessionSurfaceReason::NoResume));
     }
 
     #[test]
     fn elsewhere_offers_the_web_page_when_there_is_one() {
         let out = elsewhere(
-            SessionOpenReason::Remote,
+            SessionSurfaceReason::Remote,
             "In the cloud.".into(),
             Some("https://claude.ai/code/session_1".into()),
         );
         assert_eq!(out.running, None);
-        assert_eq!(out.options[0].reason, Some(SessionOpenReason::Remote));
-        assert_eq!(out.options[1].kind, SessionOpenKind::Web);
-        assert!(out.options[1].available);
+        assert_eq!(out.surfaces[0].reason, Some(SessionSurfaceReason::Remote));
+        assert_eq!(out.surfaces[1].kind, SessionSurfaceKind::Web);
+        assert!(out.surfaces[1].available);
     }
 }

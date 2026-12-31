@@ -1,14 +1,14 @@
-//! `sessions.open_options`: how a session can be opened in its own harness,
+//! `sessions.surfaces`: where a session can be reached in its own harness,
 //! or why it cannot. Read-only: this gathers what discovery, the store and
 //! the focus plan already know, then asks the harness that claims the
-//! session (`harness::open`). It names no harness itself.
+//! session (`harness::surface`). It names no harness itself.
 
 use super::discovered_sessions;
 use crate::relay::contract::agents::{
-    SessionNavigationAction, SessionOpenOptions, SessionOpenParams, SessionOpenReason,
+    SessionNavigationAction, SessionSurfaceReason, SessionSurfaces, SessionSurfacesParams,
 };
 use crate::relay::daemon::Core;
-use crate::relay::harness::open::{self, Focus, OpenSession};
+use crate::relay::harness::surface::{self, Focus, SurfaceSession};
 use crate::relay::harness::{self, HarnessContext, Installed};
 use crate::relay::people::{RosterQuery, RosterWhere};
 use crate::relay::protocol::RpcError;
@@ -20,15 +20,15 @@ use std::time::Duration;
 /// How long a roster read for a session on another computer may take.
 const ROSTER_WAIT: Duration = Duration::from_secs(3);
 
-pub(super) async fn open_options(
+pub(super) async fn surfaces(
     core: &Arc<Core>,
-    params: SessionOpenParams,
-) -> Result<SessionOpenOptions, RpcError> {
+    params: SessionSurfacesParams,
+) -> Result<SessionSurfaces, RpcError> {
     crate::relay::session_titles::validate_identity(&params.source, &params.session_id)?;
-    let SessionOpenParams { source, session_id } = params;
+    let SessionSurfacesParams { source, session_id } = params;
     if crate::relay::people::roster_metadata::REMOTE_SESSION_KINDS.contains(&source.as_str()) {
-        return Ok(open::elsewhere(
-            SessionOpenReason::Remote,
+        return Ok(surface::elsewhere(
+            SessionSurfaceReason::Remote,
             "This session runs in the cloud, not on this computer. Open it where it runs.".into(),
             None,
         ));
@@ -52,11 +52,11 @@ pub(super) async fn open_options(
         (Some(row), _) => row.target.clone(),
         (None, Some(target)) => target,
         (None, None) => match elsewhere(core, &source, &session_id).await {
-            Some(options) => return Ok(options),
+            Some(surfaces) => return Ok(surfaces),
             None => match candidate(&source, &session_id) {
                 Some(target) => target,
                 None => {
-                    return Ok(open::unknown(
+                    return Ok(surface::unknown(
                         "Agent Relay does not know this session on this computer.",
                     ))
                 }
@@ -84,14 +84,14 @@ pub(super) async fn open_options(
                     .map_or(Installed::No, Installed::Unusable)
             }
         };
-        let answer = harness::open_answer(&cx, &session, &installed);
-        open::options(&session, answer, focus.clone())
+        let answer = harness::surface_answer(&cx, &session, &installed);
+        surface::surfaces(&session, answer, focus.clone())
     })
     .await
     .map_err(|_| {
         RpcError::new(
             crate::relay::protocol::ErrorKind::Internal,
-            "Could not check how this session opens.",
+            "Could not check where this session can be reached.",
         )
     })?;
     Ok(answer)
@@ -104,8 +104,8 @@ fn session<'a>(
     target: &'a Target,
     row: Option<&'a DiscoveredSession>,
     focus: &Focus,
-) -> OpenSession<'a> {
-    OpenSession {
+) -> SurfaceSession<'a> {
+    SurfaceSession {
         target,
         directory: row.and_then(|r| r.directory.as_deref()),
         running: row.is_some_and(|r| r.live) || matches!(focus, Focus::Available { .. }),
@@ -137,7 +137,7 @@ async fn focus(core: &Arc<Core>, target: &Target, row: Option<&DiscoveredSession
 /// A session this computer does not hold, when the workspace roster places
 /// it on another computer. `None` when it does not, or cannot be read in
 /// time.
-async fn elsewhere(core: &Arc<Core>, source: &str, id: &str) -> Option<SessionOpenOptions> {
+async fn elsewhere(core: &Arc<Core>, source: &str, id: &str) -> Option<SessionSurfaces> {
     let query = RosterQuery {
         where_runs: Some(RosterWhere::OtherDesktop),
         include_idle: true,
@@ -160,8 +160,8 @@ async fn elsewhere(core: &Arc<Core>, source: &str, id: &str) -> Option<SessionOp
         Some(host) => format!("This session runs on {host}. Open it there."),
         None => "This session runs on another computer on the relay. Open it there.".into(),
     };
-    Some(open::elsewhere(
-        SessionOpenReason::OtherComputer,
+    Some(surface::elsewhere(
+        SessionSurfaceReason::OtherComputer,
         detail,
         None,
     ))
@@ -279,7 +279,7 @@ mod tests {
         async fn ask(core: &Arc<Core>, source: &str, id: &str) -> Value {
             super::super::super::call(
                 core,
-                "sessions.open_options",
+                "sessions.surfaces",
                 json!({"source": source, "session_id": id}),
             )
             .await
@@ -322,14 +322,14 @@ mod tests {
             let out = ask(&core, "codex", THREAD).await;
             assert_eq!(out["running"], false);
             assert_eq!(
-                out["options"][0],
-                json!({"kind": "app", "label": "Open in Codex", "available": true,
+                out["surfaces"][0],
+                json!({"kind": "app", "label": "Resume in Codex", "available": true,
                        "url": format!("codex://threads/{THREAD}")})
             );
             // Whether this computer has a `codex` decides the terminal's
             // availability, not its shape.
-            let terminal = &out["options"][1];
-            assert_eq!(terminal["label"], "Open in the terminal");
+            let terminal = &out["surfaces"][1];
+            assert_eq!(terminal["label"], "Resume in the terminal");
             if terminal["available"] == true {
                 let argv = terminal["command"]["argv"].as_array().unwrap();
                 assert_eq!(argv[1..], [json!("resume"), json!(THREAD)]);
@@ -349,8 +349,8 @@ mod tests {
             codex_thread(home.path(), 1);
             let core = core(home.path());
             let out = ask(&core, "codex", THREAD).await;
-            assert_eq!(out["options"][0]["kind"], "app");
-            assert_eq!(out["options"][0]["reason"], "ended");
+            assert_eq!(out["surfaces"][0]["kind"], "app");
+            assert_eq!(out["surfaces"][0]["reason"], "ended");
         }
 
         #[tokio::test]
@@ -359,14 +359,14 @@ mod tests {
             let core = core(home.path());
             let capy = ask(&core, "capy", "jam_01ABC").await;
             assert_eq!(capy["running"], Value::Null);
-            assert_eq!(capy["options"][0]["reason"], "remote");
+            assert_eq!(capy["surfaces"][0]["reason"], "remote");
             let hermes = ask(&core, "hermes", "default").await;
-            assert_eq!(hermes["options"][0]["reason"], "no_resume");
+            assert_eq!(hermes["surfaces"][0]["reason"], "no_resume");
             let aider = ask(&core, "aider", THREAD).await;
-            assert_eq!(aider["options"][0]["reason"], "unknown");
+            assert_eq!(aider["surfaces"][0]["reason"], "unknown");
             let refused = super::super::super::call(
                 &core,
-                "sessions.open_options",
+                "sessions.surfaces",
                 json!({"source": "codex", "session_id": THREAD, "path": "/tmp"}),
             )
             .await

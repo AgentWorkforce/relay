@@ -93,17 +93,17 @@ Call `sessions.navigation` with `{"target":<target from sessions.list>}` on a co
 
 Request a fresh plan at click time. Refuse changes in the target, runtime, process or location. Never use a focus failure to trigger a resume, spawn or takeover. This operation is independent of Relay App's existing `sessions.open_plan` extension. The native UI still owns execution.
 
-## Opening a session in its harness
+## A session's surfaces in its harness
 
-`sessions.open_options` with `{"source","session_id"}` returns the ways a session opens in its own harness, so an app can draw "Open in Claude", "Open in Codex" or "Open in the terminal" for every session, and say why a way is unavailable instead of hiding it. It is read-only like `sessions.navigation`, and the native app acts.
+`sessions.surfaces` with `{"source","session_id"}` returns the surfaces where a session can be reached in its own harness (its running window, the desktop app, the terminal, the web), so an app can draw "Go to session", "Resume in Claude", "Resume in Codex" or "Resume in the terminal" for every session, and say why a surface is unavailable instead of hiding it. It is read-only like `sessions.navigation`, and the native app acts.
 
-Each harness answers through its open facet (`harness::open::OpenFacet`). The facet lives in the harness's own module under [`harness/open/`](../src/relay/harness/open.rs) (`open::codex`, `open::claude`), is built on the computer's `HarnessContext` like the adapter, and is named on the harness's `BUILTINS` line with `Registration::opens`. Given what discovery knows of the session (`OpenSession`: target, folder, whether it runs, holder, host), the facet returns an `OpenPlan` of plain data and never touches the OS:
+Each harness answers through its surface facet (`harness::surface::SurfaceFacet`). The facet lives in the harness's own module under [`harness/surface/`](../src/relay/harness/surface.rs) (`surface::codex`, `surface::claude`), is built on the computer's `HarnessContext` like the adapter, and is named on the harness's `BUILTINS` line with `Registration::surface`. Given what discovery knows of the session (`SurfaceSession`: target, folder, whether it runs, holder, host), the facet returns a `SurfacePlan` of plain data and never touches the OS:
 
 * `app`: a deep link into the harness's desktop app;
 * `terminal`: the resume command, as `argv` (the executable's absolute path first), working folder and only the harness home variables;
 * `web`: the page of a cloud session.
 
-Each is `None` when the harness has no such way, or a `Route` that is available or refused with a reason. The core adds the rest without naming a harness. A `focus` option comes from the focus plan of a running session. It refuses `terminal` with `not_installed` when the adapter's `detect()`, as spawning reports it, reads `Installed::No`; `Installed::Unusable` describes limits on headless spawning, which a person's own terminal does not have. Labels come from the `Descriptor` (`Open in Codex`). A catalog that keeps nothing to resume names a static facet instead, such as `open::NoResume` for Hermes and OpenClaw. Linked extensions have no open facet yet.
+Each is `None` when the harness has no such surface, or a `Route` that is available or refused with a reason. The core adds the rest without naming a harness. A `focus` surface comes from the focus plan of a running session. It refuses `terminal` with `not_installed` when the adapter's `detect()`, as spawning reports it, reads `Installed::No`; `Installed::Unusable` describes limits on headless spawning, which a person's own terminal does not have. Labels come from the `Descriptor` (`Resume in Codex`). A catalog that keeps nothing to resume names a static facet instead, such as `surface::NoResume` for Hermes and OpenClaw. Linked extensions have no surface facet yet.
 
 | Harness | App link | Terminal | Refuses |
 |---|---|---|---|

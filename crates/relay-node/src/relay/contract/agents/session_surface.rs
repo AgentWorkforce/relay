@@ -1,4 +1,4 @@
-//! `sessions.open_options`: the ways a session can be opened in its own
+//! `sessions.surfaces`: the surfaces where a session can be reached in its own
 //! harness, or why it cannot be. Read-only data: Relay never focuses a
 //! window, opens a link or starts a command to answer it; the native apps do
 //! that, and recheck the session first.
@@ -13,18 +13,18 @@ use std::collections::BTreeMap;
 /// client-supplied path, command or URL.
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SessionOpenParams {
+pub struct SessionSurfacesParams {
     pub source: String,
     pub session_id: String,
 }
 
-/// `sessions.open_options`'s result.
+/// `sessions.surfaces`'s result.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema, Serialize)]
-pub struct SessionOpenOptions {
-    /// One entry per way the session's harness can open it, available or
+pub struct SessionSurfaces {
+    /// One entry per surface the session's harness has, available or
     /// not, in the order an app offers them. A way its harness does not have
     /// at all (an app link for Grok) is left out.
-    pub options: Vec<SessionOpenOption>,
+    pub surfaces: Vec<SessionSurface>,
     /// Whether discovery found the session running on this computer now;
     /// `null` when it is not this computer's to say (a cloud session, one on
     /// another computer).
@@ -35,16 +35,16 @@ pub struct SessionOpenOptions {
     pub holder: Option<SessionHolder>,
 }
 
-/// One way to open a session.
+/// One surface of a session.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema, Serialize)]
-pub struct SessionOpenOption {
-    pub kind: SessionOpenKind,
-    /// What its button says, such as `Open in Codex`.
+pub struct SessionSurface {
+    pub kind: SessionSurfaceKind,
+    /// What its button says, such as `Resume in Codex`.
     pub label: String,
     pub available: bool,
     /// Why it is not available; `null` when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<SessionOpenReason>,
+    pub reason: Option<SessionSurfaceReason>,
     /// A sentence to show with an unavailable option: for `other_computer`,
     /// it names that computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,7 +60,7 @@ pub struct SessionOpenOption {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SessionOpenKind {
+pub enum SessionSurfaceKind {
     /// Bring the running session to the front. The plan itself comes from
     /// `sessions.navigation`, asked again at click time.
     Focus,
@@ -75,7 +75,7 @@ pub enum SessionOpenKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[schemars(extend("x-fallback" = "unknown"))]
-pub enum SessionOpenReason {
+pub enum SessionSurfaceReason {
     /// A cloud session (Claude on the web, Devin Cloud, Cursor Cloud, Capy,
     /// Replicas): only its web page, when it has one, can open it.
     Remote,

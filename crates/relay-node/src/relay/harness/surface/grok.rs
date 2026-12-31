@@ -1,4 +1,4 @@
-//! Opening a Grok session (`OpenFacet`). Grok is a CLI only: no desktop
+//! A Grok session's surfaces (`SurfaceFacet`). Grok is a CLI only: no desktop
 //! app, URL scheme or deep link is known, so it offers no app option.
 //!
 //! `grok --resume <id>` resumes a session in a terminal. No Grok version
@@ -7,8 +7,10 @@
 //! directory in Grok's store (`sessions/<encoded cwd>/<id>/summary.json`),
 //! run in that folder, and never for a subagent's session.
 
-use super::{executable_argv, in_use, OpenFacet, OpenPlan, OpenSession, ResumeCommand, Route};
-use crate::relay::contract::agents::SessionOpenReason;
+use super::{
+    executable_argv, in_use, ResumeCommand, Route, SurfaceFacet, SurfacePlan, SurfaceSession,
+};
+use crate::relay::contract::agents::SessionSurfaceReason;
 use crate::relay::grok::GrokConfig;
 use crate::relay::harness::grok::{find_executable, DESCRIPTOR};
 use crate::relay::harness::HarnessContext;
@@ -31,17 +33,17 @@ enum Record {
 
 /// Grok's facet: its executable, its home, and the processes its
 /// `active_sessions.json` records are checked against.
-pub(crate) struct GrokOpen {
+pub(crate) struct GrokSurface {
     pub executable: Option<PathBuf>,
     pub grok: GrokConfig,
     pub table: Arc<dyn ProcessTable>,
     pub uid: u32,
 }
 
-/// Grok's facet on `cx` (`Registration::opens`).
-pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn OpenFacet> {
+/// Grok's facet on `cx` (`Registration::surface`).
+pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn SurfaceFacet> {
     let grok = GrokConfig::from_env(&|key| cx.var(key), &cx.home);
-    Arc::new(GrokOpen {
+    Arc::new(GrokSurface {
         executable: find_executable(cx.var("PATH").as_deref(), &grok.home),
         grok,
         table: cx.table.clone(),
@@ -49,25 +51,25 @@ pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn OpenFacet> {
     })
 }
 
-impl OpenFacet for GrokOpen {
+impl SurfaceFacet for GrokSurface {
     fn handles(&self, target: &Target) -> bool {
         matches!(target.kind, SessionKind::Grok | SessionKind::GrokOpen)
     }
 
-    fn plan(&self, session: &OpenSession<'_>) -> OpenPlan {
+    fn plan(&self, session: &SurfaceSession<'_>) -> SurfacePlan {
         let id = &session.target.id;
         let active = crate::relay::grok::active_sessions(&self.grok, self.table.as_ref(), self.uid)
             .iter()
             .any(|active| active.session_id.eq_ignore_ascii_case(id));
         if session.running || active {
-            return OpenPlan {
+            return SurfacePlan {
                 terminal: Some(in_use(DESCRIPTOR.label)),
-                ..OpenPlan::default()
+                ..SurfacePlan::default()
             };
         }
         let Some(cwd) = session.directory.filter(|d| Path::new(d).is_absolute()) else {
-            return OpenPlan::refused(
-                SessionOpenReason::Unknown,
+            return SurfacePlan::refused(
+                SessionSurfaceReason::Unknown,
                 "Grok keeps sessions by folder, and Agent Relay does not know this one's.",
             );
         };
@@ -82,20 +84,21 @@ impl OpenFacet for GrokOpen {
                 env: home_env(&self.grok),
             }),
             Record::Subagent => Route::refused(
-                SessionOpenReason::NoResume,
+                SessionSurfaceReason::NoResume,
                 "This is a subagent's session; open the session that started it.",
             ),
-            Record::Missing => {
-                Route::refused(SessionOpenReason::Ended, "Grok no longer has this session.")
-            }
+            Record::Missing => Route::refused(
+                SessionSurfaceReason::Ended,
+                "Grok no longer has this session.",
+            ),
             Record::Unreadable => Route::refused(
-                SessionOpenReason::Unknown,
+                SessionSurfaceReason::Unknown,
                 "Agent Relay could not read this session's record in Grok.",
             ),
         };
-        OpenPlan {
+        SurfacePlan {
             terminal: Some(terminal),
-            ..OpenPlan::default()
+            ..SurfacePlan::default()
         }
     }
 }

@@ -483,8 +483,8 @@ pub use session_titles::{
     SessionTitleCapability, SessionTitleIdentity, SessionTitleSetParams, SessionTitleUpdated,
 };
 
-mod session_open;
-pub use session_open::{
-    SessionOpenKind, SessionOpenOption, SessionOpenOptions, SessionOpenParams, SessionOpenReason,
+mod session_surface;
+pub use session_surface::{
+    SessionSurfaceKind, SessionSurface, SessionSurfaces, SessionSurfacesParams, SessionSurfaceReason,
     SessionResumeCommand,
 };

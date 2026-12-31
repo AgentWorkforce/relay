@@ -1,4 +1,4 @@
-//! Opening a Codex thread (`OpenFacet`). Behaviour verified against the
+//! A Codex thread's surfaces (`SurfaceFacet`). Behaviour verified against the
 //! Codex desktop app 26.1103.60933 and CLI 0.167.0 (relay-app
 //! `session-navigation`, native N8–N12):
 //!
@@ -13,12 +13,12 @@
 //! person goes to it instead.
 
 use super::{
-    encode_component, executable_argv, in_use, OpenFacet, OpenPlan, OpenSession, ResumeCommand,
-    Route,
+    encode_component, executable_argv, in_use, ResumeCommand, Route, SurfaceFacet, SurfacePlan,
+    SurfaceSession,
 };
 use crate::relay::codex::{threads, CodexConfig};
 use crate::relay::codex_dirs::CodexHomes;
-use crate::relay::contract::agents::SessionOpenReason;
+use crate::relay::contract::agents::SessionSurfaceReason;
 use crate::relay::harness::codex::DESCRIPTOR;
 use crate::relay::harness::HarnessContext;
 use crate::relay::store::{is_uuid, SessionKind, Target};
@@ -36,36 +36,36 @@ enum Found {
 }
 
 /// Codex's facet: the default home and the other homes the core watches.
-pub(crate) struct CodexOpen {
+pub(crate) struct CodexSurface {
     pub codex: CodexConfig,
     pub homes: CodexHomes,
 }
 
-/// Codex's facet on `cx` (`Registration::opens`).
-pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn OpenFacet> {
+/// Codex's facet on `cx` (`Registration::surface`).
+pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn SurfaceFacet> {
     let env = |key: &str| cx.var(key);
     let relay_home = crate::relay::workspace::relay_home(&env, &cx.home);
-    Arc::new(CodexOpen {
+    Arc::new(CodexSurface {
         codex: CodexConfig::from_env(&env, &cx.home),
         homes: CodexHomes::from_env(&env, &cx.home, &relay_home),
     })
 }
 
-impl OpenFacet for CodexOpen {
+impl SurfaceFacet for CodexSurface {
     fn handles(&self, target: &Target) -> bool {
         target.kind == SessionKind::Codex
     }
 
-    fn plan(&self, session: &OpenSession<'_>) -> OpenPlan {
+    fn plan(&self, session: &SurfaceSession<'_>) -> SurfacePlan {
         let id = &session.target.id;
         if !is_uuid(id) {
-            return OpenPlan::refused(
-                SessionOpenReason::Unknown,
+            return SurfacePlan::refused(
+                SessionSurfaceReason::Unknown,
                 "This Codex thread has no valid id.",
             );
         }
         if session.running {
-            return OpenPlan {
+            return SurfacePlan {
                 app: Some(in_use(DESCRIPTOR.label)),
                 terminal: Some(in_use(DESCRIPTOR.label)),
                 web: None,
@@ -76,16 +76,19 @@ impl OpenFacet for CodexOpen {
             Found::Unarchived(home) => home,
             Found::Archived => {
                 return both(
-                    SessionOpenReason::Ended,
+                    SessionSurfaceReason::Ended,
                     "This Codex thread is archived. Unarchive it in Codex first.",
                 )
             }
             Found::Missing => {
-                return both(SessionOpenReason::Ended, "Codex no longer has this thread.")
+                return both(
+                    SessionSurfaceReason::Ended,
+                    "Codex no longer has this thread.",
+                )
             }
             Found::Unreadable => {
                 return both(
-                    SessionOpenReason::Unknown,
+                    SessionSurfaceReason::Unknown,
                     "Agent Relay could not read Codex's thread catalog.",
                 )
             }
@@ -94,7 +97,7 @@ impl OpenFacet for CodexOpen {
         if let Some(home) = home.to_str() {
             env.insert("CODEX_HOME".to_string(), home.to_string());
         }
-        OpenPlan {
+        SurfacePlan {
             app: Some(Route::Available(format!(
                 "codex://threads/{}",
                 encode_component(id)
@@ -116,8 +119,8 @@ impl OpenFacet for CodexOpen {
     }
 }
 
-fn both(reason: SessionOpenReason, detail: &str) -> OpenPlan {
-    OpenPlan {
+fn both(reason: SessionSurfaceReason, detail: &str) -> SurfacePlan {
+    SurfacePlan {
         app: Some(Route::refused(reason, detail)),
         terminal: Some(Route::refused(reason, detail)),
         web: None,
