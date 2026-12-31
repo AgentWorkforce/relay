@@ -163,6 +163,7 @@ describe('fleet sandbox command regressions', () => {
         const handler = process.listeners(signal).find((listener) => !before.includes(listener));
         expect(handler).toBeDefined();
         handler?.(signal);
+        expect(process.listeners(signal)).toEqual(before);
         options.signal.throwIfAborted();
       });
       const program = registerSandboxCommand({

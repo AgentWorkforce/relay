@@ -962,7 +962,10 @@ export function registerFleetCommands(
             const controller = new AbortController();
             let resumeId = sandboxIdOption;
             const interrupt = () => {
-              if (controller.signal.aborted) return;
+              // Restore normal signal handling immediately so a second
+              // interrupt can terminate even if shutdown stalls.
+              process.off('SIGINT', interrupt);
+              process.off('SIGTERM', interrupt);
               const message = resumeId
                 ? `Sandbox preparation interrupted. Resume this command with --sandbox-id ${resumeId}.`
                 : 'Sandbox preparation interrupted before allocation. Re-run the same command to resume.';

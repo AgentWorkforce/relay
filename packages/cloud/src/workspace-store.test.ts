@@ -414,6 +414,20 @@ describe('workspace store', () => {
 });
 
 describe('sandbox preparation records', () => {
+  it.runIf(process.platform === 'linux')('recovers a pending ID when its PID has been recycled', () => {
+    const original = 'sbx_123e4567-e89b-42d3-a456-426614174000';
+    const key = 'b'.repeat(64);
+    claimPreparation(key, 'workspace', original, false);
+    const file = path.join(dir, fs.readdirSync(dir)[0]);
+    const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(record.ownerStart).toBeTruthy();
+    fs.writeFileSync(file, JSON.stringify({ ...record, ownerStart: 'earlier-process' }));
+    const resumed = claimPreparation(key, 'workspace', original, true);
+    expect(resumed).toMatchObject({ sandboxId: original, resume: true });
+    resumed?.release(true);
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
   it('excludes concurrent runs, recovers a dead owner and leaves unrelated explicit IDs alone', () => {
     const original = 'sbx_123e4567-e89b-42d3-a456-426614174000';
     const next = 'sbx_223e4567-e89b-42d3-a456-426614174000';
@@ -423,7 +437,7 @@ describe('sandbox preparation records', () => {
     expect(() => claim(next)).toThrow('still running');
     expect(claim(next, true)).toBeUndefined();
 
-    // A killed process never ran its finally block. Only ESRCH proves it is gone.
+    // A killed process never ran its finally block.
     const kill = vi.spyOn(process, 'kill').mockImplementationOnce(() => {
       throw Object.assign(new Error('no such process'), { code: 'ESRCH' });
     });

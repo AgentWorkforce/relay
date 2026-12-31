@@ -1212,6 +1212,7 @@ export async function ensureCloudFleetSandbox(
 
   const session = await ensureCloudSession({
     apiUrl: options.apiUrl || defaultApiUrl(),
+    signal: options.signal,
     interactive: false,
   });
   const resolutionSignal = boundedSignal(options, DEFAULT_RESOLUTION_TIMEOUT_MS);
@@ -1395,19 +1396,19 @@ async function ensureResolvedSandbox(
     return null;
   };
 
-  const pollPreparation = async (
-    initialPayload?: unknown,
-    initialDelayMs: number | null = null
-  ): Promise<EnsureCloudFleetSandboxResult> => {
+  async function pollPreparation(initialDelayMs?: number | null): Promise<EnsureCloudFleetSandboxResult>;
+  async function pollPreparation(
+    initialDelayMs: number,
+    beforeEnsure: true
+  ): Promise<EnsureCloudFleetSandboxResult | null>;
+  async function pollPreparation(
+    initialDelayMs: number | null = null,
+    beforeEnsure = false
+  ): Promise<EnsureCloudFleetSandboxResult | null> {
     const unconfirmedDeadline = Date.now() + ASYNC_PREPARATION_REQUEST_TIMEOUT_MS;
-    let payload = initialPayload;
-    let method: 'GET' | 'POST' = initialPayload === undefined ? 'GET' : 'POST';
+    let method: 'GET' | 'POST' = 'GET';
     let nextPollDelayMs: number | null = initialDelayMs;
     for (;;) {
-      if (payload !== undefined) {
-        const ready = consumePreparation(payload);
-        if (ready) return ready;
-      }
       if (!sawAcceptedPreparation && Date.now() >= unconfirmedDeadline) {
         throw new Error('Cloud fleet sandbox preparation was not accepted before the status deadline.');
       }
@@ -1460,10 +1461,9 @@ async function ensureResolvedSandbox(
         // A lost advance response is not replayed. Read durable status first;
         // only a confirmed pending record permits a later advance.
         method = 'GET';
-        payload = undefined;
         continue;
       }
-      payload = await readJson(pollResponse);
+      const payload = await readJson(pollResponse);
       let envelope: AsyncPreparationEnvelope | null;
       try {
         envelope = readAsyncPreparationEnvelope(payload, sandboxIdentity.sandboxId!);
@@ -1481,7 +1481,6 @@ async function ensureResolvedSandbox(
         method = envelope.state === 'cleanup_pending' ? 'GET' : 'POST';
         // Each advance goes through Cloud's ensure limiter; pace by its hint.
         nextPollDelayMs = retryAfterDelayMs(pollResponse);
-        payload = undefined;
         continue;
       }
       if (
@@ -1490,7 +1489,9 @@ async function ensureResolvedSandbox(
         !sawAcceptedPreparation &&
         Date.now() < unconfirmedDeadline
       ) {
-        payload = undefined;
+        // A crash between persisting the ID and the first POST can leave
+        // no Cloud record. After a POST, a 404 may only be a visibility lag.
+        if (beforeEnsure) return null;
         continue;
       }
       if (!pollResponse.ok) {
@@ -1502,7 +1503,6 @@ async function ensureResolvedSandbox(
             nextPollDelayMs = retryAfterDelayMs(pollResponse) ?? preparationPollIntervalMs;
           }
           method = 'GET';
-          payload = undefined;
           continue;
         }
         throw endpointError('read fleet sandbox preparation status', pollResponse, payload);
@@ -1512,28 +1512,12 @@ async function ensureResolvedSandbox(
       // also covers Cloud's bare `{ state }` fallback body (no `mode`/`version`),
       // returned when it cannot re-read the record after a failed tick.
       method = 'GET';
-      payload = undefined;
     }
-  };
+  }
 
   if (resume) {
-    // A crash between the local write and the first POST can leave no
-    // record in Cloud. Only a 404 permits ensuring the *same* ID again.
-    const status = await authorizedApiFetch(
-      activeAuth,
-      `/api/v1/fleet/nodes/sandbox/${encodeURIComponent(sandboxIdentity.sandboxId!)}/preparation?workspaceId=${encodeURIComponent(resolved.cloudWorkspaceId)}`,
-      { method: 'GET', signal: asyncPreparationRequestSignal(signal) },
-      { interactive: false }
-    );
-    activeAuth = status.auth;
-    const payload = await readJson(status.response);
-    if (status.response.status !== 404) {
-      const ready = consumePreparation(payload);
-      if (ready) return ready;
-      if (!sawAcceptedPreparation)
-        throw endpointError('resume fleet sandbox preparation', status.response, payload);
-      return pollPreparation(undefined, retryAfterDelayMs(status.response));
-    }
+    const ready = await pollPreparation(0, true);
+    if (ready) return ready;
   }
 
   let response: Response;
@@ -1652,7 +1636,7 @@ async function ensureResolvedSandbox(
       const ready = consumePreparation(payload);
       if (ready) return ready;
       try {
-        return await pollPreparation(undefined, retryAfterDelayMs(response));
+        return await pollPreparation(retryAfterDelayMs(response));
       } catch (pollError) {
         if (pollError instanceof CloudFleetSandboxProvisionError) throw pollError;
         if (pollError instanceof CloudAuthError) throw pollError;

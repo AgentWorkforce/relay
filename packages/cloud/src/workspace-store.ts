@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
@@ -453,6 +454,53 @@ interface PreparationRecord {
   cloudWorkspaceId: string;
   sandboxId: string;
   pid?: number;
+  ownerStart?: string;
+}
+
+// A PID can be recycled after a hard kill. Compare the process start marker
+// when available, retaining the liveness check if the OS denies inspection.
+function preparationOwnerStart(pid: number): string | undefined {
+  try {
+    if (process.platform === 'linux') {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      // Field 22 counts ticks since boot. The command in field 2 may contain ')'.
+      const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      if (!ticks) return undefined;
+      const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      return createHash('sha256').update(`${boot}:${ticks}`).digest('hex');
+    }
+    if (process.platform === 'win32') {
+      const shell = path.join(
+        process.env.SystemRoot || 'C:\\Windows',
+        'System32',
+        'WindowsPowerShell',
+        'v1.0',
+        'powershell.exe'
+      );
+      return (
+        execFileSync(
+          shell,
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            '[System.Diagnostics.Process]::GetProcessById([int][Console]::ReadLine()).StartTime.ToUniversalTime().Ticks',
+          ],
+          { input: String(pid), encoding: 'utf8', windowsHide: true, timeout: 2500, stdio: 'pipe' }
+        ).trim() || undefined
+      );
+    }
+    return (
+      execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+        encoding: 'utf8',
+        env: { LC_ALL: 'C', TZ: 'UTC' },
+        timeout: 1000,
+        stdio: 'pipe',
+      }).trim() || undefined
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 /** Serialize journal updates only. Never hold the filesystem lock during a network request. */
@@ -485,14 +533,20 @@ export function claimPreparation(
         throw new Error('Invalid preparation owner.');
       try {
         process.kill(previous.pid, 0);
-        throw new Error('A matching sandbox preparation is still running.');
+        const start = preparationOwnerStart(previous.pid);
+        if (!previous.ownerStart || !start || start === previous.ownerStart)
+          throw new Error('A matching sandbox preparation is still running.');
       } catch (error) {
         if (!isNodeError(error) || error.code !== 'ESRCH') throw error;
       }
     }
     const sandboxId = previous?.sandboxId ?? proposed;
     const record = { fingerprint, cloudWorkspaceId, sandboxId };
-    writePrivateStateAtomically(file, { ...record, pid: process.pid });
+    writePrivateStateAtomically(file, {
+      ...record,
+      pid: process.pid,
+      ownerStart: preparationOwnerStart(process.pid),
+    });
     return {
       sandboxId,
       resume: previous !== undefined,
