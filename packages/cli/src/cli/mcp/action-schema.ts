@@ -57,7 +57,9 @@ function zodFromJsonSchemaType(
       zodType = z.boolean();
       break;
     case 'integer':
-      zodType = z.number().int();
+      // The registry checks Number.isInteger, whereas Zod's int() also imposes
+      // safe-integer bounds. Keep the JSON Schema type for MCP tool discovery.
+      zodType = z.number().refine(Number.isInteger).meta({ type: 'integer' });
       break;
     case 'null':
       zodType = z.null();

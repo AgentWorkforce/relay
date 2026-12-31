@@ -23,4 +23,21 @@ describe('actionToolInputSchema', () => {
     expect(input.safeParse({ note: 3 }).success).toBe(false);
     expect(input.safeParse({ note: null, limit: 1.5 }).success).toBe(false);
   });
+
+  it('matches the registry integer range in nullable unions', () => {
+    const input = z.object(
+      actionToolInputSchema({
+        type: 'object',
+        properties: { count: { type: ['null', 'integer'] } },
+        required: ['count'],
+      })
+    );
+
+    expect(input.safeParse({ count: null }).success).toBe(true);
+    expect(input.safeParse({ count: 2 ** 53 }).success).toBe(true);
+    expect(input.safeParse({ count: 1.5 }).success).toBe(false);
+    expect(z.toJSONSchema(input).properties?.count).toMatchObject({
+      type: ['null', 'integer'],
+    });
+  });
 });
