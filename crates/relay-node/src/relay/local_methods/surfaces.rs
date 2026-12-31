@@ -9,7 +9,7 @@ use crate::relay::contract::agents::{
     SessionSurfacesParams,
 };
 use crate::relay::daemon::Core;
-use crate::relay::harness::surface::{self, Focus, SurfaceSession};
+use crate::relay::harness::surface::{self, Focus, Refusal, SurfaceSession};
 use crate::relay::harness::{self, HarnessContext, Installed};
 use crate::relay::people::{RosterQuery, RosterWhere};
 use crate::relay::protocol::RpcError;
@@ -100,6 +100,7 @@ pub(super) async fn surfaces(
     let focus = focus(core, &target, discovered.as_ref()).await;
     let row = discovered.clone();
     let spawner = core.plugins.spawner.clone();
+    let sessions = core.plugins.sessions.clone();
     let answer = tokio::task::spawn_blocking(move || {
         let session = session(&target, row.as_ref(), &focus);
         // Installed as spawning reports it: the adapters' own `detect()`.
@@ -114,10 +115,24 @@ pub(super) async fn surfaces(
         };
         let answer = harness::surface_answer(&cx, &session, &installed);
         let out = surface::surfaces(&session, answer, focus.clone());
-        if discovering && row.is_none() {
-            surface::pending(out)
-        } else {
-            out
+        if row.is_some() {
+            return out;
+        }
+        // Discovery leaves out sessions a fleet worker owns, so check before
+        // offering to start one again, failing closed as navigation does.
+        match sessions.fleet_owned(&target) {
+            Ok(false) if discovering => surface::pending(out),
+            Ok(false) => out,
+            Ok(true) => surface::withhold(
+                out,
+                &Refusal::new(
+                    SessionSurfaceReason::InUse,
+                    "A fleet worker owns this session.",
+                ),
+            ),
+            Err(error) => {
+                surface::withhold(out, &Refusal::new(SessionSurfaceReason::Unknown, error))
+            }
         }
     })
     .await
@@ -313,6 +328,26 @@ mod tests {
         /// A core whose harnesses are the built-ins on `home`, with no
         /// executable on `PATH`.
         fn core(home: &std::path::Path) -> Arc<Core> {
+            core_with(home, Arc::new(crate::relay::sessions::NoSessions))
+        }
+
+        /// A fleet whose brokers say a worker owns every session.
+        struct FleetOwnsAll;
+
+        impl crate::relay::sessions::SessionDirectory for FleetOwnsAll {
+            fn sessions(&self) -> Vec<DiscoveredSession> {
+                Vec::new()
+            }
+
+            fn fleet_owned(&self, _target: &Target) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+
+        fn core_with(
+            home: &std::path::Path,
+            sessions: Arc<dyn crate::relay::sessions::SessionDirectory>,
+        ) -> Arc<Core> {
             let env = BTreeMap::from([("PATH".to_string(), String::new())]);
             let cx = HarnessContext::system(
                 &env,
@@ -334,6 +369,7 @@ mod tests {
                 },
                 Plugins {
                     spawner: Arc::new(RegistrySpawner(Registry::builtin(&cx))),
+                    sessions,
                     ..Plugins::default()
                 },
             )
@@ -426,6 +462,20 @@ mod tests {
                 assert!(surface.get("command").is_none() && surface.get("url").is_none());
             }
             assert_eq!(out["surfaces"][0]["reason"], "unknown");
+            assert_eq!(out["running"], Value::Null);
+        }
+
+        #[tokio::test]
+        async fn a_session_a_fleet_worker_owns_is_not_resumed() {
+            let home = tempfile::tempdir().unwrap();
+            codex_thread(home.path(), 0);
+            let core = core_with(home.path(), Arc::new(FleetOwnsAll));
+            let out = ask(&core, "codex", THREAD).await;
+            for surface in out["surfaces"].as_array().unwrap() {
+                assert_eq!(surface["available"], false, "{surface}");
+                assert!(surface.get("command").is_none() && surface.get("url").is_none());
+            }
+            assert_eq!(out["surfaces"][0]["reason"], "in_use");
             assert_eq!(out["running"], Value::Null);
         }
 

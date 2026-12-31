@@ -335,20 +335,27 @@ pub fn surfaces(
 /// `surfaces` while discovery's first pass is still running and has not
 /// found the session: it may yet turn out to be running here, so nothing
 /// that would start it again is offered.
-pub fn pending(mut out: SessionSurfaces) -> SessionSurfaces {
+pub fn pending(out: SessionSurfaces) -> SessionSurfaces {
+    withhold(
+        out,
+        &Refusal::new(
+            SessionSurfaceReason::Unknown,
+            "Agent Relay is still checking whether this session runs. Try again in a moment.",
+        ),
+    )
+}
+
+/// `surfaces` with every available app and terminal surface refused as
+/// `refusal`, for a session something else may be running, and `running`
+/// unknown. Focus and web surfaces are kept.
+pub fn withhold(mut out: SessionSurfaces, refusal: &Refusal) -> SessionSurfaces {
     for surface in &mut out.surfaces {
         let resumes = matches!(
             surface.kind,
             SessionSurfaceKind::App | SessionSurfaceKind::Terminal
         );
         if resumes && surface.available {
-            *surface = refuse(
-                option(surface.kind, &surface.label),
-                &Refusal::new(
-                    SessionSurfaceReason::Unknown,
-                    "Agent Relay is still checking whether this session runs. Try again in a moment.",
-                ),
-            );
+            *surface = refuse(option(surface.kind, &surface.label), refusal);
         }
     }
     out.running = None;
@@ -488,6 +495,44 @@ mod tests {
             directory: Some(PathBuf::from("/work")),
             env: BTreeMap::from([("CODEX_HOME".into(), "/h".into())]),
         }
+    }
+
+    #[test]
+    fn pending_refuses_available_app_and_terminal_surfaces() {
+        let out = pending(SessionSurfaces {
+            surfaces: vec![
+                SessionSurface {
+                    kind: SessionSurfaceKind::App,
+                    label: "Resume in Codex".into(),
+                    available: true,
+                    reason: None,
+                    detail: None,
+                    url: Some("codex://threads/x".into()),
+                    command: None,
+                },
+                SessionSurface {
+                    kind: SessionSurfaceKind::Terminal,
+                    label: TERMINAL_LABEL.into(),
+                    available: true,
+                    reason: None,
+                    detail: None,
+                    url: None,
+                    command: Some(SessionResumeCommand {
+                        argv: vec!["/bin/codex".into(), "resume".into(), "x".into()],
+                        directory: None,
+                        env: Default::default(),
+                    }),
+                },
+            ],
+            running: Some(false),
+            holder: None,
+        });
+        for surface in &out.surfaces {
+            assert!(!surface.available);
+            assert_eq!(surface.reason, Some(SessionSurfaceReason::Unknown));
+            assert!(surface.url.is_none() && surface.command.is_none());
+        }
+        assert_eq!(out.running, None);
     }
 
     #[test]
