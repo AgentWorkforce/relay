@@ -115,13 +115,12 @@ pub(super) async fn surfaces(
         };
         let answer = harness::surface_answer(&cx, &session, &installed);
         let out = surface::surfaces(&session, answer, focus.clone());
-        if row.is_some() {
-            return out;
-        }
-        // Discovery leaves out sessions a fleet worker owns, so check before
-        // offering to start one again, failing closed as navigation does.
+        // A fleet worker may own the session, listed or not (discovery
+        // leaves owned sessions out and keeps a stopped row cached), so check
+        // fresh before offering to start it again, failing closed as
+        // navigation does.
         match sessions.fleet_owned(&target) {
-            Ok(false) if discovering => surface::pending(out),
+            Ok(false) if discovering && row.is_none() => surface::pending(out),
             Ok(false) => out,
             Ok(true) => surface::withhold(
                 out,
@@ -470,13 +469,26 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             codex_thread(home.path(), 0);
             let core = core_with(home.path(), Arc::new(FleetOwnsAll));
-            let out = ask(&core, "codex", THREAD).await;
-            for surface in out["surfaces"].as_array().unwrap() {
-                assert_eq!(surface["available"], false, "{surface}");
-                assert!(surface.get("command").is_none() && surface.get("url").is_none());
+            // Unlisted, and listed as a stopped row discovery kept.
+            let unlisted = ask(&core, "codex", THREAD).await;
+            core.session_snapshot.lock().unwrap().1 = vec![DiscoveredSession {
+                target: Target::new(SessionKind::Codex, THREAD),
+                title: "t".into(),
+                directory: Some("/work".into()),
+                updated_at_ms: None,
+                host: None,
+                live: false,
+                holder: None,
+            }];
+            let listed = ask(&core, "codex", THREAD).await;
+            for out in [unlisted, listed] {
+                for surface in out["surfaces"].as_array().unwrap() {
+                    assert_eq!(surface["available"], false, "{surface}");
+                    assert!(surface.get("command").is_none() && surface.get("url").is_none());
+                }
+                assert_eq!(out["surfaces"][0]["reason"], "in_use");
+                assert_eq!(out["running"], Value::Null);
             }
-            assert_eq!(out["surfaces"][0]["reason"], "in_use");
-            assert_eq!(out["running"], Value::Null);
         }
 
         #[tokio::test]
