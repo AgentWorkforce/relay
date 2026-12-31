@@ -126,7 +126,7 @@ pub fn set(
     }
 }
 
-pub async fn set_native_title(
+pub(crate) async fn set_native_title(
     core: &Arc<Core>,
     params: SessionTitleSetParams,
 ) -> Result<SessionTitleUpdated, RpcError> {

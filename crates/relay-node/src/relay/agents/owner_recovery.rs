@@ -330,6 +330,42 @@ fn published_target<'a>(
     }
 }
 
+fn registration_eligible_for_owner_recovery(
+    registration: &Registration,
+    workspace: &Workspace,
+    machine_prefix: &str,
+) -> bool {
+    registration.spawn.is_none()
+        && registration.gate.is_none()
+        && registration.archived_at.is_none()
+        && registration.missing_since.is_none()
+        && registration.machine_prefix.as_deref() == Some(machine_prefix)
+        && registration.base_url == workspace.base_url
+        && registration.workspace_key.as_ref() == Some(&workspace.key)
+        && !workspace.is_gate_only()
+        && !workspace.node_scoped()
+        && workspace.source.is_cloud()
+}
+
+fn cloud_binding_matches_owner(
+    cloud: &crate::relay::store::CloudWorkspace,
+    owner: &AgentOwner,
+    account: &CloudAccount,
+    workspace: &Workspace,
+) -> bool {
+    let cloud_workspace = Some(account.workspace_id.as_str());
+    let relay_workspace = workspace.workspace_id.as_deref();
+    cloud.gate_url.is_none()
+        && cloud.base_url == workspace.base_url
+        && cloud.key == workspace.key
+        && relay_workspace.is_some_and(|id| !id.is_empty())
+        && cloud.workspace_id.as_deref() == relay_workspace
+        && cloud.account_workspace_id.as_deref() == cloud_workspace
+        && owner.workspace_id.as_deref() == cloud_workspace
+        && !owner.user_id.is_empty()
+        && Some(owner.user_id.as_str()) == account.user_id.as_deref()
+}
+
 fn recoverable_owner<'a>(
     store: &'a Store,
     registration: &Registration,
@@ -339,27 +375,8 @@ fn recoverable_owner<'a>(
 ) -> Option<(&'a AgentOwner, &'a Secret)> {
     let cloud = store.cloud.as_ref()?;
     let owner = store.agent_owners.get(&registration.agent_id)?;
-    let cloud_workspace = Some(account.workspace_id.as_str());
-    let relay_workspace = workspace.workspace_id.as_deref();
-    if registration.spawn.is_some()
-        || registration.gate.is_some()
-        || registration.archived_at.is_some()
-        || registration.missing_since.is_some()
-        || registration.machine_prefix.as_deref() != Some(machine_prefix)
-        || registration.base_url != workspace.base_url
-        || registration.workspace_key.as_ref() != Some(&workspace.key)
-        || workspace.is_gate_only()
-        || workspace.node_scoped()
-        || !workspace.source.is_cloud()
-        || cloud.gate_url.is_some()
-        || cloud.base_url != workspace.base_url
-        || cloud.key != workspace.key
-        || relay_workspace.is_none_or(str::is_empty)
-        || cloud.workspace_id.as_deref() != relay_workspace
-        || cloud.account_workspace_id.as_deref() != cloud_workspace
-        || owner.workspace_id.as_deref() != cloud_workspace
-        || owner.user_id.is_empty()
-        || Some(owner.user_id.as_str()) != account.user_id.as_deref()
+    if !registration_eligible_for_owner_recovery(registration, workspace, machine_prefix)
+        || !cloud_binding_matches_owner(cloud, owner, account, workspace)
     {
         return None;
     }

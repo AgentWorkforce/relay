@@ -286,7 +286,7 @@ impl Core {
             return SeatNotice::Woken;
         }
         {
-            let state = self.connect.lock().expect("connect lock holder panicked");
+            let state = self.connect.lock().unwrap_or_else(|e| e.into_inner());
             if state.has_join_attempt(target) {
                 return SeatNotice::Declined("join_pending".into());
             }

@@ -123,13 +123,13 @@ impl LocalSessions {
         }
     }
 
-    pub fn with_codex_hook(mut self, hook: Arc<codex::stop_hook::StopHookInbox>) -> Self {
+    pub(crate) fn with_codex_hook(mut self, hook: Arc<codex::stop_hook::StopHookInbox>) -> Self {
         self.codex_hook = Some(hook);
         self
     }
 
     /// Discovery scans read `scans` instead of the direct table.
-    pub fn with_scans(mut self, scans: Arc<dyn ProcessTable>) -> Self {
+    pub(crate) fn with_scans(mut self, scans: Arc<dyn ProcessTable>) -> Self {
         self.scans = scans;
         self
     }

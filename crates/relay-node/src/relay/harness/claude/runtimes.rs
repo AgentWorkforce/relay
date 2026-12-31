@@ -180,45 +180,55 @@ pub(super) fn navigate(local: &LocalSessions, target: &Target) -> SessionNavigat
 /// Claude's Desktop id is different from the CLI id. Match the unarchived
 /// metadata across accounts and refuse conflicting or malformed identities.
 fn desktop_id(root: &Path, id: &str) -> Option<String> {
-    fn entries(dir: &Path) -> Option<Vec<std::path::PathBuf>> {
-        if !dir.symlink_metadata().ok()?.is_dir() {
-            return None;
-        }
-        std::fs::read_dir(dir)
-            .ok()?
-            .map(|e| e.ok().map(|v| v.path()))
-            .collect()
-    }
     let mut found = None;
-    for org in entries(root)?.into_iter().filter(|p| p.is_dir()) {
-        for account in entries(&org)?.into_iter().filter(|p| p.is_dir()) {
-            for file in entries(&account)?
+    for org in dir_entries(root)?.into_iter().filter(|p| p.is_dir()) {
+        for account in dir_entries(&org)?.into_iter().filter(|p| p.is_dir()) {
+            for file in dir_entries(&account)?
                 .into_iter()
                 .filter(|p| p.extension().is_some_and(|s| s == "json"))
             {
-                let meta = file.symlink_metadata().ok()?;
-                if !meta.is_file() || meta.len() > 1_048_576 {
-                    return None;
-                }
-                let value: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-                if value["cliSessionId"].as_str() != Some(id) || value["isArchived"] == true {
+                let Some(key) = matching_desktop_session(&file, id)? else {
                     continue;
-                }
-                let key = value["sessionId"].as_str()?;
-                let suffix = key.strip_prefix("local_")?;
-                if suffix.is_empty()
-                    || suffix.len() > 64
-                    || !suffix
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    || found.as_deref().is_some_and(|old| old != key)
-                {
+                };
+                if found.as_deref().is_some_and(|old| old != key) {
                     return None;
                 }
-                found = Some(key.to_owned());
+                found = Some(key);
             }
         }
     }
     found
+}
+
+fn dir_entries(dir: &Path) -> Option<Vec<std::path::PathBuf>> {
+    if !dir.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    std::fs::read_dir(dir)
+        .ok()?
+        .map(|entry| entry.ok().map(|value| value.path()))
+        .collect()
+}
+
+fn matching_desktop_session(file: &Path, id: &str) -> Option<Option<String>> {
+    let meta = file.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 1_048_576 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    if value["cliSessionId"].as_str() != Some(id) || value["isArchived"] == true {
+        return Some(None);
+    }
+    let key = value["sessionId"].as_str()?;
+    valid_desktop_key(key).then(|| Some(key.to_owned()))
+}
+
+fn valid_desktop_key(key: &str) -> bool {
+    key.strip_prefix("local_").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.len() <= 64
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }

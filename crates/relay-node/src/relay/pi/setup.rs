@@ -118,16 +118,16 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn pi(home: &std::path::Path) -> PiConfig {
+    fn pi(home: &std::path::Path) -> std::io::Result<PiConfig> {
         let config = PiConfig::from_env(&|_| None, home);
-        fs::create_dir_all(&config.agent_dir).unwrap();
-        config
+        fs::create_dir_all(&config.agent_dir)?;
+        Ok(config)
     }
 
     #[test]
     fn a_cli_managed_core_writes_nothing_into_pis_folder_at_start() {
         let home = tempfile::tempdir().unwrap();
-        let config = pi(home.path());
+        let config = pi(home.path()).unwrap();
         let setup = PiSetup::new(&config, false);
         assert!(!config.extension_file().exists());
         assert!(!config.agent_dir.join("extensions").exists());
@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn the_desktop_core_installs_at_start_unless_turned_off() {
         let home = tempfile::tempdir().unwrap();
-        let config = pi(home.path());
+        let config = pi(home.path()).unwrap();
         PiSetup::new(&config, true);
         assert!(config.extension_installed());
 
@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn the_setting_installs_then_removes_only_our_extension() {
         let home = tempfile::tempdir().unwrap();
-        let config = pi(home.path());
+        let config = pi(home.path()).unwrap();
         let setup = PiSetup::new(&config, false);
         assert_eq!(setup.set(SETTING, &Value::Bool(true)), Some(Ok(())));
         assert!(config.extension_installed());
@@ -193,7 +193,7 @@ mod tests {
         let off = PiSetup::new(
             &PiConfig {
                 enabled: false,
-                ..pi(home.path())
+                ..pi(home.path()).unwrap()
             },
             true,
         );

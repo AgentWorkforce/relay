@@ -113,6 +113,19 @@ pub enum RawError {
     AccessBlocked,
 }
 
+impl std::fmt::Display for RawError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RawError::Unreachable(cause) => write!(f, "request unreachable: {cause}"),
+            RawError::TimedOut => f.write_str("request timed out"),
+            RawError::Oversized => f.write_str("response body exceeded 4 MiB"),
+            RawError::AccessBlocked => f.write_str("blocked by Cloudflare Access"),
+        }
+    }
+}
+
+impl Error for RawError {}
+
 fn is_timeout(error: &(dyn Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(candidate) = current {

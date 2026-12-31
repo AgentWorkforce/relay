@@ -206,7 +206,13 @@ impl Core {
     /// that ownership cannot be read, or before the first pass, the
     /// credential keeps being used as before.
     pub(crate) async fn connect_target_reachable(&self, target: &Target) -> bool {
-        if self.connect.lock().unwrap().discovered_live(target) != Some(false) {
+        if self
+            .connect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .discovered_live(target)
+            != Some(false)
+        {
             return true;
         }
         let sessions = self.plugins.sessions.clone();

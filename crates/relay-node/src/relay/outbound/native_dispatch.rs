@@ -2,7 +2,12 @@
 //! This is deliberately not an HTTP route, serialized proof, PID override or
 //! sender field. A socket client cannot construct one by naming a session.
 use super::*;
-use crate::relay::store::OwnSocketClaim;
+use crate::relay::daemon::Core;
+use crate::relay::links::Endpoint;
+use crate::relay::sessions::DiscoveredSession;
+use crate::relay::store::{OwnSocketClaim, Registration};
+use crate::relay::workspace::Secret;
+use serde_json::{Map, Value};
 
 /// An application extension must independently establish this exact native
 /// call and bind it to the original request, idempotency key, account and

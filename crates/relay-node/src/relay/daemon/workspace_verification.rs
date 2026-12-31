@@ -21,12 +21,17 @@ impl Core {
 
     /// Asks Relaycast which workspace the key belongs to.
     pub async fn verify_workspace(&self) -> Result<WorkspaceStatus, RpcError> {
-        let mut workspace = self.workspace.lock().unwrap().clone().ok_or_else(|| {
-            RpcError::new(
-                ErrorKind::NotSignedIn,
-                "No Agent Relay workspace key was found.",
-            )
-        })?;
+        let mut workspace = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorKind::NotSignedIn,
+                    "No Agent Relay workspace key was found.",
+                )
+            })?;
         if workspace.is_gate_only() {
             return self.verify_gate_workspace(&workspace).await;
         }
@@ -64,7 +69,13 @@ impl Core {
         }
         // The workspace may have changed while Relaycast answered; only the
         // answer for the current key is recorded.
-        if self.workspace.lock().unwrap().as_ref() != Some(&workspace) {
+        if self
+            .workspace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            != Some(&workspace)
+        {
             return Ok(self.status().workspace);
         }
         let checked_at_ms = Some(now_ms());
@@ -103,7 +114,13 @@ impl Core {
         workspace: &crate::relay::workspace::Workspace,
     ) -> Result<WorkspaceStatus, RpcError> {
         let signed_in = self.device_token().await;
-        if self.workspace.lock().unwrap().as_ref() != Some(workspace) {
+        if self
+            .workspace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            != Some(workspace)
+        {
             return Ok(self.status().workspace);
         }
         let checked_at_ms = Some(now_ms());

@@ -130,14 +130,9 @@ impl Core {
             return None;
         }
         let sender_id = delivery.sender_id.as_deref()?;
-        if !direct_from(delivery, Some(sender_id))
-            || !Self::delegate_may_be(registration, sender_id)
-            || !self.delegates_may_answer(registration)
-            || !self.organization_admits(registration, delivery)
-            || !self.delegate_request(registration, reference).await
-            || !self
-                .in_private_pair(registration, delivery, sender_id)
-                .await
+        if !self
+            .delegate_eligible(registration, delivery, sender_id, reference)
+            .await
         {
             return None;
         }
@@ -149,16 +144,56 @@ impl Core {
             .await
             .ok()?;
         let claims = &attestation.claims;
+        if !self.delegate_claims_match(registration, delivery, sender_id, reference, claims) {
+            return None;
+        }
+        self.delegate_still_valid(registration, delivery, sender_id, reference, claims.exp)
+            .await
+            .then(|| DelegateApprover {
+                name: delivery.sender.clone().unwrap_or_default(),
+                agent_id: sender_id.to_string(),
+                owner: crate::relay::delivery::policy::owner_display(
+                    claims.owner_display.as_deref(),
+                ),
+                grant_id: claims.grant_id.clone(),
+            })
+    }
+
+    async fn delegate_eligible(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        sender_id: &str,
+        reference: &str,
+    ) -> bool {
+        direct_from(delivery, Some(sender_id))
+            && Self::delegate_may_be(registration, sender_id)
+            && self.delegates_may_answer(registration)
+            && self.organization_admits(registration, delivery)
+            && self.delegate_request(registration, reference).await
+            && self
+                .in_private_pair(registration, delivery, sender_id)
+                .await
+    }
+
+    fn delegate_claims_match(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        sender_id: &str,
+        reference: &str,
+        claims: &crate::relay::delegation::Claims,
+    ) -> bool {
         // The decision is bound in the target: `…:approve` answers only an
         // `approve <ref>` reply, `…:deny` only a `deny <ref>` one.
         let verb = match parse_reply(delivery.text.as_deref().unwrap_or_default()) {
             Some((ReplyDecision::Approve, _)) => "approve",
             Some((ReplyDecision::Deny, _)) => "deny",
-            _ => return None,
+            _ => return false,
         };
         let target = format!("{}:{reference}:{verb}", registration.agent_id);
         let [action] = claims.actions.as_slice() else {
-            return None;
+            return false;
         };
         // Only a delegate of the person who owns this computer answers its
         // prompts (§9.3): the owner Cloud attests must be the signed-in
@@ -170,36 +205,41 @@ impl Core {
             .account()
             .and_then(|account| account.user_id)
             .filter(|id| !id.is_empty());
-        if action.class != PROMPT_APPROVAL
-            || action.target != target
-            || claims.standing != "own_owner"
-            || machine_owner.as_deref() != Some(claims.owner_id.as_str())
-            || claims.delegate_agent_id != sender_id
+        let matches = action.class == PROMPT_APPROVAL
+            && action.target == target
+            && claims.standing == "own_owner"
+            && machine_owner.as_deref() == Some(claims.owner_id.as_str())
+            && claims.delegate_agent_id == sender_id
             // A prompt approval takes no conditions.
-            || !action.conditions.is_empty()
-        {
+            && action.conditions.is_empty();
+        if !matches {
             crate::relay::diagnostics::write(format_args!(
                 "relay: delegate approval: message {}: not a prompt approval of {target} \
                  by a delegate of this computer's signed-in owner, with their own standing",
                 delivery.message_id
             ));
-            return None;
         }
+        matches
+    }
+
+    async fn delegate_still_valid(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        sender_id: &str,
+        reference: &str,
+        exp: i64,
+    ) -> bool {
         // The awaited check first, the synchronous ones last: nothing can
         // change between them and the answer.
-        let exp = claims.exp;
-        (self.delegate_request(registration, reference).await
-            && self.in_private_pair(registration, delivery, sender_id).await
+        self.delegate_request(registration, reference).await
+            && self
+                .in_private_pair(registration, delivery, sender_id)
+                .await
             // The attestation must still be live when the answer is taken.
             && crate::relay::state::now_ms() / 1000 < exp
             && self.delegates_may_answer_now(registration)
-            && self.organization_admits(registration, delivery))
-        .then(|| DelegateApprover {
-            name: delivery.sender.clone().unwrap_or_default(),
-            agent_id: sender_id.to_string(),
-            owner: crate::relay::delivery::policy::owner_display(claims.owner_display.as_deref()),
-            grant_id: claims.grant_id.clone(),
-        })
+            && self.organization_admits(registration, delivery)
     }
 
     /// The delegates Cloud names for `registration` (`prompt-delegates`):

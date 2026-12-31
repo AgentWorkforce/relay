@@ -570,7 +570,10 @@ impl Hub {
     }
 
     pub fn snapshot(&self) -> Status {
-        self.status.lock().unwrap().clone()
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -582,19 +585,28 @@ impl Hub {
     /// Taken under both locks, so the receiver yields exactly the events
     /// after that snapshot. A lagging client resumes from here.
     pub fn resync(&self) -> (broadcast::Receiver<Event>, Event) {
-        let status = self.status.lock().unwrap();
-        let seq = self.seq.lock().unwrap();
+        let status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = self
+            .seq
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let event = Event {
             topic: Topic::Status,
             seq: *seq,
-            data: serde_json::to_value(&*status).unwrap(),
+            data: serde_json::to_value(&*status).expect("status snapshot serializes"),
         };
         (self.events.subscribe(), event)
     }
 
     /// Applies `change`; publishes the snapshot when anything differs.
     pub fn update(&self, change: impl FnOnce(&mut Status)) -> Status {
-        let mut status = self.status.lock().unwrap();
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = status.clone();
         change(&mut status);
         if *status != before {
@@ -642,7 +654,10 @@ impl Hub {
     /// Sends `data` on its own topic, the only one the registry allows it.
     fn publish<E: EventData>(&self, data: &E) {
         let data = serde_json::to_value(data).expect("event payloads serialize");
-        let mut seq = self.seq.lock().unwrap();
+        let mut seq = self
+            .seq
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *seq += 1;
         let _ = self.events.send(Event {
             topic: E::TOPIC,

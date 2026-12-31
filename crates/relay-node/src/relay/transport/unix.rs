@@ -202,28 +202,26 @@ fn remaining_until(deadline: Instant) -> io::Result<Duration> {
 mod tests {
     use super::*;
 
-    fn full_queue() -> (
+    fn full_queue() -> io::Result<(
         tempfile::TempDir,
         socket2::Socket,
         socket2::Socket,
         std::path::PathBuf,
-    ) {
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+    )> {
+        let directory = tempfile::tempdir_in("/tmp")?;
         let path = directory.path().join("queue.sock");
-        let address = socket2::SockAddr::unix(&path).unwrap();
-        let listener =
-            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
-        listener.bind(&address).unwrap();
-        listener.listen(0).unwrap();
-        let queued =
-            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
-        queued.connect(&address).unwrap();
-        (directory, listener, queued, path)
+        let address = socket2::SockAddr::unix(&path)?;
+        let listener = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        listener.bind(&address)?;
+        listener.listen(0)?;
+        let queued = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        queued.connect(&address)?;
+        Ok((directory, listener, queued, path))
     }
 
     #[test]
     fn full_accept_queue_retries_until_capacity_returns() {
-        let (_directory, listener, _queued, path) = full_queue();
+        let (_directory, listener, _queued, path) = full_queue().unwrap();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let accepting = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
@@ -241,7 +239,7 @@ mod tests {
 
     #[test]
     fn full_accept_queue_stops_at_the_original_deadline() {
-        let (_directory, _listener, _queued, path) = full_queue();
+        let (_directory, _listener, _queued, path) = full_queue().unwrap();
         let started = Instant::now();
         let result = BlockingStream::connect_until(&path, started + Duration::from_millis(100));
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));

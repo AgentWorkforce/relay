@@ -118,8 +118,7 @@ pub fn owned_by_current_user(metadata: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        metadata.uid() == unsafe { libc::geteuid() }
+        metadata.uid() == nix::unistd::geteuid().as_raw()
     }
     #[cfg(windows)]
     {
