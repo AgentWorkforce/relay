@@ -335,7 +335,7 @@ pub fn terminal_thread_is_live(table: &dyn ProcessTable, uid: u32, thread: &str)
     if !crate::relay::store::is_uuid(&thread) {
         return false;
     }
-    process_sessions(table, uid, &BTreeSet::from([thread]))
+    hosts::codex_sessions(table, uid, &BTreeSet::from([thread]))
         .iter()
         .any(|session| drains_queue(table, uid, session.pid))
 }
@@ -733,6 +733,81 @@ pub(crate) mod tests {
         fn start_clock(&self) -> StartClock {
             self.inner.start_clock()
         }
+    }
+
+    /// A table that records whose argv and environment were read.
+    struct CommandLines {
+        inner: FakeProcesses,
+        read: Mutex<BTreeSet<i32>>,
+    }
+
+    impl ProcessTable for CommandLines {
+        fn process(&self, pid: i32) -> Option<ProcessInfo> {
+            self.inner.process(pid)
+        }
+        fn all_pids(&self) -> Vec<i32> {
+            self.inner.all_pids()
+        }
+        fn executable(&self, pid: i32) -> Option<PathBuf> {
+            self.inner.executable(pid)
+        }
+        fn is_trusted_codex(&self, executable: &Path) -> bool {
+            self.inner.is_trusted_codex(executable)
+        }
+        fn command_line(&self, pid: i32) -> CommandLine {
+            self.read.lock().unwrap().insert(pid);
+            self.inner.command_line(pid)
+        }
+        fn open_files(&self, pid: i32) -> Vec<PathBuf> {
+            self.inner.open_files(pid)
+        }
+        fn cwd(&self, pid: i32) -> Option<PathBuf> {
+            self.inner.cwd(pid)
+        }
+        fn start_clock(&self) -> StartClock {
+            self.inner.start_clock()
+        }
+    }
+
+    #[test]
+    fn host_checks_read_the_command_line_of_codex_processes_alone() {
+        let table = CommandLines {
+            inner: trusted_table(),
+            read: Mutex::default(),
+        };
+        table
+            .inner
+            .insert(600, codex_process(10, &["codex", "app-server"]));
+        table.inner.insert(
+            601,
+            FakeProcess {
+                open_files: vec![lock(SESSION)],
+                has_terminal: true,
+                ..codex_process(11, &["codex"])
+            },
+        );
+        // A tool command below the TUI names the thread, as does a stranger.
+        for pid in 700..720 {
+            table.inner.insert(
+                pid,
+                FakeProcess {
+                    executable: Some("/bin/zsh".into()),
+                    arguments: vec!["zsh".into()],
+                    environment: [("CODEX_THREAD_ID".to_string(), SESSION.to_string())].into(),
+                    ..process(if pid == 700 { 601 } else { 1 }, 20)
+                },
+            );
+        }
+        assert!(terminal_thread_is_live(&table, UID, SESSION));
+        assert_eq!(codex_app_executable(&table, UID, SESSION), None);
+        assert_eq!(conductor_executable(&table, UID, SESSION), None);
+        let read = table.read.lock().unwrap().clone();
+        assert!(read.contains(&601), "{read:?}");
+        assert!(read.iter().all(|pid| *pid < 700), "{read:?}");
+        // The whole scan still finds the tool command.
+        assert!(process_sessions(&table, UID, &threads(&[SESSION]))
+            .iter()
+            .any(|found| found.pid == 700));
     }
 
     // OutboundTests.testCodexDiscoveryVerifiesEachExecutablePathOnce.
