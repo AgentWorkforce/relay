@@ -39,8 +39,8 @@ pub use discovery::{
     route_reference, HeldSession, Miss, OpenProcess,
 };
 pub(crate) use discovery::{
-    is_opencode_process, open_database, plugin_candidate, plugin_marker, private_dir,
-    socket_identity,
+    is_opencode_process, open_database, opencode_executable, plugin_candidate, plugin_marker,
+    private_dir, socket_identity,
 };
 /// Whether `id` has the shape of an OpenCode session id the registry
 /// accepts, `ses_` and 4 to 128 letters or digits, as the plugin's

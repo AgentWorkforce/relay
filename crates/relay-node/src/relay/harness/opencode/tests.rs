@@ -597,7 +597,7 @@ fn opencode_answers(directory: String) -> impl Fn(&str, &str) -> Option<HttpResp
 fn a_server_creates_its_session_once_and_it_is_read_back() {
     let folder = tempfile::tempdir().unwrap();
     let table = Arc::new(FakeProcesses::default());
-    let (served, start) = provable_server(&table, folder.path(), 5);
+    let (mut served, start) = provable_server(&table, folder.path(), 5);
     let directory = start.directory.display().to_string();
     let (server, http) = system_server(table, folder.path(), opencode_answers(directory));
     let mut created = None;
@@ -610,6 +610,9 @@ fn a_server_creates_its_session_once_and_it_is_read_back() {
     assert_eq!(binding.relay_workspace_id, SPAWN_AUTHORITY);
     assert_eq!(binding.owner_id, SPAWN);
     assert_eq!((binding.server_pid, binding.server_start), (4300, 5));
+    // The launcher can exit between polls. Reparenting must not cause
+    // another create for the same kernel identity.
+    served.process.parent += 1;
     assert!(server.ready(&served, &start, &mut created).is_ok());
     assert_eq!(http.posts(), 1, "created once");
 }
@@ -632,6 +635,39 @@ fn a_server_not_serving_yet_is_asked_nothing_that_creates() {
         Err(NotReady::StatusRefused(503))
     );
     assert_eq!(http.posts(), 0);
+}
+
+#[test]
+fn a_server_pid_reused_during_status_is_asked_nothing_that_creates() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, start) = provable_server(&table, folder.path(), 5);
+    let processes = Arc::clone(&table);
+    let pid = served.process.pid;
+    let (mut server, http) = system_server(table.clone(), folder.path(), move |method, url| {
+        assert_eq!(method, "GET");
+        assert!(url.ends_with("/session/status"));
+        let mut replacement = processes.process_record(pid).unwrap();
+        replacement.start += 1;
+        processes.insert(pid, replacement);
+        Some(HttpResponse {
+            status: 200,
+            body: b"{}".to_vec(),
+        })
+    });
+    let snapshot = crate::relay::process::ProcessSnapshot::with_window(
+        table,
+        std::time::Duration::from_secs(3600),
+    );
+    assert_eq!(snapshot.process(pid), Some(served.process));
+    server.table = Arc::new(snapshot);
+    let mut created = None;
+    assert_eq!(
+        server.ready(&served, &start, &mut created),
+        Err(NotReady::Unproved("StaleServer".into()))
+    );
+    assert_eq!(http.posts(), 0);
+    assert_eq!(created, None);
 }
 
 #[test]
@@ -775,17 +811,13 @@ fn owner_change_after_the_listener_read_keeps_the_stale_server_reason() {
     reuse_during_diagnostic(false);
 }
 
-/// Replace the process between the diagnostic read and the identity recheck.
+/// Replace the process between the proof's read and its identity recheck.
 fn reuse_during_diagnostic(binary_mismatch: bool) {
     let folder = tempfile::tempdir().unwrap();
     let table = Arc::new(FakeProcesses::default());
-    let (mut served, start) = provable_server(&table, folder.path(), 5);
+    let (served, start) = provable_server(&table, folder.path(), 5);
     let pid = served.process.pid;
     let mut process = table.process_record(pid).unwrap();
-    // A different owner makes route_authorization reject the server
-    // before inspecting its executable. The binding still matches it.
-    process.uid ^= 1;
-    served.process.uid = process.uid;
     let mut replacement = process.clone();
     if binary_mismatch {
         let other = folder.path().join("other");
@@ -820,22 +852,57 @@ fn reuse_during_diagnostic(binary_mismatch: bool) {
 }
 
 #[test]
-fn a_default_http_port_is_still_checked_for_a_missing_listener() {
+fn an_invalid_endpoint_is_not_described_as_a_missing_listener() {
     let folder = tempfile::tempdir().unwrap();
     let table = Arc::new(FakeProcesses::default());
     let (mut served, start) = provable_server(&table, folder.path(), 5);
+    // URL normalization removes the default port. The proof requires an
+    // explicit non-default port, so it cannot reach the listener check.
     served.endpoint = "http://127.0.0.1:80".into();
-    let mut process = table.process_record(4300).unwrap();
-    process.arguments.clear(); // Stale before the proof reaches the port check.
-    table.insert(4300, process);
-    let (server, http) = system_server(table, folder.path(), |_, _| None);
+    table
+        .replace_after_listener
+        .lock()
+        .unwrap()
+        .insert(4300, FakeProcess::default());
+    let (server, http) = system_server(table.clone(), folder.path(), |_, _| None);
     assert_eq!(
         server.ready(&served, &start, &mut None),
-        Err(NotReady::Unproved(
-            "its process does not hold its port's listener".into()
-        ))
+        Err(NotReady::Unproved("InvalidBinding".into()))
     );
     assert!(http.asked.lock().unwrap().is_empty());
+    assert!(table
+        .replace_after_listener
+        .lock()
+        .unwrap()
+        .contains_key(&4300));
+}
+
+#[test]
+fn mismatched_arguments_are_not_described_as_a_missing_listener() {
+    let folder = tempfile::tempdir().unwrap();
+    let table = Arc::new(FakeProcesses::default());
+    let (served, start) = provable_server(&table, folder.path(), 5);
+    let pid = served.process.pid;
+    let mut process = table.process_record(pid).unwrap();
+    process.arguments.pop(); // Remove the value of --port.
+    process.tcp_listeners.clear();
+    table.insert(pid, process);
+    table
+        .replace_after_listener
+        .lock()
+        .unwrap()
+        .insert(pid, FakeProcess::default());
+    let (server, http) = system_server(table.clone(), folder.path(), |_, _| None);
+    assert_eq!(
+        server.ready(&served, &start, &mut None),
+        Err(NotReady::Unproved("StaleServer".into()))
+    );
+    assert!(http.asked.lock().unwrap().is_empty());
+    assert!(table
+        .replace_after_listener
+        .lock()
+        .unwrap()
+        .contains_key(&pid));
 }
 
 #[test]
@@ -896,7 +963,7 @@ fn a_server_that_never_comes_up_names_its_last_step() {
     );
     assert!(not_up(Some(&NotReady::Unread(Failure::SessionMismatch)))
         .ends_with("last step: its created session could not be read back: SessionMismatch"));
-    assert!(not_up(None).ends_with("its process never started as this user"));
+    assert!(not_up(None).ends_with("its launched process could not be verified"));
 }
 
 #[test]
