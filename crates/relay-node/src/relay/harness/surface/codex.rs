@@ -2,7 +2,8 @@
 //! Codex desktop app 26.1103.60933 and CLI 0.167.0 (relay-app
 //! `session-navigation`, native N8–N12):
 //!
-//! - `codex://threads/<uuid>` opens the thread in the desktop app;
+//! - `codex://threads/<uuid>` opens the thread in the desktop app, which
+//!   reads only the default home, so it is offered only for that home;
 //! - `codex resume <uuid>` resumes it in a terminal, with `CODEX_HOME` set
 //!   to the home whose catalog holds it.
 //!
@@ -109,11 +110,18 @@ impl SurfaceFacet for CodexSurface {
                 env.insert(key.to_string(), path.to_string());
             }
         }
+        // The desktop app opens threads from its own home only; `codex://`
+        // carries no home, so another home's thread is for the terminal.
+        let app = if self.is_default(&home) {
+            Route::Available(format!("codex://threads/{}", encode_component(id)))
+        } else {
+            Route::refused(
+                SessionSurfaceReason::NoResume,
+                "This thread is in another Codex home, which the Codex app does not open. Resume it in the terminal.",
+            )
+        };
         SurfacePlan {
-            app: Some(Route::Available(format!(
-                "codex://threads/{}",
-                encode_component(id)
-            ))),
+            app: Some(app),
             terminal: Some(Route::Available(ResumeCommand {
                 argv: vec![
                     executable_argv(self.codex.executable.as_deref(), "codex"),
@@ -128,6 +136,15 @@ impl SurfaceFacet for CodexSurface {
             })),
             web: None,
         }
+    }
+}
+
+impl CodexSurface {
+    /// Whether `home` is the default Codex home, the one the desktop app uses.
+    fn is_default(&self, home: &Path) -> bool {
+        home == self.codex.home
+            || crate::relay::config_dirs::real(home)
+                == crate::relay::config_dirs::real(&self.codex.home)
     }
 }
 
@@ -270,5 +287,66 @@ mod tests {
             Found::Unreadable
         );
         assert_eq!(find(&[], ID), Found::Unreadable);
+    }
+
+    fn surface(default: &CodexConfig, others: Vec<PathBuf>) -> CodexSurface {
+        let mut codex = default.clone();
+        codex.executable = Some(PathBuf::from("/opt/bin/codex"));
+        CodexSurface {
+            codex,
+            homes: CodexHomes::at(None, others),
+        }
+    }
+
+    fn plan(surface: &CodexSurface, running: bool) -> SurfacePlan {
+        let target = Target::new(SessionKind::Codex, ID);
+        surface.plan(&SurfaceSession {
+            target: &target,
+            directory: Some("/work"),
+            running,
+            discovered: running,
+            holder: None,
+            host: None,
+        })
+    }
+
+    fn reason<T>(route: &Option<Route<T>>) -> Option<SessionSurfaceReason> {
+        match route {
+            Some(Route::Unavailable(refusal)) => Some(refusal.reason),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_running_thread_is_in_use_in_the_app_and_the_terminal() {
+        let (_home, config) = catalog(&[(ID, 0)]);
+        let running = plan(&surface(&config, Vec::new()), true);
+        assert_eq!(reason(&running.app), Some(SessionSurfaceReason::InUse));
+        assert_eq!(reason(&running.terminal), Some(SessionSurfaceReason::InUse));
+    }
+
+    #[test]
+    fn the_app_link_is_offered_only_for_the_default_home() {
+        let (_home, config) = catalog(&[(ID, 0)]);
+        let own = plan(&surface(&config, Vec::new()), false);
+        assert_eq!(
+            own.app,
+            Some(Route::Available(format!("codex://threads/{ID}")))
+        );
+        assert!(matches!(own.terminal, Some(Route::Available(_))));
+
+        // The thread lives only in another shared home: the terminal names
+        // that home, the app (which reads only its own) is not offered.
+        let (_empty, default) = catalog(&[]);
+        let (other, _) = catalog(&[(ID, 0)]);
+        let elsewhere = plan(&surface(&default, vec![other.path().to_path_buf()]), false);
+        assert_eq!(reason(&elsewhere.app), Some(SessionSurfaceReason::NoResume));
+        match elsewhere.terminal {
+            Some(Route::Available(command)) => assert_eq!(
+                command.env.get("CODEX_HOME").map(PathBuf::from),
+                Some(other.path().to_path_buf())
+            ),
+            other => panic!("expected a resume command, got {other:?}"),
+        }
     }
 }

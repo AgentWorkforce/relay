@@ -341,4 +341,24 @@ mod tests {
         };
         assert_eq!(record(&config, ID), Record::Unreadable);
     }
+
+    #[test]
+    fn a_subagents_session_is_not_resumed() {
+        const CHILD: &str = "ses_child0000000000000000000";
+        let (home, config) = database("session", &[(ID, None, None), (CHILD, Some(ID), None)]);
+        let surface = facet(home.path(), config);
+        let target = Target::new(SessionKind::OpenCode, CHILD);
+        let plan = surface.plan(&SurfaceSession {
+            target: &target,
+            directory: Some("/work"),
+            running: false,
+            discovered: false,
+            holder: None,
+            host: None,
+        });
+        assert!(matches!(
+            plan.terminal,
+            Some(Route::Unavailable(ref refusal)) if refusal.reason == SessionSurfaceReason::NoResume
+        ));
+    }
 }

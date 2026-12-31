@@ -498,6 +498,15 @@ mod tests {
     }
 
     #[test]
+    fn link_components_are_percent_encoded() {
+        assert_eq!(encode_component("abc-_.~09"), "abc-_.~09");
+        assert_eq!(
+            encode_component("a b/c?d&e#é"),
+            "a%20b%2Fc%3Fd%26e%23%C3%A9"
+        );
+    }
+
+    #[test]
     fn pending_refuses_available_app_and_terminal_surfaces() {
         let out = pending(SessionSurfaces {
             surfaces: vec![

@@ -488,4 +488,86 @@ mod tests {
         assert_eq!(command.env.get("CLAUDE_CONFIG_DIR"), None);
         assert_eq!(config_home(Path::new("/elsewhere/-work/x.jsonl")), None);
     }
+
+    /// `lines` as the transcript of `ID` in `login`'s `projects/-work`.
+    fn transcript_in(login: &Path, lines: &str) {
+        let folder = login.join("projects").join("-work");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{ID}.jsonl")), lines).unwrap();
+    }
+
+    fn plan_in(world: &World, directory: Option<&str>) -> SurfacePlan {
+        let target = Target::new(SessionKind::ClaudeTerminal, ID);
+        world.adapter.plan(&SurfaceSession {
+            target: &target,
+            directory,
+            running: false,
+            discovered: false,
+            holder: None,
+            host: None,
+        })
+    }
+
+    #[test]
+    fn plan_names_the_login_whose_projects_hold_the_transcript() {
+        let world = world();
+        // A second login beside the default, as Claude's own folders sit.
+        let work = world.claude_home.with_file_name(".claude-work");
+        std::fs::create_dir_all(work.join("sessions")).unwrap();
+        transcript_in(&work, "{}\n");
+        match plan_in(&world, Some("/work")).terminal {
+            Some(Route::Available(command)) => assert_eq!(
+                command.env.get("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+                Some(work)
+            ),
+            other => panic!("expected a resume command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_transcript_a_live_process_holds_is_in_use() {
+        use crate::relay::process::FakeProcess;
+        let mut world = world();
+        transcript(&world);
+        let registry = world.claude_home.join("sessions");
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::write(
+            registry.join("42.json"),
+            serde_json::json!({"pid": 42, "sessionId": ID, "cwd": "/work", "messagingSocketPath": "/tmp/42.sock"}).to_string(),
+        )
+        .unwrap();
+        let table = FakeProcesses::default();
+        table.insert(
+            42,
+            FakeProcess {
+                parent: 1,
+                uid: 501,
+                ..Default::default()
+            },
+        );
+        world.adapter.table = Arc::new(table);
+        let plan = plan_in(&world, Some("/work"));
+        assert_eq!(reason(&plan.app), Some(R::InUse));
+        assert_eq!(reason(&plan.terminal), Some(R::InUse));
+    }
+
+    #[test]
+    fn a_relative_or_control_character_folder_is_not_resumed_in() {
+        let world = world();
+        transcript(&world);
+        // Discovery's folder must be absolute.
+        assert_eq!(
+            reason(&plan_in(&world, Some("work")).terminal),
+            Some(R::Unknown)
+        );
+        // A recorded folder with a control character is dropped.
+        transcript_in(&world.claude_home, "{\"cwd\":\"/wo\\u0007rk\"}\n");
+        assert_eq!(reason(&plan_in(&world, None).terminal), Some(R::Unknown));
+        // While a clean one is used.
+        transcript_in(&world.claude_home, "{\"cwd\":\"/work\"}\n");
+        assert!(matches!(
+            plan_in(&world, None).terminal,
+            Some(Route::Available(_))
+        ));
+    }
 }
