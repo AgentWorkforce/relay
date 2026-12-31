@@ -53,17 +53,17 @@ impl ProcessSnapshot {
     pub const WINDOW: Duration = Duration::from_secs(2);
 
     /// This computer's processes, shared through a snapshot.
-    pub fn system() -> Arc<dyn ProcessTable> {
+    pub(crate) fn system() -> Arc<dyn ProcessTable> {
         Arc::new(ProcessSnapshot::new(Arc::new(
             super::SystemProcesses::default(),
         )))
     }
 
-    pub fn new(inner: Arc<dyn ProcessTable>) -> ProcessSnapshot {
+    pub(crate) fn new(inner: Arc<dyn ProcessTable>) -> ProcessSnapshot {
         ProcessSnapshot::with_window(inner, ProcessSnapshot::WINDOW)
     }
 
-    pub fn with_window(inner: Arc<dyn ProcessTable>, window: Duration) -> ProcessSnapshot {
+    pub(crate) fn with_window(inner: Arc<dyn ProcessTable>, window: Duration) -> ProcessSnapshot {
         ProcessSnapshot {
             inner,
             window,

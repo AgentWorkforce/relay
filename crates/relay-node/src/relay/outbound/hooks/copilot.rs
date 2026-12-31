@@ -14,139 +14,113 @@ impl Outbound {
             .await
     }
 
-    /// `copilot_hook`, where an `ask_user` may take `budget` in all.
-    async fn copilot_hook_within(
+    fn copilot_binding(
         &self,
-        pid: i32,
-        uid: u32,
         fields: &Map<String, Value>,
-        budget: std::time::Duration,
-    ) -> Result<Value, OutboundError> {
-        if uid != self.uid {
-            return Err(OutboundError::not_this_user());
-        }
-        let arrived = std::time::Instant::now();
-        let workspace = self.core.workspace();
-        let generation = self.core.plugins.cloud.identity_sync_generation();
-        let directory = self.core.plugins.sessions.clone();
-        let mut payload = Value::Object(fields.clone());
-        // The registration binding is chosen by the core, never by hook input.
-        // Offers from a previous account or registration cannot cross over.
-        let binding = fields
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .and_then(|sid| {
-                let workspace = workspace.as_ref()?;
-                self.core.store.read(|store| {
-                    store
-                        .registration_for(&Target::new(SessionKind::Copilot, sid))
-                        .filter(|r| {
-                            r.base_url == workspace.base_url
-                                && self.core.key_for(r).as_ref() == Some(&workspace.key)
-                        })
-                        .map(|r| format!("{}:{}", r.agent_id, r.registered_at))
+        workspace: Option<&crate::relay::workspace::Workspace>,
+    ) -> Option<String> {
+        let sid = fields.get("sessionId").and_then(Value::as_str)?;
+        let workspace = workspace?;
+        self.core.store.read(|store| {
+            store
+                .registration_for(&Target::new(SessionKind::Copilot, sid))
+                .filter(|r| {
+                    r.base_url == workspace.base_url
+                        && self.core.key_for(r).as_ref() == Some(&workspace.key)
                 })
-            });
-        payload["relayBinding"] = json!(binding);
-        // The build's turn-end advisory (`TurnEndAdvisories`), for a turn
-        // that ended on its own. The hook's client re-asks every second while
-        // a stop waits and Copilot sends no `stop_hook_active`, so this
-        // uses a non-consuming cache check: only a pending advisory forces
-        // full native proof. Take it only after that proof and the account
-        // generation check succeed, so rejected stops cannot consume it.
-        let advisory_target = fields
+                .map(|r| format!("{}:{}", r.agent_id, r.registered_at))
+        })
+    }
+
+    fn copilot_advisory_target(&self, fields: &Map<String, Value>) -> Option<Target> {
+        let end_turn = fields.get("relayEvent").and_then(Value::as_str) == Some("stop")
+            && fields.get("stopReason").and_then(Value::as_str) == Some("end_turn");
+        if !end_turn {
+            return None;
+        }
+        fields
             .get("sessionId")
             .and_then(Value::as_str)
             .filter(|sid| crate::relay::store::is_uuid(sid))
-            .filter(|_| {
-                fields.get("relayEvent").and_then(Value::as_str) == Some("stop")
-                    && fields.get("stopReason").and_then(Value::as_str) == Some("end_turn")
-            })
             .map(|sid| Target::new(SessionKind::Copilot, sid))
-            .filter(|target| self.core.has_turn_end_advisory(target));
-        payload["relayTurnEndAdvisory"] = json!(advisory_target.is_some());
-        let answer = tokio::task::spawn_blocking(move || directory.copilot_hook(pid, &payload))
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| OutboundError::not_a_session())?;
-        if self.core.workspace() != workspace
-            || self.core.plugins.cloud.identity_sync_generation() != generation
+            .filter(|target| self.core.has_turn_end_advisory(target))
+    }
+
+    fn merge_copilot_advisory(&self, answer: Value, advisory_target: Option<Target>) -> Value {
+        let Some(target) = advisory_target else {
+            return answer;
+        };
+        let Some(advisory) = self.core.take_turn_end_advisory(&target) else {
+            return answer;
+        };
+        let merged = crate::relay::turn_end_advisories::merge_stop(answer.clone(), &advisory.text);
+        if merged != answer {
+            self.core.turn_end_advisory_shown(&target, &advisory.ids);
+        }
+        merged
+    }
+
+    async fn copilot_owner_question_answer(
+        &self,
+        target: &Target,
+        result: Result<Value, OutboundError>,
+        arrived: std::time::Instant,
+        budget: std::time::Duration,
+    ) -> Value {
+        // An explicit owner-inbox call never opens Copilot's
+        // question dialog, including when the inbox is unavailable.
+        let reason = if !question_time_left(arrived.elapsed(), budget) {
+            "Agent Relay had no time to reach the owner inbox. Retry with the same key.".into()
+        } else {
+            match result {
+                Ok(arguments) => match tokio::time::timeout(
+                    crate::relay::question::ROUTE_LIMIT,
+                    self.copilot_owner_question(target, arguments),
+                )
+                .await
+                {
+                    Ok(Ok(question)) => format!("Agent Relay owner inbox: {question}"),
+                    Ok(Err(error)) => error.message,
+                    Err(_) => "Agent Relay could not confirm the owner inbox response. Retry with the same key.".into(),
+                },
+                Err(error) => error.message,
+            }
+        };
+        copilot_question_answer(Some(&reason))
+    }
+
+    async fn copilot_before_question(
+        &self,
+        target: &Target,
+        fields: &Map<String, Value>,
+        arrived: std::time::Instant,
+        budget: std::time::Duration,
+    ) -> Value {
+        if let Some(result) = fields
+            .get("toolArgs")
+            .and_then(|arguments| arguments["question"].as_str())
+            .and_then(super::super::owner_question::copilot_input)
         {
-            return Err(OutboundError::not_a_session());
+            return self
+                .copilot_owner_question_answer(target, result, arrived, budget)
+                .await;
         }
-        let advisory = advisory_target
-            .and_then(|target| Some((self.core.take_turn_end_advisory(&target)?, target)));
-        let answer = match advisory {
-            Some((advisory, target)) => {
-                let merged =
-                    crate::relay::turn_end_advisories::merge_stop(answer.clone(), &advisory.text);
-                if merged != answer {
-                    self.core.turn_end_advisory_shown(&target, &advisory.ids);
-                }
-                merged
-            }
-            None => answer,
-        };
-        let Some(sid) = fields.get("sessionId").and_then(Value::as_str) else {
-            return Ok(json!({}));
-        };
-        let target = Target::new(SessionKind::Copilot, sid);
-        match fields.get("relayEvent").and_then(Value::as_str) {
-            Some("start") => {
-                self.copilot_identities
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(sid);
-            }
-            Some("tool") => {
-                let answer = self.copilot_identity(&target, answer).await;
-                if self.core.workspace() != workspace
-                    || self.core.plugins.cloud.identity_sync_generation() != generation
-                {
-                    return Err(OutboundError::not_a_session());
-                }
-                return Ok(answer);
-            }
-            Some("before")
-                if fields.get("toolName").and_then(Value::as_str)
-                    == Some(crate::relay::copilot::QUESTION_TOOL) =>
-            {
-                if let Some(result) = fields
-                    .get("toolArgs")
-                    .and_then(|arguments| arguments["question"].as_str())
-                    .and_then(super::super::owner_question::copilot_input)
-                {
-                    // An explicit owner-inbox call never opens Copilot's
-                    // question dialog, including when the inbox is unavailable.
-                    let reason = if !question_time_left(arrived.elapsed(), budget) {
-                        "Agent Relay had no time to reach the owner inbox. Retry with the same key."
-                            .into()
-                    } else {
-                        match result {
-                            Ok(arguments) => match tokio::time::timeout(
-                                crate::relay::question::ROUTE_LIMIT,
-                                self.copilot_owner_question(&target, arguments),
-                            ).await {
-                                Ok(Ok(question)) => format!("Agent Relay owner inbox: {question}"),
-                                Ok(Err(error)) => error.message,
-                                Err(_) => "Agent Relay could not confirm the owner inbox response. Retry with the same key.".into(),
-                            },
-                            Err(error) => error.message,
-                        }
-                    };
-                    return Ok(copilot_question_answer(Some(&reason)));
-                }
-                // The native proof above took part of the time Copilot
-                // waits for this hook: a question that might not be sent
-                // before Copilot gives up is not sent at all.
-                if !question_time_left(arrived.elapsed(), budget) {
-                    return Ok(json!({}));
-                }
-                return Ok(self.copilot_question(&target, fields).await);
-            }
-            _ => return Ok(answer),
+        // The native proof above took part of the time Copilot
+        // waits for this hook: a question that might not be sent
+        // before Copilot gives up is not sent at all.
+        if !question_time_left(arrived.elapsed(), budget) {
+            return json!({});
         }
+        self.copilot_question(target, fields).await
+    }
+
+    async fn copilot_activate_and_identify(
+        &self,
+        target: &Target,
+        answer: Value,
+        workspace: Option<crate::relay::workspace::Workspace>,
+        generation: u64,
+    ) -> Result<Value, OutboundError> {
         // The same normal auto-activation consent and excluded-directory rules
         // apply; a hook never silently opts a chat into a workspace.
         let sessions = self.core.plugins.sessions.clone();
@@ -165,20 +139,98 @@ impl Outbound {
                 while self
                     .core
                     .store
-                    .read(|store| store.registration_for(&target).is_none())
+                    .read(|store| store.registration_for(target).is_none())
                     && tokio::time::Instant::now() < until
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
             }
         }
-        let answer = self.copilot_identity(&target, answer).await;
+        self.copilot_identity_if_current(target, answer, workspace, generation)
+            .await
+    }
+
+    async fn copilot_identity_if_current(
+        &self,
+        target: &Target,
+        answer: Value,
+        workspace: Option<crate::relay::workspace::Workspace>,
+        generation: u64,
+    ) -> Result<Value, OutboundError> {
+        let answer = self.copilot_identity(target, answer).await;
         if self.core.workspace() != workspace
             || self.core.plugins.cloud.identity_sync_generation() != generation
         {
             return Err(OutboundError::not_a_session());
         }
         Ok(answer)
+    }
+
+    /// `copilot_hook`, where an `ask_user` may take `budget` in all.
+    async fn copilot_hook_within(
+        &self,
+        pid: i32,
+        uid: u32,
+        fields: &Map<String, Value>,
+        budget: std::time::Duration,
+    ) -> Result<Value, OutboundError> {
+        if uid != self.uid {
+            return Err(OutboundError::not_this_user());
+        }
+        let arrived = std::time::Instant::now();
+        let workspace = self.core.workspace();
+        let generation = self.core.plugins.cloud.identity_sync_generation();
+        let directory = self.core.plugins.sessions.clone();
+        let mut payload = Value::Object(fields.clone());
+        // The registration binding is chosen by the core, never by hook input.
+        // Offers from a previous account or registration cannot cross over.
+        payload["relayBinding"] = json!(self.copilot_binding(fields, workspace.as_ref()));
+        // The build's turn-end advisory (`TurnEndAdvisories`), for a turn
+        // that ended on its own. The hook's client re-asks every second while
+        // a stop waits and Copilot sends no `stop_hook_active`, so this
+        // uses a non-consuming cache check: only a pending advisory forces
+        // full native proof. Take it only after that proof and the account
+        // generation check succeed, so rejected stops cannot consume it.
+        let advisory_target = self.copilot_advisory_target(fields);
+        payload["relayTurnEndAdvisory"] = json!(advisory_target.is_some());
+        let answer = tokio::task::spawn_blocking(move || directory.copilot_hook(pid, &payload))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| OutboundError::not_a_session())?;
+        if self.core.workspace() != workspace
+            || self.core.plugins.cloud.identity_sync_generation() != generation
+        {
+            return Err(OutboundError::not_a_session());
+        }
+        let answer = self.merge_copilot_advisory(answer, advisory_target);
+        let Some(sid) = fields.get("sessionId").and_then(Value::as_str) else {
+            return Ok(json!({}));
+        };
+        let target = Target::new(SessionKind::Copilot, sid);
+        match fields.get("relayEvent").and_then(Value::as_str) {
+            Some("start") => {
+                self.copilot_identities
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(sid);
+                self.copilot_activate_and_identify(&target, answer, workspace, generation)
+                    .await
+            }
+            Some("tool") => {
+                self.copilot_identity_if_current(&target, answer, workspace, generation)
+                    .await
+            }
+            Some("before")
+                if fields.get("toolName").and_then(Value::as_str)
+                    == Some(crate::relay::copilot::QUESTION_TOOL) =>
+            {
+                Ok(self
+                    .copilot_before_question(&target, fields, arrived, budget)
+                    .await)
+            }
+            _ => Ok(answer),
+        }
     }
 
     /// Copilot's `ask_user`, from a session whose native proof just passed:

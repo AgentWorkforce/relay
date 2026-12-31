@@ -26,10 +26,20 @@
 //! `cmd` with the raw command line `cmd /s /c "<command>"`, in the folder
 //! that holds `hooks.json`.
 use super::AntigravityConfig;
-use crate::relay::process::{file_birth_ns, ProcessInfo, ProcessTable};
-use crate::relay::store::is_uuid;
+use crate::relay::process::{ProcessInfo, ProcessTable};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+
+mod held;
+mod windows;
+
+pub use held::{attributable, held, held_by};
+#[cfg(test)]
+pub(crate) use windows::windows_argv;
+use windows::windows_hook_shell;
+pub(crate) use windows::windows_key;
+#[cfg(any(windows, test))]
+pub(crate) use windows::{windows_agy_install, windows_in_install};
 
 /// The platform whose install layout and hook launch the proof follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,50 +145,6 @@ pub fn install_of(platform: Platform, runtime: &Path) -> Option<Install> {
         }
         Platform::Unsupported => None,
     }
-}
-
-/// `path` as Windows compares it: without a `\\?\` prefix, with backslashes,
-/// no trailing separator, in one case.
-pub(crate) fn windows_key(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('/', "\\");
-    let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else {
-        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
-    };
-    text.trim_end_matches('\\').to_lowercase()
-}
-
-/// Whether the Windows path `executable` lies inside one of the install
-/// folders `roots`, compared as Windows compares paths. A `..` step never
-/// counts.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn windows_in_install(executable: &Path, roots: &[PathBuf]) -> bool {
-    let key = windows_key(executable);
-    !key.split('\\').any(|part| part == "..")
-        && roots.iter().any(|root| {
-            let root = windows_key(root);
-            !root.is_empty()
-                && key.len() > root.len() + 1
-                && key.starts_with(&root)
-                && key[root.len()..].starts_with('\\')
-        })
-}
-
-/// Whether the Windows path `executable` is where Google's installer
-/// (`install.ps1`) puts the CLI: `<local_app_data>\agy\bin\agy.exe`,
-/// compared as Windows compares paths. A `..` step never counts. Google
-/// signs other programs too, so the signature alone could be met by one of
-/// them renamed `agy.exe`; like the desktop app's install folder, the
-/// location narrows that to a program already running as this user, which
-/// Windows does not isolate from the user's other programs anyway.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn windows_agy_install(executable: &Path, local_app_data: &Path) -> bool {
-    let key = windows_key(executable);
-    let root = windows_key(local_app_data);
-    !root.is_empty()
-        && !key.split('\\').any(|part| part == "..")
-        && key == format!("{root}\\agy\\bin\\agy.exe")
 }
 
 /// Whether two paths name the same place on `platform`: case and separators
@@ -345,8 +311,9 @@ fn table_id(table: &dyn ProcessTable) -> usize {
 /// waited 4 seconds for its name and blocked other chats' commands until then.
 /// The seal is about the files on disk, not about a pid, and a change to them
 /// during the lookup means no more than one just after it. The rest of the
-/// proof, the live process's own signature included, is still read every time,
-/// and the next lookup verifies the seal anew.
+/// proof, the live process's own signature included, is still read every time.
+/// The next lookup asks the table again, which on macOS verifies the seal anew
+/// only once a file of the bundle has changed or its verdict has aged out.
 ///
 /// `table` is borrowed throughout, so no other can take its address.
 pub(crate) fn lookup<T>(table: &dyn ProcessTable, look: impl FnOnce() -> T) -> T {
@@ -393,114 +360,6 @@ fn trusted_bundle(table: &dyn ProcessTable, root: &Path) -> bool {
 
 pub fn is_antigravity_process(table: &dyn ProcessTable, pid: i32, uid: u32) -> bool {
     runtime(table, pid, uid).is_some()
-}
-
-/// Conversation UUIDs the runtime `pid` holds open, verified against the
-/// current directory entry's inode birth time: its
-/// `<conversations>/<uuid>.db` files in its host's data folder, and its
-/// `presence/<uuid>.lock` files there. Both the CLI and the desktop app
-/// (2.38 on) close a conversation's database after a while idle but hold its
-/// presence lock until the conversation is closed or the runtime exits.
-pub fn held(
-    config: &AntigravityConfig,
-    table: &dyn ProcessTable,
-    pid: i32,
-    uid: u32,
-) -> Vec<String> {
-    host(table, pid, uid)
-        .map(|(runtime, kind)| held_by(config, table, runtime, kind, uid))
-        .unwrap_or_default()
-}
-
-/// The conversations `held` returns that can have started a tool command
-/// the runtime `pid` runs now, for telling which chat a caller is. The CLI
-/// runs a command only for a conversation it holds, and it counts either
-/// file. The desktop app keeps every chat open in it under a presence lock,
-/// idle ones included, so there only an open database counts, as a chat's is
-/// for as long as it runs a turn: an idle chat beside it then never makes a
-/// running chat's command ambiguous.
-pub fn attributable(
-    config: &AntigravityConfig,
-    table: &dyn ProcessTable,
-    pid: i32,
-    uid: u32,
-) -> Vec<String> {
-    host(table, pid, uid)
-        .map(|(runtime, kind)| held_with(config, table, runtime, kind, uid, kind == Host::Cli))
-        .unwrap_or_default()
-}
-
-/// The conversations `runtime`, identified as `kind`, holds, read from that
-/// host's folders. Empty unless its pid is still that same runtime of that
-/// same kind after its open files are read: the same pid and start time then
-/// mean the same process throughout, so a pid reused since `runtime` was
-/// identified cannot pair one host with another process's conversations.
-///
-/// The open files and that re-identification are read from the kernel, past
-/// any `ProcessSnapshot`: a cached answer would repeat what was read before
-/// the pid could have been reused, and so prove nothing about it.
-pub fn held_by(
-    config: &AntigravityConfig,
-    table: &dyn ProcessTable,
-    runtime: ProcessInfo,
-    kind: Host,
-    uid: u32,
-) -> Vec<String> {
-    held_with(config, table, runtime, kind, uid, true)
-}
-
-/// `held_by`, counting presence locks only when `presence` is set.
-fn held_with(
-    config: &AntigravityConfig,
-    table: &dyn ProcessTable,
-    runtime: ProcessInfo,
-    kind: Host,
-    uid: u32,
-    presence: bool,
-) -> Vec<String> {
-    let table = table.uncached().unwrap_or(table);
-    let same = || host(table, runtime.pid, uid) == Some((runtime, kind));
-    let host = kind;
-    let pid = runtime.pid;
-    let folders: Vec<([PathBuf; 2], &str)> =
-        std::iter::once((config.conversations_of(host), ".db"))
-            .chain(
-                config
-                    .presence_of(host)
-                    .filter(|_| presence)
-                    .map(|dir| (dir, ".lock")),
-            )
-            .map(|(dir, suffix)| {
-                let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-                ([dir, canonical], suffix)
-            })
-            .collect();
-    let mut sessions = Vec::new();
-    for file in table.opened_files(pid) {
-        let Some(name) = file.path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(parent) = file.path.parent() else {
-            continue;
-        };
-        let Some(sid) = folders
-            .iter()
-            .filter(|(roots, _)| roots.iter().any(|root| same_path(PLATFORM, parent, root)))
-            .find_map(|(_, suffix)| name.strip_suffix(suffix))
-            .filter(|s| is_uuid(s))
-        else {
-            continue;
-        };
-        if file.birth_ns.is_some() && file.birth_ns == file_birth_ns(&file.path) {
-            sessions.push(sid.to_owned());
-        }
-    }
-    if !same() {
-        return Vec::new();
-    }
-    sessions.sort();
-    sessions.dedup();
-    sessions
 }
 
 /// The Antigravity `language_server` that invoked the managed command hook
@@ -581,116 +440,6 @@ fn windows_folder() -> Option<String> {
 #[cfg(not(windows))]
 fn windows_folder() -> Option<String> {
     Some(r"C:\Windows".to_string())
-}
-
-/// The `cmd` Antigravity started for the managed hook `command`.
-fn windows_hook_shell(
-    table: &dyn ProcessTable,
-    pid: i32,
-    uid: u32,
-    command: &str,
-) -> Option<ProcessInfo> {
-    let shell = table
-        .process(pid)
-        .filter(|p| p.uid == uid && !table.zombie(p.pid))?;
-    let exe = table.executable(pid)?;
-    if !windows_cmd().is_some_and(|cmd| same_path(Platform::Windows, &exe, &cmd)) {
-        return None;
-    }
-    let line = table.command_line(pid);
-    let expected = windows_argv(&format!("cmd /s /c \"{command}\""));
-    (line.environment.is_some()
-        && line.arguments == expected
-        && line.var(TOOL_COMMAND_VAR).is_none()
-        && line.var("ANTIGRAVITY_SOURCE_METADATA").is_none())
-    .then_some(shell)
-}
-
-/// A Windows command line split as `CommandLineToArgvW` splits it, which is
-/// how the process table reads another process's arguments. The program
-/// name ends at the next quote if it starts with one, else at whitespace;
-/// the rest follow the documented backslash and quote rules, including a
-/// tripled quote inside a quoted argument.
-pub(crate) fn windows_argv(line: &str) -> Vec<String> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut args = Vec::new();
-    let mut i = 0;
-    let mut program = String::new();
-    if chars.first() == Some(&'"') {
-        i = 1;
-        while i < chars.len() && chars[i] != '"' {
-            program.push(chars[i]);
-            i += 1;
-        }
-        i += 1;
-    } else {
-        while i < chars.len() && chars[i] != ' ' && chars[i] != '\t' {
-            program.push(chars[i]);
-            i += 1;
-        }
-    }
-    args.push(program);
-    while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
-        i += 1;
-    }
-    if i >= chars.len() {
-        return args;
-    }
-    let mut current = String::new();
-    let mut quotes = 0u32;
-    let mut backslashes = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        if (c == ' ' || c == '\t') && quotes == 0 {
-            args.push(std::mem::take(&mut current));
-            backslashes = 0;
-            while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
-                i += 1;
-            }
-            if i >= chars.len() {
-                return args;
-            }
-            continue;
-        }
-        if c == '\\' {
-            current.push('\\');
-            backslashes += 1;
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            if backslashes % 2 == 0 {
-                for _ in 0..backslashes / 2 {
-                    current.pop();
-                }
-                quotes += 1;
-            } else {
-                for _ in 0..backslashes / 2 + 1 {
-                    current.pop();
-                }
-                current.push('"');
-            }
-            i += 1;
-            backslashes = 0;
-            while i < chars.len() && chars[i] == '"' {
-                quotes += 1;
-                if quotes == 3 {
-                    current.push('"');
-                    quotes = 0;
-                }
-                i += 1;
-            }
-            if quotes == 2 {
-                quotes = 0;
-            }
-            continue;
-        }
-        current.push(c);
-        backslashes = 0;
-        i += 1;
-    }
-    args.push(current);
-    args
 }
 
 /// Confirm the hook process environment and working directory match an

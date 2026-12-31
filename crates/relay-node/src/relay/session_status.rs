@@ -173,26 +173,35 @@ impl WorkBook {
         self.entries.retain(|t, _| eligible.contains_key(t));
         for (t, holder) in eligible.into_iter().filter(|(t, _)| partition.contains(t)) {
             let owner = owners.get(t);
-            if self
-                .entries
-                .get(t)
-                .is_none_or(|entry| entry.holder != holder || entry.owner.as_ref() != owner)
-            {
-                // Revoking the epoch also invalidates any read still in flight.
-                self.revision += 1;
-                self.entries.insert(
-                    t.clone(),
-                    Entry {
+            let entry = match self.entries.entry(t.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                    let existing = occupied.get();
+                    if existing.holder != holder || existing.owner.as_ref() != owner {
+                        // Revoking the epoch also invalidates any read still in flight.
+                        self.revision += 1;
+                        occupied.insert(Entry {
+                            holder,
+                            owner: owner.cloned(),
+                            epoch: self.revision,
+                            verified: None,
+                            sample: None,
+                            last: None,
+                        });
+                    }
+                    occupied.into_mut()
+                }
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    self.revision += 1;
+                    vacant.insert(Entry {
                         holder,
                         owner: owner.cloned(),
                         epoch: self.revision,
                         verified: None,
                         sample: None,
                         last: None,
-                    },
-                );
-            }
-            let entry = self.entries.get_mut(t).expect("entry inserted above");
+                    })
+                }
+            };
             if ok {
                 entry.verified = Some((started, at_ms));
                 targets.push((t.clone(), entry.epoch));

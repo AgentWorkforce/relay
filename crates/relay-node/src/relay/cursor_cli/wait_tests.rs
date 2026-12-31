@@ -11,6 +11,7 @@ use crate::relay::inject::InjectOutcome;
 use crate::relay::process::{FakeProcess, FakeProcesses};
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
 
 const HOOK: i32 = 700;
 const LONG: Duration = Duration::from_secs(30);

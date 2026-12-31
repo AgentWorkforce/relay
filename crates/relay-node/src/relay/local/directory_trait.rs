@@ -1,11 +1,10 @@
 //! Session discovery and kernel-authenticated caller operations.
 use super::*;
 mod antigravity;
-mod codex_present;
-mod fallback_title;
+mod caller_lookup;
 mod mobile_claude_roots;
+mod provider_hooks;
 use crate::relay::harness::sessions as facets;
-use fallback_title::fallback_title;
 
 impl SessionDirectory for LocalSessions {
     fn native_read_turn(
@@ -110,102 +109,19 @@ impl SessionDirectory for LocalSessions {
         target: &Target,
         caller_pid: i32,
     ) -> Option<crate::relay::mobile_handoff::Runtime> {
-        if !crate::relay::claude_mobile_plugin::supported()
-            || target.kind != SessionKind::ClaudeTerminal
-        {
-            return None;
-        }
-        let registry = claude::registry(&self.config.claude, &*self.table);
-        let mut matches = registry
-            .sessions
-            .iter()
-            .filter(|session| session.session_id == target.id);
-        let session = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        if !crate::relay::claude_mobile_plugin::native_input_supported(session, &*self.table) {
-            return None;
-        }
-        // The native Mods HTTP client runs inside Claude itself. A tool,
-        // shell, or bridge-helper child is not a trusted native permission
-        // or result source, even when ordinary Relay routes identify it.
-        if caller_pid != session.pid {
-            return None;
-        }
-        let process = self.table.process(session.pid)?;
-        if process.uid != self.config.uid
-            || !claude_start_matches(
-                self.table.start_clock(),
-                session.proc_start.as_deref()?,
-                &process,
-            )
-        {
-            return None;
-        }
-        Some(crate::relay::mobile_handoff::Runtime {
-            pid: process.pid,
-            start: process.start,
-            idle: session.is_idle(),
-        })
+        self.mobile_claude_runtime_impl(target, caller_pid)
     }
 
     fn claude_host_owns_input(&self, target: &Target) -> Option<bool> {
-        if target.kind != SessionKind::ClaudeTerminal {
-            return None;
-        }
-        let registry = claude::registry(&self.config.claude, &*self.table);
-        let mut matches = registry
-            .sessions
-            .iter()
-            .filter(|session| session.session_id == target.id);
-        let session = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        // The registry names the session; the live process must be its own.
-        let process = self.table.process(session.pid)?;
-        if process.uid != self.config.uid
-            || !claude_start_matches(
-                self.table.start_clock(),
-                session.proc_start.as_deref()?,
-                &process,
-            )
-        {
-            return None;
-        }
-        Some(claude::host_owns_input(&*self.table, session))
+        self.claude_host_owns_input_impl(target)
     }
 
     fn codex_app_host_owns_input(&self, target: &Target) -> Option<bool> {
-        if target.kind != SessionKind::Codex {
-            return None;
-        }
-        codex::processes::codex_app_executable(&*self.table, self.config.uid, &target.id)?;
-        // Asked in the Codex home the thread is proven in.
-        let config = self.codex_config_for(&target.id)?;
-        // Older Codex app builds can still expose a native window owner. Its
-        // exact route takes precedence over the app server's queue route.
-        let thread = codex::recent_threads(&config, 500)
-            .into_iter()
-            .find(|thread| thread.id.eq_ignore_ascii_case(&target.id))
-            .map(|thread| thread.id)
-            .unwrap_or_else(|| target.id.clone());
-        let owners = codex::ipc::open_threads(&config.ipc_socket, std::slice::from_ref(&thread));
-        Some(!owners.contains_key(&thread))
+        self.codex_app_host_owns_input_impl(target)
     }
 
     fn mobile_claude_idle(&self, target: &Target) -> Option<bool> {
-        if target.kind != SessionKind::ClaudeTerminal {
-            return None;
-        }
-        let registry = claude::registry(&self.config.claude, &*self.table);
-        let mut matches = registry
-            .sessions
-            .iter()
-            .filter(|session| session.session_id == target.id);
-        let session = matches.next()?;
-        matches.next().is_none().then(|| session.is_idle())
+        self.mobile_claude_idle_impl(target)
     }
 
     fn title_capability(
@@ -295,34 +211,7 @@ impl SessionDirectory for LocalSessions {
 
     /// Combine live routes with internal evidence of loaded user chats.
     fn automatic_candidates(&self) -> Vec<crate::relay::sessions::AutomaticCandidate> {
-        use crate::relay::sessions::AutomaticCandidate;
-        let admitted = self.admission_check();
-        let mut found: HashMap<Target, AutomaticCandidate> = self
-            .fresh_sessions()
-            .into_iter()
-            .filter_map(|session| {
-                let source_admitted = admitted(&session)?;
-                let mut candidate = AutomaticCandidate::live(session)?;
-                candidate.source_admitted = source_admitted;
-                Some(candidate)
-            })
-            .map(|c| (c.session.target.clone(), c))
-            .collect();
-        for (session, proof) in self.codex_runtime_sessions() {
-            if self.runtime_admitted(&session) {
-                found
-                    .entry(session.target.clone())
-                    // A hook-backed live row still depends on this exact
-                    // runtime proof. Keep it for the admission recheck.
-                    .and_modify(|candidate| candidate.runtime = Some(proof.clone()))
-                    .or_insert(AutomaticCandidate {
-                        session,
-                        runtime: Some(proof),
-                        source_admitted: false,
-                    });
-            }
-        }
-        found.into_values().collect()
+        self.automatic_candidates_impl()
     }
 
     /// A discovery result must still prove its authority at admission.
@@ -330,51 +219,12 @@ impl SessionDirectory for LocalSessions {
         &self,
         candidate: &crate::relay::sessions::AutomaticCandidate,
     ) -> bool {
-        let admission = self.config.sources.remote.admission(&candidate.session);
-        if admission == Some(false) || (candidate.source_admitted && admission != Some(true)) {
-            return false;
-        }
-        let Some(proof) = candidate.runtime.as_ref() else {
-            // A Codex row's home may have been turned off since it was
-            // read: recheck its sharing before admitting it.
-            return candidate.session.live
-                && (candidate.session.target.kind != SessionKind::Codex
-                    || self.codex_candidate_current(&candidate.session.target.id));
-        };
-        // Rechecked in the shared Codex home the chat is proven in now.
-        let Some(home) = self.runtime_home(proof) else {
-            return false;
-        };
-        candidate.session.target.kind == SessionKind::Codex
-            && candidate.session.target.id == proof.thread()
-            && proof.current(&*self.table, self.config.uid, &home.home)
-            && codex::threads::read_runtime_user(&home, proof.thread(), || {
-                proof.has_native_user_turn(&*self.table)
-            })
-            .is_some_and(|thread| {
-                thread.directory == candidate.session.directory
-                    && self.runtime_admitted(&candidate.session)
-            })
+        self.automatic_candidate_current_impl(candidate)
     }
 
     /// Fleet ownership excludes lifetime presence; directory admission does not.
     fn present_targets(&self, discovered: &[DiscoveredSession]) -> HashSet<Target> {
-        let mut targets: HashSet<_> = discovered
-            .iter()
-            .filter(|s| s.live)
-            .map(|s| s.target.clone())
-            .collect();
-        let runtime = self
-            .codex_runtime_sessions()
-            .into_iter()
-            .map(|(s, _)| s)
-            .collect();
-        targets.extend(
-            self.without_fleet_owned(runtime)
-                .into_iter()
-                .map(|s| s.target),
-        );
-        targets
+        self.present_targets_impl(discovered)
     }
 
     /// A hand-registered Codex thread stays present while a trusted Codex of
@@ -382,9 +232,7 @@ impl SessionDirectory for LocalSessions {
     /// A fleet-owned thread is not, as in `present_targets`. An Aside chat is
     /// looked up by id, since the listing holds only the newest ones.
     fn registered_present(&self, targets: &[Target]) -> HashSet<Target> {
-        let mut present = self.codex_present(targets);
-        present.extend(self.aside_present(targets));
-        present
+        self.registered_present_impl(targets)
     }
 
     /// A trusted host ancestry grants only a global discovery nudge.
@@ -434,35 +282,7 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn archived(&self, targets: &[Target]) -> HashSet<Target> {
-        let of_kind = |kinds: &[SessionKind]| {
-            targets
-                .iter()
-                .filter(|target| kinds.contains(&target.kind))
-                .map(|target| target.id.as_str())
-                .collect::<Vec<_>>()
-        };
-        // Each thread's archive is read in the Codex home it is in.
-        // A thread with no recorded home is looked for among archived rows
-        // too (`HomeSet::archived`).
-        let codex = super::codex_homes::HomeSet::read(&self.config).archived(
-            &self.codex_home_index,
-            targets.iter().filter(|t| t.kind == SessionKind::Codex),
-        );
-        let opencode = of_kind(&[SessionKind::OpenCode, SessionKind::OpenCodeOpen]);
-        let opencode = crate::relay::opencode::archived_ids(&self.config.opencode, opencode);
-        let aside = self.aside_archived(targets);
-        // A Claude app session's archive is learned from the send it
-        // refuses; the other kinds have no archive.
-        targets
-            .iter()
-            .filter(|target| match target.kind {
-                SessionKind::Codex => codex.contains(&target.id),
-                SessionKind::OpenCode | SessionKind::OpenCodeOpen => opencode.contains(&target.id),
-                SessionKind::Aside => aside.contains(target.id.as_str()),
-                _ => false,
-            })
-            .cloned()
-            .collect()
+        self.archived_impl(targets)
     }
 
     fn cleared(&self, targets: &[Target]) -> Vec<(Target, Target, i64)> {
@@ -516,29 +336,7 @@ impl SessionDirectory for LocalSessions {
         original: ProcessInfo,
         claimed: &Target,
     ) -> Option<DiscoveredSession> {
-        let pid = original.pid;
-        if self.table.process(pid)? != original {
-            return None;
-        }
-        // Everything under an OpenClaw Gateway is the Gateway's agent, never
-        // a session a host below it holds.
-        if self.openclaw_caller(pid).is_some()
-            || !matches!(
-                self.caller(pid),
-                Err(CallerMiss::Unattributed
-                    | CallerMiss::Contested(_)
-                    | CallerMiss::CodexHistoryUnavailable
-                    | CallerMiss::CodexWitness(_))
-            )
-        {
-            return None;
-        }
-        if !self.held_by_host(pid).contains(claimed) {
-            return None;
-        }
-        let row = self.caller_row(claimed.clone());
-        // Still the same caller once its row is read.
-        (self.table.process(pid) == Some(original)).then_some(row)
+        self.caller_among_held_impl(original, claimed)
     }
 
     fn aside_bridge_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
@@ -559,37 +357,7 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn opencode_plugin_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
-        if !self.config.opencode_open || !crate::relay::opencode::is_session_id(session_id) {
-            return None;
-        }
-        let table = &*self.table;
-        let uid = self.config.uid;
-        let caller = table.process(pid).filter(|process| process.uid == uid)?;
-        // Everything under an OpenClaw Gateway is the Gateway's agent, never
-        // a session a host below it holds (as `caller_among_held`).
-        if self.openclaw_caller(pid).is_some() {
-            return None;
-        }
-        // A server Agent Relay runs is reached by its own route, not the
-        // plugin's (`opencode::managed`).
-        if table
-            .environment_var(pid, crate::relay::opencode_serve::MARKER)
-            .is_some()
-        {
-            return None;
-        }
-        let holds = crate::relay::opencode::open_processes(&self.config.opencode, table, uid)
-            .into_iter()
-            .find(|process| process.pid == pid)?
-            .sessions
-            .iter()
-            .any(|session| session.session_id == session_id);
-        if !holds {
-            return None;
-        }
-        let row = self.caller_row(Target::new(SessionKind::OpenCodeOpen, session_id));
-        // Still the same process once its record is read.
-        (table.process(pid) == Some(caller)).then_some(row)
+        self.opencode_plugin_caller_impl(pid, session_id)
     }
 
     fn holds_codex_thread(&self, pid: i32, thread: &str) -> bool {
@@ -602,23 +370,7 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn codex_hook_turn_matches(&self, pid: i32, thread: &str, turn: &str) -> bool {
-        let Some(path) = self
-            .codex_config_for(thread)
-            .and_then(|config| codex::rollout::rollout_path(&config, thread))
-        else {
-            return false;
-        };
-        crate::relay::process::with_codex_hook_rollout(
-            &*self.table,
-            pid,
-            self.config.uid,
-            thread,
-            &path,
-            |verified_path| {
-                codex::rollout::RolloutSummary::read(verified_path)
-                    .is_some_and(|summary| summary.active_turn.as_deref() == Some(turn))
-            },
-        )
+        self.codex_hook_turn_matches_impl(pid, thread, turn)
     }
 
     fn codex_hook_home(&self, thread: &str) -> Option<Option<PathBuf>> {
@@ -673,310 +425,6 @@ impl SessionDirectory for LocalSessions {
         &self,
         target: &Target,
     ) -> Option<crate::relay::managed_sessions::ManagedAuthority> {
-        if !matches!(target.kind, SessionKind::Grok | SessionKind::GrokOpen) {
-            return self.managed.as_ref()?.authority(target);
-        }
-        match grok_route(&self.config, &self.table, self.managed.as_deref(), target) {
-            GrokRoute::Managed(binding) => Some(binding.authority()),
-            GrokRoute::Existing(binding) => Some(ManagedAuthority {
-                workspace_id: binding.workspace_id,
-                owner_id: binding.owner_id,
-                owner_uid: binding.owner_uid,
-            }),
-            GrokRoute::Ambiguous | GrokRoute::Unavailable | GrokRoute::None => None,
-        }
-    }
-}
-
-impl LocalSessions {
-    fn caller_for(&self, pid: i32, caller_use: CallerUse) -> Result<DiscoveredSession, CallerMiss> {
-        // Everything under this user's OpenClaw Gateway is the Gateway's
-        // agent, including its Codex runtime and the shells that it runs.
-        crate::relay::antigravity::proof::lookup(&*self.table, || {
-            let target = match self.openclaw_caller(pid) {
-                Some(caller) => caller?,
-                None => self.caller_target_for(pid, caller_use)?,
-            };
-            Ok(self.caller_row(target))
-        })
-    }
-
-    /// The row for a caller's session `target`, named from its own state.
-    fn caller_row(&self, target: Target) -> DiscoveredSession {
-        // Named from the session's own state, never by scanning every
-        // process: identifying a caller reads only its ancestry.
-        let found = match target.kind {
-            SessionKind::External => None,
-            SessionKind::Droid => crate::relay::droid::discover(
-                &crate::relay::droid::DroidConfig::from_local(&self.config),
-                &*self.table,
-            )
-            .into_iter()
-            .find(|row| row.target == target),
-            SessionKind::Codex => self
-                .codex_config_for(&target.id)
-                .and_then(|config| codex::thread(&config, &target.id)),
-            SessionKind::ClaudeTerminal => {
-                claude::terminal_session(&self.config.claude, &*self.table, &target.id).map(
-                    |session| DiscoveredSession {
-                        target: target.clone(),
-                        title: session.display_name(),
-                        directory: session.cwd.clone(),
-                        updated_at_ms: session.updated_at_ms,
-                        host: if claude::is_paseo_chat(
-                            &*self.table,
-                            &session,
-                            &claude::registry(&self.config.claude, &*self.table).sessions,
-                        ) {
-                            Some(crate::relay::paseo::HOST.to_string())
-                        } else {
-                            crate::relay::conductor::host(session.cwd.as_deref())
-                        },
-                        live: true,
-                        holder: Some(claude::holder(&session)),
-                    },
-                )
-            }
-            SessionKind::Grok => grok_caller::session(&self.config, &self.table, &target),
-            SessionKind::GrokOpen => crate::relay::grok::discover(
-                &self.config.grok,
-                &*self.table,
-                self.config.uid,
-                true,
-                &|_| false,
-            )
-            .into_iter()
-            .find(|row| row.target == target),
-            SessionKind::MuseOpen => crate::relay::muse::discover(
-                &self.config.muse,
-                &*self.table,
-                self.config.uid,
-                true,
-                &|_| false,
-            )
-            .into_iter()
-            .find(|row| row.target == target),
-            SessionKind::OpenCodeOpen => crate::relay::opencode::discover(
-                &self.config.opencode,
-                &*self.table,
-                self.config.uid,
-            )
-            .into_iter()
-            .find(|row| row.target == target),
-            SessionKind::Devin => crate::relay::devin::session(
-                &self.config.devin,
-                &*self.table,
-                self.config.uid,
-                &target.id,
-            ),
-            SessionKind::Copilot => crate::relay::copilot::session(
-                &self.config.copilot,
-                &*self.table,
-                self.config.uid,
-                &target.id,
-            ),
-            SessionKind::Antigravity => crate::relay::antigravity::session(
-                &self.config.antigravity,
-                &*self.table,
-                self.config.uid,
-                &target.id,
-            ),
-            SessionKind::Aside => self.aside_session(&target.id),
-            SessionKind::CursorCli => crate::relay::cursor_cli::session(
-                &self.config.cursor,
-                &*self.table,
-                self.config.uid,
-                &target.id,
-            ),
-            // Its own flavor's bindings, the registries their holders keep
-            // open: never a process scan.
-            kind @ (SessionKind::Pi | SessionKind::Omp) => self
-                .config
-                .extension(kind)
-                .map(|extension| {
-                    crate::relay::pi::discover(extension, &*self.table, self.config.uid)
-                })
-                .unwrap_or_default()
-                .into_iter()
-                .find(|row| row.target == target),
-            SessionKind::ClaudeCloud
-            | SessionKind::OpenCode
-            | SessionKind::OpenClaw
-            | SessionKind::Hermes => None,
-        };
-        found
-            .map(|s| DiscoveredSession { live: true, ..s })
-            .unwrap_or_else(|| DiscoveredSession {
-                title: fallback_title(target.kind).into(),
-                target,
-                directory: None,
-                updated_at_ms: None,
-                holder: None,
-                host: None,
-                live: true,
-            })
-    }
-    /// Current root user chats held by a runtime in every shared Codex
-    /// home, each kept only when the chat is proven in that home alone
-    /// (`runtime_home`). Independent of routing.
-    pub(super) fn codex_runtime_sessions(
-        &self,
-    ) -> Vec<(DiscoveredSession, crate::relay::process::CodexRuntimeProof)> {
-        self.listed_codex_configs()
-            .iter()
-            .flat_map(|config| self.codex_runtime_sessions_in(config))
-            .filter(|(_, proof)| self.runtime_home(proof).is_some())
-            .collect()
-    }
-
-    /// Current root user chats a runtime holds in the Codex home `config`.
-    pub(super) fn codex_runtime_sessions_in(
-        &self,
-        config: &CodexConfig,
-    ) -> Vec<(DiscoveredSession, crate::relay::process::CodexRuntimeProof)> {
-        crate::relay::process::codex_runtime_proofs(&*self.scans, self.config.uid, &config.home)
-            .into_iter()
-            .filter_map(|proof| {
-                let thread = codex::threads::read_runtime_user(config, proof.thread(), || {
-                    proof.has_native_user_turn(&*self.scans)
-                })?;
-                let session = DiscoveredSession {
-                    target: Target::new(SessionKind::Codex, proof.thread().to_string()),
-                    title: thread.title,
-                    directory: thread.directory,
-                    updated_at_ms: thread.updated_at_ms,
-                    host: None,
-                    live: false,
-                    holder: None,
-                };
-                Some((session, proof))
-            })
-            .collect()
-    }
-
-    /// Apply directory and fleet policy before automatic registration.
-    fn runtime_admitted(&self, session: &DiscoveredSession) -> bool {
-        session.directory.as_deref().is_some_and(|dir| {
-            !is_under(Path::new(dir), &self.config.auto_activate_excluded_dirs)
-                || self.in_forced_repository(dir)
-        }) && !self.without_fleet_owned(vec![session.clone()]).is_empty()
-    }
-
-    /// Whether `directory` is in a repository the organization makes join
-    /// the relay by itself, which no excluded directory keeps off.
-    fn in_forced_repository(&self, directory: &str) -> bool {
-        let source = self
-            .forced_repositories
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let entries = source.map(|source| source()).unwrap_or_default();
-        crate::relay::repositories::matched(&entries, Some(directory)).is_some()
-    }
-
-    /// Whether automatic activation puts `session` on the relay: one
-    /// predicate for activation itself and for `/setup/status`'s
-    /// `auto_activates`, so the SessionStart hook never promises a join
-    /// activation would not make.
-    fn activation_check(&self) -> impl Fn(&DiscoveredSession) -> bool + '_ {
-        let admitted = self.admission_check();
-        move |session| admitted(session).is_some()
-    }
-
-    /// An accepted row retains whether the source or local policy admitted it.
-    fn admission_check(&self) -> impl Fn(&DiscoveredSession) -> Option<bool> + '_ {
-        let local = self.local_activation_check();
-        move |session| {
-            if !session.live {
-                return None;
-            }
-            if let Some(admitted) = self.config.sources.remote.admission(session) {
-                return admitted.then_some(true);
-            }
-            local(session).then_some(false)
-        }
-    }
-
-    fn local_activation_check(&self) -> impl Fn(&DiscoveredSession) -> bool + '_ {
-        let claude_registry = claude::registry(&self.config.claude, &*self.scans);
-        let grok_reachable = move |session_id: &str| self.grok_open_reachable(session_id);
-        move |session: &DiscoveredSession| {
-            if !session.live {
-                return false;
-            }
-            if session.target.kind == SessionKind::Devin
-                && session.host.as_deref() == Some(crate::relay::devin_cloud::CLOUD_HOST)
-            {
-                return false;
-            }
-            if let Some(admitted) = self.gateway_admits(session.target.kind) {
-                return admitted;
-            }
-            let Some(directory) = session.directory.as_deref().map(Path::new) else {
-                return false;
-            };
-            if is_under(directory, &self.config.auto_activate_excluded_dirs)
-                && !directory
-                    .to_str()
-                    .is_some_and(|dir| self.in_forced_repository(dir))
-            {
-                return false;
-            }
-            match session.target.kind {
-                SessionKind::ClaudeTerminal => {
-                    claude::terminal_session(&self.config.claude, &*self.scans, &session.target.id)
-                        .is_some_and(|terminal| {
-                            claude::is_interactive_terminal(&*self.scans, &terminal)
-                                || claude::is_conductor_chat(
-                                    &*self.scans,
-                                    self.config.uid,
-                                    &terminal,
-                                    &claude_registry.sessions,
-                                )
-                                || claude::is_app_hosted_chat(
-                                    &*self.scans,
-                                    &terminal,
-                                    &claude_registry,
-                                )
-                        })
-                }
-                SessionKind::Codex => true,
-                SessionKind::External | SessionKind::ClaudeCloud => false,
-                // A Grok TUI session is live only while a leader of this
-                // user is running, the one route into it; registering it
-                // binds and proves that leader first, and a binding that
-                // does not prove is refused, so nothing is sent.
-                SessionKind::GrokOpen => grok_reachable(&session.target.id),
-                // Launched by the probe, which registers it itself.
-                SessionKind::Droid | SessionKind::Grok | SessionKind::OpenCode => false,
-                // An open Muse session registers like a Codex one: the
-                // row already admits only live message-capable sessions,
-                // and delivery re-proves each one in Muse's own registry
-                // on every send, pinning the courier reference.
-                SessionKind::MuseOpen => true,
-                // A Pi row exists only while a live Pi process of this user
-                // holds its private registry open through Agent Relay's
-                // extension, and an open OpenCode row only while a live
-                // OpenCode process of this user serves it through the
-                // plugin's socket; delivery re-proves that process on every
-                // send. Whether either joins by itself is the store's
-                // per-provider opt-in (`activation_applies`), so it is
-                // eligible here like a Codex thread.
-                SessionKind::OpenCodeOpen | SessionKind::Pi | SessionKind::Omp => true,
-                // A Devin row exists only while a `devin` process holds
-                // the session's lock open, which is also its caller
-                // proof. Devin Cloud rows return early above; any other
-                // hosted row is never activated.
-                SessionKind::Devin => session.host.is_none(),
-                // A Cursor CLI row exists only while a `cursor-agent`
-                // holds its conversation open, which is also its caller
-                // proof; like Codex, it joins only with the opt-in.
-                SessionKind::CursorCli | SessionKind::Copilot | SessionKind::Antigravity => true,
-                // An Aside chat never joins by itself: a message there acts
-                // with that chat's signed-in browser, so only the person
-                // puts one on the relay (`relay::aside`).
-                SessionKind::OpenClaw | SessionKind::Hermes | SessionKind::Aside => false,
-            }
-        }
+        self.managed_authority_impl(target)
     }
 }

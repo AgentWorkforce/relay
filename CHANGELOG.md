@@ -13,11 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- refactor(relay-node): eliminate rust-oleum baseline exceptions (#2601, willwashburn, 2026-12-31)
 - test(relay-node): fix flaky idle Connect inbox test (#2605, khaliqgant, 2026-12-30)
 - test(relay-node): run the Antigravity live checks on Linux (#2607, khaliqgant, 2026-12-30)
 
 ### Fixed
 
+- fix(relay-node): stop re-verifying the Antigravity app&#39;s signature on every discovery pass (#2618, willwashburn, 2026-12-31)
 - fix(relay-node): preserve OpenCode 2 successful retries (#2606, N-NeelPatel, 2026-12-30)
 - fix: dispatch verified native text through existing session authority (#2610, khaliqgant, 2026-12-30)
 

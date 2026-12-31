@@ -54,62 +54,83 @@ fn read(local: &LocalSessions, b: &Binding, http: &dyn HttpTransport) -> Option<
     Some((at, serde_json::from_slice(&response.body).ok()?))
 }
 
+fn collect_open(
+    local: &LocalSessions,
+    targets: &[&Target],
+    result: &mut HashMap<Target, (i64, Evidence)>,
+) {
+    if !local.config.opencode_open
+        || !local.config.opencode.installed()
+        || !targets.iter().any(|t| t.kind == SessionKind::OpenCodeOpen)
+    {
+        return;
+    }
+    let table = local.processes();
+    let processes = opencode::open_processes(&local.config.opencode, table, local.config.uid);
+    let mut plugin_holders = HashMap::new();
+    for p in &processes {
+        for s in &p.sessions {
+            plugin_holders
+                .entry(&s.session_id)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some((p, s)));
+        }
+    }
+    let mut replies = HashMap::new();
+    for t in targets
+        .iter()
+        .copied()
+        .filter(|t| t.kind == SessionKind::OpenCodeOpen)
+    {
+        let Some(Some((p, s))) = plugin_holders.get(&t.id) else {
+            continue;
+        };
+        // Read the held-session map once per proven plugin incarnation.
+        if !replies.contains_key(&p.pid) {
+            let reply = opencode::plugin_candidate(p, s, "", "")
+                .ok()
+                .and_then(|candidate| read(local, &candidate, &SystemHttp));
+            replies.insert(p.pid, reply);
+        }
+        let Some(Some((at, rows))) = replies.get(&p.pid) else {
+            continue;
+        };
+        if let Some(value) = parse(rows, &t.id, true, *at) {
+            result.insert(t.clone(), value);
+        }
+    }
+}
+
+fn collect_managed(
+    local: &LocalSessions,
+    targets: &[&Target],
+    result: &mut HashMap<Target, (i64, Evidence)>,
+) {
+    let Some(managed) = &local.managed else {
+        return;
+    };
+    for t in targets
+        .iter()
+        .copied()
+        .filter(|t| t.kind == SessionKind::OpenCode)
+    {
+        let Some(ManagedBinding::OpenCode(binding)) = managed.binding(t) else {
+            continue;
+        };
+        let Some((at, rows)) = read(local, &binding, &SystemHttp) else {
+            continue;
+        };
+        if let Some(value) = parse(&rows, &t.id, false, at) {
+            result.insert(t.clone(), value);
+        }
+    }
+}
+
 impl KindEvidence for Evidence {
     fn collect(local: &LocalSessions, targets: &[&Target]) -> HashMap<Target, (i64, Self)> {
         let mut result = HashMap::new();
-        let table = local.processes();
-        let mut replies = HashMap::new();
-        let mut plugin_holders = HashMap::new();
-        if targets.iter().any(|t| t.kind == SessionKind::OpenCodeOpen)
-            && local.config.opencode_open
-            && local.config.opencode.installed()
-        {
-            let processes =
-                opencode::open_processes(&local.config.opencode, table, local.config.uid);
-            for p in &processes {
-                for s in &p.sessions {
-                    plugin_holders
-                        .entry(&s.session_id)
-                        .and_modify(|entry| *entry = None)
-                        .or_insert(Some((p, s)));
-                }
-            }
-            for t in targets
-                .iter()
-                .copied()
-                .filter(|t| t.kind == SessionKind::OpenCodeOpen)
-            {
-                let Some(Some((p, s))) = plugin_holders.get(&t.id) else {
-                    continue;
-                };
-                // Read the held-session map once per proven plugin incarnation.
-                let response = replies.entry(p.pid).or_insert_with(|| {
-                    let candidate = opencode::plugin_candidate(p, s, "", "").ok()?;
-                    read(local, &candidate, &SystemHttp)
-                });
-                if let Some((at, rows)) = response {
-                    if let Some(value) = parse(rows, &t.id, true, *at) {
-                        result.insert(t.clone(), value);
-                    }
-                }
-            }
-        }
-        if let Some(managed) = &local.managed {
-            for t in targets
-                .iter()
-                .copied()
-                .filter(|t| t.kind == SessionKind::OpenCode)
-            {
-                let Some(ManagedBinding::OpenCode(binding)) = managed.binding(t) else {
-                    continue;
-                };
-                if let Some((at, rows)) = read(local, &binding, &SystemHttp) {
-                    if let Some(value) = parse(&rows, &t.id, false, at) {
-                        result.insert(t.clone(), value);
-                    }
-                }
-            }
-        }
+        collect_open(local, targets, &mut result);
+        collect_managed(local, targets, &mut result);
         result
     }
 }

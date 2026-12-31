@@ -34,27 +34,141 @@ fn unique<'a>(
         return None;
     }
     let start = start_epoch_ms(table.start_clock(), &p)?;
-    if row.paseo_agent.is_none() {
-        let file = row.store.registry_dir().join(format!("{id}.json"));
-        let meta = std::fs::symlink_metadata(&file).ok()?;
-        let modified = i64::try_from(
-            meta.modified()
-                .ok()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_millis(),
-        )
-        .ok()?;
-        if !meta.is_file()
-            || modified < start
-            || modified > now_ms()
-            || table.arguments(p.pid).iter().any(|arg| arg == "serve")
-            || muse::decode_registry_record(&std::fs::read(file).ok()?)? != row.session
-        {
-            return None;
-        }
+    if row.paseo_agent.is_none() && !verify_registry_file(table, row, id, p.pid, start) {
+        return None;
     }
     Some((row, p, start))
+}
+
+fn verify_registry_file(
+    table: &dyn ProcessTable,
+    row: &OpenSession,
+    id: &str,
+    pid: i32,
+    start: i64,
+) -> bool {
+    let file = row.store.registry_dir().join(format!("{id}.json"));
+    let Ok(meta) = std::fs::symlink_metadata(&file) else {
+        return false;
+    };
+    let Ok(modified) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .ok_or(())
+        .and_then(|d| i64::try_from(d.as_millis()).map_err(|_| ()))
+    else {
+        return false;
+    };
+    if !meta.is_file()
+        || modified < start
+        || modified > now_ms()
+        || table.arguments(pid).iter().any(|arg| arg == "serve")
+    {
+        return false;
+    }
+    std::fs::read(file)
+        .ok()
+        .and_then(|bytes| muse::decode_registry_record(&bytes))
+        .is_some_and(|decoded| decoded == row.session)
+}
+
+fn is_reset_event(payload_type: &str) -> bool {
+    matches!(
+        payload_type,
+        "session.end" | "session.resumed" | "session.opened.observed"
+    )
+}
+
+enum RunEvent {
+    Skip,
+    Abort,
+    State(State),
+}
+
+fn run_event_state(record: &Value, active: &mut Option<String>) -> RunEvent {
+    let Some(run) = record["payload"]["run_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    else {
+        return RunEvent::Abort;
+    };
+    let event = &record["payload"]["event"];
+    let Some(kind) = event["kind"].as_str() else {
+        return RunEvent::Abort;
+    };
+    if kind == "started" {
+        *active = Some(run.to_owned());
+        return RunEvent::State(State::InProgress);
+    }
+    if active.as_deref() != Some(run) {
+        return RunEvent::Skip;
+    }
+    match kind {
+        "terminal" => {
+            *active = None;
+            match event["terminal"].as_str() {
+                Some("interrupted") => RunEvent::State(State::Interrupted),
+                Some("failed") => RunEvent::State(State::Failed),
+                Some(_) => run_state(record)
+                    .map_or(RunEvent::Abort, |s| RunEvent::State(State::harness(s))),
+                None => RunEvent::Abort,
+            }
+        }
+        "reasoning_committed" | "tool_result_batch_committed" | "model_completed" => {
+            RunEvent::State(State::InProgress)
+        }
+        _ => run_state(record).map_or(RunEvent::Skip, |s| RunEvent::State(State::harness(s))),
+    }
+}
+
+enum LineAction {
+    Skip,
+    Abort,
+    Reset,
+    Run(i64, State),
+}
+
+fn classify_line(
+    line: &[u8],
+    id: &str,
+    start: i64,
+    last: &mut i64,
+    active: &mut Option<String>,
+) -> LineAction {
+    let Ok(r) = serde_json::from_slice::<Value>(line) else {
+        return LineAction::Abort;
+    };
+    let Some(stream_id) = r["stream"]["id"].as_str() else {
+        return LineAction::Abort;
+    };
+    if stream_id != id {
+        return LineAction::Skip;
+    }
+    let Some(at) = r["recorded_at"].as_i64().and_then(|v| v.checked_div(1000)) else {
+        return LineAction::Abort;
+    };
+    if at < start {
+        return LineAction::Skip;
+    }
+    if at < *last || at > now_ms() {
+        return LineAction::Abort;
+    }
+    *last = at;
+    let Some(payload_type) = r["payload_type"].as_str() else {
+        return LineAction::Abort;
+    };
+    if is_reset_event(payload_type) {
+        return LineAction::Reset;
+    }
+    if payload_type != "runtime.session" || r["payload"]["kind"] != "run" {
+        return LineAction::Skip;
+    }
+    match run_event_state(&r, active) {
+        RunEvent::State(state) => LineAction::Run(at, state),
+        RunEvent::Skip => LineAction::Skip,
+        RunEvent::Abort => LineAction::Abort,
+    }
 }
 
 fn latest(bytes: &[u8], id: &str, start: i64) -> Option<(i64, Evidence)> {
@@ -62,56 +176,15 @@ fn latest(bytes: &[u8], id: &str, start: i64) -> Option<(i64, Evidence)> {
     let mut sample = None;
     let mut last = 0;
     for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let r: Value = serde_json::from_slice(line).ok()?;
-        if r["stream"]["id"].as_str()? != id {
-            continue;
-        }
-        let at = r["recorded_at"].as_i64()?.checked_div(1000)?;
-        if at < start {
-            continue;
-        }
-        if at < last || at > now_ms() {
-            return None;
-        }
-        last = at;
-        match r["payload_type"].as_str()? {
-            "session.end" | "session.resumed" | "session.opened.observed" => {
+        match classify_line(line, id, start, &mut last, &mut active) {
+            LineAction::Skip => {}
+            LineAction::Abort => return None,
+            LineAction::Reset => {
                 active = None;
                 sample = None;
-                continue;
             }
-            "runtime.session" if r["payload"]["kind"] == "run" => {}
-            _ => continue,
+            LineAction::Run(at, state) => sample = Some((at, Evidence(state))),
         }
-        let run = r["payload"]["run_id"].as_str().filter(|s| !s.is_empty())?;
-        let event = &r["payload"]["event"];
-        let kind = event["kind"].as_str()?;
-        if kind == "started" {
-            active = Some(run.to_owned());
-            sample = Some((at, Evidence(State::InProgress)));
-            continue;
-        }
-        if active.as_deref() != Some(run) {
-            continue;
-        }
-        let state = match kind {
-            "terminal" => {
-                active = None;
-                match event["terminal"].as_str()? {
-                    "interrupted" => State::Interrupted,
-                    "failed" => State::Failed,
-                    _ => State::harness(run_state(&r)?),
-                }
-            }
-            "reasoning_committed" | "tool_result_batch_committed" | "model_completed" => {
-                State::InProgress
-            }
-            _ => match run_state(&r) {
-                Some(s) => State::harness(s),
-                None => continue,
-            },
-        };
-        sample = Some((at, Evidence(state)));
     }
     sample
 }
@@ -141,5 +214,37 @@ impl KindEvidence for Evidence {
         let rows = muse::status_candidates(&local.config.muse, local.processes(), local.config.uid);
         let (row, p, _) = unique(local, &rows, &t.id)?;
         (row.paseo_agent.is_none() && local.processes().has_terminal(p.pid)).then_some(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_terminal_event_clears_stale_in_progress_status() {
+        let now_us = now_ms() * 1000;
+        let started = serde_json::json!({
+            "stream": {"id": "sess-1"},
+            "recorded_at": now_us - 2000,
+            "payload_type": "runtime.session",
+            "payload": {
+                "kind": "run",
+                "run_id": "run-1",
+                "event": {"kind": "started"}
+            }
+        });
+        let malformed_terminal = serde_json::json!({
+            "stream": {"id": "sess-1"},
+            "recorded_at": now_us - 1000,
+            "payload_type": "runtime.session",
+            "payload": {
+                "kind": "run",
+                "run_id": "run-1",
+                "event": {"kind": "terminal"}
+            }
+        });
+        let bytes = format!("{started}\n{malformed_terminal}\n");
+        assert!(latest(bytes.as_bytes(), "sess-1", 0).is_none());
     }
 }
