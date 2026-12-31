@@ -90,10 +90,10 @@ fn check_socket_path(
         return Ok(());
     }
     let args = processes.arguments(binding.leader_pid);
-    // A unified daemon with no explicit path relies on a bounded kernel scan.
-    // An empty scan proves no mismatch; registration still requires proof.
-    if paths.is_empty()
-        && default_socket
+    // These bounded scans are best effort: a nonempty result can still omit
+    // the bound socket. With inode and peer identity intact, omission alone
+    // proves no mismatch. Registration still requires a positive path proof.
+    if default_socket
         && crate::relay::process::unified_grok_version(&binding.executable).is_some()
         && is_leader(&args)
         && explicit_socket(&args) == Ok(None)

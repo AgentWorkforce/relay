@@ -899,12 +899,28 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
             authority.check_delivery(&binding),
             Err(Outcome::Refused(Failure::IdentityMismatch))
         );
+        let mut partial = leader.clone();
+        partial.unix_sockets.listening = vec![directory.path().join("other.sock.leader.sock")];
+        table.insert(binding.leader_pid, partial);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(retry),
+            "a best-effort scan may return another path while omitting the bound one"
+        );
         let mut moved = leader.clone();
-        moved.unix_sockets.listening = vec![directory.path().join("other.sock.leader.sock")];
+        moved.arguments.extend([
+            "--leader-socket".into(),
+            directory
+                .path()
+                .join("other.sock.leader.sock")
+                .display()
+                .to_string(),
+        ]);
         table.insert(binding.leader_pid, moved);
         assert_eq!(
             authority.check_delivery(&binding),
-            Err(Outcome::Refused(Failure::IdentityMismatch))
+            Err(Outcome::Refused(Failure::IdentityMismatch)),
+            "an explicit different socket remains a proved mismatch"
         );
         table.insert(binding.leader_pid, leader.clone());
         let changed = table.clone();
