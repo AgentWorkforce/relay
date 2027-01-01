@@ -121,6 +121,22 @@ export function actionToolInputSchema(schema: ActionSchema | undefined): Record<
 }
 
 /**
+ * Build the MCP tool input object for an action. The MCP SDK turns a bare shape
+ * into an object that drops undeclared properties before the tool runs, so an
+ * action that allows other properties needs an object that keeps them.
+ */
+export function actionToolInput(schema: ActionSchema | undefined): z.ZodObject {
+  if (schema instanceof z.ZodObject) {
+    return schema;
+  }
+
+  const shape = actionToolInputSchema(schema);
+  const keepsOtherProperties =
+    isSchemaObject(schema) && schema.type === 'object' && schema.additionalProperties !== false;
+  return keepsOtherProperties ? z.looseObject(shape) : z.object(shape);
+}
+
+/**
  * Normalize raw MCP tool args into the shape the action handler expects: object
  * schemas pass through, while scalar/opaque schemas unwrap the `{ input }` envelope.
  */
