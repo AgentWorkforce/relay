@@ -43,6 +43,7 @@ import {
   toCloudIdentity,
   writeStoredAuth,
 } from './auth.js';
+import { withStoreLock } from './store-lock.js';
 import { AUTH_FILE_PATH, CloudAuthError, type StoredAuth, type WhoAmIResponse } from './types.js';
 
 const AUTH_LOCK_PATH = `${AUTH_FILE_PATH}.lock`;
@@ -958,6 +959,34 @@ describe('refreshStoredAuth', () => {
     });
 
     vi.useRealTimers();
+  });
+
+  it.each([NaN, Infinity, -1, Number.MAX_VALUE])('bounds an invalid lock timeout (%s)', async (timeoutMs) => {
+    const now = vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(30_001);
+    try {
+      fsMocks.mkdir
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EEXIST' }));
+      await expect(withStoreLock(AUTH_FILE_PATH, async () => true, { timeoutMs })).rejects.toThrow(
+        'Timed out'
+      );
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each(['EPERM', 'EACCES', 'EBUSY'])('retries a Windows lock sharing violation (%s)', async (code) => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { ...original, value: 'win32' });
+      fsMocks.mkdir
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(Object.assign(new Error(code), { code }));
+      await clearStoredAuth();
+      expect(fsMocks.mkdir.mock.calls.filter(([file]) => file === AUTH_LOCK_PATH)).toHaveLength(2);
+    } finally {
+      Object.defineProperty(process, 'platform', original);
+    }
   });
 
   it('releases the file-backed refresh lock when refresh throws', async () => {

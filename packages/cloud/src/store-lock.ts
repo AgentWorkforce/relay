@@ -6,30 +6,45 @@ import { setTimeout as delay } from 'node:timers/promises';
 const LOCK_RETRY_DELAY_MS = 50;
 const LOCK_STALE_MS = 30_000;
 const LOCK_TIMEOUT_MS = 30_000;
+// Bound PID reuse using the same renewable lease window as CLI integrations.
+const OWNER_LEASE_MS = 15 * 60_000;
+const RENEW_MS = 5 * 60_000;
 
 function hasCode(error: unknown, ...codes: string[]): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && codes.includes(String(error.code));
 }
 
-function ownerExited(entry: string): boolean {
+function isSharingViolation(error: unknown): boolean {
+  return process.platform === 'win32' && hasCode(error, 'EACCES', 'EBUSY', 'EPERM');
+}
+
+async function ownerExpired(lock: string, entry: string): Promise<boolean> {
   const match = /^(\d+)-[a-f0-9-]{36}$/.exec(entry);
   if (!match) return false;
   const pid = Number(match[1]);
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0); // Existence check only. A slow refresh may still own the lock.
-    return false;
   } catch (error) {
-    return hasCode(error, 'ESRCH');
+    if (hasCode(error, 'ESRCH')) return true;
   }
+  // A live PID alone may be an unrelated process. Only this specific
+  // acquisition renews its own marker, never a successor's.
+  const marker = await fs.lstat(path.join(lock, entry));
+  return marker.isDirectory() && Date.now() - marker.mtimeMs > OWNER_LEASE_MS;
 }
 
 async function removeEmptyDirectory(directory: string): Promise<void> {
-  try {
-    await fs.rmdir(directory);
-  } catch (error) {
-    // Another waiter may have removed it or a new owner may have moved in.
-    if (!hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) throw error;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs.rmdir(directory);
+      return;
+    } catch (error) {
+      // Another waiter may have removed it or a new owner may have moved in.
+      if (hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) return;
+      if (!isSharingViolation(error) || attempt >= 3) throw error;
+      await delay(LOCK_RETRY_DELAY_MS);
+    }
   }
 }
 
@@ -40,11 +55,11 @@ async function recoverAbandonedLock(lock: string): Promise<void> {
     // Remove only the specific dead owners observed here. A fresh lock at the
     // same path has a different marker, so the final rmdir cannot remove it.
     for (const entry of await fs.readdir(lock)) {
-      if (ownerExited(entry)) await removeEmptyDirectory(path.join(lock, entry));
+      if (await ownerExpired(lock, entry)) await removeEmptyDirectory(path.join(lock, entry));
     }
     await removeEmptyDirectory(lock);
   } catch (error) {
-    if (!hasCode(error, 'ENOENT')) throw error;
+    if (!hasCode(error, 'ENOENT') && !isSharingViolation(error)) throw error;
   }
 }
 
@@ -52,6 +67,7 @@ async function claimLock(lock: string, owner: string): Promise<boolean> {
   try {
     await fs.mkdir(lock, { mode: 0o700 });
   } catch (error) {
+    if (isSharingViolation(error)) return false;
     if (!hasCode(error, 'EEXIST')) throw error;
     await recoverAbandonedLock(lock);
     return false;
@@ -65,7 +81,7 @@ async function claimLock(lock: string, owner: string): Promise<boolean> {
     if (entries.length === 1 && entries[0] === owner) return true;
   } catch (error) {
     await releaseLock(lock, owner);
-    if (!hasCode(error, 'ENOENT')) throw error;
+    if (!hasCode(error, 'ENOENT') && !isSharingViolation(error)) throw error;
     return false;
   }
   await releaseLock(lock, owner);
@@ -86,26 +102,40 @@ async function releaseLock(lock: string, owner: string): Promise<void> {
  */
 export async function withStoreLock<T>(
   file: string,
-  callback: () => Promise<T>,
+  callback: (assertOwned: () => Promise<void>) => Promise<T>,
   options: { signal?: AbortSignal; timeoutMs?: number } = {}
 ): Promise<T> {
   const lock = `${file}.lock`;
   const owner = `${process.pid}-${randomUUID()}`;
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const startedAt = Date.now();
+  const requested = options.timeoutMs ?? LOCK_TIMEOUT_MS;
+  const timeout =
+    Number.isFinite(requested) && requested > 0
+      ? Math.min(LOCK_TIMEOUT_MS, Math.max(1, Math.floor(requested)))
+      : LOCK_TIMEOUT_MS;
+  const startedAt = performance.now();
   while (true) {
     options.signal?.throwIfAborted();
     if (await claimLock(lock, owner)) break;
-    if (Date.now() - startedAt >= (options.timeoutMs ?? LOCK_TIMEOUT_MS)) {
+    if (performance.now() - startedAt >= timeout) {
       throw new Error(`Timed out waiting for cloud auth lock at ${lock}`);
     }
     await delay(LOCK_RETRY_DELAY_MS, undefined, { signal: options.signal });
   }
 
+  const marker = path.join(lock, owner);
+  const renewal = setInterval(() => {
+    const now = new Date();
+    void fs.utimes(marker, now, now).catch(() => undefined);
+  }, RENEW_MS);
+  renewal.unref();
   try {
     options.signal?.throwIfAborted();
-    return await callback();
+    return await callback(async () => {
+      if (!(await fs.readdir(lock)).includes(owner)) throw new Error('Lost cloud store lock');
+    });
   } finally {
+    clearInterval(renewal);
     await releaseLock(lock, owner);
   }
 }

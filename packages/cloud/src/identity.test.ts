@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { withStoreLock } from './store-lock.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
@@ -11,6 +12,7 @@ import {
   cloudIdentityFingerprint,
   clearStoredIdentity,
   identityFilePath,
+  identityRevision,
   normalizeCloudIdentity,
   readStoredIdentity,
   readStoredIdentitySync,
@@ -195,30 +197,61 @@ describe('writeStoredIdentity / readStoredIdentity', () => {
     expect(readStoredIdentitySync(env)).toBeNull();
   });
 
-  it('waits for a slow live lock owner before invalidating a snapshot', async () => {
+  it('invalidates readers even when a slow live owner prevents logout cleanup', async () => {
+    await writeStoredIdentity(IDENTITY, env);
+    const target = identityFilePath(env);
+    const oldRevision = identityRevision(env);
+    await withStoreLock(target, async () => {
+      // The writer is still alive despite the old timestamp.
+      fs.utimesSync(`${target}.lock`, 0, 0);
+      const clearing = clearStoredIdentity(env);
+      expect(readStoredIdentitySync(env)).toBeNull();
+      await clearing;
+      expect(fs.existsSync(target)).toBe(true);
+      expect(fs.existsSync(`${target}.lock`)).toBe(true);
+    });
+    expect(identityRevision(env)).not.toBe(oldRevision);
+    expect(await readStoredIdentity(env)).toBeNull();
+    await writeStoredIdentity(IDENTITY, env, oldRevision);
+    expect(readStoredIdentitySync(env)).toBeNull();
+  });
+
+  it('does not unlink a replacement identity during delayed cleanup', async () => {
     await writeStoredIdentity(IDENTITY, env);
     const target = identityFilePath(env);
     let clearing!: Promise<void>;
     await withStoreLock(target, async () => {
-      // Simulate an owner older than the stale threshold and hold it past
-      // the former 250 ms fallback that cleared without a lock.
-      fs.utimesSync(`${target}.lock`, 0, 0);
       clearing = clearStoredIdentity(env);
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      expect(readStoredIdentitySync(env)).toEqual(IDENTITY);
+      fs.writeFileSync(`${target}.generation`, 'new-login');
+      fs.writeFileSync(
+        target,
+        JSON.stringify({ ...IDENTITY, userId: 'usr_B', _analyticsRevision: 'new-login' })
+      );
     });
     await clearing;
-    expect(readStoredIdentitySync(env)).toBeNull();
+    expect(readStoredIdentitySync(env)?.userId).toBe('usr_B');
   });
 
   it('leaves a replacement lock intact when an earlier owner releases', async () => {
     const target = identityFilePath(env);
     const lock = `${target}.lock`;
-    await withStoreLock(target, async () => {
+    await withStoreLock(target, async (assertOwned) => {
       await fsp.rename(lock, `${lock}.old`);
       await fsp.mkdir(path.join(lock, 'replacement'), { recursive: true });
+      await expect(assertOwned()).rejects.toThrow('Lost cloud store lock');
     });
     expect(fs.readdirSync(lock)).toEqual(['replacement']);
+  });
+
+  it('recovers an expired lease when an unrelated process reused the PID', async () => {
+    const target = identityFilePath(env);
+    const lock = `${target}.lock`;
+    const marker = path.join(lock, `${process.pid}-${randomUUID()}`);
+    fs.mkdirSync(marker, { recursive: true });
+    fs.utimesSync(marker, 0, 0);
+    fs.utimesSync(lock, 0, 0);
+    await withStoreLock(target, async () => true, { timeoutMs: 500 });
+    expect(fs.existsSync(lock)).toBe(false);
   });
 
   it('recovers an abandoned empty lock from a previous client', async () => {

@@ -138,6 +138,10 @@ export async function readStoredAuth(env: NodeJS.ProcessEnv = process.env): Prom
 }
 
 export async function writeStoredAuth(auth: StoredAuth): Promise<void> {
+  await replaceStoredAuth(auth);
+}
+
+async function replaceStoredAuth(auth: StoredAuth, assertOwned?: () => Promise<void>): Promise<void> {
   await fs.mkdir(AUTH_DIR_PATH, {
     recursive: true,
     mode: 0o700,
@@ -154,6 +158,7 @@ export async function writeStoredAuth(auth: StoredAuth): Promise<void> {
       mode: 0o600,
     });
     await fs.chmod(temporaryPath, 0o600);
+    await assertOwned?.();
     await fs.rename(temporaryPath, AUTH_FILE_PATH);
   } finally {
     await fs.rm(temporaryPath, { force: true });
@@ -161,8 +166,10 @@ export async function writeStoredAuth(auth: StoredAuth): Promise<void> {
 }
 
 export async function clearStoredAuth(): Promise<void> {
-  await withStoreLock(AUTH_FILE_PATH, async () => {
+  await withStoreLock(AUTH_FILE_PATH, async (assertOwned) => {
+    await assertOwned();
     await fs.rm(AUTH_FILE_PATH, { force: true });
+    await assertOwned();
     await clearStoredIdentity();
   });
 }
@@ -607,7 +614,7 @@ export async function refreshStoredAuth(
 
   return withStoreLock(
     AUTH_FILE_PATH,
-    async () => {
+    async (assertOwned) => {
       const latestAuth = await readCanonicalStoredAuth();
       const refreshSource = latestAuth?.apiUrl === auth.apiUrl ? latestAuth : auth;
 
@@ -620,7 +627,8 @@ export async function refreshStoredAuth(
       // general Cloud client. Validate a refresh-selected host before persisting
       // the rotated credentials or allowing a retry to send them there.
       options.validateApiUrl?.(nextAuth.apiUrl);
-      await writeStoredAuth(nextAuth);
+      // A suspended process may have lost its lease during the network call.
+      await replaceStoredAuth(nextAuth, assertOwned);
       return nextAuth;
     },
     options
@@ -696,8 +704,9 @@ async function completeLogin(
   // Order the credential replacement and revision together across login,
   // logout and token refresh. Keep the network request outside the lock.
   const revision = randomUUID();
-  await withStoreLock(AUTH_FILE_PATH, async () => {
-    await writeStoredAuth(auth);
+  await withStoreLock(AUTH_FILE_PATH, async (assertOwned) => {
+    await replaceStoredAuth(auth, assertOwned);
+    await assertOwned();
     await clearStoredIdentity(process.env, revision);
   });
   loginRevisions.set(auth, revision);

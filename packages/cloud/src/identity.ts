@@ -153,7 +153,13 @@ export function identityRevision(env: NodeJS.ProcessEnv = process.env): string {
 function rotateIdentityRevision(env: NodeJS.ProcessEnv, revision: string): void {
   const target = `${identityFilePath(env)}.generation`;
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(target, revision, { mode: 0o600 });
+  const tmp = `${target}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, revision, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, target);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 export async function writeStoredIdentity(
@@ -180,7 +186,8 @@ export async function writeStoredIdentity(
     );
     await withStoreLock(
       target,
-      async () => {
+      async (assertOwned) => {
+        await assertOwned();
         if (expectedRevision === undefined) rotateIdentityRevision(env, revision);
         if (revision !== identityRevision(env)) return;
         await fsp.rename(tmp, target);
@@ -202,19 +209,30 @@ export async function clearStoredIdentity(
 ): Promise<void> {
   publishCloudIdentity(null, env);
   const target = identityFilePath(env);
-  const invalidate = async () => {
-    try {
-      rotateIdentityRevision(env, revision);
-    } catch {
-      // A broken generation marker must not prevent removal of the identity.
-    }
-    await fsp.rm(target, { force: true }).catch(() => undefined);
-  };
+  // Login and logout hold the credential lock. Invalidate readers before
+  // waiting on an optional cache writer: even if it stalls or renames an old
+  // snapshot after this point, its revision no longer matches.
+  const previousRevision = identityRevision(env);
+  let invalidated = false;
   try {
-    // Unlike optional cache writes, invalidation waits for the full lock budget.
-    await withStoreLock(target, invalidate);
+    rotateIdentityRevision(env, revision);
+    invalidated = true;
   } catch {
-    // Never remove another writer's snapshot without owning the lock.
+    // If the marker is damaged, removal under the cache lock can still work.
+  }
+  try {
+    await withStoreLock(
+      target,
+      async (assertOwned) => {
+        await assertOwned();
+        // A delayed cleanup must never unlink a newer login's identity.
+        if (identityRevision(env) !== (invalidated ? revision : previousRevision)) return;
+        await fsp.rm(target, { force: true });
+      },
+      { timeoutMs: 250 }
+    );
+  } catch (error) {
+    if (!invalidated && readStoredIdentitySync(env)) throw error;
   }
 }
 
