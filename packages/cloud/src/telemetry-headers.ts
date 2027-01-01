@@ -1,3 +1,5 @@
+import { isCloudAnalyticsEnabled } from './identity.js';
+
 export const AGENT_RELAY_DISTINCT_ID_HEADER = 'X-Agent-Relay-Distinct-Id';
 export const AGENT_RELAY_MACHINE_ID_HEADER = 'X-Agent-Relay-Machine-Id';
 export const AGENT_RELAY_USER_ID_HEADER = 'X-Agent-Relay-User-Id';
@@ -29,16 +31,10 @@ function sanitizeHeaderValue(
   return trimmed.slice(0, options.maxLength);
 }
 
-function isTelemetryDisabledByEnv(env: NodeJS.ProcessEnv): boolean {
-  return [env.AGENT_RELAY_TELEMETRY_DISABLED, env.DO_NOT_TRACK].some(
-    (value) => value === '1' || value?.toLowerCase() === 'true'
-  );
-}
-
 export function buildAgentRelayTelemetryHeaders(
   env: NodeJS.ProcessEnv = process.env
 ): Record<string, string> {
-  if (isTelemetryDisabledByEnv(env)) return {};
+  if (!isCloudAnalyticsEnabled(env)) return {};
   const delegated = Boolean(env.CLOUD_API_ACCESS_TOKEN?.trim());
 
   const userId = sanitizeHeaderValue(delegated ? undefined : env[AGENT_RELAY_USER_ID_ENV], {

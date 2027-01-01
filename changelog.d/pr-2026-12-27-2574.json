@@ -1,0 +1,10 @@
+{
+  "number": 2574,
+  "title": "feat(relay-node): spawn OpenCode 2.x agents",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-27T16:03:41Z",
+  "mergeCommit": "9a9d11c4185584b36a54acf08fb790ffda9b189a",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

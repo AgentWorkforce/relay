@@ -41,6 +41,9 @@ import { relaycastTelemetryOptions } from '../relaycast-telemetry.js';
 
 describe('AgentRelay workspace setup', () => {
   beforeEach(() => {
+    vi.stubEnv('AGENT_RELAY_TELEMETRY_DISABLED', '');
+    vi.stubEnv('DO_NOT_TRACK', '');
+    vi.stubEnv('CLOUD_API_ACCESS_TOKEN', '');
     vi.stubEnv('AGENT_RELAY_HARNESS', '');
     vi.stubEnv('AGENT_RELAY_ORCHESTRATOR_HARNESS', '');
     vi.stubEnv('RELAYCAST_HARNESS', '');

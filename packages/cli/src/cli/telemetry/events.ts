@@ -71,9 +71,12 @@ export interface CommonProperties {
   cli_version?: string;
   /** `@agent-relay/sdk` version, if resolvable. */
   sdk_version?: string;
-  /** `agent-relay-broker` Rust binary version, if known. */
+  /**
+   * `agent-relay-broker` Rust binary version, if known. Only events from
+   * releases that still shipped the (now retired) broker carry it.
+   */
   broker_version?: string;
-  /** Operating system (e.g., darwin, linux, win32) */
+  /** Bounded operating system (macos, windows, linux, ios, android, unknown). */
   os: string;
   /**
    * OS release version (e.g. `uname -r` output on unix).
@@ -103,13 +106,8 @@ export interface CommonProperties {
    */
   machine_id?: string;
   /**
-   * Cloud user id of the signed-in operator, when `agent-relay cloud login` has
-   * run on this machine. Absent for anonymous (not-logged-in) usage, where the
-   * hashed machine id remains the only identity.
-   *
-   * Never put the user's email in event properties — it is set once as a PostHog
-   * *person* property by `$identify` (see `client.ts`), which is where PII
-   * belongs and where PostHog surfaces it in the UI.
+   * Cloud user id of the signed-in operator. Anonymous events use a random
+   * distinct id. Only Cloud writes the person's email and name.
    */
   user_id?: string;
   /** Agent Relay Cloud workspace id the operator is currently active in. */
@@ -273,16 +271,14 @@ export interface CliUpdateEvent {
   to_version: string;
   /** True when the update install command completed successfully. */
   success: boolean;
+  /** How the running CLI was installed ('standalone', 'npm' or 'unknown'). */
+  install_method?: 'standalone' | 'npm' | 'unknown';
   /** Error constructor/category when success=false. */
   error_class?: string;
 }
 
 export type AgentRelayToolCallType =
-  | 'agent.create'
-  | 'agent.release'
-  | 'agent.attach'
-  | 'agent.status'
-  | (string & {});
+  'agent.create' | 'agent.release' | 'agent.attach' | 'agent.status' | (string & {});
 
 export type AgentRelayToolCallCategory =
   | 'spawn'
@@ -310,6 +306,8 @@ export interface AgentRelayToolCallEvent {
   tool_category: AgentRelayToolCallCategory;
   /** Transport surface that served the `agent-relay mcp` call. */
   transport: 'stdio' | 'http' | 'unknown' | (string & {});
+  /** Added centrally from cached harness context; not verified vendor identity. */
+  client?: 'cursor' | 'chatgpt' | 'claude' | 'muse' | 'codex' | 'grok' | 'unknown';
   /** True when the tool returned a non-error result. */
   success: boolean;
   /** Wall-clock duration in milliseconds. */
@@ -322,7 +320,7 @@ export interface AgentRelayToolCallEvent {
 // Tier 3: Domain Events (high-signal product flows)
 // =============================================================================
 
-export type WorkflowFileType = 'yaml' | 'ts' | 'py' | 'unknown';
+export type WorkflowFileType = 'yaml' | 'ts' | 'unknown';
 
 /**
  * workflow_run - Emitted when `agent-relay run <file>` finishes (success or failure).
@@ -337,7 +335,7 @@ export interface WorkflowRunEvent {
   is_resume: boolean;
   /** True if --start-from was passed */
   is_start_from: boolean;
-  /** True for .ts/.tsx/.py scripts (as opposed to YAML) */
+  /** True for .ts/.tsx scripts (as opposed to YAML) */
   is_script: boolean;
   /** True if the command completed successfully */
   success: boolean;

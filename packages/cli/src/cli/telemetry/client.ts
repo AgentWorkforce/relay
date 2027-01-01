@@ -2,6 +2,7 @@
  * PostHog telemetry client singleton.
  */
 
+import { telemetryClient, telemetryOs } from './dimensions.js';
 import { PostHog } from 'posthog-node';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -30,8 +31,6 @@ export const MACHINE_ID_ENV = 'AGENT_RELAY_MACHINE_ID';
 
 let client: PostHog | null = null;
 let commonProps: CommonProperties | null = null;
-let distinctId: string | null = null;
-let groups: Record<string, string> | null = null;
 let initialized = false;
 let firstRunDetected = false;
 let identityOverride: CloudIdentity | null | undefined;
@@ -69,17 +68,14 @@ function getFallbackVersion(): string {
   return 'unknown';
 }
 
-function buildCommonProperties(
-  versions: {
-    cliVersion?: string;
-    sdkVersion?: string;
-    brokerVersion?: string;
-    app?: string;
-    surface?: string;
-    orchestratorHarness?: string;
-  },
-  identity: CloudIdentity | null
-): CommonProperties {
+function buildCommonProperties(versions: {
+  cliVersion?: string;
+  sdkVersion?: string;
+  brokerVersion?: string;
+  app?: string;
+  surface?: string;
+  orchestratorHarness?: string;
+}): CommonProperties {
   // The primary version depends on who's emitting: prefer CLI > broker > SDK
   // > fallback. This keeps `agent_relay_version` meaningful for existing
   // dashboards while the typed `cli_version`/`sdk_version`/`broker_version`
@@ -112,11 +108,10 @@ function buildCommonProperties(
     ...(versions.cliVersion ? { cli_version: versions.cliVersion } : {}),
     ...(versions.sdkVersion ? { sdk_version: versions.sdkVersion } : {}),
     ...(versions.brokerVersion ? { broker_version: versions.brokerVersion } : {}),
-    os: process.platform,
+    os: telemetryOs(process.platform),
     os_version: os.release(),
     node_version: process.version.slice(1),
     arch: process.arch,
-    ...identityProperties(identity),
   };
 }
 
@@ -208,8 +203,7 @@ export interface InitTelemetryOptions {
   orchestratorHarness?: string;
   /**
    * Signed-in cloud identity. Defaults to `resolveCloudIdentity()`, which reads
-   * the current
-   * on-disk identity written at `agent-relay cloud login`. Pass `null` to force
+   * the current on-disk identity written at `agent-relay cloud login`. Pass `null` to force
    * anonymous attribution.
    */
   identity?: CloudIdentity | null;
@@ -244,23 +238,7 @@ export function initTelemetry(options: InitTelemetryOptions = {}): void {
   });
 
   identityOverride = options.identity;
-  const identity = options.identity === undefined ? safeResolveCloudIdentity() : options.identity;
-
-  commonProps = buildCommonProperties(
-    {
-      cliVersion: options.cliVersion,
-      sdkVersion: options.sdkVersion,
-      brokerVersion: options.brokerVersion,
-      app: options.app,
-      surface: options.surface,
-      orchestratorHarness: options.orchestratorHarness,
-    },
-    identity
-  );
-
-  syncAuthGeneration(identity?.userId);
-  distinctId = identity?.userId ?? getDistinctId();
-  groups = identityGroups(identity);
+  commonProps = buildCommonProperties(options);
 
   if (firstRunDetected) {
     track('cli_install', {
@@ -275,7 +253,7 @@ export function track<E extends TelemetryEventName>(
   event: E,
   properties?: TelemetryEventMap[E] & Partial<CommonProperties>
 ): void {
-  if (!client || !commonProps || !distinctId) return;
+  if (!client || !commonProps) return;
   if (!isTelemetryEnabled()) {
     clearPendingEvents();
     publishCloudIdentity(null);
@@ -285,25 +263,25 @@ export function track<E extends TelemetryEventName>(
   // capture, never rely on the identity cached at process bootstrap.
   const identity = identityOverride === undefined ? safeResolveCloudIdentity() : identityOverride;
   const anonymousId = syncAuthGeneration(identity?.userId);
-  distinctId = identity?.userId ?? anonymousId;
-  groups = identityGroups(identity);
+  const distinctId = identity?.userId ?? anonymousId;
+  const groups = identityGroups(identity);
   publishCloudIdentity(identity);
-  if (!identity) process.env.AGENT_RELAY_DISTINCT_ID = anonymousId;
+  if (!identity && !process.env.CLOUD_API_ACCESS_TOKEN?.trim())
+    process.env.AGENT_RELAY_DISTINCT_ID = anonymousId;
   const {
     user_id: _user,
     organization_id: _org,
     organization_slug: _slug,
     cloud_workspace_id: _workspace,
     ...base
-  } = commonProps;
-  commonProps = { ...base, ...identityProperties(identity) };
+  } = properties ?? {};
 
   client.capture({
     distinctId,
     event,
     properties: {
       ...commonProps,
-      ...properties,
+      ...base,
       ...identityProperties(identity),
       analytics_contract_version: 2,
       emitter: `relay-${commonProps.app}`,
@@ -316,6 +294,10 @@ export function track<E extends TelemetryEventName>(
           }
         : {}),
       $process_person_profile: Boolean(identity),
+      os: telemetryOs(properties?.os ?? commonProps.os),
+      ...(event === 'agent_relay_tool_call'
+        ? { client: telemetryClient(commonProps.orchestrator_harness) }
+        : {}),
     },
     ...(groups ? { groups } : {}),
   });
@@ -350,8 +332,6 @@ export async function shutdown(): Promise<void> {
   } finally {
     client = null;
     commonProps = null;
-    distinctId = null;
-    groups = null;
     initialized = false;
     identityOverride = undefined;
   }

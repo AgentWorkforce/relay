@@ -1,0 +1,10 @@
+{
+  "number": 1991,
+  "title": "fix(sdk): retain DM classification on generic message readback",
+  "author": "AyobamiH",
+  "mergedAt": "2026-12-31T20:09:31Z",
+  "mergeCommit": "b023ca43c45e433736f97ffe7d822e9fbef79dc7",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

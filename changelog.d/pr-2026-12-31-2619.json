@@ -1,0 +1,10 @@
+{
+  "number": 2619,
+  "title": "fix(core): restore managed Claude Chat MCP startup",
+  "author": "kjgbot",
+  "mergedAt": "2026-12-31T08:25:18Z",
+  "mergeCommit": "fe2050640db5cdc4a86abc6fbab7352a12f41e9f",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

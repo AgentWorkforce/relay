@@ -1,0 +1,10 @@
+{
+  "number": 2435,
+  "title": "fix(sdk): defer forwarding late event sources until reconnect",
+  "author": "DivyamTalwar",
+  "mergedAt": "2026-12-18T10:08:52Z",
+  "mergeCommit": "4b30d2785c6841a0c62349a98d712dac92a59f57",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

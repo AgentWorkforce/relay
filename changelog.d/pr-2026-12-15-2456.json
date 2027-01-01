@@ -1,0 +1,10 @@
+{
+  "number": 2456,
+  "title": "fix(relay-node): Preserve delegated approvals in compact native input",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-15T19:16:39Z",
+  "mergeCommit": "afde8e04b197428ca576213d06983af3f41f1142",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

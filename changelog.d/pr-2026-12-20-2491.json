@@ -1,0 +1,10 @@
+{
+  "number": 2491,
+  "title": "fix(relay-node): keep folders unshared when a failed settings batch rolls back",
+  "author": "replicas-connector[bot]",
+  "mergedAt": "2026-12-20T06:18:05Z",
+  "mergeCommit": "862dd054f79eef72b1d8a5dec8c39332ff13292b",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

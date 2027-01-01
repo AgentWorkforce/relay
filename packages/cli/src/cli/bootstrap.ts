@@ -6,7 +6,6 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 import { Command } from 'commander';
-import { config as dotenvConfig } from 'dotenv';
 
 import { checkForUpdatesInBackground } from '@agent-relay/utils';
 import { redactCredentialValues, recoverStoredCloudIdentity } from '@agent-relay/cloud';
@@ -15,7 +14,7 @@ import {
   MACHINE_ID_ENV,
   ORCHESTRATOR_HARNESS_ENV,
   detectOrchestratorHarness,
-  getDistinctId,
+  syncAuthGeneration,
   createDistinctId,
   initTelemetry,
   isEnabled as isTelemetryEnabled,
@@ -24,18 +23,22 @@ import {
 } from './telemetry/index.js';
 
 import { ensureWebSocketGlobal } from './lib/ensure-websocket.js';
+import { loadLocalEnv } from './lib/local-env.js';
+import { CfAccessConfigError, installCfAccess, redactCfAccess } from './lib/cf-access.js';
 import { assertSupportedNodeVersion } from './lib/node-version.js';
 import { CliExit } from './lib/exit.js';
 import { exitAfterFlush } from './lib/flush-stdio.js';
 import { errorClassName } from './lib/telemetry-helpers.js';
 import { registerSetupCommands } from './commands/setup.js';
-import { registerCoreCommands, registerCoreMaintenance } from './commands/core.js';
-import { registerNodeCommands } from './commands/node.js';
+import { registerCoreMaintenance } from './commands/core.js';
+import { registerNodeCommands, registerRemovedBrokerCommands } from './commands/node.js';
 import { registerStatusCommand } from './commands/status.js';
-import { registerLocalAgentCommands } from './commands/local-agent.js';
 import { registerLocalWorkflowCommands } from './commands/local-workflow.js';
 import { registerCloudCommands } from './commands/cloud.js';
+import { registerDelegatesCommands } from './commands/delegates.js';
+import { registerAuthCommands } from './commands/auth.js';
 import { registerWorkspaceCommands } from './commands/workspace.js';
+import { registerInitCommand } from './commands/init.js';
 import { registerObserverCommands } from './commands/observer.js';
 import { registerAgentCommands } from './commands/agent.js';
 import { registerChannelCommands } from './commands/channel.js';
@@ -45,8 +48,16 @@ import { registerCapabilitiesCommands } from './commands/capabilities.js';
 import { registerFleetCommands } from './commands/fleet.js';
 import { registerSkillsCommands } from './commands/skills.js';
 import { registerProductSurfaceCommands } from './commands/product-surfaces.js';
+import {
+  isHelperVerb,
+  registerDesktopHelperCommands,
+  runDesktopHelper,
+  type HelperVerb,
+} from './commands/desktop-helper.js';
 
-dotenvConfig({ quiet: true });
+// Desktop commands must not inherit overrides from a project's .env file.
+const DESKTOP_HELPER_ENV = { ...process.env };
+loadLocalEnv();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -114,31 +125,7 @@ function resolveProgramName(argv: string[] = process.argv): string {
   return commandName === 'relay' ? 'relay' : 'agent-relay';
 }
 
-/**
- * Read the identity recorded at `agent-relay cloud login` and publish it on
- * `process.env` so the broker, spawned agents, and the relaycast SDK all
- * attribute their telemetry to the same user and org — without any of them
- * needing to know where the identity file lives or how to call cloud.
- *
- * Env wins over the file (a parent process may already have published a
- * different identity), and a missing identity is the normal not-logged-in case.
- */
-function propagateCloudIdentityToChildren(): void {
-  publishCloudIdentity(resolveCloudIdentity());
-}
-
-/**
- * Strip any identity an ancestor process (or the user's shell) already exported.
- *
- * Not publishing is not enough on its own: these vars are inherited, so values
- * set upstream would still reach every child we spawn. `resolveCloudIdentity`
- * explicitly supports env-injected identity, so an inherited value is a real
- * case rather than a hypothetical one.
- *
- * Deleting also makes `process.env` agree with what every consumer already
- * believes when telemetry is off — the broker, the header builder, and
- * `initTelemetry` all treat opted-out as "no identity".
- */
+/** Remove inherited hints before an opted-out process can pass them to children. */
 function clearInheritedIdentity(): void {
   for (const key of [...Object.values(IDENTITY_ENV_KEYS), AGENT_RELAY_DISTINCT_ID_ENV, MACHINE_ID_ENV]) {
     delete process.env[key];
@@ -147,7 +134,7 @@ function clearInheritedIdentity(): void {
 
 /**
  * Export the resolved CLI + SDK versions on the current process env so that
- * any child process we spawn (the Rust broker, etc.)
+ * any child process we spawn (spawned harnesses, etc.)
  * inherits them and can attach them as common telemetry properties without
  * having to re-resolve `package.json`s on its own.
  *
@@ -179,27 +166,13 @@ export function propagateTelemetryContextToChildren(): string {
   // (which bakes no key) forwarded nothing and every hosted event fell back to
   // being keyed on the workspace.
   if (isTelemetryEnabled()) {
-    // Must run before the distinct-id fallback below: a signed-in user id is a
-    // better person key than the machine hash, and children should inherit it.
-    //
-    // Gated with the rest of identity because these vars are inherited by every
-    // child we spawn, including third-party harness CLIs we don't control, and
-    // one of them carries the operator's email. An opted-out user expects their
-    // identity not to be published into those environments at all — not merely
-    // to go unsent.
-    propagateCloudIdentityToChildren();
-
-    if (!process.env[MACHINE_ID_ENV]) {
-      // Always published, signed in or not: the distinct id below becomes the
-      // user id after login, so this is the only thing that keeps the machine
-      // dimension (machines per account, accounts per machine, machines per
-      // workspace) answerable.
-      process.env[MACHINE_ID_ENV] = createDistinctId();
-    }
-    if (!process.env[AGENT_RELAY_DISTINCT_ID_ENV]) {
-      // Signed-in runs are keyed by the cloud user id so CLI, broker, and
-      // relaycast-server events all land on one PostHog person.
-      process.env[AGENT_RELAY_DISTINCT_ID_ENV] = process.env[IDENTITY_ENV_KEYS.userId] || getDistinctId();
+    // Replace stale parent hints even when this CLI has no local PostHog key.
+    const identity = resolveCloudIdentity();
+    publishCloudIdentity(identity);
+    const anonymousId = syncAuthGeneration(identity?.userId);
+    if (!process.env[MACHINE_ID_ENV]) process.env[MACHINE_ID_ENV] = createDistinctId();
+    if (!identity && !process.env.CLOUD_API_ACCESS_TOKEN?.trim()) {
+      process.env[AGENT_RELAY_DISTINCT_ID_ENV] = anonymousId;
     }
   } else {
     clearInheritedIdentity();
@@ -352,7 +325,7 @@ function installExitHooks(): void {
   });
 }
 
-export function createProgram(options: { name?: string } = {}): Command {
+export function createProgram(options: { name?: string; helperEnv?: NodeJS.ProcessEnv } = {}): Command {
   const program = new Command();
 
   // Commander echoes offending tokens verbatim (`error: unknown option
@@ -360,7 +333,7 @@ export function createProgram(options: { name?: string } = {}): Command {
   // live key in stderr, scrollback, and CI logs. Redact at the output
   // boundary; subcommands inherit this via copyInheritedSettings.
   program.configureOutput({
-    writeErr: (str) => process.stderr.write(redactCredentialValues(str)),
+    writeErr: (str) => process.stderr.write(redactCfAccess(redactCredentialValues(str))),
   });
 
   program
@@ -376,12 +349,12 @@ export function createProgram(options: { name?: string } = {}): Command {
   registerNodeCommands(program);
 
   // `local` is a hidden, deprecated alias of `node`. It keeps the pre-rename flat
-  // surface (`local up|run|logs|sync`, `local agent …`) so existing scripts keep
-  // working, and warns once per process on first use.
+  // workflow surface (`local run|logs|sync`) so existing scripts keep working,
+  // and warns once per process on first use. The broker verbs it used to carry
+  // (`local up`, `local agent …`) answer with the removal notice.
   const local = program.command('local', { hidden: true }).description('Deprecated alias of "node"');
-  registerCoreCommands(local);
-  registerLocalAgentCommands(local);
   registerLocalWorkflowCommands(local);
+  registerRemovedBrokerCommands(local);
   local.hook('preAction', () => {
     if (localDeprecationWarned) {
       return;
@@ -397,6 +370,9 @@ export function createProgram(options: { name?: string } = {}): Command {
   registerStatusCommand(program);
   registerSetupCommands(program);
   registerCloudCommands(program);
+  registerDelegatesCommands(program);
+  registerAuthCommands(program);
+  registerInitCommand(program, { cliVersion: VERSION });
   registerWorkspaceCommands(program);
   registerObserverCommands(program);
   registerAgentCommands(program);
@@ -410,6 +386,7 @@ export function createProgram(options: { name?: string } = {}): Command {
   // command tree; nothing about those commands is reimplemented here. Loading
   // is lazy, so this costs an unrelated invocation nothing.
   registerProductSurfaceCommands(program);
+  registerDesktopHelperCommands(program, { env: options.helperEnv ?? DESKTOP_HELPER_ENV });
 
   program
     .command('mcp')
@@ -461,9 +438,43 @@ function collectTopLevelVerbs(program: Command): Set<string> {
   return verbs;
 }
 
-export async function runCli(argv: string[] = process.argv): Promise<Command> {
+function desktopHelperCall(argv: string[]): { name: HelperVerb; args: string[] } | undefined {
+  const parts = argv[2] === '--' ? argv.slice(3) : argv.slice(2);
+  if (isHelperVerb(parts[0])) return { name: parts[0], args: parts.slice(1) };
+  if (parts[0] === 'help' && isHelperVerb(parts[1])) {
+    return { name: parts[1], args: ['--help'] };
+  }
+  return undefined;
+}
+
+export async function runCli(
+  argv: string[] = process.argv,
+  helperEnv: NodeJS.ProcessEnv = DESKTOP_HELPER_ENV
+): Promise<Command> {
   assertSupportedNodeVersion();
   ensureWebSocketGlobal();
+  // Desktop commands use only their installed helper and original environment.
+  // Decide before parent Cloud configuration and telemetry can run.
+  const helperCall = desktopHelperCall(argv);
+  if (helperCall) {
+    const program = createProgram({ name: resolveProgramName(argv), helperEnv });
+    process.exitCode = await runDesktopHelper(helperCall.name, helperCall.args, helperEnv);
+    return program;
+  }
+  // Before anything connects: a half-set Cloudflare Access token stops the
+  // CLI here, as it stops agent-relay-node, instead of failing later. Exit 1
+  // with relay-node's wording, so both clients fail alike (relay-node avoids
+  // 2 because its hook commands share its entry, and Claude Code reads a
+  // hook's exit status 2 as a blocking error).
+  try {
+    installCfAccess();
+  } catch (err) {
+    if (err instanceof CfAccessConfigError) {
+      process.stderr.write(`Agent Relay cannot start: ${err.message}.\n`);
+      return exitAfterFlush(1);
+    }
+    throw err;
+  }
   maybeRunUpdateCheck(VERSION, argv);
   if (!shouldSkipTelemetryInit(argv)) await recoverStoredCloudIdentity();
   const orchestratorHarness = propagateTelemetryContextToChildren();
@@ -479,7 +490,7 @@ export async function runCli(argv: string[] = process.argv): Promise<Command> {
     });
   }
 
-  const program = createProgram({ name: resolveProgramName(argv) });
+  const program = createProgram({ name: resolveProgramName(argv), helperEnv });
   installTelemetryHooks(program);
   installExitHooks();
 

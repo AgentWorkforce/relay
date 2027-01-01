@@ -1,0 +1,10 @@
+{
+  "number": 2417,
+  "title": "Fix macOS VS Code Copilot identity with @microsoft SDK",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-11T21:23:21Z",
+  "mergeCommit": "79a5eef4aec26150fced9545cc52dd912d568933",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

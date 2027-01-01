@@ -4,7 +4,7 @@
  * `cloud-auth.json` holds *credentials*; this module holds the *identity* those
  * credentials resolve to — the user, their email, and their current
  * organization. It is written once at login (and refreshed by
- * `agent-relay cloud whoami`) so that every later CLI/broker/SDK process can
+ * `agent-relay cloud whoami`) so that every later CLI or SDK process can
  * attribute telemetry to a real person and org without spending a round trip.
  *
  * Deliberately separate from `StoredAuth`:
@@ -14,7 +14,7 @@
  *     file containing refresh tokens.
  *
  * Everything here is best-effort. A missing, unreadable, or malformed identity
- * file degrades to "anonymous machine" telemetry — it never fails a command.
+ * file degrades to "anonymous" telemetry — it never fails a command.
  */
 
 import fs from 'node:fs';
@@ -40,7 +40,7 @@ export type CloudIdentity = {
   updatedAt: string;
 };
 
-/** Env vars that carry identity to child processes (broker, spawned agents). */
+/** Env vars that carry identity to child processes. */
 export const IDENTITY_ENV_KEYS = {
   userId: 'AGENT_RELAY_USER_ID',
   email: 'AGENT_RELAY_USER_EMAIL',
@@ -230,6 +230,16 @@ export function resolveCloudIdentity(env: NodeJS.ProcessEnv = process.env): Clou
 }
 
 /**
+ * Read consent without treating malformed values such as "false" as truthy.
+ * @param prefs - Parsed telemetry.json, including legacy objects without an enabled field
+ * @returns Whether the stored preference permits telemetry
+ */
+export function isTelemetryPreferenceEnabled(prefs: unknown): boolean {
+  if (!prefs || typeof prefs !== 'object' || Array.isArray(prefs)) return false;
+  return !('enabled' in prefs) || prefs.enabled === true;
+}
+
+/**
  * Whether this process may send Cloud analytics, using the shared CLI preference file.
  * @param env - Process environment, including opt-out variables and the data directory
  * @returns False for an explicit opt-out or an unreadable preference file
@@ -241,7 +251,7 @@ export function isCloudAnalyticsEnabled(env: NodeJS.ProcessEnv = process.env): b
     const prefs = JSON.parse(
       fs.readFileSync(path.join(path.dirname(identityFilePath(env)), 'telemetry.json'), 'utf8')
     );
-    return prefs.enabled !== false;
+    return isTelemetryPreferenceEnabled(prefs);
   } catch (error) {
     // Only a genuinely absent preference file inherits the default. Corrupt or
     // unreadable consent must not enable Cloud profile repair.
@@ -261,7 +271,11 @@ export function publishCloudIdentity(
   env: NodeJS.ProcessEnv = process.env
 ): void {
   for (const key of [...Object.values(IDENTITY_ENV_KEYS), 'AGENT_RELAY_DISTINCT_ID']) delete env[key];
-  if (!isCloudAnalyticsEnabled(env)) return;
+  if (!isCloudAnalyticsEnabled(env)) {
+    delete env.AGENT_RELAY_MACHINE_ID;
+    return;
+  }
+  if (env.CLOUD_API_ACCESS_TOKEN?.trim()) return;
   Object.assign(env, cloudIdentityEnv(identity));
   if (identity) env.AGENT_RELAY_DISTINCT_ID = identity.userId;
 }

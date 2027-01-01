@@ -102,6 +102,14 @@ describe('telemetry preferences', () => {
     expect(isTelemetryEnabled()).toBe(false);
   });
 
+  it.each(['{"enabled":"false"}', '{"enabled":null}', '[]', 'true'])(
+    'treats invalid stored consent as disabled (%s)',
+    (contents) => {
+      fs.writeFileSync(getPrefsPath(), contents);
+      expect(isTelemetryEnabled()).toBe(false);
+    }
+  );
+
   it('replaces preferences atomically so readers observe the complete previous snapshot', () => {
     savePrefs({ enabled: false, distinctId: 'generation' });
     const write = fs.writeFileSync;

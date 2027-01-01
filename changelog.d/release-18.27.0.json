@@ -1,0 +1,107 @@
+{
+  "version": "18.27.0",
+  "startedAt": "2026-12-30T09:50:40Z",
+  "source": "8916bd3ed6cbda5a0bf87242399131a75b556123",
+  "pullRequests": [
+    {
+      "number": 1848,
+      "title": "fix(cli): show safe cloud failure details",
+      "author": "OmkarBansod02",
+      "mergedAt": "2026-12-29T17:08:42Z",
+      "mergeCommit": "ca13601beae4fd8a042f835c49c670c26129cd82",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2143,
+      "title": "fix(relay-node): stop quadratic process scans on Windows",
+      "author": "tcaselli",
+      "mergedAt": "2026-12-29T16:03:21Z",
+      "mergeCommit": "c1d5c69d60c59946743bf0f4ed5c4424e30cd0b2",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2316,
+      "title": "Gate relay-node source changes with Rust-Oleum",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-29T20:42:28Z",
+      "mergeCommit": "a28c7972bb7058b460e6db7b1bc1736b92a0d5e4",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2426,
+      "title": "fix(connect): poll for approval without waiting for the browser",
+      "author": "DivyamTalwar",
+      "mergedAt": "2026-12-29T17:40:06Z",
+      "mergeCommit": "e3609a53a9f22ee84ddbb699b0f054c50f54273d",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2446,
+      "title": "Restore changelog history and finish the contribution cutover",
+      "author": "AgentRelayBot",
+      "mergedAt": "2026-12-29T16:46:18Z",
+      "mergeCommit": "81a07587659bf872ad29f30ae9863561fe8b0de8",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2545,
+      "title": "fix(deps): upgrade tar to 8 and patch css-what and parse5",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-29T17:58:30Z",
+      "mergeCommit": "9a39a51ebd22046d073e6c1ad2d73c25565ea38e",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2581,
+      "title": "fix(relay-node): ask a hook's own default socket when its pointer is missing",
+      "author": "wilson-swe",
+      "mergedAt": "2026-12-30T03:16:57Z",
+      "mergeCommit": "9cf8daa3501932a748c0decf5ffcfed8be6f76c3",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2590,
+      "title": "feat(relay-node): stream local session states to any tool with `observe`",
+      "author": "barryollama",
+      "mergedAt": "2026-12-29T16:25:19Z",
+      "mergeCommit": "53e9e38122da6e99bdbd7f8c9147a7d806079581",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2599,
+      "title": "fix(relay-node): name Antigravity chats that run the same command at once",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-30T09:24:38Z",
+      "mergeCommit": "a0d979f7245a6029fabc881f59fa109a4dc63339",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2604,
+      "title": "refactor(relay-node): move the session socket tests to their own file",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-30T06:41:49Z",
+      "mergeCommit": "ad175d12944fa9971d1e4e886985f6f8854c7c68",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    }
+  ]
+}

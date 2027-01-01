@@ -1,0 +1,10 @@
+{
+  "number": 2553,
+  "title": "docs(agents): routine work under an owner delegate line is assigned work",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-27T12:21:08Z",
+  "mergeCommit": "47df58218633d4bc99b11ee2c696cb243e9551c9",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

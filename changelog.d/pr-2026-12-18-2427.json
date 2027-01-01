@@ -1,0 +1,10 @@
+{
+  "number": 2427,
+  "title": "fix(cli): check cloud worker startup before reporting a daemon PID",
+  "author": "DivyamTalwar",
+  "mergedAt": "2026-12-18T10:09:19Z",
+  "mergeCommit": "32b00ea6852f98d029489b8046514edfb51771b1",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

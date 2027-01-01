@@ -1,0 +1,10 @@
+{
+  "number": 2426,
+  "title": "fix(connect): poll for approval without waiting for the browser",
+  "author": "DivyamTalwar",
+  "mergedAt": "2026-12-29T17:40:06Z",
+  "mergeCommit": "e3609a53a9f22ee84ddbb699b0f054c50f54273d",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

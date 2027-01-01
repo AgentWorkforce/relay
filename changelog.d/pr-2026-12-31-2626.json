@@ -1,0 +1,10 @@
+{
+  "number": 2626,
+  "title": "fix(relay-node): stop reading every process's environment in Codex host checks",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-31T14:34:49Z",
+  "mergeCommit": "58097c54864f75de12c5d854e241110332148744",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -196,16 +196,23 @@ export async function refreshStoredCloudIdentity(
 
   try {
     if (identityRevision(env) !== revision) return null;
+    const eligible = isCloudAnalyticsEnabled(env) && !env.CLOUD_API_ACCESS_TOKEN?.trim();
+    if (options.refreshCredentials === false && !eligible) return null;
     const init: RequestInit = {
       method: 'GET',
       signal: options.signal ?? AbortSignal.timeout(DEFAULT_REFRESH_TIMEOUT_MS),
-      headers: isCloudAnalyticsEnabled(env) ? { 'X-Agent-Relay-Analytics': 'enabled' } : {},
+      headers: eligible ? { 'X-Agent-Relay-Analytics': 'enabled' } : {},
       ...(options.validateApiUrl ? { redirect: 'error' as const } : {}),
     };
     options.validateApiUrl?.(auth.apiUrl);
     const response =
       options.refreshCredentials === false
-        ? await apiFetch(auth.apiUrl, auth.accessToken, '/api/v1/auth/whoami', init)
+        ? // Bootstrap runs before the CLI replaces inherited telemetry hints.
+          // Send only the credential and consent, never a parent's identity.
+          await fetch(buildApiUrl(auth.apiUrl, '/api/v1/auth/whoami'), {
+            ...init,
+            headers: { ...init.headers, authorization: `Bearer ${auth.accessToken}` },
+          })
         : (
             await authorizedApiFetch(auth, '/api/v1/auth/whoami', init, {
               interactive: false,
@@ -726,9 +733,9 @@ async function completeLogin(
   // or sending its new bearer to whoami. This is the final common boundary for
   // both browser callbacks and device-code grants.
   options.validateApiUrl?.(auth.apiUrl);
-  await clearStoredIdentity();
   await writeStoredAuth(auth);
-  // Record who just logged in so subsequent CLI/broker runs can attribute
+  await clearStoredIdentity();
+  // Record who just logged in so subsequent CLI runs can attribute
   // telemetry to this user and org. Never blocks the login from succeeding.
   const identity = await refreshStoredCloudIdentity(auth, {
     validateApiUrl: options.validateApiUrl,

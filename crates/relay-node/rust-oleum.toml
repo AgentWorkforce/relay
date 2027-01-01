@@ -1,0 +1,163 @@
+# rust-oleum configuration — https://github.com/AgentWorkforce/rust-oleum
+#
+# [targets] are the aspirational limits every metric is reported against.
+# [baseline] grandfathers existing violations at their current ceiling so
+# the gate can be enforced today: new violations, and regressions beyond a
+# grandfathered ceiling, fail CI. So do loose or stale entries: when code
+# improves, `rust-oleum --tighten` shrinks this section in place.
+
+[targets]
+cyclomatic_max = 22
+cognitive_max = 22
+halstead_difficulty_max = 80.0
+file_loc_max = 500
+coverage_min_pct = 100.0
+crap_max = 25.0
+surviving_mutants_max = 0
+dead_code_max = 0
+redundant_code_max = 0
+unsafe_max = 0
+panic_max = 0
+allow_max = 0
+file_allow_max = 0
+
+[sources]
+rust_roots = ["src"]
+
+[baseline]
+
+[baseline.unsafe]
+"src/platform.rs::windows_profile" = 1
+"src/platform/fs.rs::file_index" = 1
+"src/platform/process.rs::new_session" = 1
+"src/platform/process.rs::windows::Job::adopt" = 1
+"src/platform/process.rs::windows::Job::drop" = 1
+"src/platform/process.rs::windows::Job::terminate" = 1
+"src/platform/process.rs::windows::running" = 1
+"src/platform/process.rs::windows::terminate" = 1
+"src/relay/antigravity/proof.rs::windows_folder" = 1
+"src/relay/codex/runner.rs::exited_by" = 3
+"src/relay/codex/runner.rs::write_by" = 2
+"src/relay/daemon.rs::macos_app_core_loaded" = 4
+"src/relay/devin/inbox.rs::monotonic_ms" = 2
+"src/relay/existing_session/muse_open.rs::InheritedDataHome::prepare_for_exec" = 1
+"src/relay/existing_session/muse_open.rs::PendingPrivateDir::drop" = 1
+"src/relay/existing_session/muse_open.rs::PrivateStore::inherited_data_home" = 1
+"src/relay/existing_session/muse_open.rs::PrivateStore::remove_once" = 1
+"src/relay/existing_session/muse_open.rs::SystemCourier::launch" = 7
+"src/relay/existing_session/muse_open.rs::SystemCourier::prepare_private_store" = 1
+"src/relay/existing_session/muse_open.rs::open_private_child" = 2
+"src/relay/existing_session/muse_open.rs::private_child_dir" = 2
+"src/relay/existing_session/muse_open.rs::private_entries" = 5
+"src/relay/existing_session/muse_open.rs::private_name_is" = 2
+"src/relay/existing_session/muse_open.rs::private_path_is" = 4
+"src/relay/existing_session/muse_open.rs::private_stat_at" = 2
+"src/relay/existing_session/muse_open.rs::private_unique_child" = 2
+"src/relay/existing_session/muse_open.rs::remove_private_contents" = 2
+"src/relay/hook_program.rs::windows::Security::drop" = 1
+"src/relay/hook_program.rs::windows::Security::read" = 1
+"src/relay/hook_program.rs::windows::check" = 4
+"src/relay/hook_program.rs::windows::sid_string" = 1
+"src/relay/opencode_existing.rs::connect_unix" = 6
+"src/relay/peer.rs::imp::peer_credentials" = 2
+"src/relay/peer.rs::windows::Owned::drop" = 1
+"src/relay/peer.rs::windows::current_user_sid" = 1
+"src/relay/peer.rs::windows::process_user_sid" = 1
+"src/relay/peer.rs::windows::token_user_sid" = 6
+"src/relay/process.rs::birth_of_proc_fd" = 2
+"src/relay/process.rs::linux_rollout_birth_ns" = 2
+"src/relay/process.rs::macos::SystemProcesses::all_pids" = 2
+"src/relay/process.rs::macos::SystemProcesses::cwd" = 2
+"src/relay/process.rs::macos::SystemProcesses::executable" = 1
+"src/relay/process.rs::macos::SystemProcesses::owns_tcp_listener" = 4
+"src/relay/process.rs::macos::SystemProcesses::process_gone" = 1
+"src/relay/process.rs::macos::bsd_info" = 2
+"src/relay/process.rs::macos::open_vnode" = 2
+"src/relay/process.rs::macos::open_vnodes" = 3
+"src/relay/process.rs::macos::path_of" = 1
+"src/relay/process.rs::macos::procargs" = 2
+"src/relay/process/macos/terminal.rs::path" = 2
+"src/relay/process/macos_signing.rs::own_requirement" = 4
+"src/relay/process/windows.rs::Owned::drop" = 1
+"src/relay/process/windows.rs::Owned::open" = 1
+"src/relay/process/windows.rs::SystemProcesses::all_pids" = 1
+"src/relay/process/windows.rs::SystemProcesses::executable" = 1
+"src/relay/process/windows.rs::SystemProcesses::zombie" = 1
+"src/relay/process/windows.rs::command_line_arguments" = 6
+"src/relay/process/windows.rs::creation_micros_on" = 1
+"src/relay/process/windows.rs::kernel_process_list" = 2
+"src/relay/process/windows.rs::listener_table" = 1
+"src/relay/process/windows.rs::parent_pid" = 2
+"src/relay/process/windows/handles.rs::HandleSnapshot::drop" = 1
+"src/relay/process/windows/handles.rs::HandleWalk::drop" = 1
+"src/relay/process/windows/handles.rs::creation_ns" = 1
+"src/relay/process/windows/handles.rs::final_path" = 1
+"src/relay/process/windows/handles.rs::open_disk_files" = 3
+"src/relay/process/windows/handles.rs::process_handles" = 3
+"src/relay/process/windows/handles.rs::system_handles_of" = 2
+"src/relay/process/windows_signing.rs::signed_by" = 2
+"src/relay/process/windows_signing.rs::signer_organization" = 1
+"src/relay/process/windows_signing.rs::windows_powershell" = 1
+"src/relay/spawn/control/claims/storage.rs::platform::open_at" = 2
+"src/relay/spawn/control/claims/storage.rs::platform::open_directory" = 2
+"src/relay/spawn/control/claims/storage.rs::platform::persist_in" = 2
+"src/relay/spawn/resources.rs::load_average" = 1
+"src/relay/spawn/resources.rs::sysctl_u64" = 1
+"src/relay/transport/windows.rs::Security::create" = 1
+"src/relay/transport/windows.rs::Security::current_user_only" = 1
+"src/relay/transport/windows.rs::Security::drop" = 1
+"src/relay/transport/windows.rs::client_of" = 1
+"src/relay/transport/windows.rs::server_of" = 1
+
+[baseline.panic]
+"src/relay/contract/codegen.rs::Contract::collect" = 1
+"src/relay/contract/codegen.rs::Contract::swift" = 1
+"src/relay/daemon/plugins.rs::Plugins::extension_method_names" = 1
+"src/relay/delegation/test_support.rs::Signer::new" = 2
+"src/relay/delegation/test_support.rs::Signer::sign_with" = 2
+"src/relay/devin/pending/policy_worker.rs::ClaimWorker::finish" = 3
+"src/relay/devin/pending/policy_worker.rs::ClaimWorker::spawn" = 2
+"src/relay/devin/pending/policy_worker.rs::assert_drop_before_boundary_does_not_panic" = 8
+"src/relay/harness.rs::Registry::builtin" = 1
+"src/relay/state.rs::Hub::publish" = 1
+"src/relay/state.rs::Hub::resync" = 1
+"src/relay/store.rs::Store::encode" = 1
+"src/relay/store.rs::Store::trim_injected_history" = 1
+"src/relay/store.rs::random_uuid" = 1
+"src/relay/websocket_tls.rs::client_builder" = 1
+
+[baseline.allow]
+"src/relay/codex/app_server/watch.rs::arm_answer" = 1
+"src/relay/codex/app_server/watch.rs::take_answer" = 1
+
+[baseline.pub_wrapper]
+"src/relay/codex/router.rs::CodexRouter::new" = 1
+"src/relay/codex/router.rs::SystemCodexRoutes::new" = 1
+"src/relay/daemon.rs::Core::new" = 1
+"src/relay/daemon.rs::Core::with_plugins" = 1
+"src/relay/daemon.rs::run" = 1
+"src/relay/existing_session/coordinator.rs::Coordinator::new" = 1
+"src/relay/existing_session/grok.rs::GrokAdapter::new" = 2
+"src/relay/harness.rs::HarnessContext::system" = 1
+"src/relay/harness.rs::Registry::new" = 1
+"src/relay/harness/extension.rs::Extension::new" = 1
+"src/relay/local.rs::LocalInjector::new" = 1
+"src/relay/local/session_directory.rs::LocalSessions::new" = 1
+"src/relay/local_methods.rs::call" = 1
+"src/relay/local_methods.rs::call_from" = 1
+"src/relay/local_methods.rs::sessions_list" = 1
+"src/relay/local_methods.rs::watch" = 1
+"src/relay/methods.rs::call" = 1
+"src/relay/openclaw/relay_tools.rs::RelayTools::system" = 1
+"src/relay/outbound.rs::Outbound::new" = 2
+"src/relay/outbound.rs::Outbound::with_clock" = 2
+"src/relay/outbound.rs::RelaySocket::start" = 1
+"src/relay/push.rs::PushContext::new" = 1
+"src/relay/server.rs::call" = 1
+"src/relay/server.rs::call_from" = 1
+"src/relay/session_titles.rs::set_native_title_if_current" = 1
+"src/relay/setup.rs::Setup::new" = 2
+"src/relay/spawn/handover.rs::call" = 1
+"src/relay/store/archives.rs::Store::complete_archived_keys" = 1
+"src/relay/test_account.rs::TestAccount::into_plugin" = 1
+"src/relay/websocket_tls.rs::client_config" = 1

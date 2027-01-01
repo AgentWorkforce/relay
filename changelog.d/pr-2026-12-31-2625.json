@@ -1,0 +1,10 @@
+{
+  "number": 2625,
+  "title": "test(relay-node): scope codex_stop escalation-off counter to its own turn",
+  "author": "Rythamo8055",
+  "mergedAt": "2026-12-31T14:37:32Z",
+  "mergeCommit": "6d61feec2f674f4c4a2dcacb3fea09fd5df03912",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

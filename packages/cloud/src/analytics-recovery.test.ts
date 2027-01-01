@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { recoverStoredCloudIdentity, refreshStoredCloudIdentity } from './auth.js';
+import { buildAgentRelayTelemetryHeaders } from './telemetry-headers.js';
 import { AUTH_FILE_PATH, DEFAULT_REFRESH_TIMEOUT_MS } from './types.js';
 import { clearStoredIdentity, readStoredIdentity, writeStoredIdentity } from './identity.js';
 
@@ -47,12 +48,18 @@ afterEach(() => {
 
 describe('Cloud-owned analytics profile repair', () => {
   it('requests eligible repair through authenticated whoami without submitting profile PII', async () => {
+    vi.stubEnv('AGENT_RELAY_TELEMETRY_DISABLED', '');
+    vi.stubEnv('DO_NOT_TRACK', '');
+    vi.stubEnv('AGENT_RELAY_USER_ID', 'stale');
+    vi.stubEnv('AGENT_RELAY_DISTINCT_ID', 'stale');
     await recoverStoredCloudIdentity(env);
     expect(request).toHaveBeenCalledTimes(1);
     const [url, init] = request.mock.calls[0];
     expect(String(url)).toBe('https://example.test/api/v1/auth/whoami');
     expect(new Headers(init.headers).get('X-Agent-Relay-Analytics')).toBe('enabled');
     expect(new Headers(init.headers).get('authorization')).toBe('Bearer synthetic-access');
+    expect(new Headers(init.headers).has('X-Agent-Relay-User-Id')).toBe(false);
+    expect(new Headers(init.headers).has('X-Agent-Relay-Distinct-Id')).toBe(false);
     expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(init.body).toBeUndefined();
     expect(await readStoredIdentity(env)).toMatchObject({ userId: 'usr_A' });
@@ -84,6 +91,13 @@ describe('Cloud-owned analytics profile repair', () => {
       expect(new Headers(request.mock.calls[0][1].headers).has('X-Agent-Relay-Analytics')).toBe(false);
     }
   );
+
+  it('drops stale Cloud headers when another process opts out on disk', () => {
+    env.AGENT_RELAY_USER_ID = 'usr_A';
+    expect(buildAgentRelayTelemetryHeaders(env)['X-Agent-Relay-User-Id']).toBe('usr_A');
+    fs.writeFileSync(path.join(dataDir, 'telemetry.json'), '{"enabled":false}');
+    expect(buildAgentRelayTelemetryHeaders(env)).toEqual({});
+  });
 
   it('does not resurrect a signed-out identity when an earlier whoami finishes late', async () => {
     let release!: (response: Response) => void;
@@ -176,13 +190,16 @@ describe('Cloud-owned analytics profile repair', () => {
     expect(timeout).toHaveBeenCalledWith(DEFAULT_REFRESH_TIMEOUT_MS);
     expect(timeout).not.toHaveBeenCalledWith(2_000);
   });
-  it('does not repair or send profile consent when preferences are malformed', async () => {
-    fs.writeFileSync(path.join(dataDir, 'telemetry.json'), '{"enabled":fal');
-    await recoverStoredCloudIdentity(env);
-    expect(request).not.toHaveBeenCalled();
-    await refreshStoredCloudIdentity(auth, { env });
-    expect(new Headers(request.mock.calls[0][1].headers).has('X-Agent-Relay-Analytics')).toBe(false);
-  });
+  it.each(['{"enabled":fal', '{"enabled":"false"}', '{"enabled":null}', '[]'])(
+    'skips repair and consent for malformed preferences (%s)',
+    async (contents) => {
+      fs.writeFileSync(path.join(dataDir, 'telemetry.json'), contents);
+      await recoverStoredCloudIdentity(env);
+      expect(request).not.toHaveBeenCalled();
+      await refreshStoredCloudIdentity(auth, { env });
+      expect(new Headers(request.mock.calls[0][1].headers).has('X-Agent-Relay-Analytics')).toBe(false);
+    }
+  );
 
   it.each(['logout', 'account switch'])(
     'never refreshes old credentials after a delayed repair 401 and %s',

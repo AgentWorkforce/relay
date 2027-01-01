@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { isTelemetryPreferenceEnabled } from '@agent-relay/cloud/identity';
 
 export interface TelemetryPrefs {
   /** Whether telemetry is enabled (default: true) */
@@ -24,7 +25,8 @@ export interface TelemetryPrefs {
 type StoredTelemetryPrefs = Partial<TelemetryPrefs> & { anonymousId?: string };
 
 export function getPrefsPath(): string {
-  const configDir = process.env.AGENT_RELAY_DATA_DIR || path.join(os.homedir(), '.agentworkforce/relay');
+  const configDir =
+    process.env.AGENT_RELAY_DATA_DIR?.trim() || path.join(os.homedir(), '.agentworkforce/relay');
   return path.join(configDir, 'telemetry.json');
 }
 
@@ -32,38 +34,37 @@ export function loadPrefs(): TelemetryPrefs {
   const prefsPath = getPrefsPath();
 
   try {
-    if (fs.existsSync(prefsPath)) {
-      const content = fs.readFileSync(prefsPath, 'utf-8');
-      const prefs = JSON.parse(content) as StoredTelemetryPrefs;
-      const distinctId = prefs.distinctId ?? prefs.anonymousId ?? randomUUID();
-      const normalized: TelemetryPrefs = {
-        enabled: prefs.enabled ?? true,
-        notifiedAt: prefs.notifiedAt,
-        distinctId,
-        authGeneration: prefs.authGeneration ?? randomUUID(),
-        ...(prefs.authUserId ? { authUserId: prefs.authUserId } : {}),
-      };
+    const content = fs.readFileSync(prefsPath, 'utf-8');
+    const prefs = JSON.parse(content) as StoredTelemetryPrefs;
+    const distinctId = prefs.distinctId ?? prefs.anonymousId ?? randomUUID();
+    const normalized: TelemetryPrefs = {
+      enabled: isTelemetryPreferenceEnabled(prefs),
+      notifiedAt: prefs.notifiedAt,
+      distinctId,
+      authGeneration: prefs.authGeneration ?? randomUUID(),
+      ...(prefs.authUserId ? { authUserId: prefs.authUserId } : {}),
+    };
 
-      if (
-        prefs.distinctId !== distinctId ||
-        prefs.anonymousId !== undefined ||
-        !prefs.authGeneration ||
-        prefs.identifiedFingerprint
-      ) {
-        savePrefs(normalized);
-      }
-
-      return normalized;
+    if (
+      prefs.distinctId !== distinctId ||
+      prefs.anonymousId !== undefined ||
+      !prefs.authGeneration ||
+      prefs.identifiedFingerprint
+    ) {
+      savePrefs(normalized);
     }
-  } catch {
+
+    return normalized;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      const prefs = { enabled: true, distinctId: randomUUID(), authGeneration: randomUUID() };
+      savePrefs(prefs);
+      return prefs;
+    }
     // An unreadable existing preference file may contain an opt-out. Never
     // replace it with enabled defaults, even if another writer repairs it.
     return { enabled: false, distinctId: randomUUID(), authGeneration: randomUUID() };
   }
-
-  const prefs = { enabled: true, distinctId: randomUUID(), authGeneration: randomUUID() };
-  savePrefs(prefs);
-  return prefs;
 }
 
 export function savePrefs(prefs: TelemetryPrefs): void {

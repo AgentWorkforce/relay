@@ -22,6 +22,7 @@ export {
   markNotified,
   loadPrefs,
   savePrefs,
+  syncAuthGeneration,
   getPrefsPath,
   isDisabledByEnv,
   type TelemetryPrefs,

@@ -1,0 +1,10 @@
+{
+  "number": 2432,
+  "title": "fix(sdk): bound observer backfill reads through the JSON body",
+  "author": "DivyamTalwar",
+  "mergedAt": "2026-12-18T14:41:39Z",
+  "mergeCommit": "9b2e301ed1faeea9ce4077777afdf9af3554ad20",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

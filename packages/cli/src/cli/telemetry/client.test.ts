@@ -51,6 +51,7 @@ describe('telemetry client events', () => {
     dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-telemetry-client-'));
     vi.stubEnv('AGENT_RELAY_DATA_DIR', dataDir);
     vi.stubEnv('POSTHOG_API_KEY', 'test-key');
+    vi.stubEnv('CLOUD_API_ACCESS_TOKEN', '');
     vi.stubEnv('AGENT_RELAY_POSTHOG_KEY', '');
     vi.stubEnv('POSTHOG_HOST', '');
     vi.stubEnv('AGENT_RELAY_TELEMETRY_DISABLED', '');
@@ -74,6 +75,44 @@ describe('telemetry client events', () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['claude-code', 'claude'],
+    ['codex', 'codex'],
+    ['private/harness', 'unknown'],
+  ])('emits bounded stdio client for %s without additional detection', (harness, client) => {
+    initTelemetry({ cliVersion: '1.2.3', orchestratorHarness: harness });
+    posthogMocks.capture.mockClear();
+    track('agent_relay_tool_call', {
+      tool_name: 'send_dm',
+      tool_type: 'message.dm',
+      tool_category: 'message',
+      transport: 'stdio',
+      success: true,
+      duration_ms: 1,
+      os: 'darwin',
+    });
+    const call = posthogMocks.capture.mock.calls.at(-1)![0];
+    expect(call.properties).toMatchObject({ client, os: 'macos', transport: 'stdio' });
+  });
+
+  it('normalizes OS on auth and command captures, including per-event overrides', () => {
+    initTelemetry({ cliVersion: '1.2.3' });
+    posthogMocks.capture.mockClear();
+    track('cli_command_run', { command_name: 'cloud', flags: [], os: 'win32' });
+    expect(posthogMocks.capture.mock.calls.at(-1)![0].properties.os).toBe('windows');
+    track('cli_cloud_auth_command', {
+      action: 'login',
+      success: true,
+      duration_ms: 1,
+      os: 'darwin',
+      ...{ client: 'relay-cli' },
+    });
+    expect(posthogMocks.capture.mock.calls.at(-1)![0].properties).toMatchObject({
+      os: 'macos',
+      client: 'relay-cli',
+    });
   });
 
   it('tracks cli_install on first telemetry initialization only', async () => {
@@ -216,7 +255,9 @@ describe('telemetry client events', () => {
       expect(switched.properties.organization_id).toBeUndefined();
       expect(process.env.AGENT_RELAY_ORG_ID).toBeUndefined();
       await clearStoredIdentity();
-      track('cli_command_run', { command_name: 'logout' });
+      track('cli_command_run', { command_name: 'logout', user_id: 'stale', organization_id: 'stale' });
+      expect(posthogMocks.capture.mock.calls.at(-1)![0].properties.user_id).toBeUndefined();
+      expect(posthogMocks.capture.mock.calls.at(-1)![0].properties.organization_id).toBeUndefined();
       const anonymousB = posthogMocks.capture.mock.calls.at(-1)![0].distinctId;
       expect(anonymousB).not.toBe(anonymousA);
       expect(process.env.AGENT_RELAY_USER_ID).toBeUndefined();
@@ -239,12 +280,14 @@ describe('telemetry client events', () => {
       initTelemetry({ showNotice: false });
       track('cli_command_run', { command_name: 'up' });
       const captures = posthogMocks.capture.mock.calls.length;
+      vi.stubEnv('AGENT_RELAY_MACHINE_ID', 'old-machine');
       disableTelemetry();
       track('cli_command_run', { command_name: 'status' });
       expect(posthogMocks.capture).toHaveBeenCalledTimes(captures);
       expect(posthogMocks.setPersistedProperty).toHaveBeenCalledWith('queue', []);
       expect(process.env.AGENT_RELAY_USER_ID).toBeUndefined();
       expect(process.env.AGENT_RELAY_USER_EMAIL).toBeUndefined();
+      expect(process.env.AGENT_RELAY_MACHINE_ID).toBeUndefined();
     });
 
     it('does not credit the local account when env-backed credentials select another session', async () => {

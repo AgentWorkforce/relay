@@ -274,6 +274,30 @@ describe('SURFACE_PACKAGES', () => {
     }
   });
 
+  it('installs the Relay packages Flows imports, on a major Flows accepts', () => {
+    const flows = JSON.parse(
+      readFileSync(new URL('../package.json', import.meta.resolve('@relayflows/sdk/relay-cli')), 'utf8')
+    ) as { peerDependencies: Record<string, string> };
+    const companions = SURFACE_PACKAGES['@relayflows/sdk/relay-cli']!.companions ?? [];
+    expect(companions.map(({ name }) => name).sort()).toEqual(Object.keys(flows.peerDependencies).sort());
+    const parts = (version: string) => version.split('.').map(Number) as [number, number, number];
+    const atLeast = (version: string, floor: string) => {
+      const [a, b] = [parts(version), parts(floor)];
+      const at = a.findIndex((part, index) => part !== b[index]);
+      return at === -1 || a[at]! > b[at]!;
+    };
+    for (const { name, range } of companions) {
+      const floor = /^\^(\d+\.\d+\.\d+)$/.exec(range)![1]!;
+      const [, minimum, major] = /^>=(\d+\.\d+\.\d+) <(\d+)$/.exec(flows.peerDependencies[name]!)!;
+      const cli = manifest.dependencies[name]!;
+      expect(atLeast(floor, minimum!), `${name}@${range} is older than Flows accepts`).toBe(true);
+      expect(parts(floor)[0], `${name}@${range} is newer than Flows accepts`).toBeLessThan(Number(major));
+      expect(atLeast(cli, floor) && parts(cli)[0] === parts(floor)[0], `${name} differs from this CLI`).toBe(
+        true
+      );
+    }
+  });
+
   it('names the package the specifier belongs to', () => {
     for (const [specifier, pkg] of Object.entries(SURFACE_PACKAGES)) {
       expect(specifier.startsWith(`${pkg.name}/`)).toBe(true);
@@ -286,6 +310,7 @@ describe('importProductSurface', () => {
   function fallbackDeps(overrides: Partial<Parameters<typeof importProductSurface>[1]> = {}) {
     return {
       isStandalone: () => false,
+      importSpecifier: vi.fn(async () => ({ createRelayCliSurface: () => fakeSurface() })),
       provision: vi.fn(async () => '/unused'),
       importFromStore: vi.fn(async () => ({ createRelayCliSurface: () => fakeSurface() })),
       ...overrides,
@@ -298,11 +323,11 @@ describe('importProductSurface', () => {
     });
   }
 
-  it('returns the resolved module without provisioning anything', async () => {
+  it('returns the resolved module without provisioning in the npm distribution', async () => {
     // The npm distribution's only path. Nothing may be installed, created, or
     // even checked for when the specifier resolves.
     const module = { createRelayCliSurface: () => fakeSurface() };
-    const deps = fallbackDeps({ isStandalone: () => true, importSpecifier: async () => module });
+    const deps = fallbackDeps({ isStandalone: () => false, importSpecifier: async () => module });
 
     await expect(importProductSurface('@relayfile/sdk/relay-cli', deps)).resolves.toBe(module);
     expect(deps.provision).not.toHaveBeenCalled();
@@ -313,9 +338,9 @@ describe('importProductSurface', () => {
     const stored = { createRelayCliSurface: () => fakeSurface() };
     const deps = fallbackDeps({
       isStandalone: () => true,
-      importSpecifier: async () => {
+      importSpecifier: vi.fn(async () => {
         throw notFound('@relayfile/sdk');
-      },
+      }),
       provision: vi.fn(async () => '/store/relayfile-sdk-0.10.64-abcd1234'),
       importFromStore: vi.fn(async () => stored),
     });
@@ -326,6 +351,7 @@ describe('importProductSurface', () => {
       '/store/relayfile-sdk-0.10.64-abcd1234',
       '@relayfile/sdk/relay-cli'
     );
+    expect(deps.importSpecifier).not.toHaveBeenCalled();
   });
 
   it('leaves the npm distribution alone when the import fails there', async () => {
@@ -359,19 +385,18 @@ describe('importProductSurface', () => {
     expect(deps.provision).not.toHaveBeenCalled();
   });
 
-  it('does not provision when the package resolved and then threw', async () => {
-    // The package is present; a second copy of it would throw identically, and
-    // installing one would hide the error that actually needs reading.
+  it('does not mask an error from the installed package', async () => {
     const error = new Error('surface module threw while evaluating');
     const deps = fallbackDeps({
       isStandalone: () => true,
-      importSpecifier: async () => {
+      importFromStore: async () => {
         throw error;
       },
     });
 
     await expect(importProductSurface('@relayfile/sdk/relay-cli', deps)).rejects.toBe(error);
-    expect(deps.provision).not.toHaveBeenCalled();
+    expect(deps.provision).toHaveBeenCalled();
+    expect(deps.importSpecifier).not.toHaveBeenCalled();
   });
 
   it('still resolves a specifier outside the table', async () => {
@@ -481,10 +506,10 @@ describe('process stderr redaction', () => {
     // would otherwise leak the secret, because it writes through the injected
     // sink and so bypasses commander's own redaction.
     const output = await runWithRealIo((io) => {
-      io.stderr('error: unknown option --api-key=rk_live_0123456789abcdef\n');
+      io.stderr('error: unknown option --api-key=rk_live_fixture_key_abcdef\n');
     });
 
-    expect(output).not.toContain('rk_live_0123456789abcdef');
+    expect(output).not.toContain('rk_live_fixture_key_abcdef');
     expect(output).toContain('rk_live_…cdef');
   });
 

@@ -1,0 +1,10 @@
+{
+  "number": 2498,
+  "title": "fix(core): offer and admit spawns for a usable alternate Codex home",
+  "author": "replicas-connector[bot]",
+  "mergedAt": "2026-12-20T18:42:45Z",
+  "mergeCommit": "caf5252a1431ca8acd8534db32aab2c8338816a9",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
