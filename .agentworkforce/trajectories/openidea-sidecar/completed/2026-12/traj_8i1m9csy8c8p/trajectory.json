@@ -46,12 +46,33 @@
     "approach": "Reuse the filtered Codex session scan across host choices, keep caller evidence distinct from lock evidence, and test profile isolation, ownership changes and unrelated process reads.",
     "confidence": 0.9
   },
-  "commits": [],
-  "filesChanged": [],
+  "commits": [
+    "1415b7be852bdf4e544cbf17227a9ef99f60df6c",
+    "10611805d24364210113d71d84c10e8af2d61c34",
+    "15507ef8ebcdf81bfa7f0146205b556ab2e21902",
+    "6d21fb34f7ada7e614267123899a8fcc322a87f1"
+  ],
+  "filesChanged": [
+    ".agentworkforce/trajectories/openidea-sidecar/completed/2026-12/traj_8i1m9csy8c8p/summary.md",
+    ".agentworkforce/trajectories/openidea-sidecar/completed/2026-12/traj_8i1m9csy8c8p/trajectory.json",
+    ".github/workflows/relay-node-ci.yml",
+    "crates/relay-node/src/relay/codex.rs",
+    "crates/relay-node/src/relay/codex/processes.rs",
+    "crates/relay-node/src/relay/codex/processes/hosts.rs",
+    "crates/relay-node/src/relay/codex/processes/openidea.rs",
+    "crates/relay-node/src/relay/codex/router.rs",
+    "crates/relay-node/src/relay/codex/router/system.rs",
+    "crates/relay-node/src/relay/codex/router/tests/openidea.rs",
+    "crates/relay-node/src/relay/local/codex_homes.rs",
+    "crates/relay-node/src/relay/local/codex_homes/discovery.rs",
+    "crates/relay-node/src/relay/local/directory_trait/caller_lookup.rs",
+    "crates/relay-node/src/relay/local/directory_trait/provider_hooks.rs",
+    "crates/relay-node/src/relay/local/tests/codex_homes.rs"
+  ],
   "projectId": "openidea-sidecar",
   "tags": [],
   "_trace": {
     "startRef": "d901639cfba23c5a705e7b69ed03a02c74847ffd",
-    "endRef": "d901639cfba23c5a705e7b69ed03a02c74847ffd"
+    "endRef": "6d21fb34f7ada7e614267123899a8fcc322a87f1"
   }
 }
