@@ -75,7 +75,7 @@ fn spawn_push_channel(
 ) {
     let (signals, watch) = mpsc::unbounded_channel();
     let context = PushContext::new(
-        crate::VERSION.into(),
+        crate::version().into(),
         "cloud".into(),
         PushTiming::default(),
         signals,

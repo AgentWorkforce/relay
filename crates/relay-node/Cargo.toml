@@ -1,7 +1,8 @@
 [package]
 name = "agent-relay-node"
-# Internal crate only; build.rs stamps the release (AGENT_RELAY_PROBE_VERSION)
-# or a development version derived from this number and the Git revision.
+# Internal crate only. The library carries no version of its own: an
+# executable stamps the release (AGENT_RELAY_PROBE_VERSION) or development
+# version at start-up, from build-info/ (src/build_info.rs).
 version = "0.1.0"
 publish = false
 edition = "2021"
@@ -38,7 +39,11 @@ required-features = ["production-binaries"]
 default = ["production-binaries", "relay-cli"]
 # Every production executable here is the core relay ships, so it always
 # has `relay-cli`, however the build picks its features.
-production-binaries = ["relay-cli"]
+# The executables stamp the library with the build's version, from the one
+# crate rebuilt per version. A crate that embeds the library alone leaves
+# this off and stamps its own, so the library's build output is reused across
+# versions.
+production-binaries = ["relay-cli", "dep:agent-relay-build-info"]
 # The core as the `agent-relay` CLI runs it: the CLI's workspace selection
 # (environment keys, project pins, `workspaces.json`) and origin bindings,
 # armadillo's `ar_ws_`/`ar_ag_` keys, and fleet brokers. A build without it
@@ -49,6 +54,7 @@ relay-cli = []
 [workspace]
 
 [dependencies]
+agent-relay-build-info = { path = "build-info", optional = true }
 # Safe PTY ownership and shutdown signals for native Muse spawning.
 portable-pty = "=0.8.1"
 anyhow = "1"
@@ -133,4 +139,6 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 # End of the core's Windows platform shims.
 
 [dev-dependencies]
+# Tests compare what the executables report with the stamp itself.
+agent-relay-build-info = { path = "build-info" }
 tokio = { version = "1", features = ["test-util"] }

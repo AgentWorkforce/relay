@@ -1,0 +1,12 @@
+[package]
+name = "agent-relay-build-info"
+# Internal crate only. A development build's version is derived from this
+# number (kept equal to agent-relay-node's) and the Git revision.
+version = "0.1.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+description = "The stamped version and Git revision of an Agent Relay build"
+
+[lib]
+name = "agent_relay_build_info"

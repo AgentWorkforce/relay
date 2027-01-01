@@ -1,7 +1,7 @@
-#[path = "../build_version.rs"]
-mod build_version;
+//! The stamp an executable reports (`build-info/`), and the library's own
+//! identity, which only an executable sets.
 
-use agent_relay_node::{BUILD_REVISION, VERSION};
+use agent_relay_build_info::{self as build_version, BUILD_REVISION, VERSION};
 
 #[test]
 fn build_identity_is_a_stamped_release_or_git_development_build() {
@@ -52,4 +52,19 @@ fn development_identity_discards_release_suffixes() {
             "release heading: {release}"
         );
     }
+}
+
+/// The library is compiled without a version, so its build output is reused
+/// from one version to the next: only an executable's stamp sets one.
+#[test]
+fn the_library_reports_only_what_an_executable_stamps() {
+    use agent_relay_node::build_info::{self, BuildInfo, UNSTAMPED};
+    let stamped = BuildInfo {
+        version: VERSION,
+        revision: BUILD_REVISION,
+    };
+    assert_ne!(stamped, UNSTAMPED);
+    assert_eq!(build_info::stamp(stamped), Ok(()));
+    assert_eq!(agent_relay_node::version(), VERSION);
+    assert_eq!(agent_relay_node::build_revision(), BUILD_REVISION);
 }

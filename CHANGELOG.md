@@ -5,7 +5,21 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Minor]
+## [Unreleased]
+
+## [18.28.1] - 2027-01-01
+
+### Changed
+
+- perf(relay-node): reuse the core library&#39;s build output across release versions (#2624, willwashburn, 2027-01-01)
+- perf(relay-node): recheck a sealed Antigravity bundle without opening its folders (#2643, willwashburn, 2027-01-01)
+
+### Fixed
+
+- fix(cli): accept every listed type in MCP action tool inputs (#2560, zuraiz-anjum, 2027-01-01)
+- fix(relay-node): 识别 OpenIDEA 的 Codex app-server 会话 (#2163, yumengjh, 2027-01-01)
+
+## [18.28.0] - 2026-12-31
 
 ### Added
 
@@ -15,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- test(relay-node): wait for the delivery journal in the failed-delivery approval test (#2221, graphide-review&#91;bot&#93;, 2026-12-31)
 - test(sdk): run SDK tests in root vitest suite (#1509) (#2598, hallzyx, 2026-12-31)
 - test(relay-node): catch a send that does not wake the Connect inbox (#2608, khaliqgant, 2026-12-31)
 - test(relay-node): cover verified native send rechecks (#2613, saswattulo, 2026-12-31)
@@ -26,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(sdk): retain DM classification on generic message readback (#1991, AyobamiH, 2026-12-31)
 - fix(relay-node): preserve retry backoff count across channel batch failures (#2453, crubn, 2026-12-31)
 - fix(relay-node): prevent integer overflow panic in OpenCode chunked HTTP parser (#2452, crubn, 2026-12-31)
 - fix(relay-node): retain pending Gate cleanups when a retry pass is cancelled (#2617, N-NeelPatel, 2026-12-31)
