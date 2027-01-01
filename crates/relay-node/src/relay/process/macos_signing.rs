@@ -402,8 +402,14 @@ fn walk(bundle: &Path, unsettled_seconds: i64) -> Option<Sealed> {
 /// settles.
 struct BundleCache {
     verdicts: super::signature_cache::Cache<Seal>,
-    walks: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Sealed>>>,
+    walks: std::sync::Mutex<std::collections::HashMap<PathBuf, Kept>>,
     unsettled_seconds: i64,
+}
+
+/// One bundle's last walk, and when its seal was last given.
+struct Kept {
+    sealed: std::sync::Arc<Sealed>,
+    used: std::time::Instant,
 }
 
 impl Default for BundleCache {
@@ -429,8 +435,11 @@ impl BundleCache {
 
     fn seal(&self, bundle: &Path) -> Option<Seal> {
         let walks = || self.walks.lock().unwrap_or_else(|p| p.into_inner());
-        let last = walks().get(bundle).cloned();
+        let last = walks().get(bundle).map(|kept| kept.sealed.clone());
         if let Some(last) = last.filter(|last| last.holds()) {
+            if let Some(kept) = walks().get_mut(bundle) {
+                kept.used = std::time::Instant::now();
+            }
             return Some(last.seal);
         }
         let sealed = walk(bundle, self.unsettled_seconds);
@@ -438,10 +447,17 @@ impl BundleCache {
         let mut walks = walks();
         walks.remove(bundle);
         if let Some(sealed) = sealed.filter(|sealed| sealed.settled) {
+            // Room is made by the one walk used longest ago, so a bundle
+            // seen once does not cost the ones in use their walks.
             if walks.len() >= KEPT_WALKS {
-                walks.clear();
+                let oldest = walks.iter().min_by_key(|(_, kept)| kept.used);
+                if let Some(oldest) = oldest.map(|(path, _)| path.clone()) {
+                    walks.remove(&oldest);
+                }
             }
-            walks.insert(bundle.to_path_buf(), sealed.into());
+            let used = std::time::Instant::now();
+            let sealed = sealed.into();
+            walks.insert(bundle.to_path_buf(), Kept { sealed, used });
         }
         seal
     }
@@ -633,7 +649,7 @@ mod tests {
             change();
             let kept = cache.seal(&bundle).unwrap();
             assert!(Some(kept) == seal(&bundle));
-            assert!(cache.walks.lock().unwrap()[&bundle].holds());
+            assert!(cache.walks.lock().unwrap()[&bundle].sealed.holds());
             seals.push(kept);
         }
         // Only the read left the seal as it was.
@@ -672,19 +688,27 @@ mod tests {
     }
 
     #[test]
-    fn only_a_few_bundles_walks_are_kept() {
+    fn a_new_bundle_takes_the_place_of_the_walk_used_longest_ago_alone() {
         let cache = settled_cache();
+        let kept = |bundle: &Path| cache.walks.lock().unwrap().contains_key(bundle);
         let bundles: Vec<_> = (0..KEPT_WALKS + 2).map(|_| fixture_bundle()).collect();
-        for (_temp, bundle) in &bundles {
+        let paths: Vec<_> = bundles.iter().map(|(_, bundle)| bundle.as_path()).collect();
+        for bundle in &paths[..KEPT_WALKS] {
             cache.seal(bundle).unwrap();
-            assert!(cache.walks.lock().unwrap().contains_key(bundle));
-            assert!(cache.walks.lock().unwrap().len() <= KEPT_WALKS);
         }
+        // The first is used again, so the second is now the one used longest
+        // ago, and then the third.
+        cache.seal(paths[0]).unwrap();
+        for (index, bundle) in paths[KEPT_WALKS..].iter().enumerate() {
+            cache.seal(bundle).unwrap();
+            assert!(kept(bundle) && kept(paths[0]));
+            assert!(!kept(paths[index + 1]));
+            assert_eq!(cache.walks.lock().unwrap().len(), KEPT_WALKS);
+        }
+        assert!(kept(paths[KEPT_WALKS - 1]));
         // One dropped to make room is walked and kept again.
-        let first = &bundles[0].1;
-        assert!(!cache.walks.lock().unwrap().contains_key(first));
-        assert!(cache.seal(first) == seal(first));
-        assert!(cache.walks.lock().unwrap().contains_key(first));
+        assert!(cache.seal(paths[1]) == seal(paths[1]));
+        assert!(kept(paths[1]));
     }
 
     /// The times a program can set are not all a seal goes by (#2627).
