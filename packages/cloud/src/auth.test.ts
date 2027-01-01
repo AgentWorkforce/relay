@@ -1056,6 +1056,38 @@ describe('authorizedApiFetch telemetry headers', () => {
 });
 
 describe('authorizedApiFetch re-login', () => {
+  it('rechecks profile consent when whoami retries after a 401', async () => {
+    vi.stubEnv('AGENT_RELAY_TELEMETRY_DISABLED', '');
+    vi.stubEnv('DO_NOT_TRACK', '');
+    vi.stubEnv('CLOUD_API_ACCESS_TOKEN', '');
+    const requests: Array<string | null> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init: RequestInit) => {
+        if (String(input).includes('/api/v1/auth/token/refresh')) {
+          fs.writeFileSync(path.join(analyticsTestDir, 'telemetry.json'), '{"enabled":false}');
+          return Response.json({
+            ...FILE_AUTH,
+            accessToken: 'renewed',
+            accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
+          });
+        }
+        requests.push(new Headers(init.headers).get('X-Agent-Relay-Analytics'));
+        return new Response('{}', { status: requests.length === 1 ? 401 : 200 });
+      })
+    );
+    await authorizedApiFetch(
+      FILE_AUTH,
+      '/api/v1/auth/whoami',
+      {
+        method: 'GET',
+        headers: { 'X-Agent-Relay-Analytics': 'enabled' },
+      },
+      { interactive: false }
+    );
+    expect(requests).toEqual(['enabled', null]);
+  });
+
   it.each([true, false])(
     'preserves the destination policy for initial and post-refresh requests (policy=%s)',
     async (policyEnabled) => {

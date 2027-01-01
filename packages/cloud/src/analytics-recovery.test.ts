@@ -146,23 +146,30 @@ describe('Cloud-owned analytics profile repair', () => {
     expect(await pending).toBeNull();
     expect(await readStoredIdentity(env)).toMatchObject({ userId: 'usr_B' });
   });
-  it('rejects an old snapshot whose disk write finishes after logout', async () => {
-    const originalRename = fsp.rename;
+  it.each(['logout', 'switch'])('rejects an old disk write after %s', async (transition) => {
+    const originalWrite = fsp.writeFile;
     let release!: () => void;
     const blocked = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const rename = vi.spyOn(fsp, 'rename').mockImplementation(async (...args) => {
+    const write = vi.spyOn(fsp, 'writeFile').mockImplementationOnce(async (...args) => {
       await blocked;
-      return originalRename(...args);
+      return originalWrite(...args);
     });
     const pending = refreshStoredCloudIdentity(auth, { env });
-    await vi.waitFor(() => expect(rename).toHaveBeenCalled());
+    await vi.waitFor(() => expect(write).toHaveBeenCalled());
     await clearStoredIdentity(env);
+    if (transition === 'switch') {
+      await writeStoredIdentity(
+        { userId: 'usr_B', apiUrl: auth.apiUrl, updatedAt: new Date().toISOString() },
+        env
+      );
+    }
     release();
     expect(await pending).toBeNull();
-    expect(await readStoredIdentity(env)).toBeNull();
-    expect(env.AGENT_RELAY_USER_ID).toBeUndefined();
+    const expected = transition === 'switch' ? 'usr_B' : undefined;
+    expect((await readStoredIdentity(env))?.userId).toBe(expected);
+    expect(env.AGENT_RELAY_USER_ID).toBe(expected);
   });
   it('never sends background repair credentials to an HTTP endpoint', async () => {
     env.CLOUD_API_URL = 'http://example.test';

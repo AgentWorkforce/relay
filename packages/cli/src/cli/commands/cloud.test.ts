@@ -42,6 +42,7 @@ vi.mock('@agent-relay/cloud', async (importOriginal) => ({
     cloudMocks.downloadCloudWorkerAssignmentStorage(...args),
   listWorkflowSchedules: (...args: unknown[]) => cloudMocks.listWorkflowSchedules(...args),
   readStoredAuth: vi.fn(),
+  loginIdentityRevision: vi.fn(),
   // The real redactor, not a copy: `looksLikeCredential` keys off its exact
   // prefix set, so a copy here would let production drift past these tests.
   redactCredentialValues: (await importOriginal<typeof import('@agent-relay/cloud')>())
@@ -69,6 +70,7 @@ import {
   ensureAuthenticated,
   ensureCloudSession,
   readStoredAuth,
+  loginIdentityRevision,
   toCloudIdentity,
   writeStoredIdentity,
   upsertCloudWorkerRecord,
@@ -2398,9 +2400,7 @@ describe('registerCloudCommands', () => {
       apiUrl: refreshed.apiUrl,
       updatedAt: '2026-10-28T00:00:00.000Z',
     };
-    vi.mocked(readStoredAuth)
-      .mockResolvedValueOnce(original as never)
-      .mockResolvedValueOnce(refreshed as never);
+    vi.mocked(readStoredAuth).mockResolvedValueOnce(refreshed as never);
     vi.mocked(ensureAuthenticated).mockResolvedValueOnce(original as never);
     vi.mocked(toCloudIdentity).mockReturnValueOnce(identity);
     vi.mocked(authorizedApiFetch).mockResolvedValueOnce({
@@ -2436,9 +2436,8 @@ describe('registerCloudCommands', () => {
       apiUrl: auth.apiUrl,
       updatedAt: '2026-10-28T00:00:00.000Z',
     };
-    vi.mocked(readStoredAuth)
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce(auth as never);
+    vi.mocked(readStoredAuth).mockResolvedValueOnce(auth as never);
+    vi.mocked(loginIdentityRevision).mockReturnValueOnce('rev-login');
     vi.mocked(ensureAuthenticated).mockImplementation(async () => {
       fs.writeFileSync(path.join(dataDir, 'cloud-identity.json.generation'), 'rev-login');
       return auth as never;

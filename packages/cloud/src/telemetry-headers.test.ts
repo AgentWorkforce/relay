@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
 
 import {
   AGENT_RELAY_DISTINCT_ID_HEADER,
@@ -7,8 +10,15 @@ import {
   AGENT_RELAY_ORG_SLUG_HEADER,
   AGENT_RELAY_USER_ID_HEADER,
   appendAgentRelayTelemetryHeaders,
-  buildAgentRelayTelemetryHeaders,
+  buildAgentRelayTelemetryHeaders as buildHeaders,
 } from './telemetry-headers.js';
+
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-headers-'));
+afterAll(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+function buildAgentRelayTelemetryHeaders(env: NodeJS.ProcessEnv) {
+  return buildHeaders({ ...env, AGENT_RELAY_DATA_DIR: dataDir });
+}
 
 describe('buildAgentRelayTelemetryHeaders', () => {
   it('forwards user and org identity alongside the distinct id', () => {
@@ -114,6 +124,7 @@ describe('appendAgentRelayTelemetryHeaders', () => {
   it('does not overwrite headers a caller already set', () => {
     const headers = new Headers({ [AGENT_RELAY_USER_ID_HEADER]: 'usr_explicit' });
     appendAgentRelayTelemetryHeaders(headers, {
+      AGENT_RELAY_DATA_DIR: dataDir,
       AGENT_RELAY_USER_ID: 'usr_env',
       AGENT_RELAY_ORG_ID: 'org_env',
     });

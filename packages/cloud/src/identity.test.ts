@@ -92,7 +92,6 @@ describe('identityFilePath', () => {
 describe('shouldPersistResolvedCloudIdentity', () => {
   const current = {
     delegatedCredentials: false,
-    hadStoredAuth: true,
     revisionBeforeAuth: 'rev-A',
     revisionAfterAuth: 'rev-A',
     revisionNow: 'rev-A',
@@ -110,7 +109,7 @@ describe('shouldPersistResolvedCloudIdentity', () => {
     expect(
       shouldPersistResolvedCloudIdentity({
         ...current,
-        hadStoredAuth: false,
+        loginRevision: 'rev-login',
         revisionBeforeAuth: '',
         revisionAfterAuth: 'rev-login',
         revisionNow: 'rev-login',
@@ -118,6 +117,12 @@ describe('shouldPersistResolvedCloudIdentity', () => {
         storedAccessToken: 'token-B',
       })
     ).toBe(true);
+  });
+
+  it('accepts a command-owned re-login but rejects any subsequent change', () => {
+    const retry = { ...current, loginRevision: 'rev-retry', revisionNow: 'rev-retry' };
+    expect(shouldPersistResolvedCloudIdentity(retry)).toBe(true);
+    expect(shouldPersistResolvedCloudIdentity({ ...retry, revisionNow: 'rev-logout' })).toBe(false);
   });
 
   it('rejects an old token sampled before another process changes the revision', () => {

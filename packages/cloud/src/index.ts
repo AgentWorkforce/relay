@@ -1,5 +1,6 @@
 export {
   readStoredAuth,
+  loginIdentityRevision,
   writeStoredAuth,
   clearStoredAuth,
   refreshStoredAuth,

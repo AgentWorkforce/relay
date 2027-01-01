@@ -2200,8 +2200,16 @@ export async function resolveStdioBootstrapOptions(
   };
 }
 
-export async function startAgentRelayMcpStdio(options: AgentRelayMcpServerOptions): Promise<void> {
-  await recoverStoredCloudIdentity();
+interface McpStartupDependencies {
+  repairIdentity: () => Promise<void>;
+}
+
+export async function startAgentRelayMcpStdio(
+  options: AgentRelayMcpServerOptions,
+  overrides: Partial<McpStartupDependencies> = {}
+): Promise<void> {
+  const repairIdentity = overrides.repairIdentity ?? recoverStoredCloudIdentity;
+  await repairIdentity();
   syncTelemetryIdentity();
   initMcpTelemetry();
   const bootstrappedOptions = await resolveStdioBootstrapOptions(options);

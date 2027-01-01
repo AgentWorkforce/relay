@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { setTimeout as delay } from 'node:timers/promises';
+import { withStoreLock } from './store-lock.js';
 
 import { buildApiUrl } from './api-client.js';
 import { CloudApiClient, type CloudApiClientOptions, type CloudApiClientSnapshot } from './api-client.js';
@@ -34,10 +34,15 @@ import {
 
 const WHOAMI_PATH = '/api/v1/auth/whoami';
 const AUTH_DIR_PATH = path.dirname(AUTH_FILE_PATH);
-const AUTH_LOCK_PATH = `${AUTH_FILE_PATH}.lock`;
-const AUTH_LOCK_RETRY_DELAY_MS = 50;
-const AUTH_LOCK_STALE_MS = 30_000;
-const AUTH_LOCK_TIMEOUT_MS = 30_000;
+const loginRevisions = new WeakMap<StoredAuth, string>();
+
+/**
+ * @param auth - Credentials returned by this process's authentication flow
+ * @returns The revision issued by an interactive login, absent for credentials read from disk
+ */
+export function loginIdentityRevision(auth: StoredAuth): string | undefined {
+  return loginRevisions.get(auth);
+}
 
 const envBackedAuth = new WeakSet<StoredAuth>();
 
@@ -113,15 +118,6 @@ function isValidStoredAuth(value: unknown): value is StoredAuth {
   );
 }
 
-function isNodeErrorWithCode(error: unknown, code: string): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code: unknown }).code === code
-  );
-}
-
 async function readCanonicalStoredAuth(): Promise<StoredAuth | null> {
   try {
     const file = await fs.readFile(AUTH_FILE_PATH, 'utf8');
@@ -186,7 +182,7 @@ export async function refreshStoredCloudIdentity(
   } = {}
 ): Promise<CloudIdentity | null> {
   const env = options.env ?? process.env;
-  const revision = identityRevision(env);
+  const revision = loginIdentityRevision(auth) ?? identityRevision(env);
 
   try {
     const eligible = isCloudAnalyticsEnabled(env) && !env.CLOUD_API_ACCESS_TOKEN?.trim();
@@ -199,7 +195,7 @@ export async function refreshStoredCloudIdentity(
         headers: eligible ? { 'X-Agent-Relay-Analytics': 'enabled' } : {},
         ...(options.validateApiUrl ? { redirect: 'error' as const } : {}),
       },
-      { interactive: false, validateApiUrl: options.validateApiUrl }
+      { interactive: false, validateApiUrl: options.validateApiUrl, env }
     );
     return await storeWhoamiResponse(response, auth.apiUrl, env, revision);
   } catch {
@@ -289,7 +285,7 @@ export async function recoverStoredCloudIdentity(env: NodeJS.ProcessEnv = proces
         redirect: 'error',
         signal: AbortSignal.timeout(2_000),
       },
-      { includeTelemetryHints: false }
+      { includeTelemetryHints: false, env }
     );
     await storeWhoamiResponse(response, auth.apiUrl, env, revision);
   } catch {
@@ -333,69 +329,6 @@ export async function hasCurrentStoredCloudIdentity(
 ): Promise<boolean> {
   const existing = await readStoredIdentity(env);
   return Boolean(existing && existing.apiUrl === auth.apiUrl);
-}
-
-async function removeStaleStoredAuthLock(): Promise<boolean> {
-  try {
-    const lockStats = await fs.stat(AUTH_LOCK_PATH);
-    if (Date.now() - lockStats.mtimeMs < AUTH_LOCK_STALE_MS) {
-      return false;
-    }
-  } catch (error) {
-    if (isNodeErrorWithCode(error, 'ENOENT')) {
-      return true;
-    }
-    throw error;
-  }
-
-  await fs.rm(AUTH_LOCK_PATH, { recursive: true, force: true });
-  return true;
-}
-
-async function acquireStoredAuthLock(signal?: AbortSignal): Promise<void> {
-  const startedAt = Date.now();
-
-  while (true) {
-    if (signal?.aborted) {
-      throw signal.reason ?? new Error('Cloud auth lock acquisition aborted');
-    }
-
-    try {
-      await fs.mkdir(AUTH_LOCK_PATH, { mode: 0o700 });
-      return;
-    } catch (error) {
-      if (!isNodeErrorWithCode(error, 'EEXIST')) {
-        throw error;
-      }
-    }
-
-    if (await removeStaleStoredAuthLock()) {
-      continue;
-    }
-
-    if (Date.now() - startedAt >= AUTH_LOCK_TIMEOUT_MS) {
-      throw new Error(`Timed out waiting for cloud auth lock at ${AUTH_LOCK_PATH}`);
-    }
-
-    await delay(AUTH_LOCK_RETRY_DELAY_MS, undefined, { signal });
-  }
-}
-
-async function withStoredAuthLock<T>(
-  callback: () => Promise<T>,
-  options: { signal?: AbortSignal } = {}
-): Promise<T> {
-  await fs.mkdir(AUTH_DIR_PATH, {
-    recursive: true,
-    mode: 0o700,
-  });
-  await acquireStoredAuthLock(options.signal);
-
-  try {
-    return await callback();
-  } finally {
-    await fs.rm(AUTH_LOCK_PATH, { recursive: true, force: true });
-  }
 }
 
 function shouldRefresh(accessTokenExpiresAt: string): boolean {
@@ -670,22 +603,26 @@ export async function refreshStoredAuth(
     return markEnvBackedAuth(nextAuth);
   }
 
-  return withStoredAuthLock(async () => {
-    const latestAuth = await readCanonicalStoredAuth();
-    const refreshSource = latestAuth?.apiUrl === auth.apiUrl ? latestAuth : auth;
+  return withStoreLock(
+    AUTH_FILE_PATH,
+    async () => {
+      const latestAuth = await readCanonicalStoredAuth();
+      const refreshSource = latestAuth?.apiUrl === auth.apiUrl ? latestAuth : auth;
 
-    if (!options.force && latestAuth?.apiUrl === auth.apiUrl && !shouldRefreshStoredAuth(latestAuth)) {
-      return latestAuth;
-    }
+      if (!options.force && latestAuth?.apiUrl === auth.apiUrl && !shouldRefreshStoredAuth(latestAuth)) {
+        return latestAuth;
+      }
 
-    const nextAuth = await requestStoredAuthRefresh(refreshSource, options);
-    // Some credentialed callers impose a stricter transport contract than the
-    // general Cloud client. Validate a refresh-selected host before persisting
-    // the rotated credentials or allowing a retry to send them there.
-    options.validateApiUrl?.(nextAuth.apiUrl);
-    await writeStoredAuth(nextAuth);
-    return nextAuth;
-  }, options);
+      const nextAuth = await requestStoredAuthRefresh(refreshSource, options);
+      // Some credentialed callers impose a stricter transport contract than the
+      // general Cloud client. Validate a refresh-selected host before persisting
+      // the rotated credentials or allowing a retry to send them there.
+      options.validateApiUrl?.(nextAuth.apiUrl);
+      await writeStoredAuth(nextAuth);
+      return nextAuth;
+    },
+    options
+  );
 }
 
 async function requestStoredAuthRefresh(
@@ -755,7 +692,11 @@ async function completeLogin(
   // both browser callbacks and device-code grants.
   options.validateApiUrl?.(auth.apiUrl);
   await writeStoredAuth(auth);
-  await clearStoredIdentity();
+  // Keep the revision this login issued. Re-reading after the await could
+  // pick up a competing login's revision and stamp our response with it.
+  const revision = randomUUID();
+  await clearStoredIdentity(process.env, revision);
+  loginRevisions.set(auth, revision);
   // Record who just logged in so subsequent CLI runs can attribute
   // telemetry to this user and org. Never blocks the login from succeeding.
   const identity = await refreshStoredCloudIdentity(auth, {
@@ -973,14 +914,23 @@ function apiFetch(
   accessToken: string,
   requestPath: string,
   init: RequestInit,
-  options: { includeTelemetryHints?: boolean } = {}
+  options: { includeTelemetryHints?: boolean; env?: NodeJS.ProcessEnv } = {}
 ): Promise<Response> {
   const headers = new Headers(init.headers);
   if (!headers.has('content-type')) {
     headers.set('content-type', 'application/json');
   }
   headers.set('authorization', `Bearer ${accessToken}`);
-  if (options.includeTelemetryHints !== false) appendAgentRelayTelemetryHeaders(headers);
+  const env = options.env ?? process.env;
+  // A 401 can spend time refreshing credentials or completing a login. Check
+  // consent at each send, including retries of the original RequestInit.
+  if (
+    headers.has('X-Agent-Relay-Analytics') &&
+    (env.CLOUD_API_ACCESS_TOKEN?.trim() || !isCloudAnalyticsEnabled(env))
+  ) {
+    headers.delete('X-Agent-Relay-Analytics');
+  }
+  if (options.includeTelemetryHints !== false) appendAgentRelayTelemetryHeaders(headers, env);
 
   return fetch(buildApiUrl(apiUrl, requestPath), {
     ...init,
@@ -1009,7 +959,9 @@ export async function authorizedApiFetch(
   let activeAuth = auth;
   const policyInit = options.validateApiUrl ? { ...init, redirect: 'error' as const } : init;
   options.validateApiUrl?.(activeAuth.apiUrl);
-  let response = await apiFetch(activeAuth.apiUrl, activeAuth.accessToken, requestPath, policyInit);
+  let response = await apiFetch(activeAuth.apiUrl, activeAuth.accessToken, requestPath, policyInit, {
+    env: options.env,
+  });
 
   if (response.status !== 401) {
     return { response, auth: activeAuth };
@@ -1053,6 +1005,8 @@ export async function authorizedApiFetch(
   }
 
   options.validateApiUrl?.(activeAuth.apiUrl);
-  response = await apiFetch(activeAuth.apiUrl, activeAuth.accessToken, requestPath, policyInit);
+  response = await apiFetch(activeAuth.apiUrl, activeAuth.accessToken, requestPath, policyInit, {
+    env: options.env,
+  });
   return { response, auth: activeAuth };
 }

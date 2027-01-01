@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { withStoreLock } from './store-lock.js';
 
 export type CloudIdentity = {
   /** Cloud user id. The only required field — it is the PostHog person key. */
@@ -149,12 +150,10 @@ export function identityRevision(env: NodeJS.ProcessEnv = process.env): string {
   }
 }
 
-function rotateIdentityRevision(env: NodeJS.ProcessEnv): string {
+function rotateIdentityRevision(env: NodeJS.ProcessEnv, revision: string): void {
   const target = `${identityFilePath(env)}.generation`;
-  const revision = randomUUID();
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
   fs.writeFileSync(target, revision, { mode: 0o600 });
-  return revision;
 }
 
 export async function writeStoredIdentity(
@@ -169,51 +168,66 @@ export async function writeStoredIdentity(
   const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
 
   try {
-    // Bind the record to the generation observed before whoami. Even if logout
-    // happens during an awaited file write, readers reject the stale snapshot.
-    const revision = expectedRevision ?? rotateIdentityRevision(env);
-    if (revision !== identityRevision(env)) return;
+    // Prepare the snapshot outside the lock. Login, logout and the final
+    // revision check + replacement use the same cross-process lock.
+    const revision = expectedRevision ?? randomUUID();
+    if (expectedRevision !== undefined && revision !== identityRevision(env)) return;
     await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fsp.writeFile(
       tmp,
       `${JSON.stringify({ ...normalized, _analyticsRevision: revision }, null, 2)}\n`,
       { mode: 0o600 }
     );
-    await fsp.rename(tmp, target);
-    // Resolve again after asynchronous I/O. A newer login or logout may
-    // have invalidated this snapshot while the rename was pending.
-    publishCloudIdentity(resolveCloudIdentity(env), env);
-    if (identityRevision(env) !== revision) publishCloudIdentity(null, env);
+    await withStoreLock(
+      target,
+      async () => {
+        if (expectedRevision === undefined) rotateIdentityRevision(env, revision);
+        if (revision !== identityRevision(env)) return;
+        await fsp.rename(tmp, target);
+        publishCloudIdentity(resolveCloudIdentity(env), env);
+        if (identityRevision(env) !== revision) publishCloudIdentity(null, env);
+      },
+      { timeoutMs: 250 }
+    );
   } catch {
     // Identity is an analytics convenience — never fail a command over it.
+  } finally {
     await fsp.rm(tmp, { force: true }).catch(() => undefined);
   }
 }
 
-export async function clearStoredIdentity(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+export async function clearStoredIdentity(
+  env: NodeJS.ProcessEnv = process.env,
+  revision: string = randomUUID()
+): Promise<void> {
   publishCloudIdentity(null, env);
+  const target = identityFilePath(env);
+  const invalidate = async () => {
+    try {
+      rotateIdentityRevision(env, revision);
+    } catch {
+      // A broken generation marker must not prevent removal of the identity.
+    }
+    await fsp.rm(target, { force: true }).catch(() => undefined);
+  };
   try {
-    rotateIdentityRevision(env);
+    await withStoreLock(target, invalidate, { timeoutMs: 250 });
   } catch {
-    // A broken generation marker must not prevent removal of the identity.
-  }
-  try {
-    await fsp.rm(identityFilePath(env), { force: true });
-  } catch {
-    // Best-effort.
+    // Logout must still invalidate a cached account if the lock is unavailable.
+    await invalidate();
   }
 }
 
 /**
  * Decide whether a whoami result may replace the local operator identity cache.
  * A delegated credential never writes that cache. A revision change is accepted
- * only when this command had no stored login and therefore performed its own.
+ * only for the specific login completed by this command.
  * @param input - Revisions and credential snapshots around the whoami request
  * @returns True when the resolved credentials still match the on-disk login
  */
 export function shouldPersistResolvedCloudIdentity(input: {
   delegatedCredentials: boolean;
-  hadStoredAuth: boolean;
+  loginRevision?: string;
   revisionBeforeAuth: string;
   revisionAfterAuth: string;
   revisionNow: string;
@@ -223,8 +237,13 @@ export function shouldPersistResolvedCloudIdentity(input: {
   storedApiUrl?: string;
 }): boolean {
   if (input.delegatedCredentials) return false;
-  if (input.revisionNow !== input.revisionAfterAuth) return false;
-  if (input.hadStoredAuth && input.revisionBeforeAuth !== input.revisionAfterAuth) return false;
+  if (input.loginRevision !== undefined) {
+    if (input.revisionNow !== input.loginRevision) return false;
+  } else if (
+    input.revisionNow !== input.revisionAfterAuth ||
+    input.revisionBeforeAuth !== input.revisionAfterAuth
+  )
+    return false;
   return input.storedAccessToken === input.resolvedAccessToken && input.storedApiUrl === input.resolvedApiUrl;
 }
 

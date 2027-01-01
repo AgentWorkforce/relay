@@ -10,6 +10,7 @@ import { Command, InvalidArgumentError, Option } from 'commander';
 
 import {
   ensureAuthenticated,
+  loginIdentityRevision,
   ensureCloudSession,
   authorizedApiFetch,
   isHeadlessEnvironment,
@@ -885,10 +886,8 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
       try {
         const apiUrl = options.apiUrl || defaultApiUrl();
         // Sample the revision before reading credentials. A later login or
-        // logout belongs to another process unless this command itself had no
-        // stored session and performed the interactive login.
+        // logout belongs to another process unless we completed the login here.
         const revisionBeforeAuth = identityRevision();
-        const storedBeforeAuth = await readStoredAuth();
         const auth = await ensureAuthenticated(apiUrl);
         const revisionAfterAuth = identityRevision();
         const { response, auth: activeAuth } = await authorizedApiFetch(auth, '/api/v1/auth/whoami', {
@@ -924,14 +923,15 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
         // for the locally cached identity that tags telemetry.
         const identity = toCloudIdentity(payload, activeAuth.apiUrl);
         const storedAfterAuth = identity ? await readStoredAuth() : null;
+        const revisionNow = identityRevision();
         if (
           identity &&
           shouldPersistResolvedCloudIdentity({
             delegatedCredentials: Boolean(process.env.CLOUD_API_ACCESS_TOKEN?.trim()),
-            hadStoredAuth: Boolean(storedBeforeAuth),
+            loginRevision: loginIdentityRevision(activeAuth) ?? loginIdentityRevision(auth),
             revisionBeforeAuth,
             revisionAfterAuth,
-            revisionNow: identityRevision(),
+            revisionNow,
             // Compare the token that produced this response. A 401 refresh
             // replaces the access token without switching accounts.
             resolvedAccessToken: activeAuth.accessToken,
@@ -940,7 +940,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
             storedApiUrl: storedAfterAuth?.apiUrl,
           })
         ) {
-          await writeStoredIdentity(identity, process.env, revisionAfterAuth);
+          await writeStoredIdentity(identity, process.env, revisionNow);
           deps.log(`Identity file: ${IDENTITY_FILE_PATH}`);
         }
         success = true;

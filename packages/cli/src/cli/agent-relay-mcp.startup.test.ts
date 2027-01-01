@@ -360,11 +360,6 @@ async function loadAgentRelayMcpModule(options: LoadOptions = {}) {
     });
     return { ...actual, AgentRelay: AgentRelayMock, createRealtimeClient };
   });
-  const repairIdentity = vi.fn(async () => undefined);
-  vi.doMock('@agent-relay/cloud', async (importOriginal) => ({
-    ...(await importOriginal<typeof import('@agent-relay/cloud')>()),
-    recoverStoredCloudIdentity: repairIdentity,
-  }));
   vi.doMock('./telemetry/index.js', () => ({
     syncTelemetryIdentity: vi.fn(),
     initTelemetry: telemetryInit,
@@ -393,7 +388,6 @@ async function loadAgentRelayMcpModule(options: LoadOptions = {}) {
       serverInstances,
       relayInstances,
       telemetryTrack,
-      repairIdentity,
       telemetryInit,
       telemetryShutdown,
       persistWorkspaceSession,
@@ -2526,19 +2520,27 @@ describe('resolveStdioBootstrapOptions', () => {
 });
 
 describe('startAgentRelayMcpStdio', () => {
+  beforeEach(() => {
+    vi.stubEnv('AGENT_RELAY_TELEMETRY_DISABLED', '1');
+  });
+
   it('boots the MCP server on stdio transport after bootstrap', async () => {
     const { mod, mocks } = await loadAgentRelayMcpModule();
 
-    await mod.startAgentRelayMcpStdio({
-      apiKey: 'rk_live_workspace',
-      agentName: 'WorkerA',
-      agentToken: 'at_live_existing',
-    });
+    const repairIdentity = vi.fn(async () => undefined);
+    await mod.startAgentRelayMcpStdio(
+      {
+        apiKey: 'rk_live_workspace',
+        agentName: 'WorkerA',
+        agentToken: 'at_live_existing',
+      },
+      { repairIdentity }
+    );
 
     const server = mocks.serverInstances[0];
     expect(server.connect).toHaveBeenCalledTimes(1);
     expect(server.connect.mock.calls[0][0]).toBeInstanceOf(mocks.FakeTransport);
-    expect(mocks.repairIdentity).toHaveBeenCalledBefore(mocks.telemetryInit);
+    expect(repairIdentity).toHaveBeenCalledBefore(mocks.telemetryInit);
     expect(mocks.telemetryInit).toHaveBeenCalledWith(
       expect.objectContaining({
         showNotice: false,
