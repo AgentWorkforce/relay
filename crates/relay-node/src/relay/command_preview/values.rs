@@ -159,7 +159,60 @@ pub(super) fn push_value(
     if !single_quoted && variable_reference(&text[span.clone()]) {
         return;
     }
+    if runs_code(text, &span) {
+        // A substitution makes its secret at run time, and hiding it would
+        // hide code the approver is about to run.
+        return;
+    }
     spans.push(span);
+}
+
+/// Whether the shell runs code from inside `span`: `span` holds, or lies
+/// within, a `$(…)` or `` `…` `` outside single quotes, or a `<(…)` or
+/// `>(…)` outside any quotes.
+pub(super) fn runs_code(text: &str, span: &Range<usize>) -> bool {
+    let bytes = text.as_bytes();
+    let opens = |i: usize| bytes.get(i + 1) == Some(&b'(');
+    let mut quote: Option<u8> = None;
+    // Open substitutions: parentheses deep, and whether in backticks.
+    let (mut depth, mut tick) = (0usize, false);
+    let mut i = 0;
+    while i < span.end.min(bytes.len()) {
+        if i >= span.start && (depth > 0 || tick) {
+            return true;
+        }
+        let b = bytes[i];
+        if quote == Some(b'\'') {
+            if b == b'\'' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        let double = quote.is_some();
+        match b {
+            b'\\' => i += 1,
+            b'"' => quote = if double { None } else { Some(b) },
+            b'\'' if !double => quote = Some(b),
+            b'`' => tick = !tick,
+            b'$' if opens(i) => {
+                depth += 1;
+                i += 1;
+            }
+            b'<' | b'>' if !double && opens(i) => {
+                depth += 1;
+                i += 1;
+            }
+            b'(' if depth > 0 => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            _ => {}
+        }
+        if i >= span.start && (depth > 0 || tick) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The quote a word opens and does not close, with its offset.
