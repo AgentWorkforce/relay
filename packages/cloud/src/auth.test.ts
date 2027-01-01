@@ -887,6 +887,43 @@ describe('refreshStoredAuth', () => {
     vi.useRealTimers();
   });
 
+  it.each(['timeout', 'cancel'])(
+    'releases the auth lock on %s during refresh body consumption',
+    async (mode) => {
+      vi.useFakeTimers();
+      try {
+        const caller = new AbortController();
+        const reading = vi.fn();
+        vi.stubGlobal(
+          'fetch',
+          async (_url: URL, init: RequestInit) =>
+            new Response(
+              new ReadableStream({
+                start(stream) {
+                  reading();
+                  init.signal?.addEventListener('abort', () => stream.error(init.signal?.reason));
+                },
+              })
+            )
+        );
+        const result = refreshStoredAuth(FILE_AUTH, { signal: caller.signal, refreshTimeoutMs: 25 }).catch(
+          (error: unknown) => error
+        );
+        await vi.advanceTimersByTimeAsync(1);
+        expect(reading).toHaveBeenCalledOnce();
+        if (mode === 'cancel') caller.abort();
+        await vi.advanceTimersByTimeAsync(25);
+        expect(await result).toMatchObject(
+          mode === 'cancel' ? { name: 'AbortError' } : { code: 'AUTH_REFRESH_TIMEOUT' }
+        );
+        expect(fsMocks.rmdir).toHaveBeenCalledWith(AUTH_LOCK_PATH);
+        expect(fsMocks.rename).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it('serializes concurrent file-backed refreshes and reuses the rotated token', async () => {
     vi.useFakeTimers();
     const staleAuth: StoredAuth = {

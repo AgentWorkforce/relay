@@ -400,11 +400,11 @@ function addAbortListener(signal: AbortSignal, listener: () => void): () => void
   return () => signal.removeEventListener('abort', listener);
 }
 
-async function fetchWithRefreshTimeout(
+async function fetchRefreshPayload(
   url: URL,
   init: RequestInit,
   options: { refreshTimeoutMs?: number; signal?: AbortSignal } = {}
-): Promise<Response> {
+): Promise<Partial<StoredAuth> | null> {
   const refreshTimeoutMs = options.refreshTimeoutMs ?? DEFAULT_REFRESH_TIMEOUT_MS;
   const controller = new AbortController();
   const removers: Array<() => void> = [];
@@ -436,10 +436,18 @@ async function fetchWithRefreshTimeout(
   }, refreshTimeoutMs);
 
   try {
-    return await fetch(url, {
+    const response = await fetch(url, {
       ...init,
       signal: controller.signal,
     });
+    // The auth lock spans the response body too. Preserve cancellation and
+    // the typed timeout if the server stalls after sending its headers.
+    const payload = await response.json().catch((error: unknown) => {
+      if (controller.signal.aborted || isAbortLikeError(error)) throw error;
+      return null;
+    });
+    controller.signal.throwIfAborted();
+    return response.ok ? payload : null;
   } catch (error) {
     if (timedOut || (!callerAborted && isAbortLikeError(error))) {
       throw new CloudAuthError(
@@ -644,7 +652,7 @@ async function requestStoredAuthRefresh(
   } = {}
 ): Promise<StoredAuth> {
   options.validateApiUrl?.(auth.apiUrl);
-  const response = await fetchWithRefreshTimeout(
+  const payload = await fetchRefreshPayload(
     buildApiUrl(auth.apiUrl, '/api/v1/auth/token/refresh'),
     {
       method: 'POST',
@@ -659,15 +667,7 @@ async function requestStoredAuthRefresh(
     options
   );
 
-  const payload = (await response.json().catch(() => null)) as {
-    accessToken?: string;
-    refreshToken?: string;
-    accessTokenExpiresAt?: string;
-    refreshTokenExpiresAt?: string;
-    apiUrl?: string;
-  } | null;
-
-  if (!response.ok || !payload?.accessToken || !payload?.refreshToken || !payload?.accessTokenExpiresAt) {
+  if (!payload?.accessToken || !payload?.refreshToken || !payload?.accessTokenExpiresAt) {
     throw refreshExpired();
   }
 
