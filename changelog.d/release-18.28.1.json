@@ -1,0 +1,47 @@
+{
+  "version": "18.28.1",
+  "startedAt": "2027-01-01T04:10:28Z",
+  "source": "208b5818cca072ebb6cf0c90222c42d1fa8e924e",
+  "pullRequests": [
+    {
+      "number": 2163,
+      "title": "fix(relay-node): 识别 OpenIDEA 的 Codex app-server 会话",
+      "author": "yumengjh",
+      "mergedAt": "2027-01-01T04:07:35Z",
+      "mergeCommit": "4eb9ebfe4260e17a584ce369f68b5a959c63b3a8",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2560,
+      "title": "fix(cli): accept every listed type in MCP action tool inputs",
+      "author": "zuraiz-anjum",
+      "mergedAt": "2027-01-01T04:09:21Z",
+      "mergeCommit": "5acbe6e0c057b0e47695a8cd79bcf3a0724292d1",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2624,
+      "title": "perf(relay-node): reuse the core library's build output across release versions",
+      "author": "willwashburn",
+      "mergedAt": "2027-01-01T04:08:37Z",
+      "mergeCommit": "123404ad89731e1fb43227adc4b77e3918675a08",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2643,
+      "title": "perf(relay-node): recheck a sealed Antigravity bundle without opening its folders",
+      "author": "willwashburn",
+      "mergedAt": "2027-01-01T04:06:51Z",
+      "mergeCommit": "aea77de16ffd065b36b43eb25428ac0016626c2a",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    }
+  ]
+}
