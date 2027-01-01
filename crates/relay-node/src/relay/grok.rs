@@ -20,7 +20,7 @@
 //! Processes are read through a `ProcessTable`, so tests never start Grok.
 
 mod attachment;
-pub(crate) use attachment::{delivery_attachment, ClientAttachment};
+pub(crate) use attachment::{delivery_attachment, rebind_attachment, ClientAttachment};
 mod component;
 mod config_toml;
 mod paseo;

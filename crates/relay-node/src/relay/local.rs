@@ -4717,6 +4717,117 @@ mod tests {
     }
 
     #[test]
+    fn a_unified_grok_client_follows_a_proven_replacement_to_a_different_socket() {
+        use crate::relay::existing_session::grok::{self, Authority};
+        use crate::relay::existing_session::Binding;
+        use crate::relay::process::UnixSocketPaths;
+        struct Yes;
+        impl Authority for Yes {
+            fn verify(&self, _: &Binding) -> bool {
+                true
+            }
+        }
+        let world = grok_world();
+        let session = "01a0fe0c-8b26-7ec2-ad2f-bab882c091f4";
+        let executable = world
+            ._temp
+            .path()
+            .join("downloads/agent-host-2.0.31-linux-x86_64");
+        std::fs::create_dir(executable.parent().unwrap()).unwrap();
+        // Deliberately not executable: reaching transport retries without a prompt.
+        std::fs::write(&executable, []).unwrap();
+        let (_listener, replacement) =
+            open_grok_leader_running(&world, session, executable.clone());
+        let home = world.sessions.config.grok.home.clone();
+        let environment = [("GROK_HOME".into(), home.to_string_lossy().into_owned())]
+            .into_iter()
+            .collect();
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&replacement.leader_pid)
+            .unwrap()
+            .environment = environment;
+        let client_pid = replacement.leader_pid + 1;
+        world.table.insert(
+            client_pid,
+            FakeProcess {
+                uid: replacement.owner_uid,
+                start: 901,
+                executable: Some(executable),
+                arguments: vec!["grok".into(), "--leader".into()],
+                environment: [("GROK_HOME".into(), home.to_string_lossy().into_owned())]
+                    .into_iter()
+                    .collect(),
+                unix_sockets: UnixSocketPaths {
+                    connected_to: vec![replacement.socket_path.clone()],
+                    ..UnixSocketPaths::default()
+                },
+                ..FakeProcess::default()
+            },
+        );
+        let mut old = replacement.clone();
+        old.leader_start -= 1;
+        old.socket_path = home.join("old.sock");
+        old.credential_reference = grok::existing_reference(&old);
+        let registry = enablement::Registry::open(&existing_grok_paths(&world).bindings).unwrap();
+        registry.register(&old, &Yes).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("active_sessions.json"),
+            serde_json::json!([
+                {"session_id": session, "pid": client_pid, "cwd": old.cwd}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = world.sessions.config.clone();
+        config.uid = replacement.owner_uid;
+        let injector = LocalInjector::new(
+            config,
+            world.table.clone(),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        )
+        .with_grok_inspect(Arc::new(|_, _| Ok(("grok-4.7".into(), "2.0.31".into()))));
+        let pinned = grok_registration(session, &old.credential_reference);
+        // The new route does not authorize abandoning a still-live old leader.
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&old.leader_pid)
+            .unwrap()
+            .start = old.leader_start;
+        assert!(matches!(
+            injector.inject_registered(&pinned, "d-1", "m-1", "test message"),
+            InjectOutcome::Refused(_)
+        ));
+        assert_eq!(registry.stored(session).unwrap(), Some(old.clone()));
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&old.leader_pid)
+            .unwrap()
+            .start = replacement.leader_start;
+        assert!(matches!(
+            injector.inject_registered(&pinned, "d-1", "m-1", "test message"),
+            InjectOutcome::Retry(_)
+        ));
+        let rebound = registry.stored(session).unwrap().unwrap();
+        assert_eq!(rebound.socket_path, replacement.socket_path);
+        assert_eq!(rebound.leader_start, replacement.leader_start);
+        assert!(registry
+            .pin_accepts(&rebound, &old.credential_reference)
+            .unwrap());
+    }
+
+    #[test]
     fn grok_rebind_waits_when_the_registry_breaks_after_the_attachment_check() {
         use crate::relay::existing_session::{grok::Authority, Binding};
         use crate::relay::process::{CommandLine, FakeProcess, ProcessInfo, ProcessTable};

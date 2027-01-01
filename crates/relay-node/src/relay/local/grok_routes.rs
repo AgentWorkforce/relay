@@ -468,7 +468,7 @@ impl LocalInjector {
             return InjectOutcome::Refused("No verified Grok route for this session.".into());
         };
         let attachment_failure =
-            || attachment::rebind_failure(&self.config.grok, &*self.table, &stored);
+            || attachment::rebind_failure(&self.config.grok, &self.table, &stored);
         if let Some(failure) = attachment_failure() {
             return failure;
         }
@@ -488,17 +488,19 @@ impl LocalInjector {
         };
         let still_open = self.grok_session_open(&sessions, &target.id, Some(&stored.cwd));
         let rebound = self.rebind_open_grok(target, &sessions);
+        // Delivery rechecks the newly stored binding and its client before a
+        // prompt. The old socket no longer describes a successful replacement.
+        if matches!(&rebound, Ok(Some(_))) {
+            return self.deliver_existing_grok(target, delivery_id, message_id, text, pinned);
+        }
         if let Some(failure) = attachment_failure() {
             return failure;
         }
         match rebound {
-            Ok(Some(_binding)) => {
-                self.deliver_existing_grok(target, delivery_id, message_id, text, pinned)
-            }
-            Ok(None) if still_open => InjectOutcome::Waiting(
+            Ok(_) if still_open => InjectOutcome::Waiting(
                 "Grok's leader was replaced; waiting to rebind this session.".into(),
             ),
-            Ok(None) => InjectOutcome::Refused("No verified Grok route for this session.".into()),
+            Ok(_) => InjectOutcome::Refused("No verified Grok route for this session.".into()),
             Err(message) if still_open => InjectOutcome::Waiting(message),
             Err(message) => InjectOutcome::Refused(message),
         }
