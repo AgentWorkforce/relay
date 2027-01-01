@@ -794,6 +794,55 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         );
     }
 
+    #[test]
+    fn an_explicit_client_socket_mismatch_refuses_without_kernel_evidence() {
+        let (directory, _listener, table, binding, mut client) = unified_client_fixture();
+        let home = directory.path();
+        let pid = binding.leader_pid + 1;
+        let config = crate::relay::grok::GrokConfig {
+            home: home.to_path_buf(),
+        };
+        fs::write(
+            config.active_sessions(),
+            serde_json::json!([{
+                "session_id": binding.session_id, "pid": pid, "cwd": binding.cwd,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let authority = AttachedClientAuthority::new(table.clone(), config);
+        client.unix_sockets.connected_to.clear();
+        let original_arguments = client.arguments.clone();
+        let other = home.join("absent-other.sock");
+        assert!(!other.exists());
+        for path in [&other, &binding.socket_path] {
+            for option in [
+                vec!["--leader-socket".into(), path.display().to_string()],
+                vec![format!("--leader-socket={}", path.display())],
+            ] {
+                client.arguments = original_arguments.clone();
+                client.arguments.extend(option);
+                table.insert(pid, client.clone());
+                assert_eq!(socket_for_client(&*table, pid), None);
+                assert_eq!(
+                    authority.check_delivery(&binding),
+                    Err(if path == &other {
+                        Outcome::Refused(Failure::IdentityMismatch)
+                    } else {
+                        Outcome::Retry(Failure::EndpointUnavailable)
+                    }),
+                    "an explicit different route is decisive even without a kernel route"
+                );
+            }
+        }
+        client.arguments = original_arguments;
+        table.insert(pid, client);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+    }
+
     struct SocketReadTable {
         inner: Arc<FakeProcesses>,
         unavailable: Box<dyn Fn(i32) -> bool + Send + Sync>,

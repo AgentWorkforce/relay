@@ -1,6 +1,6 @@
 //! Delivery distinguishes proved detachment from temporarily unreadable state.
 use super::{attached_leader_socket, decode_active_sessions, ActiveSession, GrokConfig};
-use crate::relay::existing_session::Binding;
+use crate::relay::existing_session::{grok::explicit_socket, Binding};
 use crate::relay::process::{is_grok_executable, unified_grok_version, ProcessTable};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +91,13 @@ fn client_attachment(
     if !unified && !paseo {
         return Some(ClientAttachment::Attached);
     }
-    if table.arguments(pid).iter().any(|arg| arg == "--no-leader") {
+    let arguments = table.arguments(pid);
+    if arguments.iter().any(|arg| arg == "--no-leader") {
+        return Some(ClientAttachment::Detached);
+    }
+    // An explicit different route rules out this binding even when its new
+    // leader is absent or the kernel cannot report the client's socket.
+    if matches!(explicit_socket(&arguments), Ok(Some(socket)) if socket != binding.socket_path) {
         return Some(ClientAttachment::Detached);
     }
     Some(match attached_leader_socket(table, pid) {
