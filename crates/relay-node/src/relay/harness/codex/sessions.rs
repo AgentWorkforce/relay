@@ -141,11 +141,17 @@ impl SessionFacet for Sessions {
                         .owners
                         .insert(row.target.clone(), (p.pid, Some(p.start.to_string())));
                 }
-            } else if !row.live {
-                // The list is Codex's recent threads, running or not.
-                proof.ended.insert(row.target.clone());
             }
         }
+        // The list is Codex's recent threads, running or not.
+        let idle = || rows.iter().filter(|row| !row.live);
+        let threads = idle().map(|row| row.target.id.to_lowercase()).collect();
+        let unheld = codex::processes::unheld_threads(table, uid, &threads);
+        proof.ended.extend(
+            idle()
+                .filter(|row| unheld.contains(&row.target.id.to_lowercase()))
+                .map(|row| row.target.clone()),
+        );
         Some(rows)
     }
     fn retained(&self, local: &LocalSessions) -> Vec<DiscoveredSession> {

@@ -99,7 +99,7 @@ Each is `None` when the harness has no such surface, or a `Route` that is availa
 |---|---|---|---|
 | Claude (verified on Claude.app 5.1231.2, CLI 2.1.321) | `claude://code/continue?session=<local id>` for an unarchived Claude.app record, else `claude://resume?session=<uuid>` | `claude --resume <uuid>` in the session's folder (discovery's, else its transcript's `cwd`), with `CLAUDE_CONFIG_DIR` naming the login that holds the transcript unless it is `~/.claude` | `in_use` while a process holds it, `ended` without a transcript, `remote` with the claude.ai page for a web session, `no_resume` for a Claude app chat |
 | Codex (verified on desktop 26.1103.60933, CLI 0.167.0) | `codex://threads/<uuid>`, for a thread in the default home only (the app reads no other) | `codex resume <uuid>` with `CODEX_HOME` set to the shared home holding it and `CODEX_SQLITE_HOME` to its catalog's folder | `in_use` while it runs or a Codex process in its home holds it (a writer lock or `resume <uuid>`), `ended` when archived or deleted, `unknown` when no catalog can be read or the thread is unarchived in more than one home; the app link is `no_resume` for a thread in another home |
-| OpenCode (verified on 2.2.6) | none | `opencode -s <id>` in its folder, only once its database confirms a top-level, unarchived session (`-s` creates a missing one), with `XDG_DATA_HOME` when Relay reads another data home than the default | `in_use`, also while a TUI started before the plugin holds it, `ended`, `no_resume` for a subagent session, `unknown` without the database |
+| OpenCode (verified on 2.2.6) | none | `opencode -s <id>` in its folder, only once its database confirms a top-level, unarchived session (`-s` creates a missing one), with the `XDG_DATA_HOME` of the database Relay checked | `in_use`, also while a TUI started before the plugin holds it, `ended`, `no_resume` for a subagent session, `unknown` without the database |
 | Grok (no version verified) | none | `grok --resume <uuid>` in its folder (discovery's, else the one its saved summary names), only when Grok's store holds its `summary.json`, with `GROK_HOME` unless it is `~/.grok` | `in_use`, `no_resume` for a subagent session, `ended`, `unknown` without a folder |
 | Devin | none | none | `remote` for Devin Cloud, `no_resume` locally |
 | Hermes, OpenClaw | none | none | `no_resume` |
@@ -112,7 +112,7 @@ The `focus` surface of a running session has the process in `focus`, looked up a
 
 * Without a `url`, `pid` and `process_start` (the kernel start time) identify the process in a terminal. The optional `tty` is the observed terminal device. A native client must revalidate the binding and require a unique tab or pane before focusing.
 * With a `url`, the link brings the session forward in its app. Dispatch alone cannot confirm the app selected the session.
-* A `focus` surface that is not available means the session runs and no verified route to its window exists.
+* A `focus` surface that is not available means no verified route to the session's window exists. Whether it runs is the answer's own `running`, which is `null` when that is unknown.
 
 Ask again at click time. Refuse changes in the target, runtime, process or location. Never use a focus failure to trigger a resume, spawn or takeover. This operation is independent of Relay App's existing `sessions.open_plan` extension. The native UI still owns execution.
 

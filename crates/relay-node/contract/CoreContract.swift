@@ -2460,8 +2460,9 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
     public let registration: SessionRegistration?
     /// Whether discovery found the session's process on this computer:
     /// `false` for a registered session that has ended, and for a recent
-    /// Codex thread no process holds. A session that runs
-    /// but is not `live` cannot take a message yet (a Grok TUI without its
+    /// Codex thread shown to have no process. While that cannot be shown (a
+    /// Codex that could not be read, or one open without naming its thread),
+    /// it stays `true`. A session that runs but is not `live` cannot take a message yet (a Grok TUI without its
     /// leader, an OpenCode window opened before the plugin). Clients treat a
     /// missing value (an older core) as running.
     public let running: Bool?
@@ -4598,8 +4599,8 @@ public struct SessionSurface: Codable, Equatable, Hashable, Sendable {
     /// A sentence to show with an unavailable option: for `other_computer`,
     /// it names that computer.
     public let detail: String?
-    /// For `focus`: the process whose window to bring forward. Absent in
-    /// cores that answered only `sessions.navigation` with it.
+    /// For `focus`: the process whose window to bring forward. Absent
+    /// from cores that predate [`SessionFocus`].
     public let focus: SessionFocus?
     public let kind: SessionSurfaceKind
     /// What its button says, such as `Resume in Codex`.

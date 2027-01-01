@@ -276,12 +276,7 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .snapshot_with_questions(&harness, &questions);
-        let ended = core
-            .session_snapshot
-            .ended
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let ended = core.session_snapshot.ended();
         (snapshot.1.clone(), work, ended)
     };
     // Runtime checks belong to background discovery, not an RPC read. If

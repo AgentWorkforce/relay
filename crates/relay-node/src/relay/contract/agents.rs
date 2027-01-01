@@ -65,8 +65,9 @@ pub struct LocalSession {
     pub delivery_wait: Option<String>,
     /// Whether discovery found the session's process on this computer:
     /// `false` for a registered session that has ended, and for a recent
-    /// Codex thread no process holds. A session that runs
-    /// but is not `live` cannot take a message yet (a Grok TUI without its
+    /// Codex thread shown to have no process. While that cannot be shown (a
+    /// Codex that could not be read, or one open without naming its thread),
+    /// it stays `true`. A session that runs but is not `live` cannot take a message yet (a Grok TUI without its
     /// leader, an OpenCode window opened before the plugin). Clients treat a
     /// missing value (an older core) as running.
     #[serde(default, skip_serializing_if = "Option::is_none")]

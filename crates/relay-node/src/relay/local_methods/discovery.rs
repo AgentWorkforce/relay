@@ -20,13 +20,24 @@ const FIRST_PASS_LIMIT: Duration = Duration::from_secs(15);
 pub(crate) struct PresentationSnapshot {
     pub(super) work: Mutex<crate::relay::session_status::WorkBook>,
     rows: Mutex<(u64, Vec<DiscoveredSession>)>,
-    /// The rows no process was found for (`DiscoveryProof::ended`), written
-    /// and read under the `rows` lock.
-    pub(super) ended: Mutex<std::collections::HashSet<Target>>,
+    /// The rows shown to have no process (`DiscoveryProof::ended`), and when
+    /// the pass that showed it began. Written and read under the `rows` lock.
+    pub(super) ended: Mutex<std::collections::HashMap<Target, std::time::Instant>>,
     /// The first pass over every provider is still running.
     pub(super) discovering: std::sync::atomic::AtomicBool,
 }
 impl PresentationSnapshot {
+    /// The rows shown to have ended, recently enough to still say so: after
+    /// failed or stalled reads, nobody knows.
+    pub(super) fn ended(&self) -> std::collections::HashSet<Target> {
+        self.ended
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter(|(_, at)| at.elapsed() < crate::relay::session_status::TTL)
+            .map(|(target, _)| target.clone())
+            .collect()
+    }
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, (u64, Vec<DiscoveredSession>)>> {
         self.rows.lock()
     }
@@ -41,6 +52,8 @@ struct Slot {
 }
 struct Completed {
     slot: usize,
+    /// When the pass began.
+    started: std::time::Instant,
     generation: u64,
     found: Option<Vec<DiscoveredSession>>,
     inline: Option<Samples>,
@@ -159,6 +172,7 @@ fn start_due(
             .unwrap_or_else(|error| error.into_inner())
             .0;
         let reports = reports.clone();
+        let started = std::time::Instant::now();
         jobs.spawn(async move {
             let (found, inline, proof) = tokio::task::spawn_blocking(move || match partition {
                 Some(SessionPartition::Reports) => {
@@ -182,6 +196,7 @@ fn start_due(
             .unwrap_or_default();
             Completed {
                 slot: index,
+                started,
                 generation,
                 found,
                 inline,
@@ -212,15 +227,18 @@ fn publish(
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let was: std::collections::HashSet<Target> = ended
-                .iter()
+                .keys()
                 .filter(|target| partition.contains(target))
                 .cloned()
                 .collect();
             let started_or_ended = was != done.proof.ended;
-            if started_or_ended {
-                ended.retain(|target| !partition.contains(target));
-                ended.extend(done.proof.ended.iter().cloned());
-            }
+            ended.retain(|target, _| !partition.contains(target));
+            ended.extend(
+                done.proof
+                    .ended
+                    .iter()
+                    .map(|target| (target.clone(), done.started)),
+            );
             drop(ended);
             let previous = || {
                 snapshot

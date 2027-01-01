@@ -60,9 +60,10 @@ pub type SessionOwners = std::collections::HashMap<Target, (i32, Option<String>)
 #[derive(Debug, Default)]
 pub struct DiscoveryProof {
     pub owners: SessionOwners,
-    /// Rows listed from a provider's history for which no process was found.
-    /// A provider that lists only what runs has none; one that lists a
-    /// session it cannot reach yet leaves it out.
+    /// Rows listed from a provider's history that a complete look at the
+    /// processes shows none holds. Empty when the look was incomplete: not
+    /// finding a process is no proof. A provider that lists only what runs
+    /// has none; one that lists a session it cannot reach yet leaves it out.
     pub ended: HashSet<Target>,
 }
 

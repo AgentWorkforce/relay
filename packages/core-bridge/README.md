@@ -102,7 +102,8 @@ still works, but is deprecated.
   `starting`, `installing`, `connected` or `unavailable` with a `reason`. While
   unavailable, `sessions` keeps the last list, so show it as out of date
   rather than as sessions that ended.
-- It runs `agent-relay-node observe`, from `binary`, `AGENT_RELAY_NODE_PATH`, or
+- It runs `agent-relay-node observe`, from `binary`, `AGENT_RELAY_NODE_PATH` (either
+  must be at least this package's version; an older one refuses `surfaces()`), or
   the one `agent-relay init` installed if it is at least as new as this package.
   Otherwise it **downloads and runs** a program: this package's release of
   `agent-relay-node`, tens of megabytes, from GitHub. It checks its
@@ -198,7 +199,7 @@ Every error extends `CoreBridgeError` and carries a `code`:
 | `CoreClosedError`  | `closed`         | `agent-relay-node observe` is not running, stopped before it answered, or was closed |
 | `CoreTimeoutError` | `timeout`        | no answer in `timeoutMs` (default 10 000 ms)                                         |
 | `CoreBridgeError`  | `unavailable`    | `observe` runs, but no core is connected, or it was lost before it answered          |
-| `CoreBridgeError`  | `invalid_params` | the core does not know the target's `kind`                                           |
+| `CoreBridgeError`  | `invalid_params` | `navigation()`, or a core without surfaces, does not know the target's `kind`        |
 | `CoreBridgeError`  | any `ErrorKind`  | the core refused for another reason; the code is its `data.kind`                     |
 
 `CoreRpcError.kind` is the core's `data.kind` (`ErrorKind`; unknown kinds are

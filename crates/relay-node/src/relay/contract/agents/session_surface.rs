@@ -57,8 +57,8 @@ pub struct SessionSurface {
     /// For `terminal`: the command that resumes the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<SessionResumeCommand>,
-    /// For `focus`: the process whose window to bring forward. Absent in
-    /// cores that answered only `sessions.navigation` with it.
+    /// For `focus`: the process whose window to bring forward. Absent
+    /// from cores that predate [`SessionFocus`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<SessionFocus>,
 }

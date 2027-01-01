@@ -1198,6 +1198,61 @@ fn a_recent_thread_no_process_holds_has_ended() {
     let mut both = vec![THREAD.to_string(), OTHER_THREAD.to_string()];
     both.sort();
     assert_eq!(ended(), both);
+
+    // None of these shows which thread it holds, so nothing is shown to have
+    // ended. Each pass reads the processes anew.
+    let codex = |arguments: &[&str]| FakeProcess {
+        executable: Some(codex_exe()),
+        arguments: arguments.iter().map(|a| a.to_string()).collect(),
+        has_terminal: true,
+        ..process(1, 602)
+    };
+    let unseen = [
+        ("a terminal too old for locks", codex(&["codex"])),
+        (
+            "one that may have switched",
+            codex(&["codex", "resume", THREAD]),
+        ),
+        ("an exec without a lock", codex(&["codex", "exec", "hi"])),
+        (
+            "one whose executable cannot be read",
+            FakeProcess {
+                executable: None,
+                ..codex(&["/opt/bin/codex"])
+            },
+        ),
+        (
+            "one whose signature is not trusted",
+            FakeProcess {
+                executable: Some("/elsewhere/codex".into()),
+                ..codex(&["codex"])
+            },
+        ),
+    ];
+    for (why, unseen) in unseen {
+        world.table.insert(602, unseen);
+        assert!(ended().is_empty(), "{why}");
+    }
+    // These hold no thread.
+    for server in ["app-server", "exec-server", "mcp-server"] {
+        world.table.insert(602, codex(&["codex", server]));
+        assert_eq!(ended(), both, "{server} with nothing loaded");
+    }
+    world
+        .table
+        .open_files_errors
+        .lock()
+        .unwrap()
+        .insert(602, crate::relay::process::OpenFilesError::TimedOut);
+    assert!(ended().is_empty(), "an unfinished scan");
+    world.table.insert(
+        602,
+        FakeProcess {
+            zombie: true,
+            ..codex(&["codex"])
+        },
+    );
+    assert_eq!(ended(), both, "one that has exited");
 }
 
 // Review follow-ups on discovery and the persisted index.

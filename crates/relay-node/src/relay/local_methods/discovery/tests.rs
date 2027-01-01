@@ -44,6 +44,7 @@ fn complete(core: &Arc<Core>, generation: u64, found: Option<Vec<DiscoveredSessi
         Some(SessionPartition::Claude),
         Completed {
             slot: 0,
+            started: std::time::Instant::now(),
             generation,
             found,
             inline: None,
@@ -91,6 +92,7 @@ async fn a_listed_session_runs_unless_its_provider_found_no_process() {
             Some(partition),
             Completed {
                 slot: 0,
+                started: std::time::Instant::now(),
                 generation: 0,
                 found: Some(rows),
                 inline: None,
@@ -140,6 +142,30 @@ async fn a_listed_session_runs_unless_its_provider_found_no_process() {
     publish(SessionPartition::Codex, threads(), &["old"]);
     complete(&core, 0, Some(vec![]));
     assert!(!running().await["old"]);
+    let codex_fails = || {
+        super::publish(
+            &core,
+            Some(SessionPartition::Codex),
+            Completed {
+                slot: 0,
+                started: std::time::Instant::now(),
+                generation: 0,
+                found: None,
+                inline: None,
+                proof: Default::default(),
+            },
+        )
+    };
+    codex_fails();
+    assert!(!running().await["old"], "one failed read changes nothing");
+    // Once its reads have failed for long enough, nobody knows.
+    for at in core.session_snapshot.ended.lock().unwrap().values_mut() {
+        *at -= crate::relay::session_status::TTL;
+    }
+    codex_fails();
+    assert!(running().await["old"]);
+    publish(SessionPartition::Codex, threads(), &["old"]);
+    assert!(!running().await["old"], "shown again");
 }
 
 #[test]
