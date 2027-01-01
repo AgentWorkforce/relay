@@ -113,6 +113,9 @@ export interface CloudDependencies {
   exit: ExitFn;
   ensureCloudSession: typeof ensureCloudSession;
   authorizedApiFetch: typeof authorizedApiFetch;
+  loginIdentityRevision: typeof loginIdentityRevision;
+  toCloudIdentity: typeof toCloudIdentity;
+  writeStoredIdentity: typeof writeStoredIdentity;
   enrollFleetNode: typeof enrollFleetNode;
   upsertFleetNodeEnrollment: typeof upsertFleetNodeEnrollment;
   /**
@@ -135,6 +138,9 @@ function withDefaults(overrides: Partial<CloudDependencies> = {}): CloudDependen
     exit: defaultExit,
     ensureCloudSession,
     authorizedApiFetch,
+    loginIdentityRevision: (auth) => loginIdentityRevision(auth),
+    toCloudIdentity: (payload, apiUrl) => toCloudIdentity(payload, apiUrl),
+    writeStoredIdentity: (...args) => writeStoredIdentity(...args),
     enrollFleetNode,
     upsertFleetNodeEnrollment,
     writeEnrollmentRecoveryFile: (record: unknown) => {
@@ -890,7 +896,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
         const revisionBeforeAuth = identityRevision();
         const auth = await ensureAuthenticated(apiUrl);
         const revisionAfterAuth = identityRevision();
-        const { response, auth: activeAuth } = await authorizedApiFetch(auth, '/api/v1/auth/whoami', {
+        const { response, auth: activeAuth } = await deps.authorizedApiFetch(auth, '/api/v1/auth/whoami', {
           method: 'GET',
           headers:
             !process.env.CLOUD_API_ACCESS_TOKEN?.trim() && isCloudAnalyticsEnabled()
@@ -921,14 +927,14 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
 
         // whoami is the canonical "who am I" call, so make it the refresh point
         // for the locally cached identity that tags telemetry.
-        const identity = toCloudIdentity(payload, activeAuth.apiUrl);
+        const identity = deps.toCloudIdentity(payload, activeAuth.apiUrl);
         const storedAfterAuth = identity ? await readStoredAuth() : null;
         const revisionNow = identityRevision();
         if (
           identity &&
           shouldPersistResolvedCloudIdentity({
             delegatedCredentials: Boolean(process.env.CLOUD_API_ACCESS_TOKEN?.trim()),
-            loginRevision: loginIdentityRevision(activeAuth) ?? loginIdentityRevision(auth),
+            loginRevision: deps.loginIdentityRevision(activeAuth) ?? deps.loginIdentityRevision(auth),
             revisionBeforeAuth,
             revisionAfterAuth,
             revisionNow,
@@ -940,7 +946,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
             storedApiUrl: storedAfterAuth?.apiUrl,
           })
         ) {
-          await writeStoredIdentity(identity, process.env, revisionNow);
+          await deps.writeStoredIdentity(identity, process.env, revisionNow);
           deps.log(`Identity file: ${IDENTITY_FILE_PATH}`);
         }
         success = true;

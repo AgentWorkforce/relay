@@ -42,7 +42,6 @@ vi.mock('@agent-relay/cloud', async (importOriginal) => ({
     cloudMocks.downloadCloudWorkerAssignmentStorage(...args),
   listWorkflowSchedules: (...args: unknown[]) => cloudMocks.listWorkflowSchedules(...args),
   readStoredAuth: vi.fn(),
-  loginIdentityRevision: vi.fn(),
   // The real redactor, not a copy: `looksLikeCredential` keys off its exact
   // prefix set, so a copy here would let production drift past these tests.
   redactCredentialValues: (await importOriginal<typeof import('@agent-relay/cloud')>())
@@ -55,8 +54,6 @@ vi.mock('@agent-relay/cloud', async (importOriginal) => ({
   syncWorkflowPatch: (...args: unknown[]) => cloudMocks.syncWorkflowPatch(...args),
   upsertCloudWorkerRecord: vi.fn(),
   IDENTITY_FILE_PATH: '/tmp/cloud-identity.json',
-  toCloudIdentity: vi.fn((): unknown => null),
-  writeStoredIdentity: vi.fn(),
   cloudWorkerStateDir: (env?: NodeJS.ProcessEnv) =>
     env?.AGENT_RELAY_HOME ? path.join(env.AGENT_RELAY_HOME, 'cloud-workers') : '/tmp/cloud-workers',
 }));
@@ -70,9 +67,6 @@ import {
   ensureAuthenticated,
   ensureCloudSession,
   readStoredAuth,
-  loginIdentityRevision,
-  toCloudIdentity,
-  writeStoredIdentity,
   upsertCloudWorkerRecord,
 } from '@agent-relay/cloud';
 import { track } from '../telemetry/index.js';
@@ -96,6 +90,9 @@ function createHarness(overrides?: Partial<CloudDependencies>) {
     exit,
     ensureCloudSession: vi.mocked(ensureCloudSession),
     authorizedApiFetch: vi.mocked(authorizedApiFetch),
+    loginIdentityRevision: () => undefined,
+    toCloudIdentity: () => null,
+    writeStoredIdentity: vi.fn(async () => undefined),
     enrollFleetNode: cloudMocks.enrollFleetNode as unknown as CloudDependencies['enrollFleetNode'],
     upsertFleetNodeEnrollment:
       cloudMocks.upsertFleetNodeEnrollment as unknown as CloudDependencies['upsertFleetNodeEnrollment'],
@@ -2325,11 +2322,11 @@ describe('registerCloudCommands', () => {
       fs.writeFileSync(path.join(dataDir, 'cloud-identity.json.generation'), 'rev-B');
       return auth as never;
     });
-    vi.mocked(toCloudIdentity).mockReturnValueOnce({
+    const identity = {
       userId: 'usr_A',
       apiUrl: auth.apiUrl,
       updatedAt: '2026-10-28T00:00:00.000Z',
-    });
+    };
     vi.mocked(authorizedApiFetch).mockResolvedValueOnce({
       response: jsonResponse({
         authenticated: true,
@@ -2342,11 +2339,11 @@ describe('registerCloudCommands', () => {
       }),
       auth,
     } as never);
-    const { program } = createHarness();
+    const { program, deps } = createHarness({ toCloudIdentity: () => identity });
 
     try {
       await program.parseAsync(['node', 'agent-relay', 'cloud', 'whoami']);
-      expect(writeStoredIdentity).not.toHaveBeenCalled();
+      expect(deps.writeStoredIdentity).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();
       fs.rmSync(dataDir, { recursive: true, force: true });
@@ -2360,11 +2357,11 @@ describe('registerCloudCommands', () => {
     const auth = { apiUrl: 'https://cloud.test', accessToken: 'token-B' };
     vi.mocked(readStoredAuth).mockResolvedValue(auth as never);
     vi.mocked(ensureAuthenticated).mockResolvedValueOnce(auth as never);
-    vi.mocked(toCloudIdentity).mockReturnValueOnce({
+    const identity = {
       userId: 'usr_B',
       apiUrl: auth.apiUrl,
       updatedAt: '2026-10-28T00:00:00.000Z',
-    });
+    };
     vi.mocked(authorizedApiFetch).mockResolvedValueOnce({
       response: jsonResponse({
         authenticated: true,
@@ -2377,12 +2374,12 @@ describe('registerCloudCommands', () => {
       }),
       auth,
     } as never);
-    const { program } = createHarness();
+    const { program, deps } = createHarness({ toCloudIdentity: () => identity });
 
     try {
       await program.parseAsync(['node', 'agent-relay', 'cloud', 'whoami']);
       expect(vi.mocked(authorizedApiFetch).mock.calls.at(-1)?.[2].headers).toEqual({});
-      expect(writeStoredIdentity).not.toHaveBeenCalled();
+      expect(deps.writeStoredIdentity).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();
     }
@@ -2402,7 +2399,6 @@ describe('registerCloudCommands', () => {
     };
     vi.mocked(readStoredAuth).mockResolvedValueOnce(refreshed as never);
     vi.mocked(ensureAuthenticated).mockResolvedValueOnce(original as never);
-    vi.mocked(toCloudIdentity).mockReturnValueOnce(identity);
     vi.mocked(authorizedApiFetch).mockResolvedValueOnce({
       response: jsonResponse({
         authenticated: true,
@@ -2415,11 +2411,11 @@ describe('registerCloudCommands', () => {
       }),
       auth: refreshed,
     } as never);
-    const { program } = createHarness();
+    const { program, deps } = createHarness({ toCloudIdentity: () => identity });
 
     try {
       await program.parseAsync(['node', 'agent-relay', 'cloud', 'whoami']);
-      expect(writeStoredIdentity).toHaveBeenCalledWith(identity, process.env, 'rev-A');
+      expect(deps.writeStoredIdentity).toHaveBeenCalledWith(identity, process.env, 'rev-A');
     } finally {
       vi.unstubAllEnvs();
       fs.rmSync(dataDir, { recursive: true, force: true });
@@ -2437,12 +2433,10 @@ describe('registerCloudCommands', () => {
       updatedAt: '2026-10-28T00:00:00.000Z',
     };
     vi.mocked(readStoredAuth).mockResolvedValueOnce(auth as never);
-    vi.mocked(loginIdentityRevision).mockReturnValueOnce('rev-login');
     vi.mocked(ensureAuthenticated).mockImplementation(async () => {
       fs.writeFileSync(path.join(dataDir, 'cloud-identity.json.generation'), 'rev-login');
       return auth as never;
     });
-    vi.mocked(toCloudIdentity).mockReturnValueOnce(identity);
     vi.mocked(authorizedApiFetch).mockResolvedValueOnce({
       response: jsonResponse({
         authenticated: true,
@@ -2455,11 +2449,14 @@ describe('registerCloudCommands', () => {
       }),
       auth,
     } as never);
-    const { program } = createHarness();
+    const { program, deps } = createHarness({
+      toCloudIdentity: () => identity,
+      loginIdentityRevision: () => 'rev-login',
+    });
 
     try {
       await program.parseAsync(['node', 'agent-relay', 'cloud', 'whoami']);
-      expect(writeStoredIdentity).toHaveBeenCalledWith(identity, process.env, 'rev-login');
+      expect(deps.writeStoredIdentity).toHaveBeenCalledWith(identity, process.env, 'rev-login');
     } finally {
       vi.unstubAllEnvs();
       fs.rmSync(dataDir, { recursive: true, force: true });
