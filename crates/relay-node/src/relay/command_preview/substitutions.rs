@@ -56,6 +56,18 @@ fn scan(
     let mut word_start = true;
     while i < end {
         let b = bytes[i];
+        if quote == Some(b'$') {
+            // `$'…'`: a backslash escapes the next byte, `\'` included.
+            match b {
+                b'\\' => i += 2,
+                b'\'' => {
+                    quote = None;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
         if quote == Some(b'\'') {
             if b == b'\'' {
                 quote = None;
@@ -97,6 +109,12 @@ fn scan(
             continue;
         }
         match b {
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                quote = Some(b'$');
+                i += 2;
+                word_start = false;
+                continue;
+            }
             b'\'' | b'"' => quote = Some(b),
             b'#' if word_start => {
                 while i < end && bytes[i] != b'\n' {
