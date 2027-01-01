@@ -53,5 +53,53 @@ describe('action tools', () => {
 
     expect(result.isError).toBeFalsy();
     expect(handler).toHaveBeenCalledExactlyOnceWith(args, expect.anything());
+
+    const { tools } = await client.listTools();
+    expect(tools.find((tool) => tool.name === 'save')?.inputSchema.additionalProperties).toEqual({});
+  });
+
+  it.each<[string, ActionSchema]>([
+    [
+      'additionalProperties: false',
+      { type: 'object', properties: { team: { type: 'string' } }, additionalProperties: false },
+    ],
+    ['a plain zod object', z.object({ team: z.string() })],
+    ['a strict zod object', z.strictObject({ team: z.string() })],
+  ])('drop undeclared properties for an action with %s', async (_name, inputSchema) => {
+    const { client, handler } = await connectAction(inputSchema);
+
+    const result = await client.callTool({ name: 'save', arguments: { team: 'core', owner: 'ada' } });
+
+    expect(result.isError).toBeFalsy();
+    expect(handler).toHaveBeenCalledExactlyOnceWith({ team: 'core' }, expect.anything());
+  });
+
+  it('lists tools when a zod catchall has no JSON Schema form', async () => {
+    const isString = z.custom<string>((value) => typeof value === 'string');
+    const { client, handler } = await connectAction(z.object({ team: z.string() }).catchall(isString));
+
+    expect((await client.listTools()).tools.map((tool) => tool.name)).toContain('save');
+
+    const args = { team: 'core', owner: 'ada' };
+    expect((await client.callTool({ name: 'save', arguments: args })).isError).toBeFalsy();
+    expect(handler).toHaveBeenCalledExactlyOnceWith(args, expect.anything());
+
+    const refused = await client.callTool({ name: 'save', arguments: { team: 'core', owner: 1 } });
+    expect(refused.isError).toBe(true);
+    expect(handler).toHaveBeenCalledOnce();
+  });
+
+  it('applies zod transforms once', async () => {
+    const { client, handler } = await connectAction(
+      z
+        .looseObject({ count: z.number() })
+        .catchall(z.string().transform(Number))
+        .overwrite((value) => ({ ...value, count: value.count + 1 }))
+    );
+
+    const result = await client.callTool({ name: 'save', arguments: { count: 1, limit: '5' } });
+
+    expect(result.isError).toBeFalsy();
+    expect(handler).toHaveBeenCalledExactlyOnceWith({ count: 2, limit: 5 }, expect.anything());
   });
 });

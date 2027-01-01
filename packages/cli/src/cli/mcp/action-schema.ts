@@ -120,20 +120,24 @@ export function actionToolInputSchema(schema: ActionSchema | undefined): Record<
   return shape;
 }
 
+/** Whether an action accepts properties its input schema does not declare. */
+function allowsUndeclaredProperties(schema: ActionSchema | undefined): boolean {
+  if (schema instanceof z.ZodObject) {
+    const { catchall } = schema.def;
+    return catchall !== undefined && !(catchall instanceof z.ZodNever);
+  }
+  return isSchemaObject(schema) && schema.type === 'object' && schema.additionalProperties !== false;
+}
+
 /**
  * Build the MCP tool input object for an action. The MCP SDK turns a bare shape
  * into an object that drops undeclared properties before the tool runs, so an
- * action that allows other properties needs an object that keeps them.
+ * action that allows other properties needs an object that keeps them. The
+ * registry checks those properties, and runs the schema's own transforms once.
  */
 export function actionToolInput(schema: ActionSchema | undefined): z.ZodObject {
-  if (schema instanceof z.ZodObject) {
-    return schema;
-  }
-
   const shape = actionToolInputSchema(schema);
-  const keepsOtherProperties =
-    isSchemaObject(schema) && schema.type === 'object' && schema.additionalProperties !== false;
-  return keepsOtherProperties ? z.looseObject(shape) : z.object(shape);
+  return allowsUndeclaredProperties(schema) ? z.looseObject(shape) : z.object(shape);
 }
 
 /**
