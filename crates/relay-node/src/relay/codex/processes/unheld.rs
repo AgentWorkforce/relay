@@ -13,6 +13,9 @@ pub(crate) fn unheld_threads(
     uid: u32,
     threads: &BTreeSet<String>,
 ) -> BTreeSet<String> {
+    if threads.is_empty() {
+        return BTreeSet::new();
+    }
     let pids = table.all_pids();
     let mut trust = Trust::default();
     if pids.is_empty()
