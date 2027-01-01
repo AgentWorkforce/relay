@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- perf(relay-node): reuse the core library&#39;s build output across release versions (#2624, willwashburn, 2027-01-01)
 - perf(relay-node): recheck a sealed Antigravity bundle without opening its folders (#2643, willwashburn, 2027-01-01)
 
 ### Fixed
