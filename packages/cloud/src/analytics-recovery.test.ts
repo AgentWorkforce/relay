@@ -31,7 +31,7 @@ let request: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-repair-'));
-  env = { AGENT_RELAY_DATA_DIR: dataDir };
+  env = { AGENT_RELAY_DATA_DIR: dataDir, CLOUD_API_URL: auth.apiUrl };
   const read = nativeReadFile;
   vi.spyOn(fsp, 'readFile').mockImplementation(((file, options) =>
     String(file) === AUTH_FILE_PATH
@@ -152,6 +152,7 @@ describe('Cloud-owned analytics profile repair', () => {
     expect(env.AGENT_RELAY_USER_ID).toBeUndefined();
   });
   it('never sends background repair credentials to an HTTP endpoint', async () => {
+    env.CLOUD_API_URL = 'http://example.test';
     const read = nativeReadFile;
     vi.spyOn(fsp, 'readFile').mockImplementation(((file, options) =>
       String(file) === AUTH_FILE_PATH
@@ -160,6 +161,16 @@ describe('Cloud-owned analytics profile repair', () => {
     await recoverStoredCloudIdentity(env);
     expect(request).not.toHaveBeenCalled();
   });
+
+  it.each(['https://other.example.test', 'https://example.test/other', undefined])(
+    'never lets stored credentials select a different endpoint from %s',
+    async (configured) => {
+      env.CLOUD_API_URL = configured;
+      await recoverStoredCloudIdentity(env);
+      expect(request).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(dataDir, 'cloud-identity.json.repair'))).toBe(false);
+    }
+  );
 
   it('uses a no-redirect transport policy for background repair', async () => {
     await recoverStoredCloudIdentity(env);

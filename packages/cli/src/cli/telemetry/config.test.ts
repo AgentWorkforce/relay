@@ -14,6 +14,7 @@ import {
   loadPrefs,
   markNotified,
   savePrefs,
+  syncAuthGeneration,
   wasNotified,
 } from './config.js';
 
@@ -42,7 +43,7 @@ describe('telemetry preferences', () => {
     expect(getDistinctId()).toBe(prefs.authGeneration);
   });
 
-  it('loads legacy anonymous ids and writes the normalized field', () => {
+  it('reads legacy anonymous ids without rewriting consent', () => {
     fs.mkdirSync(path.dirname(getPrefsPath()), { recursive: true });
     fs.writeFileSync(
       getPrefsPath(),
@@ -63,10 +64,28 @@ describe('telemetry preferences', () => {
     expect(JSON.parse(fs.readFileSync(getPrefsPath(), 'utf-8'))).toEqual({
       enabled: false,
       notifiedAt: '2026-06-03T00:00:00.000Z',
-      distinctId: 'legacy-id',
-      authGeneration: expect.any(String),
+      anonymousId: 'legacy-id',
     });
   });
+
+  it.each(['account switch', 'first-run notice'])(
+    'keeps a concurrent opt-out during a delayed %s write',
+    (update) => {
+      enableTelemetry();
+      syncAuthGeneration('usr_A');
+      const rename = fs.renameSync;
+      const race = vi.spyOn(fs, 'renameSync').mockImplementationOnce((from, to) => {
+        // Another process commits an opt-out after we read the previous state.
+        fs.writeFileSync(getPrefsPath(), '{"enabled":false}');
+        rename(from, to);
+      });
+      if (update === 'account switch') syncAuthGeneration('usr_B');
+      else markNotified();
+      expect(race).toHaveBeenCalledOnce();
+      expect(isTelemetryEnabled()).toBe(false);
+      expect(loadPrefs().enabled).toBe(false);
+    }
+  );
 
   it('honors environment opt-out before stored preferences', () => {
     savePrefs({ enabled: true, distinctId: 'stored-id' });

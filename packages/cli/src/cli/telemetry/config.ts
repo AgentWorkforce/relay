@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { isTelemetryPreferenceEnabled } from '@agent-relay/cloud/identity';
+import { isCloudAnalyticsEnabled, isTelemetryPreferenceEnabled } from '@agent-relay/cloud/identity';
 
 export interface TelemetryPrefs {
   /** Whether telemetry is enabled (default: true) */
@@ -15,8 +15,6 @@ export interface TelemetryPrefs {
   notifiedAt?: string;
   /** Legacy identifier retained on disk for compatibility; never aliased. */
   distinctId: string;
-  /** Legacy profile-enqueue marker, removed when preferences are migrated. */
-  identifiedFingerprint?: string;
   /** Random ID for one anonymous authentication generation, never a machine. */
   authGeneration?: string;
   authUserId?: string;
@@ -30,45 +28,54 @@ export function getPrefsPath(): string {
   return path.join(configDir, 'telemetry.json');
 }
 
-export function loadPrefs(): TelemetryPrefs {
-  const prefsPath = getPrefsPath();
+// Only an explicit preference change writes telemetry.json. A delayed account
+// or notice update must never restore a previous value of "enabled".
+interface TelemetryState {
+  authGeneration: string;
+  authUserId?: string;
+  notifiedAt?: string;
+}
 
+function statePath(): string {
+  return path.join(path.dirname(getPrefsPath()), 'telemetry-state.json');
+}
+
+function readState(): TelemetryState {
   try {
-    const content = fs.readFileSync(prefsPath, 'utf-8');
-    const prefs = JSON.parse(content) as StoredTelemetryPrefs;
-    const distinctId = prefs.distinctId ?? prefs.anonymousId ?? randomUUID();
-    const normalized: TelemetryPrefs = {
-      enabled: isTelemetryPreferenceEnabled(prefs),
-      notifiedAt: prefs.notifiedAt,
-      distinctId,
-      authGeneration: prefs.authGeneration ?? randomUUID(),
-      ...(prefs.authUserId ? { authUserId: prefs.authUserId } : {}),
-    };
-
-    if (
-      prefs.distinctId !== distinctId ||
-      prefs.anonymousId !== undefined ||
-      !prefs.authGeneration ||
-      prefs.identifiedFingerprint
-    ) {
-      savePrefs(normalized);
-    }
-
-    return normalized;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      const prefs = { enabled: true, distinctId: randomUUID(), authGeneration: randomUUID() };
-      savePrefs(prefs);
-      return prefs;
-    }
-    // An unreadable existing preference file may contain an opt-out. Never
-    // replace it with enabled defaults, even if another writer repairs it.
-    return { enabled: false, distinctId: randomUUID(), authGeneration: randomUUID() };
+    const state = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as TelemetryState;
+    if (typeof state.authGeneration === 'string' && state.authGeneration) return state;
+  } catch {
+    // A missing or damaged state file starts a new anonymous generation.
   }
+  const state = { authGeneration: randomUUID() };
+  writeSnapshot(statePath(), state);
+  return state;
+}
+
+export function loadPrefs(): TelemetryPrefs {
+  const state = readState();
+  let prefs: StoredTelemetryPrefs;
+  try {
+    prefs = JSON.parse(fs.readFileSync(getPrefsPath(), 'utf8')) as StoredTelemetryPrefs;
+  } catch (error) {
+    prefs = { enabled: (error as NodeJS.ErrnoException).code === 'ENOENT' };
+  }
+
+  return {
+    enabled: isTelemetryPreferenceEnabled(prefs),
+    notifiedAt: state.notifiedAt ?? prefs?.notifiedAt,
+    distinctId: prefs?.distinctId ?? prefs?.anonymousId ?? state.authGeneration,
+    authGeneration: state.authGeneration,
+    ...(state.authUserId ? { authUserId: state.authUserId } : {}),
+  };
 }
 
 export function savePrefs(prefs: TelemetryPrefs): void {
-  const prefsPath = getPrefsPath();
+  const { enabled, distinctId, notifiedAt } = prefs;
+  writeSnapshot(getPrefsPath(), { enabled, distinctId, notifiedAt });
+}
+
+function writeSnapshot(prefsPath: string, prefs: object): void {
   const configDir = path.dirname(prefsPath);
 
   const temporaryPath = `${prefsPath}.${process.pid}.${randomUUID()}.tmp`;
@@ -104,10 +111,7 @@ export function isDisabledByEnv(): boolean {
  * 3. Default -> enabled
  */
 export function isTelemetryEnabled(): boolean {
-  if (isDisabledByEnv()) {
-    return false;
-  }
-  return loadPrefs().enabled;
+  return isCloudAnalyticsEnabled();
 }
 
 export function enableTelemetry(): void {
@@ -119,16 +123,12 @@ export function enableTelemetry(): void {
 export function disableTelemetry(): void {
   const prefs = loadPrefs();
   prefs.enabled = false;
-  prefs.authGeneration = randomUUID();
-  delete prefs.authUserId;
-  delete prefs.identifiedFingerprint;
   savePrefs(prefs);
+  writeSnapshot(statePath(), { authGeneration: randomUUID(), notifiedAt: prefs.notifiedAt });
 }
 
 export function markNotified(): void {
-  const prefs = loadPrefs();
-  prefs.notifiedAt = new Date().toISOString();
-  savePrefs(prefs);
+  writeSnapshot(statePath(), { ...readState(), notifiedAt: new Date().toISOString() });
 }
 
 export function wasNotified(): boolean {
@@ -136,7 +136,7 @@ export function wasNotified(): boolean {
 }
 
 export function getDistinctId(): string {
-  return loadPrefs().authGeneration!;
+  return readState().authGeneration;
 }
 
 /**
@@ -145,11 +145,11 @@ export function getDistinctId(): string {
  * @returns The auth generation that keys anonymous events for this session
  */
 export function syncAuthGeneration(userId?: string): string {
-  const prefs = loadPrefs();
-  if (prefs.authUserId !== userId) {
-    if (prefs.authUserId) prefs.authGeneration = randomUUID();
-    prefs.authUserId = userId;
-    savePrefs(prefs);
+  const state = readState();
+  if (state.authUserId !== userId) {
+    if (state.authUserId) state.authGeneration = randomUUID();
+    state.authUserId = userId;
+    writeSnapshot(statePath(), state);
   }
-  return prefs.authGeneration!;
+  return state.authGeneration;
 }

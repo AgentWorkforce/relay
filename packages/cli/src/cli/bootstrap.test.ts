@@ -492,7 +492,7 @@ describe('telemetry context propagation', () => {
     const dataDir = setup();
     try {
       propagateTelemetryContextToChildren();
-      const before = JSON.parse(fs.readFileSync(path.join(dataDir, 'telemetry.json'), 'utf8'));
+      const before = JSON.parse(fs.readFileSync(path.join(dataDir, 'telemetry-state.json'), 'utf8'));
       fs.unlinkSync(path.join(dataDir, 'cloud-identity.json'));
       propagateTelemetryContextToChildren();
       expect(process.env.AGENT_RELAY_DISTINCT_ID).toBeTruthy();

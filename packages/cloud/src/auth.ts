@@ -173,68 +173,73 @@ export async function clearStoredAuth(): Promise<void> {
 /**
  * Resolve who the stored credentials belong to and persist it alongside them.
  *
- * Called on login and by `agent-relay cloud whoami`; also called lazily by
- * {@link ensureCloudSession} when no identity has been recorded yet for the
- * session's host. Best-effort by construction — a failure here leaves telemetry
- * anonymous but must never break the command that triggered it.
+ * Called on login. A failure leaves telemetry anonymous and must never
+ * prevent the command from completing.
  */
 export async function refreshStoredCloudIdentity(
   auth: StoredAuth,
   options: {
     env?: NodeJS.ProcessEnv;
-    signal?: AbortSignal;
     /** Apply the caller's credential transport policy to the whoami request. */
     validateApiUrl?: (apiUrl: string) => void;
-    /** Revision sampled before reading the credential snapshot for bootstrap repair. */
-    expectedRevision?: string;
-    /** Background analytics must never refresh or persist credentials. */
-    refreshCredentials?: boolean;
   } = {}
 ): Promise<CloudIdentity | null> {
   const env = options.env ?? process.env;
-  const revision = options.expectedRevision ?? identityRevision(env);
+  const revision = identityRevision(env);
 
   try {
-    if (identityRevision(env) !== revision) return null;
     const eligible = isCloudAnalyticsEnabled(env) && !env.CLOUD_API_ACCESS_TOKEN?.trim();
-    if (options.refreshCredentials === false && !eligible) return null;
-    const init: RequestInit = {
-      method: 'GET',
-      signal: options.signal ?? AbortSignal.timeout(DEFAULT_REFRESH_TIMEOUT_MS),
-      headers: eligible ? { 'X-Agent-Relay-Analytics': 'enabled' } : {},
-      ...(options.validateApiUrl ? { redirect: 'error' as const } : {}),
-    };
-    options.validateApiUrl?.(auth.apiUrl);
-    const response =
-      options.refreshCredentials === false
-        ? // Bootstrap runs before the CLI replaces inherited telemetry hints.
-          // Send only the credential and consent, never a parent's identity.
-          await fetch(buildApiUrl(auth.apiUrl, '/api/v1/auth/whoami'), {
-            ...init,
-            headers: { ...init.headers, authorization: `Bearer ${auth.accessToken}` },
-          })
-        : (
-            await authorizedApiFetch(auth, '/api/v1/auth/whoami', init, {
-              interactive: false,
-              validateApiUrl: options.validateApiUrl,
-            })
-          ).response;
-    if (!response.ok) return null;
-
-    const payload = (await response.json().catch(() => null)) as WhoAmIResponse | null;
-    if (!payload?.authenticated || !payload.user?.id) return null;
-
-    const identity = toCloudIdentity(payload, auth.apiUrl);
-    if (!identity) return null;
-
-    // Env-backed sessions never replace the unrelated local operator cache.
-    if (env.CLOUD_API_ACCESS_TOKEN?.trim()) return identity;
-    if (identityRevision(env) !== revision) return null;
-    await writeStoredIdentity(identity, env, revision);
-    return identityRevision(env) === revision ? identity : null;
+    const { response } = await authorizedApiFetch(
+      auth,
+      '/api/v1/auth/whoami',
+      {
+        method: 'GET',
+        signal: AbortSignal.timeout(DEFAULT_REFRESH_TIMEOUT_MS),
+        headers: eligible ? { 'X-Agent-Relay-Analytics': 'enabled' } : {},
+        ...(options.validateApiUrl ? { redirect: 'error' as const } : {}),
+      },
+      { interactive: false, validateApiUrl: options.validateApiUrl }
+    );
+    return await storeWhoamiResponse(response, auth.apiUrl, env, revision);
   } catch {
     return null;
   }
+}
+
+async function storeWhoamiResponse(
+  response: Response,
+  apiUrl: string,
+  env: NodeJS.ProcessEnv,
+  revision: string
+): Promise<CloudIdentity | null> {
+  if (!response.ok) return null;
+
+  const payload = (await response.json().catch(() => null)) as WhoAmIResponse | null;
+  if (!payload?.authenticated || !payload.user?.id) return null;
+
+  const identity = toCloudIdentity(payload, apiUrl);
+  if (!identity) return null;
+
+  // Env-backed sessions never replace the unrelated local operator cache.
+  if (env.CLOUD_API_ACCESS_TOKEN?.trim()) return identity;
+  if (identityRevision(env) !== revision) return null;
+  await writeStoredIdentity(identity, env, revision);
+  return identityRevision(env) === revision ? identity : null;
+}
+
+/** Only the configured Cloud endpoint can receive credentials during startup. */
+function analyticsRepairUrl(env: NodeJS.ProcessEnv, storedApiUrl: string): URL | null {
+  const configured = new URL(defaultApiUrl(env));
+  if (
+    configured.protocol !== 'https:' ||
+    configured.username ||
+    configured.password ||
+    configured.search ||
+    configured.hash
+  )
+    return null;
+  const endpoint = buildApiUrl(configured.href, '/api/v1/auth/whoami');
+  return endpoint.href === buildApiUrl(storedApiUrl, '/api/v1/auth/whoami').href ? endpoint : null;
 }
 
 /**
@@ -250,13 +255,8 @@ export async function recoverStoredCloudIdentity(env: NodeJS.ProcessEnv = proces
     const revision = identityRevision(env);
     const auth = await readStoredAuth(env);
     if (!auth) return;
-    // Background repair runs before command-specific policy is known. Require
-    // HTTPS and prevent redirects. Repair never refreshes credentials, so a
-    // late 401 cannot resurrect credentials after logout or an account switch.
-    const validateApiUrl = (apiUrl: string) => {
-      if (new URL(apiUrl).protocol !== 'https:') throw new Error('Analytics repair requires HTTPS');
-    };
-    validateApiUrl(auth.apiUrl);
+    const endpoint = analyticsRepairUrl(env, auth.apiUrl);
+    if (!endpoint) return;
     const existing = await readStoredIdentity(env);
     if (existing?.apiUrl === auth.apiUrl && Date.now() - Date.parse(existing.updatedAt) < 86_400_000) return;
     const marker = `${identityFilePath(env)}.repair`;
@@ -264,13 +264,21 @@ export async function recoverStoredCloudIdentity(env: NodeJS.ProcessEnv = proces
     if (Date.now() - attempted < 300_000) return;
     await fs.mkdir(path.dirname(marker), { recursive: true, mode: 0o700 });
     await fs.writeFile(marker, String(Date.now()), { mode: 0o600 });
-    await refreshStoredCloudIdentity(auth, {
-      env,
+    if (
+      identityRevision(env) !== revision ||
+      !isCloudAnalyticsEnabled(env) ||
+      env.CLOUD_API_ACCESS_TOKEN?.trim()
+    )
+      return;
+    // A background 401 must never refresh credentials. Send no inherited
+    // identity hints, since bootstrap has yet to replace them.
+    const response = await fetch(endpoint, {
+      method: 'GET',
+      headers: { 'X-Agent-Relay-Analytics': 'enabled', authorization: `Bearer ${auth.accessToken}` },
+      redirect: 'error',
       signal: AbortSignal.timeout(2_000),
-      expectedRevision: revision,
-      refreshCredentials: false,
-      validateApiUrl,
     });
+    await storeWhoamiResponse(response, auth.apiUrl, env, revision);
   } catch {
     /* Analytics recovery must never prevent a command. */
   }

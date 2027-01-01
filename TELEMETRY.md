@@ -45,7 +45,8 @@ fields using the authenticated account.
 
 With telemetry enabled, the CLI can request a profile refresh through
 `whoami` when a local identity is missing or more than a day old. The
-startup request has a two-second timeout. After a failed request the CLI
+startup request only runs when the stored login matches the configured HTTPS
+endpoint and has a two-second timeout. After a failed request the CLI
 waits five minutes before trying again. Opting out stops these requests and
 CLI event delivery, including queued events that have yet to be sent. Cloud
 handles its own sign-in records separately.
