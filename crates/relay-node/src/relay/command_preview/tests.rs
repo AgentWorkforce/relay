@@ -301,7 +301,7 @@ fn invisible_characters_are_written_out() {
 }
 
 #[test]
-fn every_default_ignorable_annotation_and_overlay_is_visible() {
+fn every_default_ignorable_annotation_overlay_and_odd_space_is_visible() {
     let ranges = [
         0x00AD..=0x00AD,
         0x034F..=0x034F,
@@ -332,6 +332,13 @@ fn every_default_ignorable_annotation_and_overlay_is_visible() {
         0x16AF0..=0x16AF4,
         0x1BC9E..=0x1BC9E,
         0x1D167..=0x1D169,
+        0x00A0..=0x00A0,
+        0x1680..=0x1680,
+        0x2000..=0x200A,
+        0x202F..=0x202F,
+        0x205F..=0x205F,
+        0x3000..=0x3000,
+        0x2800..=0x2800,
     ];
     for c in ranges.into_iter().flatten().filter_map(char::from_u32) {
         assert_eq!(

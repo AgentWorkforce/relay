@@ -195,6 +195,15 @@ fn escape_invisible(text: &str) -> String {
             || matches!(c,
                 // Line and paragraph separators.
                 '\u{2028}'..='\u{2029}'
+                // Spaces other than U+0020 and the Braille blank: they look
+                // like a space, but the shell keeps them inside the word.
+                | '\u{00A0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200A}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{2800}'
                 // Interlinear annotation characters.
                 | '\u{FFF9}'..='\u{FFFB}'
                 // Combining overlays (canonical combining class 1), which
