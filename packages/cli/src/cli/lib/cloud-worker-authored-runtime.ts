@@ -76,6 +76,14 @@ export async function restoreWorkerSurface(
   if (stat && !stat.isSymbolicLink()) return;
   if (stat && (await packageVersion(link)) === version) return;
   const root = await provision(version);
+  // A cached installation may no longer match its directory name. Check
+  // before replacing the link or the runner can persist the wrong pin.
+  const installed = await packageVersion(root);
+  if (installed !== version) {
+    throw new Error(
+      `Expected @relayflows/surface@${version}, found ${installed ?? 'no version'} in the worker store.`
+    );
+  }
   if (!stat) {
     await linkSurface(root, path.join(await surfaceLinkDirectory(workflowPath), 'surface'));
     return;
