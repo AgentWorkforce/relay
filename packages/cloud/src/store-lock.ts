@@ -9,6 +9,12 @@ const LOCK_TIMEOUT_MS = 30_000;
 // Bound PID reuse using the same renewable lease window as CLI integrations.
 const OWNER_LEASE_MS = 15 * 60_000;
 const RENEW_MS = 5 * 60_000;
+const CLOCK_SKEW_MS = 2 * 60_000;
+
+function isFresh(mtimeMs: number, lifetimeMs: number): boolean {
+  const age = Date.now() - mtimeMs;
+  return age >= -CLOCK_SKEW_MS && age < lifetimeMs;
+}
 
 function hasCode(error: unknown, ...codes: string[]): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && codes.includes(String(error.code));
@@ -31,7 +37,7 @@ async function ownerExpired(lock: string, entry: string): Promise<boolean> {
   // A live PID alone may be an unrelated process. Only this specific
   // acquisition renews its own marker, never a successor's.
   const marker = await fs.lstat(path.join(lock, entry));
-  return marker.isDirectory() && Date.now() - marker.mtimeMs > OWNER_LEASE_MS;
+  return marker.isDirectory() && !isFresh(marker.mtimeMs, OWNER_LEASE_MS);
 }
 
 async function removeEmptyDirectory(directory: string): Promise<void> {
@@ -51,7 +57,7 @@ async function removeEmptyDirectory(directory: string): Promise<void> {
 async function recoverAbandonedLock(lock: string): Promise<void> {
   try {
     const stats = await fs.lstat(lock);
-    if (!stats.isDirectory() || Date.now() - stats.mtimeMs < LOCK_STALE_MS) return;
+    if (!stats.isDirectory() || isFresh(stats.mtimeMs, LOCK_STALE_MS)) return;
     // Remove only the specific dead owners observed here. A fresh lock at the
     // same path has a different marker, so the final rmdir cannot remove it.
     for (const entry of await fs.readdir(lock)) {

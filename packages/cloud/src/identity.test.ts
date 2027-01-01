@@ -243,13 +243,16 @@ describe('writeStoredIdentity / readStoredIdentity', () => {
     expect(fs.readdirSync(lock)).toEqual(['replacement']);
   });
 
-  it('recovers an expired lease when an unrelated process reused the PID', async () => {
+  it.each([
+    ['expired', new Date(0)],
+    ['future-dated', new Date(Date.now() + 60 * 60_000)],
+  ] as const)('recovers a %s lease when an unrelated process reused the PID', async (_state, timestamp) => {
     const target = identityFilePath(env);
     const lock = `${target}.lock`;
     const marker = path.join(lock, `${process.pid}-${randomUUID()}`);
     fs.mkdirSync(marker, { recursive: true });
-    fs.utimesSync(marker, 0, 0);
-    fs.utimesSync(lock, 0, 0);
+    fs.utimesSync(marker, timestamp, timestamp);
+    fs.utimesSync(lock, timestamp, timestamp);
     await withStoreLock(target, async () => true, { timeoutMs: 500 });
     expect(fs.existsSync(lock)).toBe(false);
   });
