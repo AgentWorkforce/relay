@@ -348,7 +348,7 @@ fn secret_name(core: &str, sets: bool) -> bool {
 
 /// Whether `core` is a shell's flag whose next word is a script
 /// (`-c`, `-lc`, `-ec`).
-fn script_flag(core: &str) -> bool {
+pub(super) fn script_flag(core: &str) -> bool {
     core.len() >= 2
         && core.starts_with('-')
         && !core.starts_with("--")
