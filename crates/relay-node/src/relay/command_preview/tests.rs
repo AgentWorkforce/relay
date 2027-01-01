@@ -301,6 +301,30 @@ fn invisible_characters_are_written_out() {
 }
 
 #[test]
+fn blank_fillers_selectors_annotations_and_overlays_are_visible() {
+    for c in [
+        '\u{115f}',
+        '\u{1160}',
+        '\u{3164}',
+        '\u{ffa0}',
+        '\u{180e}',
+        '\u{034f}',
+        '\u{fe00}',
+        '\u{fe0f}',
+        '\u{e0100}',
+        '\u{e01ef}',
+        '\u{fff9}',
+        '\u{fffb}',
+        '\u{0338}',
+    ] {
+        assert_eq!(
+            preview(&format!("ls{c}-la")).text,
+            format!("ls\\u{{{:x}}}-la", c as u32)
+        );
+    }
+}
+
+#[test]
 fn soft_hyphens_separators_and_tags_are_visible_in_commands() {
     for c in [
         '\u{00ad}',

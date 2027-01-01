@@ -191,14 +191,25 @@ fn escape_invisible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         let invisible = (c.is_control() && c != '\n' && c != '\t')
+            || is_default_ignorable(c)
             || matches!(c,
-                '\u{00AD}'
-                | '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{FEFF}'
-                | '\u{E0001}'..='\u{E007F}'
+                // Line and paragraph separators.
+                '\u{2028}'..='\u{2029}'
+                // Interlinear annotation characters.
+                | '\u{FFF9}'..='\u{FFFB}'
+                // Combining overlays (canonical combining class 1), which
+                // change how the previous character looks.
+                | '\u{0334}'..='\u{0338}'
+                | '\u{1CD4}'
+                | '\u{1CE2}'..='\u{1CE8}'
+                | '\u{20D2}'..='\u{20D3}'
+                | '\u{20D8}'..='\u{20DA}'
+                | '\u{20E5}'..='\u{20E6}'
+                | '\u{20EA}'..='\u{20EB}'
+                | '\u{10A39}'
+                | '\u{16AF0}'..='\u{16AF4}'
+                | '\u{1BC9E}'
+                | '\u{1D167}'..='\u{1D169}'
             );
         if invisible {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
@@ -207,6 +218,31 @@ fn escape_invisible(text: &str) -> String {
         }
     }
     out
+}
+
+/// Unicode's `Default_Ignorable_Code_Point` property (DerivedCoreProperties),
+/// characters that render as nothing when not supported: soft hyphen,
+/// fillers, variation selectors, bidi and zero-width marks, tags.
+fn is_default_ignorable(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}'
+        | '\u{034F}'
+        | '\u{061C}'
+        | '\u{115F}'..='\u{1160}'
+        | '\u{17B4}'..='\u{17B5}'
+        | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}'
+        | '\u{3164}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}'
+        | '\u{FFA0}'
+        | '\u{FFF0}'..='\u{FFF8}'
+        | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// `text` with every likely secret replaced by [`REDACTED`], and how many
