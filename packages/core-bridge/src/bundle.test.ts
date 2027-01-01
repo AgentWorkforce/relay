@@ -6,7 +6,7 @@ import path from 'node:path';
 import { build } from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-const source = path.resolve(import.meta.dirname, '..');
+const SOURCE = path.resolve(import.meta.dirname, '..');
 
 describe.skipIf(process.platform === 'win32')('bundled into another program', () => {
   let dir: string;
@@ -23,11 +23,11 @@ describe.skipIf(process.platform === 'win32')('bundled into another program', ()
     // A copy, so that it can be given a new version as a release does, and built.
     const copy = path.join(dir, 'core-bridge');
     for (const name of ['src', 'scripts', 'tsconfig.json', 'tsconfig.type-tests.json']) {
-      fs.cpSync(path.join(source, name), path.join(copy, name), { recursive: true });
+      fs.cpSync(path.join(SOURCE, name), path.join(copy, name), { recursive: true });
     }
-    const manifest = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8')) as object;
+    const manifest = JSON.parse(fs.readFileSync(path.join(SOURCE, 'package.json'), 'utf8')) as object;
     fs.writeFileSync(path.join(copy, 'package.json'), JSON.stringify({ ...manifest, version: '99.1.2' }));
-    fs.symlinkSync(path.resolve(source, '../../node_modules'), path.join(copy, 'node_modules'));
+    fs.symlinkSync(path.resolve(SOURCE, '../../node_modules'), path.join(copy, 'node_modules'));
     execFileSync('npm', ['run', 'build'], { cwd: copy, stdio: 'pipe' });
 
     const host = path.join(dir, 'host');
