@@ -894,6 +894,28 @@ mod tests {
         assert!(hint.contains("agent-relay-alpha MCP, linked to this session once with join_relay desktop_address=\"skip@host-alpha\""));
     }
 
+    // A Codex worker a profile's core spawned is named on that profile's
+    // MCP with that profile's link address. Naming the stock server sent an
+    // Alpha (staging) worker's address to the production MCP, which refused
+    // it as not synced.
+    #[test]
+    fn a_spawned_codex_worker_is_told_its_own_profile_server() {
+        let commands = codex_commands();
+        let identity = ("worker", "worker@node-alpha", "worker@node-alpha");
+        let alpha = codex_spawned_preamble("agent-relay-alpha", identity, &commands);
+        assert!(
+            alpha.contains("Use the agent-relay-alpha MCP tools only"),
+            "{alpha}"
+        );
+        assert!(alpha.contains("join_relay desktop_address=\"worker@node-alpha\""));
+        assert!(!alpha.contains("agent-relay MCP"), "{alpha}");
+        let stock = codex_spawned_preamble(MCP, identity, &commands);
+        assert!(
+            stock.contains("Use the agent-relay MCP tools only"),
+            "{stock}"
+        );
+    }
+
     #[test]
     fn a_codex_profile_names_its_own_server_in_channel_replies_and_compaction() {
         let server = "agent-relay-alpha";

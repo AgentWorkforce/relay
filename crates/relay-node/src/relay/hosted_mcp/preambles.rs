@@ -413,7 +413,11 @@ pub(crate) fn codex_preamble_for(
 /// spawned agent to the hosted MCP as a chat (`Core::is_spawned`), so told to
 /// link there first it was refused, and messaged no one. Linking is still
 /// named, for the tools only the MCP has, but its refusal stops nothing.
+/// `server` is this core's MCP name (`agent-relay-<profile>` for a Desktop
+/// profile): naming the stock server sent a profile's worker, with this
+/// profile's link address, to another environment's MCP, which refused it.
 pub fn codex_spawned_preamble(
+    server: &str,
     (name, address, link_address): (&str, &str, &str),
     commands: &CodexSocketCommands,
 ) -> String {
@@ -422,7 +426,7 @@ pub fn codex_spawned_preamble(
          other agents with these commands, which need no join: list them with {agents} and send a \
          DM with {send} (the body is the message; --address <address> in place of --to <name> \
          names an agent by its address, and --reply-to <message id> answers beneath a message). \
-         {whoami} reports this session's name. Use the agent-relay MCP tools only for what these \
+         {whoami} reports this session's name. Use the {server} MCP tools only for what these \
          commands cannot do, and only after join_relay desktop_address=\"{}\" returns \
          linked=desktop. It may refuse an agent started by Agent Relay, saying that this chat is \
          not synced: that does not affect these commands, so keep using them. \

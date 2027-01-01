@@ -204,7 +204,7 @@ impl CodexAdapter {
             .filter(|_| crate::relay::codex::rollout::idle(&codex, &target.id));
         let Some(claim) = claim else {
             return Some(InjectOutcome::WaitingForTurn(
-                "Codex is finishing its current turn".into(),
+                crate::relay::inject::SPAWNED_CODEX_BUSY.into(),
             ));
         };
         // An archived thread is never resumed: it was released.

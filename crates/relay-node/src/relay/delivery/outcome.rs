@@ -3,8 +3,8 @@
 
 use super::policy::Delivery;
 use super::{
-    preview, provider_orders, DeliveryActivity, DeliveryOutcome, DeliverySettlement, Retry,
-    ACTIVITY_KEPT,
+    preview, provider_orders, turn_wait_taken, DeliveryActivity, DeliveryOutcome,
+    DeliverySettlement, Retry, ACTIVITY_KEPT,
 };
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::claude_delivery_policy::PriorOutcome;
@@ -362,6 +362,9 @@ impl Core {
                     Some(held) => retry.handed_over = held,
                     None => retry.holds_later = true,
                 },
+                InjectOutcome::WaitingForTurn(reason) if !turn_wait_taken(reason) => {
+                    retry.holds_later = true;
+                }
                 _ => retry.handed_over = true,
             }
             state.save_retry(&delivery.id, retry)

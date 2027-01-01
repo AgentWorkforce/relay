@@ -154,9 +154,9 @@ struct Retry {
     /// later direct messages to the same agent wait behind it
     /// (`behind_earlier_message`). Any other end of a pass clears it.
     holds_later: bool,
-    /// Handed over (`Accepted`, `WaitingForTurn`, or a history the session
-    /// already holds): the provider orders it from here, so it is never held
-    /// behind an earlier message.
+    /// Handed over (`Accepted`, a `WaitingForTurn` the provider took, or a
+    /// history the session already holds): the provider orders it from here,
+    /// so it is never held behind an earlier message.
     handed_over: bool,
 }
 
@@ -300,6 +300,23 @@ fn provider_orders(reason: &str) -> Option<bool> {
         BEHIND_HIDDEN | BEHIND_QUEUE => Some(false),
         _ => None,
     }
+}
+
+/// Whether a `WaitingForTurn` reason means the provider holds the message.
+/// A spawned harness also answers `WaitingForTurn` for a busy thread or
+/// session it wrote nothing to (`inject::SPAWNED_*`): that message is still
+/// out of the session, so it holds later direct messages back as `Waiting`
+/// does. Otherwise, when the turn ended, whichever retry came due first took
+/// the next turn, and a direct message could land behind ones sent minutes
+/// after it.
+fn turn_wait_taken(reason: &str) -> bool {
+    use crate::relay::inject::{
+        SPAWNED_CLAUDE_BUSY, SPAWNED_CLAUDE_REQUEST_OPEN, SPAWNED_CODEX_BUSY,
+    };
+    !matches!(
+        reason,
+        SPAWNED_CODEX_BUSY | SPAWNED_CLAUDE_BUSY | SPAWNED_CLAUDE_REQUEST_OPEN
+    )
 }
 
 #[derive(Default)]
