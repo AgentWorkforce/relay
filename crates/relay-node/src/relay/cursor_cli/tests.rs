@@ -102,6 +102,53 @@ fn unified_cursor_alias_needs_a_cursor_store_and_excludes_other_modes() {
     assert!(held_sessions(&config, &table, uid()).is_empty());
 }
 
+#[test]
+fn a_unified_cursor_alias_requires_a_trusted_executable() {
+    use crate::relay::process::{CommandLine, ProcessInfo, StartClock};
+    use std::os::unix::fs::PermissionsExt;
+    struct FilesystemTrust(FakeProcesses);
+    impl ProcessTable for FilesystemTrust {
+        fn process(&self, pid: i32) -> Option<ProcessInfo> {
+            self.0.process(pid)
+        }
+        fn all_pids(&self) -> Vec<i32> {
+            self.0.all_pids()
+        }
+        fn executable(&self, pid: i32) -> Option<PathBuf> {
+            self.0.executable(pid)
+        }
+        fn is_trusted_codex(&self, _: &Path) -> bool {
+            false
+        }
+        fn command_line(&self, pid: i32) -> CommandLine {
+            self.0.command_line(pid)
+        }
+        fn open_files(&self, pid: i32) -> Vec<PathBuf> {
+            self.0.open_files(pid)
+        }
+        fn cwd(&self, pid: i32) -> Option<PathBuf> {
+            self.0.cwd(pid)
+        }
+        fn start_clock(&self) -> StartClock {
+            self.0.start_clock()
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let config = config(temp.path());
+    let executable = temp.path().join("downloads/agent-host-2.0.31-linux-x86_64");
+    std::fs::create_dir(executable.parent().unwrap()).unwrap();
+    std::fs::write(&executable, []).unwrap();
+    let table = FilesystemTrust(FakeProcesses::default());
+    let mut process = cursor_process(1, vec![store(&config, SESSION)]);
+    process.executable = Some(executable.clone());
+    process.arguments = vec!["cursor-agent".into()];
+    table.0.insert(400, process);
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(held_sessions(&config, &table, uid()).len(), 1);
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(held_sessions(&config, &table, uid()).is_empty());
+}
+
 fn shell(parent: i32) -> FakeProcess {
     FakeProcess {
         parent,

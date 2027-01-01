@@ -129,6 +129,9 @@ fn client_attachment(
         return None;
     }
     let unified = unified_grok_version(&executable).is_some();
+    if !unified && unified_grok_version(&binding.executable).is_some() {
+        return None;
+    }
     if !unified && !paseo {
         return Some(ClientAttachment::Attached);
     }

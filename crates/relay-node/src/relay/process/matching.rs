@@ -154,8 +154,8 @@ fn trusted_program_file(path: &Path) -> bool {
 }
 
 /// Whether `executable` is a Grok CLI this user may trust: the kernel's
-/// executable is named `grok` or `grok-…` (a versioned build) and is a
-/// trusted program file.
+/// executable is named `grok`, `grok-…`, or a versioned unified `agent-host`
+/// inside `downloads`, and is a trusted program file.
 pub fn trusted_grok_executable(executable: &Path) -> bool {
     is_grok_executable(executable) && trusted_program_file(executable)
 }

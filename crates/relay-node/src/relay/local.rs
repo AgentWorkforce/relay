@@ -4612,7 +4612,8 @@ mod tests {
             FakeProcess {
                 uid: UID,
                 start: 7,
-                executable: Some("/Users/me/.grok/bin/grok-1.0.46".into()),
+                executable: Some("/Users/me/.grok/downloads/agent-host-2.0.31-linux-x86_64".into()),
+                arguments: vec!["grok".into(), "--leader".into()],
                 ..FakeProcess::default()
             },
         );
@@ -4859,6 +4860,12 @@ mod tests {
                 }
                 executable
             }
+            fn environment_var(&self, pid: i32, key: &str) -> Option<String> {
+                self.inner.environment_var(pid, key)
+            }
+            fn unix_socket_paths(&self, pid: i32) -> crate::relay::process::UnixSocketPaths {
+                self.inner.unix_socket_paths(pid)
+            }
             fn is_trusted_codex(&self, executable: &Path) -> bool {
                 self.inner.is_trusted_codex(executable)
             }
@@ -4877,31 +4884,47 @@ mod tests {
         }
         let world = grok_world();
         let session = "01a0fe0c-8b26-7ec2-ad2f-bab882c091f4";
-        let mut binding = grok_binding(session);
-        binding.executable = "/Users/me/.grok/downloads/agent-host-2.0.31-linux-x86_64".into();
+        let executable = world
+            ._temp
+            .path()
+            .join("downloads/agent-host-2.0.31-linux-x86_64");
+        std::fs::create_dir(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, []).unwrap();
+        let (_listener, mut binding) =
+            open_grok_leader_running(&world, session, executable.clone());
+        binding.leader_start -= 1;
         binding.credential_reference =
             crate::relay::existing_session::grok::existing_reference(&binding);
-        world.table.insert(
-            binding.leader_pid,
-            FakeProcess {
-                uid: UID,
-                start: binding.leader_start + 1,
-                ..FakeProcess::default()
-            },
-        );
+        let home = world.sessions.config.grok.home.display().to_string();
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&binding.leader_pid)
+            .unwrap()
+            .environment
+            .insert("GROK_HOME".into(), home.clone());
         let bindings = enablement::Registry::open(&existing_grok_paths(&world).bindings).unwrap();
         bindings.register(&binding, &Yes).unwrap();
         let client = 777;
         world.table.insert(
             client,
             FakeProcess {
-                uid: UID,
+                uid: binding.owner_uid,
                 start: 7,
-                executable: Some("/Users/me/.grok/bin/grok-1.0.46".into()),
+                executable: Some(executable),
+                arguments: vec!["grok".into(), "--leader".into()],
+                environment: [("GROK_HOME".into(), home)].into_iter().collect(),
+                unix_sockets: crate::relay::process::UnixSocketPaths {
+                    connected_to: vec![binding.socket_path.clone()],
+                    ..crate::relay::process::UnixSocketPaths::default()
+                },
                 ..FakeProcess::default()
             },
         );
-        let config = world.sessions.config.clone();
+        let mut config = world.sessions.config.clone();
+        config.uid = binding.owner_uid;
         std::fs::create_dir_all(&config.grok.home).unwrap();
         let registry = config.grok.active_sessions();
         std::fs::write(

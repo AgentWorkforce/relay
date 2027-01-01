@@ -1126,7 +1126,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
 
     #[test]
     fn unified_paseo_attachment_works_without_a_tui_registry_and_ignores_stale_rows() {
-        let (directory, _listener, table, binding, mut client) = unified_client_fixture();
+        let (directory, _listener, table, mut binding, mut client) = unified_client_fixture();
         let home = directory.path();
         let pid = binding.leader_pid + 1;
         let helper_pid = pid + 2;
@@ -1255,6 +1255,11 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
                 executable: Some("/usr/bin/another-program".into()),
                 ..FakeProcess::default()
             }),
+            Some(FakeProcess {
+                uid: binding.owner_uid,
+                executable: Some("/usr/bin/grok".into()),
+                ..FakeProcess::default()
+            }),
         ] {
             if let Some(stale) = stale {
                 table.insert(stale_pid, stale);
@@ -1273,6 +1278,26 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
             binding.socket_path.display().to_string(),
         ];
         table.insert(pid, client.clone());
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch)),
+            "a legacy client cannot prove a unified binding"
+        );
+        // A legacy leader/client pair keeps its existing explicit-socket behavior.
+        let legacy = home.join("grok");
+        fs::write(&legacy, []).unwrap();
+        binding.executable = legacy.clone();
+        binding.credential_reference = existing_reference(&binding);
+        {
+            let mut processes = table.processes.lock().unwrap();
+            let leader = processes.get_mut(&binding.leader_pid).unwrap();
+            leader.executable = Some(legacy);
+            leader.arguments.extend([
+                "--leader-socket".into(),
+                binding.socket_path.display().to_string(),
+            ]);
+        }
+        fs::write(&registry, "[]").unwrap();
         assert!(
             authority.verify(&binding),
             "legacy Paseo still checks its explicit socket"

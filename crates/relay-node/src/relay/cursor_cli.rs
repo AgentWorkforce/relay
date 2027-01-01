@@ -138,6 +138,7 @@ pub fn is_cursor_process(table: &dyn ProcessTable, pid: i32) -> bool {
     let named = matches!(file.as_str(), "cursor-agent" | "cursor-agent.exe");
     let arguments = table.arguments(pid);
     let unified = crate::relay::process::unified_grok_version(&executable).is_some()
+        && table.is_trusted_grok(&executable)
         && arguments
             .first()
             .and_then(|command| Path::new(command).file_name())

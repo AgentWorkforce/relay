@@ -47,7 +47,8 @@ pub trait ProcessTable: Send + Sync {
     /// or this user and writable by no one else.
     fn is_trusted_codex(&self, executable: &Path) -> bool;
     /// Whether `executable` is a Grok CLI this user may trust: named `grok`
-    /// or `grok-…`, owned by root or this user and writable by no one else
+    /// or `grok-…`, or a versioned unified `agent-host` inside `downloads`,
+    /// owned by root or this user and writable by no one else
     /// (`trusted_grok_executable`). A `grok agent leader` is recognised by
     /// this, never by its argv alone.
     fn is_trusted_grok(&self, executable: &Path) -> bool {
