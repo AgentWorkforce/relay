@@ -3,6 +3,7 @@ use super::*;
 
 /// Reuse delivery's full kernel/peer proof before a native metadata mutation.
 pub(crate) fn verify_title_binding(processes: &dyn ProcessTable, binding: &Binding) -> bool {
+    let processes = processes.uncached().unwrap_or(processes);
     if binding.credential_reference == existing_reference(binding) {
         processes.environment_readable(binding.leader_pid)
             && leader_proves(processes, binding, true, |marker| marker.is_none())
@@ -35,6 +36,7 @@ pub(super) fn check_leader(
     default_socket: bool,
     marker_matches: impl FnOnce(Option<String>) -> bool,
 ) -> Result<(), Outcome> {
+    let processes = processes.uncached().unwrap_or(processes);
     if binding.owner_uid != current_uid() {
         return Err(Outcome::Refused(Failure::IdentityMismatch));
     }
@@ -44,7 +46,8 @@ pub(super) fn check_leader(
     if process.uid != binding.owner_uid || process.start != binding.leader_start {
         return Err(Outcome::Refused(Failure::IdentityMismatch));
     }
-    if !marker_matches(processes.environment_var(binding.leader_pid, MANAGED_MARKER)) {
+    let marker = processes.environment_var(binding.leader_pid, MANAGED_MARKER);
+    if !marker_matches(marker.clone()) {
         return Err(Outcome::Refused(Failure::IdentityMismatch));
     }
     let executable = processes.executable(binding.leader_pid);
@@ -73,8 +76,12 @@ pub(super) fn check_leader(
         return Err(Outcome::Refused(Failure::IdentityMismatch));
     }
     let socket_proof = check_socket_path(processes, binding, default_socket);
-    // Kernel enumeration may outlive the process we proved above.
-    if processes.process(binding.leader_pid) != Some(process) {
+    // Enumeration may outlive the process or an exec that keeps its pid/start.
+    if processes.process(binding.leader_pid) != Some(process)
+        || processes.executable(binding.leader_pid) != executable
+        || !processes.environment_readable(binding.leader_pid)
+        || processes.environment_var(binding.leader_pid, MANAGED_MARKER) != marker
+    {
         return Err(Outcome::Refused(Failure::IdentityMismatch));
     }
     socket_proof

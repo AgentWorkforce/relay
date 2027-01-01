@@ -17,6 +17,7 @@ const TSI_S_LISTEN: i32 = 1;
 // documented scalar fields at their stable offsets; the buffer is larger
 // than the current structure on both supported macOS architectures.
 pub(super) const SOCKET_INFO_SIZE: usize = 1024;
+pub(super) const SOI_TYPE: usize = 176;
 const SOI_PROTOCOL: usize = 180;
 const SOI_FAMILY: usize = 184;
 pub(super) const SOI_KIND: usize = 256;

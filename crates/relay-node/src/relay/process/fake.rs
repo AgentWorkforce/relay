@@ -299,10 +299,7 @@ impl ProcessTable for FakeProcesses {
     /// the file checks of `trusted_grok_executable` are tested against real
     /// files.
     fn is_trusted_grok(&self, executable: &Path) -> bool {
-        executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == "grok" || name.starts_with("grok-"))
+        super::is_grok_executable(executable)
             || self
                 .trusted_grok
                 .lock()

@@ -84,6 +84,11 @@ fn unified_cursor_alias_needs_a_cursor_store_and_excludes_other_modes() {
     for args in [
         vec!["grok"],
         vec!["agent-host", "agent", "leader"],
+        vec!["agent", "leader"],
+        vec!["agent", "--leader"],
+        vec!["cursor-agent", "--no-leader"],
+        vec!["agent", "--leader-socket", "/tmp/grok.sock"],
+        vec!["agent", "--leader-socket=/tmp/grok.sock"],
         vec!["cursor-agent", "worker-server"],
     ] {
         process.arguments = args.into_iter().map(String::from).collect();

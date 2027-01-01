@@ -27,20 +27,9 @@ struct UnixSocket {
 }
 
 pub(super) fn socket_paths(fd_dir: &Path) -> UnixSocketPaths {
-    let Ok(entries) = fs::read_dir(fd_dir) else {
+    let Some(inodes) = socket_inodes(fd_dir) else {
         return UnixSocketPaths::default();
     };
-    let inodes: BTreeSet<u32> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let link = fs::read_link(entry.path()).ok()?;
-            link.to_str()?
-                .strip_prefix("socket:[")?
-                .strip_suffix(']')?
-                .parse()
-                .ok()
-        })
-        .collect();
     let mut paths = UnixSocketPaths::default();
     if inodes.is_empty() {
         return paths;
@@ -68,6 +57,28 @@ pub(super) fn socket_paths(fd_dir: &Path) -> UnixSocketPaths {
         }
     }
     paths
+}
+
+// A partial descriptor list cannot prove that a route is unique. A closed
+// descriptor may disappear during the walk; other read failures discard it.
+fn socket_inodes(fd_dir: &Path) -> Option<BTreeSet<u32>> {
+    let mut inodes = BTreeSet::new();
+    for entry in fs::read_dir(fd_dir).ok()? {
+        let link = match fs::read_link(entry.ok()?.path()) {
+            Ok(link) => link,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if let Some(inode) = link.to_str().and_then(|text| {
+            text.strip_prefix("socket:[")?
+                .strip_suffix(']')?
+                .parse()
+                .ok()
+        }) {
+            inodes.insert(inode);
+        }
+    }
+    Some(inodes)
 }
 
 struct DiagSocket(RawFd);
@@ -158,4 +169,20 @@ fn decode_attributes(mut attrs: &[u8], socket: &mut UnixSocket) -> Option<()> {
         attrs = attrs.get((len + 3) & !3..)?;
     }
     Some(())
+}
+
+#[cfg(test)]
+#[test]
+fn unix_socket_paths_discard_a_partial_descriptor_scan() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    symlink("socket:[123]", dir.path().join("1")).unwrap();
+    symlink("/some/regular-file", dir.path().join("2")).unwrap();
+    assert_eq!(socket_inodes(dir.path()), Some(BTreeSet::from([123])));
+    // A descriptor whose link cannot be read must not leave a seemingly
+    // unique socket from the rest of the list.
+    fs::write(dir.path().join("3"), b"unreadable as a descriptor link").unwrap();
+    assert_eq!(socket_inodes(dir.path()), None);
+    let paths = socket_paths(dir.path());
+    assert!(paths.listening.is_empty() && paths.connected_to.is_empty());
 }

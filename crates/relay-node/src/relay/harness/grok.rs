@@ -162,7 +162,7 @@ impl GrokAdapter {
                 // recognise could never name its own session's tools.
                 if !crate::relay::process::trusted_grok_executable(&canonical) {
                     return Err(LaunchError::Unavailable(format!(
-                        "Grok's executable {} is not one Agent Relay trusts: it must be a Grok installation owned by you or root and writable by no one else",
+                        "Grok's executable {} is not one Agent Relay trusts: it must be named grok or grok-*, or agent-host-<version>-<platform> directly inside a downloads directory, owned by you or root and writable by no one else",
                         canonical.display()
                     )));
                 }

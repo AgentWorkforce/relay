@@ -22,18 +22,19 @@ fn is_stdio_agent(arguments: &[String]) -> bool {
 /// The leader socket `pid` is attached to. `--no-leader` is attached to
 /// none. One `--leader-socket` names that socket; two name none, the same
 /// rule as a leader's own argv. Otherwise the socket is `leader.sock` in
-/// this process's Grok home. This is the Paseo deliverability check. A TUI
-/// keeps [`preferred_leader_socket`], which does not treat `--no-leader` as
-/// detachment.
+/// this process's Grok home. This is the Paseo deliverability check. A legacy
+/// TUI keeps [`preferred_leader_socket`], which does not treat `--no-leader`
+/// as detachment; a unified client must prove a shared daemon attachment.
 pub(crate) fn attached_leader_socket(table: &dyn ProcessTable, pid: i32) -> Option<PathBuf> {
     crate::relay::existing_session::grok::socket_for_client(table, pid)
 }
 
 /// The socket registration prefers for a Grok client already listed as
 /// deliverable: one valid `--leader-socket` in its argv, else `leader.sock`
-/// in its own Grok home. `--no-leader` does not change this. A Paseo client
+/// in its own Grok home. A legacy TUI's `--no-leader` does not change this.
+/// A unified client still needs a verified shared route. A Paseo client
 /// started that way is left out of `open_sessions` before this is asked, so
-/// a TUI that passes the flag still prefers its own home.
+/// a legacy TUI that passes the flag still prefers its own home.
 pub(crate) fn preferred_leader_socket(table: &dyn ProcessTable, pid: i32) -> Option<PathBuf> {
     if is_unified_client(table, pid) {
         return attached_leader_socket(table, pid);

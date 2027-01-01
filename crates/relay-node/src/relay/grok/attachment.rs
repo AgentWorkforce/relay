@@ -61,8 +61,12 @@ pub(crate) fn delivery_attachment(
         ClientAttachment::Detached
     } else if states.contains(&ClientAttachment::Unknown) {
         ClientAttachment::Unknown
-    } else if states.is_empty() && records.is_none() {
-        unavailable
+    } else if states.is_empty() && unavailable == ClientAttachment::Unknown {
+        if records.is_none() {
+            ClientAttachment::Unknown
+        } else {
+            ClientAttachment::Detached
+        }
     } else {
         ClientAttachment::Attached
     }

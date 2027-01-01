@@ -1,6 +1,7 @@
 //! Kernel Unix socket paths through libproc's safe descriptor reader.
 use super::macos_listener::{
-    i32_at, unix_address, SOCKINFO_UN, SOI_KIND, SOI_OPTIONS, UNIX_LOCAL_ADDRESS, UNIX_PEER_ADDRESS,
+    i32_at, unix_address, SOCKINFO_UN, SOI_KIND, SOI_OPTIONS, SOI_TYPE, UNIX_LOCAL_ADDRESS,
+    UNIX_PEER_ADDRESS,
 };
 use super::{ProcessTable, UnixSocketPaths};
 use libproc::libproc::bsd_info::BSDInfo;
@@ -53,7 +54,9 @@ pub(super) fn paths(table: &dyn ProcessTable, pid: i32) -> UnixSocketPaths {
 }
 
 fn append(info: &[u8], paths: &mut UnixSocketPaths) {
-    if i32_at(info, SOI_KIND) != Some(SOCKINFO_UN) {
+    if i32_at(info, SOI_KIND) != Some(SOCKINFO_UN)
+        || i32_at(info, SOI_TYPE) != Some(libc::SOCK_STREAM)
+    {
         return;
     }
     if info.get(SOI_OPTIONS..SOI_OPTIONS + 2).is_some_and(|bytes| {

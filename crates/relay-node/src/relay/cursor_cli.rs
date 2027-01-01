@@ -143,7 +143,11 @@ pub fn is_cursor_process(table: &dyn ProcessTable, pid: i32) -> bool {
             .and_then(|command| Path::new(command).file_name())
             .and_then(|name| name.to_str())
             .is_some_and(|name| matches!(name, "agent" | "cursor-agent"))
-        && !crate::relay::existing_session::grok::is_leader(&arguments);
+        && !crate::relay::existing_session::grok::is_leader(&arguments)
+        && !arguments.iter().any(|arg| {
+            matches!(arg.as_str(), "--leader" | "--no-leader" | "--leader-socket")
+                || arg.starts_with("--leader-socket=")
+        });
     (shipped || named || unified) && !arguments.iter().any(|argument| argument == "worker-server")
 }
 

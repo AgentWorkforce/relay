@@ -298,3 +298,23 @@ pub(crate) fn is_grok_executable(executable: &Path) -> bool {
         .is_some_and(|name| name == "grok" || name.starts_with("grok-"))
         || unified_grok_version(executable).is_some()
 }
+
+#[cfg(test)]
+#[test]
+fn fake_grok_trust_uses_the_executable_predicate_and_keeps_explicit_overrides() {
+    let table = super::FakeProcesses::default();
+    for path in [
+        "/tmp/grok",
+        "/tmp/grok-1.0.46",
+        "/tmp/downloads/agent-host-2.0.31-linux-x86_64",
+        "/tmp/downloads/agent-host-2.0.31-macos-aarch64",
+        "/tmp/agent-host-2.0.31-linux-x86_64",
+        "/tmp/other",
+    ] {
+        let path = Path::new(path);
+        assert_eq!(table.is_trusted_grok(path), is_grok_executable(path));
+    }
+    let custom = Path::new("/tmp/explicit-test-executable");
+    table.trusted_grok.lock().unwrap().insert(custom.into());
+    assert!(table.is_trusted_grok(custom));
+}

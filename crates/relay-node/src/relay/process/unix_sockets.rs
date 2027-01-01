@@ -36,3 +36,17 @@ fn unix_socket_paths_report_the_listener_and_the_connected_peer() {
     drop(client);
     assert!(!table.unix_socket_paths(pid).connected_to.contains(&path));
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn unix_socket_paths_do_not_report_datagram_peers_as_stream_attachments() {
+    use std::os::unix::net::UnixDatagram;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("datagram.sock");
+    let _server = UnixDatagram::bind(&path).unwrap();
+    let client = UnixDatagram::unbound().unwrap();
+    client.connect(&path).unwrap();
+    let paths = SystemProcesses::default().unix_socket_paths(std::process::id() as i32);
+    assert!(!paths.connected_to.contains(&path), "{paths:?}");
+    assert!(!paths.listening.contains(&path), "{paths:?}");
+}

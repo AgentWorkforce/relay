@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod attachment;
+
 /// Grok 1.0.46 can take this long to initialize an ACP client against a
 /// resident leader; the managed route allows the same at launch.
 pub(super) const EXISTING_GROK_INSPECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -465,14 +467,10 @@ impl LocalInjector {
         let Some(stored) = self.stored_grok_binding(target) else {
             return InjectOutcome::Refused("No verified Grok route for this session.".into());
         };
-        let attachment_unknown = || {
-            crate::relay::grok::delivery_attachment(&self.config.grok, &*self.table, &stored)
-                == crate::relay::grok::ClientAttachment::Unknown
-        };
-        if attachment_unknown() {
-            return InjectOutcome::Waiting(
-                "The Grok client attachment cannot yet be verified.".into(),
-            );
+        let attachment_failure =
+            || attachment::rebind_failure(&self.config.grok, &*self.table, &stored);
+        if let Some(failure) = attachment_failure() {
+            return failure;
         }
         // Every rebind decision uses the same successfully read registry.
         // Do not reread an unknown listing into apparent absence or recovery.
@@ -489,13 +487,13 @@ impl LocalInjector {
             }
         };
         let still_open = self.grok_session_open(&sessions, &target.id, Some(&stored.cwd));
-        match self.rebind_open_grok(target, &sessions) {
+        let rebound = self.rebind_open_grok(target, &sessions);
+        if let Some(failure) = attachment_failure() {
+            return failure;
+        }
+        match rebound {
             Ok(Some(_binding)) => {
                 self.deliver_existing_grok(target, delivery_id, message_id, text, pinned)
-            }
-            // An unavailable attachment after the snapshot remains retryable.
-            _ if attachment_unknown() => {
-                InjectOutcome::Waiting("The Grok client attachment cannot yet be verified.".into())
             }
             Ok(None) if still_open => InjectOutcome::Waiting(
                 "Grok's leader was replaced; waiting to rebind this session.".into(),

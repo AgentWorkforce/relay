@@ -118,10 +118,11 @@ impl Authority for ExistingLeaderAuthority {
 
     fn check_delivery(&self, binding: &Binding) -> Result<(), Outcome> {
         // An unreadable environment could hide a managed leader's marker.
-        if !self.processes.environment_readable(binding.leader_pid) {
+        let processes = self.processes.uncached().unwrap_or(&*self.processes);
+        if !processes.environment_readable(binding.leader_pid) {
             return Err(Outcome::Refused(Failure::IdentityMismatch));
         }
-        proof::check_leader(&*self.processes, binding, true, |marker| {
+        proof::check_leader(processes, binding, true, |marker| {
             marker.is_none() && binding.credential_reference == existing_reference(binding)
         })
     }
@@ -704,7 +705,10 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
             Err(Outcome::Retry(Failure::EndpointUnavailable))
         );
         fs::write(&registry, "[]").unwrap();
-        assert!(authority.verify(&binding));
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
         fs::write(&registry, record(client_pid)).unwrap();
 
         // An unavailable kernel route must not settle an unsent delivery.
@@ -985,8 +989,13 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
                 false
             }),
         });
+        let cached = Arc::new(crate::relay::process::ProcessSnapshot::with_window(
+            changing,
+            Duration::from_secs(3600),
+        ));
+        assert_eq!(cached.process(pid).unwrap().start, binding.leader_start);
         assert_eq!(
-            ExistingLeaderAuthority::new(changing).check_delivery(&binding),
+            ExistingLeaderAuthority::new(cached).check_delivery(&binding),
             Err(Outcome::Refused(Failure::IdentityMismatch)),
             "a process replacement during socket enumeration must not prove the old binding"
         );
@@ -1001,6 +1010,40 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         assert_eq!(
             authority.check_delivery(&binding),
             Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+    }
+
+    #[test]
+    fn a_unified_leader_exec_during_socket_scan_refuses_even_with_a_cached_identity() {
+        let (_directory, _listener, table, binding, _) = unified_client_fixture();
+        let pid = binding.leader_pid;
+        let before = table.process(pid).unwrap();
+        let changed = table.clone();
+        let changing = Arc::new(SocketReadTable {
+            inner: table.clone(),
+            unavailable: Box::new(move |queried| {
+                if queried == pid {
+                    let mut replacement = changed.process_record(pid).unwrap();
+                    replacement.executable = Some("/tmp/different-executable".into());
+                    changed.insert(pid, replacement);
+                }
+                false
+            }),
+        });
+        let cached = Arc::new(crate::relay::process::ProcessSnapshot::with_window(
+            changing,
+            Duration::from_secs(3600),
+        ));
+        assert_eq!(cached.process(pid), Some(before));
+        assert_eq!(cached.executable(pid), Some(binding.executable.clone()));
+        assert_eq!(
+            ExistingLeaderAuthority::new(cached).check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+        assert_eq!(
+            table.process(pid),
+            Some(before),
+            "exec retains process start identity"
         );
     }
 
@@ -1069,10 +1112,16 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
             Err(Outcome::Retry(Failure::EndpointUnavailable))
         );
         table.gone.lock().unwrap().insert(pid);
-        assert!(authority.verify(&binding));
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
         client.executable = Some("/usr/bin/another-program".into());
         table.insert(pid, client);
-        assert!(authority.verify(&binding));
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
     }
 
     #[test]
