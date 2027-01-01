@@ -243,16 +243,27 @@ describe('writeStoredIdentity / readStoredIdentity', () => {
     expect(fs.readdirSync(lock)).toEqual(['replacement']);
   });
 
-  it.each([
-    ['expired', new Date(0)],
-    ['future-dated', new Date(Date.now() + 60 * 60_000)],
-  ] as const)('recovers a %s lease when an unrelated process reused the PID', async (_state, timestamp) => {
+  it('protects a live refresh across a backwards clock correction', async () => {
+    const target = identityFilePath(env);
+    const lock = `${target}.lock`;
+    await withStoreLock(target, async (assertOwned) => {
+      const marker = path.join(lock, fs.readdirSync(lock)[0]);
+      const future = new Date(Date.now() + 60 * 60_000);
+      fs.utimesSync(marker, future, future);
+      fs.utimesSync(lock, future, future);
+      await expect(withStoreLock(target, async () => true, { timeoutMs: 75 })).rejects.toThrow('Timed out');
+      await assertOwned();
+      expect(fs.statSync(marker).mtimeMs).toBeLessThanOrEqual(Date.now() + 1000);
+    });
+  });
+
+  it('recovers an expired lease when an unrelated process reused the PID', async () => {
     const target = identityFilePath(env);
     const lock = `${target}.lock`;
     const marker = path.join(lock, `${process.pid}-${randomUUID()}`);
     fs.mkdirSync(marker, { recursive: true });
-    fs.utimesSync(marker, timestamp, timestamp);
-    fs.utimesSync(lock, timestamp, timestamp);
+    fs.utimesSync(marker, 0, 0);
+    fs.utimesSync(lock, 0, 0);
     await withStoreLock(target, async () => true, { timeoutMs: 500 });
     expect(fs.existsSync(lock)).toBe(false);
   });

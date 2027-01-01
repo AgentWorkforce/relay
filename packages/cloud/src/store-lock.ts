@@ -34,10 +34,18 @@ async function ownerExpired(lock: string, entry: string): Promise<boolean> {
   } catch (error) {
     if (hasCode(error, 'ESRCH')) return true;
   }
-  // A live PID alone may be an unrelated process. Only this specific
-  // acquisition renews its own marker, never a successor's.
-  const marker = await fs.lstat(path.join(lock, entry));
-  return marker.isDirectory() && !isFresh(marker.mtimeMs, OWNER_LEASE_MS);
+  // A clock correction can put a live owner's heartbeat in the future.
+  // Rebase that specific marker once, giving it a normal renewal window.
+  // A reused PID without a heartbeat will still expire after one lease.
+  const markerPath = path.join(lock, entry);
+  const marker = await fs.lstat(markerPath);
+  if (!marker.isDirectory()) return false;
+  const now = Date.now();
+  if (marker.mtimeMs > now + CLOCK_SKEW_MS) {
+    await fs.utimes(markerPath, new Date(now), new Date(now));
+    return false;
+  }
+  return now - marker.mtimeMs >= OWNER_LEASE_MS;
 }
 
 async function removeEmptyDirectory(directory: string): Promise<void> {
