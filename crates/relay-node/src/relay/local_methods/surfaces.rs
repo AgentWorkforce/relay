@@ -100,12 +100,18 @@ pub(super) async fn surfaces(
     let focus = focus(core, &target, discovered.as_ref()).await;
     let row = discovered.clone();
     let spawner = core.plugins.spawner.clone();
+    let observer = core.observer.load(std::sync::atomic::Ordering::SeqCst);
     let sessions = core.plugins.sessions.clone();
     let answer = tokio::task::spawn_blocking(move || {
         let session = session(&target, row.as_ref(), &focus);
         // Installed as spawning reports it: the adapters' own `detect()`.
         let installed = |id| {
-            if spawner.is_available(id) {
+            if observer {
+                // It has no spawner to ask. A resume command still needs the
+                // executable its facet found, so a harness that is missing
+                // is refused all the same.
+                Installed::Unusable("An observer starts no agents.".into())
+            } else if spawner.is_available(id) {
                 Installed::Yes
             } else {
                 spawner
@@ -162,8 +168,7 @@ fn session<'a>(
     }
 }
 
-/// The focus plan `sessions.navigation` would give now, for a session
-/// discovery found.
+/// The focus surface of a session discovery found.
 async fn focus(core: &Arc<Core>, target: &Target, row: Option<&DiscoveredSession>) -> Focus {
     let Some(row) = row else {
         return Focus::NotRunning;
@@ -171,8 +176,22 @@ async fn focus(core: &Arc<Core>, target: &Target, row: Option<&DiscoveredSession
     if !target.is_valid() {
         return Focus::NotRunning;
     }
-    // The checks `sessions.navigation` makes, before and after its lookup, so
-    // the surface agrees with what a click on it will get.
+    let plan = focus_plan(core, target).await;
+    let process = plan.process();
+    match plan.action {
+        SessionNavigationAction::FocusTerminal => Focus::Available { url: None, process },
+        SessionNavigationAction::OpenLink => Focus::Available {
+            url: plan.url,
+            process,
+        },
+        SessionNavigationAction::Unavailable if row.live => Focus::Unavailable,
+        SessionNavigationAction::Unavailable => Focus::NotRunning,
+    }
+}
+
+/// How to bring `target`'s window to the front now, when discovery lists it
+/// once and it is not archived, checked before and after the lookup.
+pub(super) async fn focus_plan(core: &Arc<Core>, target: &Target) -> SessionNavigation {
     let visible = || {
         discovered_sessions(core)
             .iter()
@@ -186,29 +205,18 @@ async fn focus(core: &Arc<Core>, target: &Target, row: Option<&DiscoveredSession
                     .any(|r| r.target == *target && r.archived_at.is_some())
             })
     };
-    if !visible() {
-        return if row.live {
-            Focus::Unavailable
-        } else {
-            Focus::NotRunning
-        };
+    if !target.is_valid() || !visible() {
+        return SessionNavigation::unavailable();
     }
     let directory = core.plugins.sessions.clone();
     let requested = target.clone();
     let plan = tokio::task::spawn_blocking(move || directory.navigation(&requested))
         .await
-        .map(|plan| {
-            if visible() {
-                plan
-            } else {
-                SessionNavigation::unavailable()
-            }
-        });
-    match plan.map(|plan| (plan.action, plan.url)) {
-        Ok((SessionNavigationAction::FocusTerminal, _)) => Focus::Available { url: None },
-        Ok((SessionNavigationAction::OpenLink, url)) => Focus::Available { url },
-        _ if row.live => Focus::Unavailable,
-        _ => Focus::NotRunning,
+        .unwrap_or_else(|_| SessionNavigation::unavailable());
+    if visible() {
+        plan
+    } else {
+        SessionNavigation::unavailable()
     }
 }
 
@@ -302,7 +310,17 @@ mod tests {
             holder: None,
         };
         assert!(!session(&target, Some(&row), &Focus::NotRunning).running);
-        assert!(session(&target, Some(&row), &Focus::Available { url: None }).running);
+        assert!(
+            session(
+                &target,
+                Some(&row),
+                &Focus::Available {
+                    url: None,
+                    process: None
+                }
+            )
+            .running
+        );
         let live = DiscoveredSession { live: true, ..row };
         let found = session(&target, Some(&live), &Focus::Unavailable);
         assert!(found.running);
@@ -354,23 +372,32 @@ mod tests {
                 &home.join("app"),
                 Arc::new(crate::relay::process::FakeProcesses::default()),
             );
+            let plugins = Plugins {
+                spawner: Arc::new(RegistrySpawner(Registry::builtin(&cx))),
+                sessions,
+                ..Plugins::default()
+            };
+            core_in(home, env, plugins)
+        }
+
+        fn core_in(
+            home: &std::path::Path,
+            env: BTreeMap<String, String>,
+            plugins: Plugins,
+        ) -> Arc<Core> {
             let core = Core::with_plugins(
                 Config {
                     paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
                     home: home.into(),
                     app_data_dir: home.join("app"),
-                    env: env.clone(),
+                    env,
                     version: "test".into(),
                     host_name: "test".into(),
                     rediscover_every: Duration::from_secs(3600),
                     push_timing: PushTiming::default(),
                     delivery_timing: DeliveryTiming::default(),
                 },
-                Plugins {
-                    spawner: Arc::new(RegistrySpawner(Registry::builtin(&cx))),
-                    sessions,
-                    ..Plugins::default()
-                },
+                plugins,
             )
             .0;
             // As after discovery's first pass, which these tests do not run.
@@ -445,6 +472,37 @@ mod tests {
             } else {
                 assert_eq!(terminal["reason"], "not_installed");
             }
+        }
+
+        /// It has no spawner to ask what is installed, and answers the same.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_observer_offers_the_same_resume_command() {
+            use std::os::unix::fs::PermissionsExt;
+            let home = tempfile::tempdir().unwrap();
+            codex_thread(home.path(), 0);
+            let codex = home.path().join("bin-codex");
+            std::fs::write(&codex, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let env = BTreeMap::from([
+                ("PATH".to_string(), String::new()),
+                (
+                    "RELAY_DESKTOP_CODEX".to_string(),
+                    codex.display().to_string(),
+                ),
+            ]);
+            let core = core_in(home.path(), env, Plugins::default());
+            core.observer
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let out = ask(&core, "codex", THREAD).await;
+            assert_eq!(out["running"], false);
+            assert_eq!(out["surfaces"][0]["available"], true);
+            let terminal = &out["surfaces"][1];
+            assert_eq!(terminal["available"], true, "{terminal}");
+            assert_eq!(
+                terminal["command"]["argv"],
+                json!([codex.display().to_string(), "resume", THREAD])
+            );
         }
 
         #[tokio::test]

@@ -56,6 +56,16 @@ pub struct DiscoveredSession {
 /// The start token is provider-native and compared only for equality.
 pub type SessionOwners = std::collections::HashMap<Target, (i32, Option<String>)>;
 
+/// What one discovery pass proved about its rows, beyond the rows.
+#[derive(Debug, Default)]
+pub struct DiscoveryProof {
+    pub owners: SessionOwners,
+    /// Rows listed from a provider's history for which no process was found.
+    /// A provider that lists only what runs has none; one that lists a
+    /// session it cannot reach yet leaves it out.
+    pub ended: HashSet<Target>,
+}
+
 impl DiscoveredSession {
     /// The directory's last component, retained for names and Cloud records
     /// whose meaning predates the desktop's filesystem-aware presentation.
@@ -385,10 +395,10 @@ pub trait SessionDirectory: Send + Sync + 'static {
     }
 
     /// Capture owner changes in the same pass as the displayed rows.
-    fn discover_with_owners(
+    fn discover_with_proof(
         &self,
         partition: SessionPartition,
-        _owners: &mut SessionOwners,
+        _proof: &mut DiscoveryProof,
     ) -> Option<Vec<DiscoveredSession>> {
         self.discover_partition(partition)
     }

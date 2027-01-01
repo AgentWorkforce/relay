@@ -64,7 +64,8 @@ pub struct LocalSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_wait: Option<String>,
     /// Whether discovery found the session's process on this computer:
-    /// `false` for a registered session that has ended. A session that runs
+    /// `false` for a registered session that has ended, and for a recent
+    /// Codex thread no process holds. A session that runs
     /// but is not `live` cannot take a message yet (a Grok TUI without its
     /// leader, an OpenCode window opened before the plugin). Clients treat a
     /// missing value (an older core) as running.
@@ -365,6 +366,8 @@ pub struct ActivityLog {
 }
 
 /// Request a fresh focus target. No client-supplied path, pid or URL.
+/// Superseded by `sessions.surfaces`, whose `focus` surface has the same plan;
+/// kept for released clients.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionNavigationParams {
@@ -402,6 +405,15 @@ impl SessionNavigation {
             tty: None,
             url: None,
         }
+    }
+    /// The process to focus, as a `focus` surface carries it.
+    pub(crate) fn process(&self) -> Option<SessionFocus> {
+        Some(SessionFocus {
+            runtime: self.runtime.clone(),
+            pid: self.pid?,
+            process_start: self.process_start?,
+            tty: self.tty.clone(),
+        })
     }
     pub(crate) fn terminal(p: &crate::relay::process::ProcessInfo) -> Self {
         Self {
@@ -485,6 +497,6 @@ pub use session_titles::{
 
 mod session_surface;
 pub use session_surface::{
-    SessionSurfaceKind, SessionSurface, SessionSurfaces, SessionSurfacesParams, SessionSurfaceReason,
-    SessionResumeCommand,
+    SessionFocus, SessionResumeCommand, SessionSurface, SessionSurfaceKind, SessionSurfaceReason,
+    SessionSurfaces, SessionSurfacesParams,
 };

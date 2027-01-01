@@ -82,34 +82,7 @@ pub async fn call_from(
         ),
         method::SessionsNavigation::NAME => Some(
             answer::<method::SessionsNavigation, _>(raw, |params| async move {
-                use crate::relay::contract::agents::SessionNavigation;
-                let target = params.target;
-                let visible = || {
-                    discovered_sessions(core)
-                        .iter()
-                        .filter(|s| s.target == target)
-                        .count()
-                        == 1
-                        && !core.store.read(|store| {
-                            store
-                                .registrations
-                                .iter()
-                                .any(|r| r.target == target && r.archived_at.is_some())
-                        })
-                };
-                if !target.is_valid() || !visible() {
-                    return Ok(SessionNavigation::unavailable());
-                }
-                let directory = core.plugins.sessions.clone();
-                let requested = target.clone();
-                let plan = tokio::task::spawn_blocking(move || directory.navigation(&requested))
-                    .await
-                    .unwrap_or_else(|_| SessionNavigation::unavailable());
-                Ok(if visible() {
-                    plan
-                } else {
-                    SessionNavigation::unavailable()
-                })
+                Ok(surfaces::focus_plan(core, &params.target).await)
             })
             .await,
         ),
@@ -292,7 +265,7 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
         .session_snapshot
         .discovering
         .load(std::sync::atomic::Ordering::SeqCst);
-    let (found, work) = {
+    let (found, work, ended) = {
         let snapshot = core
             .session_snapshot
             .lock()
@@ -303,7 +276,13 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .snapshot_with_questions(&harness, &questions);
-        (snapshot.1.clone(), work)
+        let ended = core
+            .session_snapshot
+            .ended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (snapshot.1.clone(), work, ended)
     };
     // Runtime checks belong to background discovery, not an RPC read. If
     // discovery stalls, an expired snapshot must not promise a waiting route.
@@ -327,8 +306,12 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
         )
         .await;
     let row = |session: &DiscoveredSession, discovered: bool| {
-        // A report supplies a dated claim, never local process evidence.
+        // A report supplies a dated claim, never local process evidence, and
+        // some providers list recent sessions that no longer run.
         let running = discovered
+            && (session.live
+                || present.contains(&session.target)
+                || !ended.contains(&session.target))
             && crate::relay::sessions::SessionPartition::for_target(&session.target)
                 != crate::relay::sessions::SessionPartition::Reports;
         let registration = store

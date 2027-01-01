@@ -55,6 +55,21 @@ async function homeWithHermes(after) {
   return { home, socket, env };
 }
 
+/** What the core says of each surface of a session, without its sentences. */
+async function surfacesOf(watcher, session) {
+  const { surfaces, running } = await watcher.surfaces(session.target);
+  return { running, surfaces: surfaces.map(({ kind, available, reason }) => ({ kind, available, reason })) };
+}
+
+// A Hermes runs, has no window to bring to the front and keeps nothing to resume.
+const HERMES = {
+  running: true,
+  surfaces: [
+    { kind: 'focus', available: false, reason: 'unknown' },
+    { kind: 'terminal', available: false, reason: 'no_resume' },
+  ],
+};
+
 /** The first Hermes the watcher lists. */
 const hermesRow = (watcher) =>
   new Promise((found) => {
@@ -72,7 +87,7 @@ const connected = (watcher, source) =>
     look(watcher.core);
   });
 
-// The core's own answer, with the fields `SessionNavigation` declares. A
+// The older request: the core's own answer, with the fields `SessionNavigation` declares. A
 // Hermes has no window to bring to the front.
 const NO_WINDOW = {
   action: 'unavailable',
@@ -92,6 +107,7 @@ test('watchSessions reads the sessions the real observe prints', { timeout: 60_0
   assert.equal(watcher.core.state, 'connected');
   assert.equal(watcher.core.source, 'private');
   assert.equal(typeof session.title, 'string');
+  assert.deepEqual(await surfacesOf(watcher, session), HERMES);
   assert.deepEqual(await watcher.navigation(session.target), NO_WINDOW);
 });
 
@@ -115,7 +131,7 @@ test(
     const first = watch();
     const session = await hermesRow(first);
     const observer = await connected(first, 'observer');
-    assert.deepEqual(await first.navigation(session.target), NO_WINDOW);
+    assert.deepEqual(await surfacesOf(first, session), HERMES);
     const second = watch();
     assert.equal((await connected(second, 'observer')).pid, observer.pid);
 
@@ -127,7 +143,7 @@ test(
     after(() => core.kill());
     for (const watcher of [first, second]) {
       assert.equal((await connected(watcher, 'shared')).pid, core.pid);
-      assert.deepEqual(await watcher.navigation(session.target), NO_WINDOW);
+      assert.deepEqual(await surfacesOf(watcher, session), HERMES);
     }
   }
 );

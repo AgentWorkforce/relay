@@ -83,19 +83,9 @@ Droid, OpenClaw and Hermes retain their existing discovery and delivery paths. [
 
 Register one catalog per discovery domain in `BUILTINS`. Preserve the independent spawn, discovery, display and messaging orders. For kinds with a single transport use `KindSessions` and `Runtime::transport`. Supply `KindEvidence` for batched observations and optional owner verification, then enable only the supported operations with `observing` and `terminal`. For evidence-dependent selection or additional capabilities, implement a typed catalog like [Claude](../src/relay/harness/claude/runtimes.rs) or [Codex](../src/relay/harness/codex/runtimes.rs). Keep shared stores and transports shared. Preserve unavailable discovery (`None`) separately from a successful empty scan. Test conflicting owners, stale evidence, same-ID targets and unsupported capabilities. This internal interface has no external loading contract.
 
-## Focusing an existing session
-
-Call `sessions.navigation` with `{"target":<target from sessions.list>}` on a core advertising the method. The lookup checks visibility and asks the provider for a current process binding. The result is a plan only.
-
-* `focus_terminal` identifies the PID and kernel start time. The optional `tty` is the observed terminal device. A native client must revalidate the binding and require a unique tab or pane before focusing.
-* `open_link` supplies the provider URL and process identity. Dispatch alone cannot confirm the app selected the session.
-* `unavailable` means no verified route. An unknown action also decodes as unavailable in the generated Swift client.
-
-Request a fresh plan at click time. Refuse changes in the target, runtime, process or location. Never use a focus failure to trigger a resume, spawn or takeover. This operation is independent of Relay App's existing `sessions.open_plan` extension. The native UI still owns execution.
-
 ## A session's surfaces in its harness
 
-`sessions.surfaces` with `{"source","session_id"}` returns the surfaces where a session can be reached in its own harness (its running window, the desktop app, the terminal, the web), so an app can draw "Go to session", "Resume in Claude", "Resume in Codex" or "Resume in the terminal" for every session, and say why a surface is unavailable instead of hiding it. It is read-only like `sessions.navigation`, and the native app acts.
+`sessions.surfaces` with `{"source","session_id"}` returns the surfaces where a session can be reached in its own harness (its running window, the desktop app, the terminal, the web), so an app can draw "Go to session", "Resume in Claude", "Resume in Codex" or "Resume in the terminal" for every session, and say why a surface is unavailable instead of hiding it. It is read-only, and the native app acts.
 
 Each harness answers through its surface facet (`harness::surface::SurfaceFacet`). The facet lives in the harness's own module under [`harness/surface/`](../src/relay/harness/surface.rs) (`surface::codex`, `surface::claude`), is built on the computer's `HarnessContext` like the adapter, and is named on the harness's `BUILTINS` line with `Registration::surface`. Given what discovery knows of the session (`SurfaceSession`: target, folder, whether it runs, holder, host), the facet returns a `SurfacePlan` of plain data. It reads the harness's own files and databases, but never focuses a window, opens a link or starts a command:
 
@@ -115,6 +105,18 @@ Each is `None` when the harness has no such surface, or a `Route` that is availa
 | Hermes, OpenClaw | none | none | `no_resume` |
 
 Capy, Cursor Cloud and Replicas sessions read `remote`. A session this computer does not hold, which the workspace roster places on another desktop, reads `other_computer`, with that computer named in `detail` when the roster has its name. A session nothing resolves falls back to `unknown`; one its harness still knows, such as an archived Codex thread, reads what the harness says (`ended`). Recheck at click time: a link or command is a point-in-time hint, and a session may have started running since.
+
+### Focusing its window
+
+The `focus` surface of a running session has the process in `focus`, looked up again for each request. It is a plan only.
+
+* Without a `url`, `pid` and `process_start` (the kernel start time) identify the process in a terminal. The optional `tty` is the observed terminal device. A native client must revalidate the binding and require a unique tab or pane before focusing.
+* With a `url`, the link brings the session forward in its app. Dispatch alone cannot confirm the app selected the session.
+* A `focus` surface that is not available means the session runs and no verified route to its window exists.
+
+Ask again at click time. Refuse changes in the target, runtime, process or location. Never use a focus failure to trigger a resume, spawn or takeover. This operation is independent of Relay App's existing `sessions.open_plan` extension. The native UI still owns execution.
+
+`sessions.navigation` with `{"target":<target from sessions.list>}` returns the same plan alone, as `action` (`focus_terminal`, `open_link` or `unavailable`). `sessions.surfaces` supersedes it; it stays for released clients.
 
 ## Existing external mechanisms
 

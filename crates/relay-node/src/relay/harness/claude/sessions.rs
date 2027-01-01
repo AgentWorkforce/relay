@@ -84,16 +84,17 @@ pub(super) fn registry(status: Option<&str>) -> State {
 
 impl SessionFacet for Sessions {
     fn discover(&self, local: &LocalSessions) -> Option<Vec<DiscoveredSession>> {
-        self.discover_with_owners(local, &mut Default::default())
+        self.discover_with_proof(local, &mut Default::default())
     }
 
-    fn discover_with_owners(
+    fn discover_with_proof(
         &self,
         local: &LocalSessions,
-        owners: &mut crate::relay::sessions::SessionOwners,
+        proof: &mut crate::relay::sessions::DiscoveryProof,
     ) -> Option<Vec<DiscoveredSession>> {
         let config = local.configuration();
-        let mut found = claude::discover_with_owners(&config.claude, local.scan(), owners);
+        let mut found =
+            claude::discover_with_owners(&config.claude, local.scan(), &mut proof.owners);
         crate::relay::claude_web::extend(config, &mut found);
         Some(found)
     }

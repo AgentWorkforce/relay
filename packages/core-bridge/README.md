@@ -38,24 +38,61 @@ watcher.onCore((core) => console.log(core.state));
 
 The list also has sessions that ended, often most of it. `isActive` leaves those
 out: it keeps sessions that can take a message, whose state is known and recent,
-or that have a question open. Do not filter on `running` instead: `true` can
-currently mean only that a session is listed, as recent Codex history is, and
-`false` that it is known only from a status report. Missing means running.
+or that have a question open. Do not filter on `running` instead: from an older
+core, `true` can mean only that a session is listed, as recent Codex history is,
+and `false` can mean that it is known only from a status report. Missing means
+running.
 
-`watcher.navigation(session.target)` says how to bring one of those sessions to
-the front: a link to open, or a terminal to focus. Call `watcher.close()` when
-done; until then the watcher keeps the process running.
+Call `watcher.close()` when done; until then the watcher keeps the process
+running.
 
-- The answer's `action` is `open_link` (with `url`), `focus_terminal` (with
-  `pid`, and `tty` when the terminal's device is known) or `unavailable`, also
-  for a session that is not found.
-- Use its `runtime`, not the session's kind, to tell apps apart:
-  `claude-terminal` is also the kind of the Claude desktop app's local chats,
-  whose runtime is `claude-desktop-local`.
-- `process_start` tells whether `pid` is still the same process. It is in
-  microseconds since the Unix epoch on macOS and Windows, and in clock ticks
-  since boot on Linux.
+### Opening a session
+
+`watcher.surfaces(session.target)` says where a session can be reached, running or
+not, so your program needs no links, commands or app names of its own:
+
+```ts
+const { surfaces } = await watcher.surfaces(session.target);
+for (const { label, available, detail } of surfaces) {
+  console.log(available ? label : `${label}: ${detail}`);
+}
+// Go to session
+// Resume in Claude: This session is open in Claude on this computer now. Go to it instead.
+```
+
+They come in the order to offer them. What an available one carries depends on
+its `kind`:
+
+| `kind`     | What it is                    | What to do                                                                      |
+| ---------- | ----------------------------- | ------------------------------------------------------------------------------- |
+| `focus`    | its window, which is open now | open `url` when it has one, else bring the terminal of `focus.pid` to the front |
+| `app`      | the harness's desktop app     | open `url`                                                                      |
+| `terminal` | a new terminal                | run `command.argv` in `command.directory`, with `command.env` added             |
+| `web`      | the page of a cloud session   | open `url`                                                                      |
+
+One that is not available has a `reason` (`remote`, `other_computer`,
+`not_installed`, `no_resume`, `ended`, `in_use` or `unknown`) and a `detail`
+sentence to show. Leave out a `kind` you do not know.
+
+- It only tells. Agent Relay never opens, focuses or starts anything for you.
+- Ask again when the person chooses, and act on that answer: a session may have
+  started or ended since.
+- `focus.runtime`, not the session's kind, tells apps apart: `claude-terminal` is
+  also the kind of the Claude desktop app's local chats, whose runtime is
+  `claude-desktop-local`.
+- Before you focus a terminal, check that `focus.pid` is still the process that
+  started at `focus.process_start`: microseconds since the Unix epoch on macOS
+  and Windows, clock ticks since boot on Linux. `focus.tty` is the terminal's
+  device when it is known; finding its tab or pane is up to you.
+- `running` says whether the session runs on this computer, or `null` when that
+  cannot be said here.
+- A running core from before surfaces were added only knows the `focus` surface.
 - It rejects when there is no answer; see [Errors](#errors).
+
+`watcher.navigation()` is the older way to ask for the `focus` surface alone. It
+still works, but is deprecated.
+
+### Where sessions come from
 
 - `core: 'auto'` (default) reads from the running core when it reports session
   states, else from an observer shared by every tool that needs one, and moves
@@ -154,7 +191,7 @@ Every error extends `CoreBridgeError` and carries a `code`:
 | `CoreClosedError`                                                      | `closed`                  | a call after close, or the connection closed or failed with calls pending                   |
 | `CoreBridgeError`                                                      | `invalid_params`          | a spawn helper refused its params locally                                                   |
 
-`watcher.navigation()` rejects with:
+`watcher.surfaces()` and `watcher.navigation()` reject with:
 
 | Class              | `code`           | When                                                                                 |
 | ------------------ | ---------------- | ------------------------------------------------------------------------------------ |

@@ -62,6 +62,7 @@ pub const METHODS: &[&str] = &[
     method::StatusGet::NAME,
     method::SessionsList::NAME,
     method::SessionsNavigation::NAME,
+    method::SessionsSurfaces::NAME,
 ];
 
 /// Whether `core` answers `name`: an observer only [`METHODS`].

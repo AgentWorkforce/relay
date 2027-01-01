@@ -121,10 +121,10 @@ impl SessionFacet for Sessions {
     fn discover(&self, local: &LocalSessions) -> Option<Vec<DiscoveredSession>> {
         local.codex_sessions()
     }
-    fn discover_with_owners(
+    fn discover_with_proof(
         &self,
         local: &LocalSessions,
-        owners: &mut crate::relay::sessions::SessionOwners,
+        proof: &mut crate::relay::sessions::DiscoveryProof,
     ) -> Option<Vec<DiscoveredSession>> {
         let rows = self.discover(local)?;
         let home = local.just_listed_homes();
@@ -137,8 +137,13 @@ impl SessionFacet for Sessions {
         for row in &rows {
             if let Some(records) = held.get(&row.target.id.to_lowercase()) {
                 if let Some((_, p)) = runtimes::owner(table, uid, records) {
-                    owners.insert(row.target.clone(), (p.pid, Some(p.start.to_string())));
+                    proof
+                        .owners
+                        .insert(row.target.clone(), (p.pid, Some(p.start.to_string())));
                 }
+            } else if !row.live {
+                // The list is Codex's recent threads, running or not.
+                proof.ended.insert(row.target.clone());
             }
         }
         Some(rows)

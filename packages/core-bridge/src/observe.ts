@@ -9,7 +9,7 @@ export interface SessionTarget {
   /**
    * The provider, e.g. `codex` or `claude-terminal`. More may be added. It
    * does not say which app the session is in: local chats of the Claude
-   * desktop app are `claude-terminal` too (see {@link SessionNavigation.runtime}).
+   * desktop app are `claude-terminal` too (see {@link SessionFocus.runtime}).
    */
   kind: string;
   id: string;
@@ -40,6 +40,9 @@ export interface SessionWorkStatus {
   revision: number;
 }
 
+/** What holds a session: one a person types in, or a headless process. */
+export type SessionHolder = 'interactive' | 'background' | (string & {});
+
 /** A coding-agent session on this computer (`sessions.list`). */
 export interface Session {
   target: SessionTarget;
@@ -50,34 +53,121 @@ export interface Session {
   live: boolean;
   /**
    * `false` when no process was found here: it ended, or is known only from a
-   * status report. Missing (an older core) means running. `true` can currently
-   * mean only that the session is listed, as recent Codex history is, so use
+   * status report. Missing (an older core) means running. Older cores
+   * also say `true` for recent Codex threads that no longer run, so use
    * {@link isActive} to choose what to show.
    */
   running?: boolean;
+  /** What holds its transcript, for a Claude Code session that runs. */
+  holder?: SessionHolder;
   host?: string;
   updated_at_ms: number | null;
   /** Absent when nothing is known about what it is doing. */
   work_status?: SessionWorkStatus;
 }
 
-/** How to bring a session to the front, right now (`sessions.navigation`). */
-export interface SessionNavigation {
-  action: 'unavailable' | 'focus_terminal' | 'open_link' | (string & {});
+/** A kind of {@link SessionSurface}. More may be added; leave out those you do not know. */
+export type SessionSurfaceKind =
+  /** Its window, which is open now. */
+  | 'focus'
+  /** The harness's desktop app. */
+  | 'app'
+  /** A new terminal. */
+  | 'terminal'
+  /** Its page on the web. */
+  | 'web'
+  | (string & {});
+
+/** Why a {@link SessionSurface} is not available. Treat an unknown one as `unknown`. */
+export type SessionSurfaceReason =
+  /** It runs in the cloud. */
+  | 'remote'
+  /** It runs on another computer, which `detail` names when it is known. */
+  | 'other_computer'
+  /** The harness is not installed here. */
+  | 'not_installed'
+  /** The harness keeps nothing that could bring the session back. */
+  | 'no_resume'
+  /** It was deleted or archived. */
+  | 'ended'
+  /** Something here has it open now: focus that instead. */
+  | 'in_use'
+  /** There is not enough evidence to say. */
+  | 'unknown'
+  | (string & {});
+
+/** The command that resumes a session: run it as it is, without a shell. */
+export interface SessionResumeCommand {
+  /** The program's absolute path, then its arguments. */
+  argv: string[];
+  /** The folder to start it in, when it matters. */
+  directory: string | null;
+  /** Variables to set besides your own environment. */
+  env?: Record<string, string>;
+}
+
+/** The process whose window a `focus` surface brings to the front. */
+export interface SessionFocus {
   /**
    * What runs the session, more exactly than its target's `kind`: a
    * `claude-terminal` session is in a terminal with runtime `claude-terminal`,
    * and in the Claude desktop app with `claude-desktop-local`.
    */
   runtime: string | null;
-  pid: number | null;
+  pid: number;
   /**
    * When process `pid` started, to recognize a reused `pid`. Microseconds
    * since the Unix epoch on macOS and Windows; clock ticks since boot on Linux
    * (field 22 of `/proc/<pid>/stat`).
    */
+  process_start: number;
+  /** The terminal's device, e.g. `/dev/ttys004`, when it is in one and it is known. */
+  tty: string | null;
+}
+
+/** One place where a session can be reached, or why it cannot be reached there. */
+export interface SessionSurface {
+  kind: SessionSurfaceKind;
+  /** What to call it, e.g. `Resume in Codex`. */
+  label: string;
+  available: boolean;
+  /** Why it is not available. */
+  reason?: SessionSurfaceReason;
+  /** A sentence to show when it is not available. */
+  detail?: string;
+  /**
+   * The link to open, for an available `app` or `web`, and for a `focus` in an
+   * app. A `focus` without one is in a terminal: see {@link SessionSurface.focus}.
+   */
+  url?: string;
+  /** For an available `terminal`. */
+  command?: SessionResumeCommand;
+  /** For an available `focus`. */
+  focus?: SessionFocus;
+}
+
+/** Where a session can be reached, right now (`sessions.surfaces`). */
+export interface SessionSurfaces {
+  /** In the order to offer them, those that are not available included. */
+  surfaces: SessionSurface[];
+  /** Whether it runs on this computer; `null` when that cannot be said here. */
+  running: boolean | null;
+  /** What holds its transcript, for a Claude Code session that runs. */
+  holder?: SessionHolder;
+}
+
+/**
+ * How to bring a session to the front, right now (`sessions.navigation`).
+ * @deprecated Use {@link SessionSurfaces}, whose `focus` surface says the same.
+ */
+export interface SessionNavigation {
+  action: 'unavailable' | 'focus_terminal' | 'open_link' | (string & {});
+  /** As {@link SessionFocus.runtime}. */
+  runtime: string | null;
+  pid: number | null;
+  /** As {@link SessionFocus.process_start}. */
   process_start: number | null;
-  /** With `focus_terminal`, the terminal's device, e.g. `/dev/ttys004`, when it is known. */
+  /** With `focus_terminal`, as {@link SessionFocus.tty}. */
   tty: string | null;
   /** With `open_link`, the link to open. */
   url: string | null;
@@ -135,9 +225,23 @@ export interface SessionWatcher {
    */
   onCore(listener: (core: CoreState) => void): () => void;
   /**
-   * How to bring a session to the front, asked afresh. Rejects with a
-   * `CoreBridgeError`: code `closed` or `unavailable` while no core is
-   * connected, `timeout`, or the core's own error kind.
+   * Where a session can be reached, asked afresh: its open window, its desktop
+   * app, a terminal command or the web, and why not where it cannot. Ask again
+   * when the person chooses, and act on that answer: this only tells, and never
+   * opens, focuses or starts anything. Rejects with a `CoreBridgeError`: code
+   * `closed` or `unavailable` while no core is connected, `timeout`, or the
+   * core's own error kind.
+   *
+   * A core before `sessions.surfaces` only knows the `focus` surface.
+   * @example
+   * const { surfaces } = await watcher.surfaces(session.target);
+   * const first = surfaces.find((surface) => surface.available);
+   */
+  surfaces(target: SessionTarget, options?: { timeoutMs?: number }): Promise<SessionSurfaces>;
+  /**
+   * How to bring a session to the front, asked afresh. Rejects as
+   * {@link SessionWatcher.surfaces} does.
+   * @deprecated Use {@link SessionWatcher.surfaces}, whose `focus` surface says the same.
    */
   navigation(target: SessionTarget, options?: { timeoutMs?: number }): Promise<SessionNavigation>;
   close(): void;
@@ -164,7 +268,7 @@ const RETRY_FIRST_MS = 1_000;
 const RETRY_MOST_MS = 60_000;
 /** A run this long was healthy, so the next failure starts the retries over. */
 const HEALTHY_RUN_MS = 30_000;
-const NAVIGATION_TIMEOUT_MS = 10_000;
+const ANSWER_TIMEOUT_MS = 10_000;
 
 /**
  * Watch this computer's coding-agent sessions and what each is doing. Uses
@@ -182,7 +286,7 @@ export function watchSessions(options: WatchSessionsOptions = {}): SessionWatche
 }
 
 interface Pending {
-  resolve(value: SessionNavigation): void;
+  resolve(value: unknown): void;
   reject(error: Error): void;
 }
 
@@ -221,15 +325,27 @@ export class Watcher implements SessionWatcher {
     return () => void this.#coreListeners.delete(listener);
   }
 
+  surfaces(target: SessionTarget, options: { timeoutMs?: number } = {}): Promise<SessionSurfaces> {
+    return this.#ask('surfaces', target, options) as Promise<SessionSurfaces>;
+  }
+
   navigation(target: SessionTarget, options: { timeoutMs?: number } = {}): Promise<SessionNavigation> {
+    return this.#ask('navigation', target, options) as Promise<SessionNavigation>;
+  }
+
+  #ask(
+    method: 'surfaces' | 'navigation',
+    target: SessionTarget,
+    options: { timeoutMs?: number }
+  ): Promise<unknown> {
     const child = this.#child;
     if (!child) return Promise.reject(new CoreClosedError('No Agent Relay core is connected.'));
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id);
-        reject(new CoreTimeoutError('sessions.navigation'));
-      }, options.timeoutMs ?? NAVIGATION_TIMEOUT_MS);
+        reject(new CoreTimeoutError(`sessions.${method}`));
+      }, options.timeoutMs ?? ANSWER_TIMEOUT_MS);
       const settle =
         <T>(done: (value: T) => void) =>
         (value: T) => {
@@ -239,7 +355,7 @@ export class Watcher implements SessionWatcher {
         };
       this.#pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
       const { kind, id: session } = target;
-      child.stdin.write(`${JSON.stringify({ id, method: 'navigation', target: { kind, id: session } })}\n`);
+      child.stdin.write(`${JSON.stringify({ id, method, target: { kind, id: session } })}\n`);
     });
   }
 
@@ -327,7 +443,7 @@ export class Watcher implements SessionWatcher {
       const pending = this.#pending.get(message.id);
       const error = message.error as { kind: string; message: string } | undefined;
       if (error) pending?.reject(new CoreBridgeError(error.kind, error.message));
-      else pending?.resolve(message.result as SessionNavigation);
+      else pending?.resolve(message.result);
     }
   }
 

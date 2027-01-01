@@ -55,16 +55,42 @@ Each line is one JSON object. Ignore events and fields you do not know.
 
 ## Requests
 
-Write one JSON object per line to stdin. The only request asks how to bring a
-session to the front; `id` is returned as given:
+Write one JSON object per line to stdin. `surfaces` asks where a session can be
+reached; `id` is returned as given:
 
 ```json
-{ "id": 1, "method": "navigation", "target": { "kind": "codex", "id": "…" } }
+{ "id": 1, "method": "surfaces", "target": { "kind": "codex", "id": "…" } }
 ```
 
-The answer is `{"id":1,"result":{…}}`, the result of `sessions.navigation`, or
+The answer is `{"id":1,"result":{…}}`, the result of
+[`sessions.surfaces`](harness-adapters.md#a-sessions-surfaces-in-its-harness), or
 `{"id":1,"error":{"kind":"…","message":"…"}}`. Kind `unavailable` means no core
-is connected.
+is connected. For a session open in a terminal:
+
+```json
+{"id":1,"result":{"running":true,"surfaces":[
+  {"kind":"focus","label":"Go to session","available":true,
+   "focus":{"runtime":"codex-terminal","pid":4242,"process_start":1767258000000000,"tty":"/dev/ttys004"}},
+  {"kind":"app","label":"Resume in Codex","available":false,"reason":"in_use","detail":"…"},
+  {"kind":"terminal","label":"Resume in the terminal","available":false,"reason":"in_use","detail":"…"}]}}
+```
+
+- An available surface has what it takes to open it: `app` and `web` a `url`;
+  `terminal` a `command` (`argv`, `directory`, `env`); `focus` the process in
+  `focus`, and a `url` when that brings its app to the front. Any other has a
+  `reason` and a `detail` sentence. Ignore kinds you do not know.
+- `observe` never opens, focuses or starts anything. Ask again when the person
+  chooses, and check the process before focusing it.
+- `target` is the session's, from the list. `observe` turns its `kind` into the
+  `source` that `sessions.surfaces` takes.
+- An observer gives the same answer, except for what only the messaging core
+  knows, such as a session that runs on another computer of the workspace.
+- A core too old for `sessions.surfaces` only knows the `focus` surface: that is
+  all its answer has, with `running` `null` when nothing can be focused.
+
+`{"method":"navigation"}` with the same `target` is the older request for the
+focus plan alone, the result of `sessions.navigation`. It still works; new tools
+should use `surfaces`.
 
 `observe` stops when its stdin closes, so it never outlives the tool that
 started it. It also stops when more than 256 requests are queued that it

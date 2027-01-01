@@ -7,6 +7,7 @@ use crate::relay::contract::method;
 use crate::relay::observer;
 use crate::relay::peer::current_uid;
 use crate::relay::protocol::{BRIDGE_VERSION, MAX_REPLY_BYTES};
+use crate::relay::store::SessionKind;
 use crate::relay::transport::CoreStream;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -74,9 +75,36 @@ impl Missing {
     }
 }
 
+/// What a core was asked, and the client's request id it answers.
+pub(super) enum Asked {
+    /// This command's own list read.
+    List,
+    Navigation(Value),
+    Surfaces {
+        id: Value,
+        target: Value,
+    },
+    /// The focus plan `surfaces` lacks, from a core before `SessionFocus`;
+    /// without them, from one before `sessions.surfaces`.
+    Focus {
+        id: Value,
+        surfaces: Option<Value>,
+    },
+}
+
+impl Asked {
+    pub(super) fn client(self) -> Option<Value> {
+        match self {
+            Asked::List => None,
+            Asked::Navigation(id) | Asked::Surfaces { id, .. } | Asked::Focus { id, .. } => {
+                Some(id)
+            }
+        }
+    }
+}
+
 pub(super) struct Waiting {
-    /// The client's request id, or `None` for this command's own list read.
-    pub(super) client: Option<Value>,
+    pub(super) asked: Asked,
     pub(super) since: Instant,
 }
 
@@ -207,19 +235,36 @@ impl Link {
         if self
             .waiting
             .values()
-            .any(|waiting| waiting.client.is_none())
+            .any(|waiting| matches!(waiting.asked, Asked::List))
         {
             return Ok(false);
         }
-        let id = self.send(method::SessionsList::NAME, json!({}))?;
-        self.waiting.insert(
-            id,
-            Waiting {
-                client: None,
-                since: Instant::now(),
-            },
-        );
+        self.request(method::SessionsList::NAME, json!({}), Asked::List)?;
         Ok(true)
+    }
+
+    /// Sends a request whose answer `waiting` is kept for.
+    fn request(&mut self, method: &str, params: Value, asked: Asked) -> Result<(), Missing> {
+        let id = self.send(method, params)?;
+        let since = Instant::now();
+        self.waiting.insert(id, Waiting { asked, since });
+        Ok(())
+    }
+
+    pub(super) fn ask_navigation(&mut self, target: &Value, asked: Asked) -> Result<(), Missing> {
+        let params = json!({"target": target});
+        self.request(method::SessionsNavigation::NAME, params, asked)
+    }
+
+    /// Where `target` can be reached, from a core of any age.
+    pub(super) fn ask_surfaces(&mut self, id: Value, target: Value) -> Result<(), Missing> {
+        let name = method::SessionsSurfaces::NAME;
+        if !self.hello.methods.iter().any(|known| known == name) {
+            let asked = Asked::Focus { id, surfaces: None };
+            return self.ask_navigation(&target, asked);
+        }
+        let params = json!({"source": source(&target["kind"]), "session_id": target["id"]});
+        self.request(name, params, Asked::Surfaces { id, target })
     }
 
     /// The first complete list: a core that just started has not looked
@@ -362,6 +407,13 @@ async fn answered(socket: &Path, source: Source) -> Result<Link, Missing> {
             found => return found,
         }
     }
+}
+
+/// The source `sessions.surfaces` knows a session of `kind` by. A kind this
+/// version does not know is passed on: a newer core may.
+fn source(kind: &Value) -> Value {
+    serde_json::from_value::<SessionKind>(kind.clone())
+        .map_or_else(|_| kind.clone(), |kind| json!(kind.source()))
 }
 
 pub(super) struct AbortOnDrop(pub(super) tokio::task::JoinHandle<()>);

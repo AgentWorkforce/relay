@@ -123,7 +123,7 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
     return { argsFile, watcher: keep(watchSessions({ binary, env, core, socket: '/s' })) };
   };
 
-  it('reports the core and sessions, answers navigation and stops on close', async () => {
+  it('reports the core and sessions, answers requests and stops on close', async () => {
     const { watcher, argsFile } = watchStreaming('existing');
     expect(watcher.sessions).toBeUndefined();
     const titles: string[][] = [];
@@ -148,13 +148,16 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
     await expect(watcher.navigation({ kind: 'codex', id: 'a' })).resolves.toMatchObject({
       url: 'navigation:codex:a',
     });
-    await expect(watcher.navigation({ kind: 'codex', id: 'gone' })).rejects.toMatchObject({
+    await expect(watcher.surfaces({ kind: 'codex', id: 'a' })).resolves.toMatchObject({
+      url: 'surfaces:codex:a',
+    });
+    await expect(watcher.surfaces({ kind: 'codex', id: 'gone' })).rejects.toMatchObject({
       code: 'not_found',
     });
 
     watcher.close();
     await vi.waitFor(() => expect(fs.existsSync(`${argsFile}.closed`)).toBe(true));
-    await expect(watcher.navigation({ kind: 'codex', id: 'a' })).rejects.toBeInstanceOf(CoreClosedError);
+    await expect(watcher.surfaces({ kind: 'codex', id: 'a' })).rejects.toBeInstanceOf(CoreClosedError);
   });
 
   it('keeps the last sessions and restarts when the command dies', async () => {
@@ -162,7 +165,7 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
     const states: string[] = [];
     watcher.onCore((core) => states.push(core.state));
     await vi.waitFor(() => expect(watcher.sessions).toHaveLength(1));
-    await expect(watcher.navigation({ kind: 'codex', id: 'crash' })).rejects.toBeInstanceOf(CoreClosedError);
+    await expect(watcher.surfaces({ kind: 'codex', id: 'crash' })).rejects.toBeInstanceOf(CoreClosedError);
     await vi.waitFor(() => expect(watcher.core.state).toBe('unavailable'));
     expect(watcher.sessions).toHaveLength(1);
     await vi.waitFor(() => expect(watcher.core.state).toBe('connected'), { timeout: 5_000 });

@@ -155,12 +155,12 @@ impl SessionDirectory for LocalSessions {
         self.provider_sessions(partition)
     }
 
-    fn discover_with_owners(
+    fn discover_with_proof(
         &self,
         partition: SessionPartition,
-        owners: &mut crate::relay::sessions::SessionOwners,
+        proof: &mut crate::relay::sessions::DiscoveryProof,
     ) -> Option<Vec<DiscoveredSession>> {
-        self.provider_sessions_with_owners(partition, Some(owners))
+        self.provider_sessions_with_proof(partition, Some(proof))
     }
 
     fn refresh_presentation_authority(&self) {

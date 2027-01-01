@@ -20,6 +20,9 @@ const FIRST_PASS_LIMIT: Duration = Duration::from_secs(15);
 pub(crate) struct PresentationSnapshot {
     pub(super) work: Mutex<crate::relay::session_status::WorkBook>,
     rows: Mutex<(u64, Vec<DiscoveredSession>)>,
+    /// The rows no process was found for (`DiscoveryProof::ended`), written
+    /// and read under the `rows` lock.
+    pub(super) ended: Mutex<std::collections::HashSet<Target>>,
     /// The first pass over every provider is still running.
     pub(super) discovering: std::sync::atomic::AtomicBool,
 }
@@ -41,7 +44,7 @@ struct Completed {
     generation: u64,
     found: Option<Vec<DiscoveredSession>>,
     inline: Option<Samples>,
-    owners: crate::relay::sessions::SessionOwners,
+    proof: crate::relay::sessions::DiscoveryProof,
 }
 
 pub(super) async fn watch(core: Arc<Core>) {
@@ -157,17 +160,17 @@ fn start_due(
             .0;
         let reports = reports.clone();
         jobs.spawn(async move {
-            let (found, inline, owners) = tokio::task::spawn_blocking(move || match partition {
+            let (found, inline, proof) = tokio::task::spawn_blocking(move || match partition {
                 Some(SessionPartition::Reports) => {
                     let (rows, work) = reports.read();
                     (Some(rows), Some(work), Default::default())
                 }
                 Some(partition) => {
-                    let mut owners = Default::default();
+                    let mut proof = Default::default();
                     (
-                        directory.discover_with_owners(partition, &mut owners),
+                        directory.discover_with_proof(partition, &mut proof),
                         None,
-                        owners,
+                        proof,
                     )
                 }
                 None => {
@@ -182,7 +185,7 @@ fn start_due(
                 generation,
                 found,
                 inline,
-                owners,
+                proof,
             }
         });
     }
@@ -203,6 +206,22 @@ fn publish(
         if let (Some(partition), Some(mut found)) = (partition, done.found) {
             // A partition cannot erase or manufacture another provider's rows.
             found.retain(|row| partition.contains(&row.target));
+            let mut ended = core
+                .session_snapshot
+                .ended
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let was: std::collections::HashSet<Target> = ended
+                .iter()
+                .filter(|target| partition.contains(target))
+                .cloned()
+                .collect();
+            let started_or_ended = was != done.proof.ended;
+            if started_or_ended {
+                ended.retain(|target| !partition.contains(target));
+                ended.extend(done.proof.ended.iter().cloned());
+            }
+            drop(ended);
             let previous = || {
                 snapshot
                     .1
@@ -228,6 +247,7 @@ fn publish(
                     row.updated_at_ms = fresh.updated_at_ms;
                 }
             }
+            changed |= started_or_ended;
         }
     }
     let before = snapshot.1.len();
@@ -248,7 +268,7 @@ fn publish(
         .work
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let batch = work.reconcile_with_owners(&snapshot.1, partition, verified, &done.owners)?;
+    let batch = work.reconcile_with_owners(&snapshot.1, partition, verified, &done.proof.owners)?;
     if let Some(samples) = done.inline {
         // Rows and evidence from one report are committed together.
         work.apply_timed(batch, |target| samples.get(target).copied());

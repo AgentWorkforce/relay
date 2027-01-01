@@ -10,14 +10,15 @@
 
 mod link;
 
-use crate::relay::contract::method;
+use crate::relay::contract::agents::SessionNavigation;
 use crate::relay::daemon::SafeError;
+use crate::relay::harness::surface;
 use crate::relay::observer;
 use crate::relay::paths::{self, CorePaths};
 use crate::relay::protocol::MAX_FRAME_BYTES;
 use anyhow::Result;
 use link::{
-    AbortOnDrop, Finder, Link, Missing, Source, Waiting, ANSWER_WITHIN, LOOK_EVERY, LOOK_RARELY,
+    AbortOnDrop, Asked, Finder, Link, Missing, Source, ANSWER_WITHIN, LOOK_EVERY, LOOK_RARELY,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -148,8 +149,8 @@ impl Out {
 
     /// Answers a request made while there is no core.
     async fn refuse(&mut self, request: &str) -> std::result::Result<(), Done> {
-        let line = match navigation(request) {
-            Ok((id, _)) => unavailable(id),
+        let line = match Request::parse(request) {
+            Ok(request) => unavailable(request.id),
             Err(refusal) => refusal,
         };
         self.write(&line).await
@@ -366,8 +367,29 @@ impl Observe {
         let Some(waiting) = line["id"].as_u64().and_then(|id| link.waiting.remove(&id)) else {
             return Ok(None);
         };
-        if let Some(id) = waiting.client {
-            self.out.write(&reply(id, &line)).await?;
+        let answer = match waiting.asked {
+            Asked::List => None,
+            Asked::Navigation(id) => Some(reply(id, &line)),
+            Asked::Surfaces { id, target } if needs_focus(&line["result"]) => {
+                let surfaces = Some(line["result"].clone());
+                let asked = Asked::Focus {
+                    id: id.clone(),
+                    surfaces,
+                };
+                if let Err(missing) = link.ask_navigation(&target, asked) {
+                    self.out.write(&unavailable(id)).await?;
+                    return Ok(Some(missing));
+                }
+                return Ok(None);
+            }
+            Asked::Surfaces { id, .. } => Some(reply(id, &line)),
+            Asked::Focus { id, .. } if line.get("error").is_some() => Some(reply(id, &line)),
+            Asked::Focus { id, surfaces } => {
+                Some(json!({"id": id, "result": with_focus(surfaces, &line["result"])}))
+            }
+        };
+        if let Some(answer) = answer {
+            self.out.write(&answer).await?;
             return Ok(None);
         }
         let result = &line["result"];
@@ -391,20 +413,18 @@ impl Observe {
         let Some(request) = request else {
             return Err(Done);
         };
-        match navigation(&request) {
-            Ok((id, target)) => {
-                let asked = link.send(method::SessionsNavigation::NAME, json!({"target": target}));
-                let Ok(asked) = asked else {
-                    self.out.write(&unavailable(id)).await?;
-                    return Ok(Some(Missing::Lost));
+        match Request::parse(&request) {
+            Ok(Request { id, wants, target }) => {
+                let asked = match wants {
+                    Wants::Surfaces => link.ask_surfaces(id.clone(), target),
+                    Wants::Navigation => {
+                        link.ask_navigation(&target, Asked::Navigation(id.clone()))
+                    }
                 };
-                link.waiting.insert(
-                    asked,
-                    Waiting {
-                        client: Some(id),
-                        since: Instant::now(),
-                    },
-                );
+                if let Err(missing) = asked {
+                    self.out.write(&unavailable(id)).await?;
+                    return Ok(Some(missing));
+                }
             }
             Err(refusal) => self.out.write(&refusal).await?,
         }
@@ -413,7 +433,7 @@ impl Observe {
 
     async fn fail_waiting(&mut self, link: &mut Link) -> std::result::Result<(), Done> {
         for (_, waiting) in link.waiting.drain() {
-            if let Some(id) = waiting.client {
+            if let Some(id) = waiting.asked.client() {
                 self.out.write(&unavailable(id)).await?;
             }
         }
@@ -453,18 +473,76 @@ fn look_again(pause: Duration, missing: Missing) -> Duration {
     }
 }
 
-/// The id and target of a `navigation` request, or the refusal to write.
-fn navigation(request: &str) -> std::result::Result<(Value, Value), Value> {
-    let request: Value = serde_json::from_str(request).unwrap_or_default();
-    let id = request["id"].clone();
-    if request["method"] != "navigation" || !request["target"].is_object() {
-        return Err(failure(
-            id,
-            "invalid_request",
-            r#"Send {"id":…,"method":"navigation","target":{"kind":…,"id":…}}."#,
-        ));
+/// What a tool asks of a session.
+struct Request {
+    id: Value,
+    wants: Wants,
+    target: Value,
+}
+
+enum Wants {
+    Surfaces,
+    /// Superseded by `Surfaces`; kept for tools written before it.
+    Navigation,
+}
+
+impl Request {
+    /// The request on a line, or the refusal to write.
+    fn parse(line: &str) -> std::result::Result<Request, Value> {
+        let request: Value = serde_json::from_str(line).unwrap_or_default();
+        let id = request["id"].clone();
+        let wants = match request["method"].as_str() {
+            Some("surfaces") => Some(Wants::Surfaces),
+            Some("navigation") => Some(Wants::Navigation),
+            _ => None,
+        };
+        match wants.filter(|_| request["target"].is_object()) {
+            Some(wants) => Ok(Request {
+                id,
+                wants,
+                target: request["target"].clone(),
+            }),
+            None => Err(failure(
+                id,
+                "invalid_request",
+                r#"Send {"id":…,"method":"surfaces","target":{"kind":…,"id":…}}."#,
+            )),
+        }
     }
-    Ok((id, request["target"].clone()))
+}
+
+/// Whether `surfaces` offers a focus without saying what to focus: a core
+/// before `SessionFocus` leaves that to `sessions.navigation`.
+fn needs_focus(surfaces: &Value) -> bool {
+    surfaces["surfaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|surface| {
+            surface["kind"] == "focus"
+                && surface["available"] == true
+                && !surface["focus"].is_object()
+        })
+}
+
+/// An older core's answer as a current one gives it: `surfaces` with what
+/// `navigation` says to focus, or a focus surface alone without them.
+fn with_focus(surfaces: Option<Value>, navigation: &Value) -> Value {
+    // An action added later reads as one that cannot be followed.
+    let plan: SessionNavigation = serde_json::from_value(navigation.clone())
+        .unwrap_or_else(|_| SessionNavigation::unavailable());
+    let focus = surface::focus_surface(plan);
+    let Some(mut surfaces) = surfaces else {
+        // That core cannot say where a session that does not run can be
+        // reached, nor that it does not run.
+        return json!({"surfaces": [focus], "running": focus.available.then_some(true)});
+    };
+    for surface in surfaces["surfaces"].as_array_mut().into_iter().flatten() {
+        if surface["kind"] == "focus" {
+            *surface = json!(focus);
+        }
+    }
+    surfaces
 }
 
 fn reply(id: Value, line: &Value) -> Value {
@@ -532,6 +610,155 @@ mod tests {
             .await
             .expect("the connection closes")
             .unwrap();
+    }
+
+    /// What `observe` answers a `surfaces` request on a core that has
+    /// `methods` and answers each with `answer`, and what that core was asked.
+    async fn surfaces_from(
+        methods: &[&str],
+        answer: fn(&str) -> Value,
+        target: Value,
+    ) -> (Value, Vec<(String, Value)>) {
+        let home = tempfile::tempdir().unwrap();
+        let socket = home.path().join("core.sock");
+        let mut listener = CoreListener::bind(&socket).unwrap();
+        let methods = json!([NEEDS.as_slice(), methods].concat());
+        let (asked, mut asks) = mpsc::unbounded_channel();
+        let core = tokio::spawn(async move {
+            let (read, mut write) = listener.accept().await.unwrap().into_split();
+            let mut read = BufReader::new(read);
+            let mut line = String::new();
+            while read.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                let result = match request["method"].as_str().unwrap() {
+                    "hello" => json!({"bridge_version": BRIDGE_VERSION, "daemon_version": "1.0.0",
+                        "pid": 1, "methods": methods, "topics": []}),
+                    "subscribe" => json!({}),
+                    "sessions.list" => json!({"sessions": []}),
+                    name => {
+                        let _ = asked.send((name.to_string(), request["params"].clone()));
+                        answer(name)
+                    }
+                };
+                let reply = json!({"id": request["id"], "result": result});
+                let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        });
+        let (requests, receiver) = mpsc::channel(4);
+        let (_reading, open) = watch::channel(());
+        let (lines, mut written) = mpsc::channel(16);
+        let observe = Observe {
+            finder: Finder {
+                choice: CoreChoice::Existing,
+                observer: home.path().join("none.sock"),
+                shared: socket,
+                private: None,
+            },
+            out: Out { lines, open },
+            last: None,
+        };
+        let observing = tokio::spawn(observe.stream(receiver));
+        let request = json!({"id": 7, "method": "surfaces", "target": target});
+        let answer = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let line: Value = serde_json::from_str(&written.recv().await.unwrap()).unwrap();
+                if line["event"] == "sessions" {
+                    requests.send(request.to_string()).await.unwrap();
+                }
+                if line["id"] == 7 {
+                    return line;
+                }
+            }
+        })
+        .await
+        .expect("an answer");
+        observing.abort();
+        core.abort();
+        let mut all = Vec::new();
+        while let Ok(ask) = asks.try_recv() {
+            all.push(ask);
+        }
+        (answer, all)
+    }
+
+    const PLAN: &str = r#"{"action":"focus_terminal","runtime":"claude-terminal","pid":5,
+        "process_start":42,"tty":"/dev/ttys007","url":null}"#;
+
+    fn focus() -> Value {
+        json!({"kind": "focus", "label": "Go to session", "available": true,
+            "focus": {"runtime": "claude-terminal", "pid": 5, "process_start": 42,
+                "tty": "/dev/ttys007"}})
+    }
+
+    #[tokio::test]
+    async fn surfaces_are_asked_for_by_source_and_passed_on() {
+        let (answer, asked) = surfaces_from(
+            &["sessions.surfaces"],
+            |_| json!({"surfaces": [focus()], "running": true, "added_later": 1}),
+            json!({"kind": "claude-terminal", "id": "a"}),
+        )
+        .await;
+        assert_eq!(answer["result"]["surfaces"], json!([focus()]));
+        assert_eq!(answer["result"]["added_later"], 1);
+        assert_eq!(
+            asked,
+            [(
+                "sessions.surfaces".to_string(),
+                json!({"source": "claude", "session_id": "a"})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_core_that_leaves_out_what_to_focus_is_asked_for_it() {
+        let (answer, asked) = surfaces_from(
+            &["sessions.surfaces"],
+            |name| {
+                if name == "sessions.navigation" {
+                    return serde_json::from_str(PLAN).unwrap();
+                }
+                json!({"running": true, "surfaces": [
+                    {"kind": "focus", "label": "Go to session", "available": true},
+                    {"kind": "app", "label": "Resume in Claude", "available": false,
+                        "reason": "in_use"}]})
+            },
+            json!({"kind": "claude-terminal", "id": "a"}),
+        )
+        .await;
+        assert_eq!(answer["result"]["running"], true);
+        assert_eq!(answer["result"]["surfaces"][0], focus());
+        assert_eq!(answer["result"]["surfaces"][1]["reason"], "in_use");
+        assert_eq!(
+            asked[1],
+            (
+                "sessions.navigation".to_string(),
+                json!({"target": {"kind": "claude-terminal", "id": "a"}})
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_core_without_surfaces_still_says_what_to_focus() {
+        let target = json!({"kind": "codex", "id": "a"});
+        let (answer, asked) =
+            surfaces_from(&[], |_| serde_json::from_str(PLAN).unwrap(), target.clone()).await;
+        assert_eq!(
+            answer["result"],
+            json!({"surfaces": [focus()], "running": true})
+        );
+        assert_eq!(asked.len(), 1);
+        // Not running, or an action added later: no claim either way.
+        for answer_with in [
+            (|_: &str| json!({"action": "unavailable"})) as fn(&str) -> Value,
+            |_| json!({"action": "teleport", "pid": 5}),
+        ] {
+            let (answer, _) = surfaces_from(&[], answer_with, target.clone()).await;
+            let surface = &answer["result"]["surfaces"][0];
+            assert_eq!(surface["available"], false);
+            assert_eq!(surface["reason"], "unknown");
+            assert_eq!(answer["result"]["running"], Value::Null);
+        }
     }
 
     /// Else a core that stops reading would keep `observe` from noticing its

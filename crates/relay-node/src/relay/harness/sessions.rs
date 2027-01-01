@@ -15,10 +15,10 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 pub trait SessionFacet: Send + Sync {
     /// None means temporarily unavailable, Some(empty) means all gone.
     fn discover(&self, local: &LocalSessions) -> Option<Vec<DiscoveredSession>>;
-    fn discover_with_owners(
+    fn discover_with_proof(
         &self,
         local: &LocalSessions,
-        _owners: &mut crate::relay::sessions::SessionOwners,
+        _proof: &mut crate::relay::sessions::DiscoveryProof,
     ) -> Option<Vec<DiscoveredSession>> {
         self.discover(local)
     }

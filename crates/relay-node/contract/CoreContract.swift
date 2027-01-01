@@ -2459,7 +2459,8 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
     public let project: String?
     public let registration: SessionRegistration?
     /// Whether discovery found the session's process on this computer:
-    /// `false` for a registered session that has ended. A session that runs
+    /// `false` for a registered session that has ended, and for a recent
+    /// Codex thread no process holds. A session that runs
     /// but is not `live` cannot take a message yet (a Grok TUI without its
     /// leader, an OpenCode window opened before the plugin). Clients treat a
     /// missing value (an older core) as running.
@@ -4135,6 +4136,51 @@ public struct SentMessage: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// The process behind a `focus` surface, as a point-in-time hint: ask again at
+/// click time, and check `pid` and `process_start` (and, in a terminal, that one
+/// tab or pane alone has it) before focusing. Never a reason to start anything.
+public struct SessionFocus: Codable, Equatable, Hashable, Sendable {
+    public let pid: Int
+    /// When `pid` started, as the operating system counts it, to recognize a
+    /// reused one.
+    public let processStart: Int
+    /// What runs the session, more exactly than its kind: `claude-terminal`,
+    /// `claude-desktop-local`, `codex-desktop`.
+    public let runtime: String?
+    /// The terminal's device, when the surface is a terminal and it is known.
+    public let tty: String?
+
+    public init(pid: Int, processStart: Int, runtime: String? = nil, tty: String? = nil) {
+        self.pid = pid
+        self.processStart = processStart
+        self.runtime = runtime
+        self.tty = tty
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case pid
+        case processStart = "process_start"
+        case runtime
+        case tty
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.pid = try c.decode(Int.self, forKey: .pid)
+        self.processStart = try c.decode(Int.self, forKey: .processStart)
+        self.runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
+        self.tty = try c.decodeIfPresent(String.self, forKey: .tty)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.pid, forKey: .pid)
+        try c.encode(self.processStart, forKey: .processStart)
+        try c.encode(self.runtime, forKey: .runtime)
+        try c.encode(self.tty, forKey: .tty)
+    }
+}
+
 /// What holds a Claude Code session's transcript now. Claude Desktop
 /// resumes a session in a process of its own, so Claude Code refuses
 /// `claude --desktop --resume` while anything holds it; only the holder
@@ -4370,6 +4416,8 @@ public enum SessionNavigationAction: String, Codable, CaseIterable, Hashable, Se
 }
 
 /// Request a fresh focus target. No client-supplied path, pid or URL.
+/// Superseded by `sessions.surfaces`, whose `focus` surface has the same plan;
+/// kept for released clients.
 public struct SessionNavigationParams: Codable, Equatable, Hashable, Sendable {
     public let target: Target
 
@@ -4550,19 +4598,23 @@ public struct SessionSurface: Codable, Equatable, Hashable, Sendable {
     /// A sentence to show with an unavailable option: for `other_computer`,
     /// it names that computer.
     public let detail: String?
+    /// For `focus`: the process whose window to bring forward. Absent in
+    /// cores that answered only `sessions.navigation` with it.
+    public let focus: SessionFocus?
     public let kind: SessionSurfaceKind
     /// What its button says, such as `Resume in Codex`.
     public let label: String
     /// Why it is not available; `null` when it is.
     public let reason: SessionSurfaceReason?
-    /// For `app` and `web`: the link to open. For `focus`: the app link the
-    /// focus plan uses, when it is one.
+    /// For `app` and `web`: the link to open. For `focus`: the link that brings
+    /// the session forward in its app; without one, its window is a terminal.
     public let url: String?
 
-    public init(available: Bool, command: SessionResumeCommand? = nil, detail: String? = nil, kind: SessionSurfaceKind, label: String, reason: SessionSurfaceReason? = nil, url: String? = nil) {
+    public init(available: Bool, command: SessionResumeCommand? = nil, detail: String? = nil, focus: SessionFocus? = nil, kind: SessionSurfaceKind, label: String, reason: SessionSurfaceReason? = nil, url: String? = nil) {
         self.available = available
         self.command = command
         self.detail = detail
+        self.focus = focus
         self.kind = kind
         self.label = label
         self.reason = reason
@@ -4573,6 +4625,7 @@ public struct SessionSurface: Codable, Equatable, Hashable, Sendable {
         case available
         case command
         case detail
+        case focus
         case kind
         case label
         case reason
@@ -4584,6 +4637,7 @@ public struct SessionSurface: Codable, Equatable, Hashable, Sendable {
         self.available = try c.decode(Bool.self, forKey: .available)
         self.command = try c.decodeIfPresent(SessionResumeCommand.self, forKey: .command)
         self.detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        self.focus = try c.decodeIfPresent(SessionFocus.self, forKey: .focus)
         self.kind = try c.decode(SessionSurfaceKind.self, forKey: .kind)
         self.label = try c.decode(String.self, forKey: .label)
         self.reason = try c.decodeIfPresent(SessionSurfaceReason.self, forKey: .reason)
@@ -4595,6 +4649,7 @@ public struct SessionSurface: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.available, forKey: .available)
         try c.encodeIfPresent(self.command, forKey: .command)
         try c.encodeIfPresent(self.detail, forKey: .detail)
+        try c.encodeIfPresent(self.focus, forKey: .focus)
         try c.encode(self.kind, forKey: .kind)
         try c.encode(self.label, forKey: .label)
         try c.encodeIfPresent(self.reason, forKey: .reason)
@@ -4603,8 +4658,8 @@ public struct SessionSurface: Codable, Equatable, Hashable, Sendable {
 }
 
 public enum SessionSurfaceKind: RawRepresentable, Codable, CaseIterable, Hashable, Sendable {
-    /// Bring the running session to the front. The plan itself comes from
-    /// `sessions.navigation`, asked again at click time.
+    /// Bring the running session to the front, as `url` and `focus` say. Asked
+    /// again at click time.
     case focus
     /// A deep link into the harness's own desktop app.
     case app
