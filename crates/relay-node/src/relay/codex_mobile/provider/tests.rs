@@ -39,6 +39,7 @@ fn temp_window_requires_exact_active_mobile_client_receipt_and_leaves_desktop_ow
     let config = CodexConfig {
         home: home.path().join("codex"),
         sqlite_home: home.path().join("codex"),
+        startup_executable: None,
         executable: None,
         ipc_socket: home.path().join("ipc.sock"),
     };
@@ -100,6 +101,7 @@ fn home_aliases_share_consumed_identity_and_unknown_roots_are_unavailable() {
     let mut config = CodexConfig {
         home: actual.clone(),
         sqlite_home: actual,
+        startup_executable: None,
         executable: None,
         ipc_socket: temp.path().join("unused.sock"),
     };
@@ -122,6 +124,7 @@ fn existing_observer_proof_rejects_retargeted_home_even_with_matching_rollout_id
     let make = |home: std::path::PathBuf| CodexConfig {
         home: home.clone(),
         sqlite_home: home,
+        startup_executable: None,
         executable: None,
         ipc_socket: temp.path().join("unused.sock"),
     };

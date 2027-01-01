@@ -1,0 +1,10 @@
+{
+  "number": 2533,
+  "title": "fix(relay-node): show Bash execution options and reveal invisible characters in command previews",
+  "author": "Mahadevan2005",
+  "mergedAt": "2026-12-31T15:46:16Z",
+  "mergeCommit": "341c24766fc47d8158e1a35c013eceb5201605d0",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

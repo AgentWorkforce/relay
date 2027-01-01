@@ -302,6 +302,7 @@ fn home_config(dir: &WatchedDir, default: &CodexConfig) -> CodexConfig {
     CodexConfig {
         home: dir.path.clone(),
         sqlite_home: dir.path.clone(),
+        startup_executable: default.startup_executable.clone(),
         executable: default.executable.clone(),
         ipc_socket: dir.path.join("ipc/ipc.sock"),
     }
@@ -745,6 +746,7 @@ mod tests {
         let default = CodexConfig {
             home: default_home.clone(),
             sqlite_home: root.join("sqlite"),
+            startup_executable: None,
             executable: Some(PathBuf::from("/opt/codex/bin/codex")),
             ipc_socket: default_home.join("ipc/ipc.sock"),
         };
@@ -759,6 +761,7 @@ mod tests {
                 CodexConfig {
                     home: two.clone(),
                     sqlite_home: two.clone(),
+                    startup_executable: default.startup_executable.clone(),
                     executable: default.executable.clone(),
                     ipc_socket: two.join("ipc/ipc.sock"),
                 }

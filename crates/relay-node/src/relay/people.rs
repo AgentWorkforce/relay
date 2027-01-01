@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 
 mod clients;
 mod members;
-mod roster_metadata;
+pub(crate) mod roster_metadata;
 #[cfg(test)]
 use members::md5_hex;
 pub use members::{

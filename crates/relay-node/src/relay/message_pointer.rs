@@ -13,6 +13,9 @@
 //! [read & reply, no confirmation needed: '/Applications/Agent Relay.app/Contents/Helpers/Agent Relay Helper' read 1a2b3c4d5e6f]
 //! ```
 //!
+//! A webhook's pointer names its event and asks for no reply, since no one
+//! is there to answer (`[read, no confirmation needed: …]`).
+//!
 //! The text is written before the pointer is handed over, so the message is
 //! never acknowledged without it, and kept twice Relaycast's delivery
 //! lifetime. Only the session it was handed to can read it.
@@ -433,9 +436,28 @@ pub fn pointer(text: &str, read_command: &str) -> Option<String> {
     use crate::relay::delivery::policy::{CONNECT_PREFIX, RELAYED_PREFIXES};
     let [peer, native] = RELAYED_PREFIXES;
     let line = compact::attribution_line(text, &[peer, native, CONNECT_PREFIX])?;
+    // A webhook has no one to answer: its line asks only for the read.
+    let ask = match from_webhook(&line) {
+        true => "read",
+        false => "read & reply",
+    };
     Some(format!(
-        "{line}\n[read & reply, no confirmation needed: {read_command}]"
+        "{line}\n[{ask}, no confirmation needed: {read_command}]"
     ))
+}
+
+/// Whether an attribution `line` names a webhook in place of a sender
+/// (`policy::WEBHOOK_LABEL`, which no agent's `@name` reads as). Only the
+/// core's own header counts: it writes that sender itself, while a Relay
+/// Connect participant picks its own name.
+fn from_webhook(line: &str) -> bool {
+    use crate::relay::delivery::policy::{RELAYED_PREFIXES, WEBHOOK_LABEL};
+    line.lines()
+        .next()
+        .filter(|first| first.starts_with(RELAYED_PREFIXES[0]))
+        .and_then(|first| first.split_once(" from "))
+        .and_then(|(_, rest)| rest.strip_prefix(WEBHOOK_LABEL))
+        .is_some_and(|after| after.starts_with(" (") || after.starts_with(" · "))
 }
 
 /// The command a session runs to read message `message_ref`: `reader`
@@ -615,6 +637,58 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let kept = DeliveredTexts::under(dir.path());
         (dir, kept)
+    }
+
+    #[test]
+    fn a_webhooks_pointer_names_its_event_and_asks_for_no_reply() {
+        let message_ref = MessageRef::of("m1");
+        let command = read_command(READER_FOR_TESTS, &message_ref);
+        let hook = |from: &str| {
+            pointer(
+                &format!("[via Agent Relay — from {from} to @claude · message m1 · ref {message_ref}]\n\nbody"),
+                &command,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            hook("webhook (GitHub pull_request.opened)"),
+            format!(
+                "[via Agent Relay — from webhook (GitHub pull_request.opened) · ref {message_ref}]\n\
+                 [read, no confirmation needed: {command}]"
+            )
+        );
+        assert!(hook("webhook").ends_with(&format!("\n[read, no confirmation needed: {command}]")));
+        // An agent, whatever its name, is still answered.
+        for agent in ["@webhook", "@webhook (webhook@laptop)", "webhooks"] {
+            assert!(
+                hook(agent).contains("\n[read & reply, no confirmation needed: "),
+                "{agent}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_connect_participant_named_webhook_is_still_answered() {
+        let message_ref = MessageRef::of("m1");
+        let command = read_command(READER_FOR_TESTS, &message_ref);
+        for name in [
+            "webhook",
+            "webhook (GitHub pull_request.opened)",
+            "webhook (x y)",
+        ] {
+            assert_eq!(
+                pointer(
+                    &format!("[Relay Connect — from {name} · ref {message_ref}]\n\nbody"),
+                    &command,
+                )
+                .unwrap(),
+                format!(
+                    "[Relay Connect — from webhook · ref {message_ref}]\n\
+                     [read & reply, no confirmation needed: {command}]"
+                ),
+                "{name}"
+            );
+        }
     }
 
     #[test]

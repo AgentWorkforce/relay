@@ -185,19 +185,20 @@ fn truncate(text: &str, max: usize) -> (String, Option<usize>) {
     (kept.to_string(), Some(total))
 }
 
-/// Control characters (but newlines and tabs), bidirectional overrides and
-/// zero-width characters, written out as `\u{…}` so the approver sees what
-/// the command really holds.
+/// Write out controls (except newlines and tabs), direction marks, Unicode
+/// separators and invisible formatting characters so approvers can see them.
 fn escape_invisible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         let invisible = (c.is_control() && c != '\n' && c != '\t')
             || matches!(c,
-                '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
+                '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2069}'
                 | '\u{FEFF}'
-                | '\u{061C}'
+                | '\u{E0001}'..='\u{E007F}'
             );
         if invisible {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));

@@ -301,6 +301,23 @@ fn invisible_characters_are_written_out() {
 }
 
 #[test]
+fn soft_hyphens_separators_and_tags_are_visible_in_commands() {
+    for c in [
+        '\u{00ad}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{e0001}',
+        '\u{e0061}',
+        '\u{e007f}',
+    ] {
+        assert_eq!(
+            preview(&format!("cargo{c} test --lib")).text,
+            format!("cargo\\u{{{:x}}} test --lib", c as u32)
+        );
+    }
+}
+
+#[test]
 fn the_fence_is_longer_than_any_backtick_run() {
     assert_eq!(fenced("ls"), "```\nls\n```");
     assert_eq!(fenced("echo `date`"), "```\necho `date`\n```");

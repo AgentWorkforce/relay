@@ -1,6 +1,6 @@
 {
   "name": "@agent-relay/monorepo",
-  "version": "18.27.0",
+  "version": "18.28.0",
   "private": true,
   "description": "Agent Relay monorepo",
   "type": "module",
@@ -82,7 +82,7 @@
   "devDependencies": {
     "@agent-assistant/telemetry": "^0.4.35",
     "@eslint/js": "^10.0.1",
-    "@relayflows/sdk": "2.0.66",
+    "@relayflows/sdk": "3.1.0",
     "@types/node": "^22.19.3",
     "@types/ws": "^8.18.1",
     "@typescript-eslint/eslint-plugin": "^8.65.0",
@@ -100,17 +100,5 @@
   "engines": {
     "node": ">=22.0.0"
   },
-  "packageManager": "npm@10.5.1",
-  "overrides": {
-    "cheerio": {
-      "css-what": "^8.1.0",
-      "parse5": "^8.1.1"
-    },
-    "tar": "^8.2.0",
-    "@relayflows/sdk": {
-      "re2js": "2.8.7",
-      "@agent-relay/sdk": "18.27.0"
-    },
-    "minimatch@^10.0.3": "^11.0.9"
-  }
+  "packageManager": "npm@10.5.1"
 }

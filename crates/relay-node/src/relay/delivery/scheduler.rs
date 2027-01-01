@@ -25,6 +25,24 @@ struct PollLanes<'a> {
     consumptions_finished: bool,
 }
 
+fn refusal_settlement_reason(store: &Store, id: &str) -> Option<String> {
+    if store.was_refusal_settled(id) {
+        return None;
+    }
+    let reason = store
+        .pending_refusal_settlements
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|entry| entry.delivery_id == id)
+        .and_then(|entry| entry.reason.as_deref());
+    Some(
+        reason
+            .map(|reason| format!("refused by the session: {reason}"))
+            .unwrap_or_else(|| "refused by the session, not resent".into()),
+    )
+}
+
 impl<'a> PollLanes<'a> {
     fn new(core: &'a Arc<Core>, present: Vec<(Registration, Secret, WorkspaceScope)>) -> Self {
         Self {
@@ -122,17 +140,10 @@ impl Core {
         token: &Secret,
         id: &str,
     ) -> bool {
+        let Some(reason) = self.store.read(|s| refusal_settlement_reason(s, id)) else {
+            return true;
+        };
         let workspace = self.relaycast_registration_scope(registration, token);
-        let reason = self.store.read(|s| {
-            s.pending_refusal_settlements
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .find(|p| p.delivery_id == id)
-                .and_then(|p| p.reason.as_deref())
-                .map(|reason| format!("refused by the session: {reason}"))
-                .unwrap_or_else(|| "refused by the session, not resent".into())
-        });
         if self
             .try_relaycast_fail(
                 &workspace,
@@ -144,7 +155,7 @@ impl Core {
             )
             .await
         {
-            let _ = self.store.update(|s| s.settle_refusal(id));
+            let _ = self.store.update(|s| s.confirm_refusal_settlement(id));
             true
         } else {
             false
@@ -440,3 +451,7 @@ impl Core {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "scheduler/refusal_tests.rs"]
+mod refusal_tests;

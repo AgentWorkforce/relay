@@ -216,11 +216,15 @@ fn decode_chunked_body(mut rest: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             break;
         }
-        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
+        let next = size.checked_add(2)?;
+        if body.len().saturating_add(size) > MAX_BODY
+            || rest.len() < next
+            || &rest[size..next] != b"\r\n"
+        {
             return None;
         }
         body.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
+        rest = &rest[next..];
     }
     Some(body)
 }

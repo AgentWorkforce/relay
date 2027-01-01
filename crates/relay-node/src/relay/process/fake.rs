@@ -43,6 +43,11 @@ pub struct FakeProcesses {
     pub trusted_hook_shells: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_native_read_helpers: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub executable_sequence: std::sync::Mutex<HashMap<i32, Vec<PathBuf>>>,
+    /// One-shot replacements after a read, to model PID reuse during a probe.
+    #[cfg(test)]
+    pub replace_after_executable: std::sync::Mutex<HashMap<i32, FakeProcess>>,
+    #[cfg(test)]
+    pub replace_after_listener: std::sync::Mutex<HashMap<i32, FakeProcess>>,
     /// Native open-file observations that change while identity is checked.
     pub opened_files_sequence: std::sync::Mutex<HashMap<i32, Vec<Vec<OpenedFile>>>>,
     /// Replaces the caller after an ancestry walk first reads it.
@@ -120,6 +125,21 @@ impl FakeProcesses {
             .insert(executable.into());
     }
 
+    #[cfg(test)]
+    fn replace_after_read(
+        &self,
+        pid: i32,
+        replacements: &std::sync::Mutex<HashMap<i32, FakeProcess>>,
+    ) {
+        let next = replacements
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+        if let Some(next) = next {
+            self.insert(pid, next);
+        }
+    }
+
     fn with<T>(&self, pid: i32, read: impl FnOnce(&FakeProcess) -> T) -> Option<T> {
         self.processes
             .lock()
@@ -167,20 +187,22 @@ impl ProcessTable for FakeProcesses {
         pids
     }
     fn executable(&self, pid: i32) -> Option<PathBuf> {
-        if let Some(sequence) = self
+        let scripted = self
             .executable_sequence
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(&pid)
-        {
-            if sequence.len() > 1 {
-                return Some(sequence.remove(0));
-            }
-            if let Some(last) = sequence.first() {
-                return Some(last.clone());
-            }
-        }
-        self.with(pid, |p| p.executable.clone()).flatten()
+            .and_then(|sequence| {
+                if sequence.len() > 1 {
+                    Some(sequence.remove(0))
+                } else {
+                    sequence.first().cloned()
+                }
+            });
+        let executable = scripted.or_else(|| self.with(pid, |p| p.executable.clone()).flatten());
+        #[cfg(test)]
+        self.replace_after_read(pid, &self.replace_after_executable);
+        executable
     }
     fn is_trusted_codex(&self, executable: &Path) -> bool {
         // `codex`, or `codex.exe` on Windows.
@@ -369,13 +391,17 @@ impl ProcessTable for FakeProcesses {
         self.with(pid, |p| p.cwd.clone()).flatten()
     }
     fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {
-        self.with(pid, |process| {
-            process
-                .tcp_listeners
-                .iter()
-                .any(|listener| listener == &(host.to_string(), port))
-        })
-        .unwrap_or(false)
+        let owns = self
+            .with(pid, |process| {
+                process
+                    .tcp_listeners
+                    .iter()
+                    .any(|listener| listener == &(host.to_string(), port))
+            })
+            .unwrap_or(false);
+        #[cfg(test)]
+        self.replace_after_read(pid, &self.replace_after_listener);
+        owns
     }
     fn terminal_path(&self, pid: i32) -> Option<PathBuf> {
         self.with(pid, |p| p.terminal_path.clone()).flatten()

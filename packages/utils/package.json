@@ -1,6 +1,6 @@
 {
   "name": "@agent-relay/utils",
-  "version": "18.27.0",
+  "version": "18.28.0",
   "engines": {
     "node": ">=22.0.0"
   },
@@ -108,7 +108,7 @@
     "vitest": "^4.1.0"
   },
   "dependencies": {
-    "@agent-relay/config": "18.27.0",
+    "@agent-relay/config": "18.28.0",
     "compare-versions": "^6.1.1"
   },
   "publishConfig": {

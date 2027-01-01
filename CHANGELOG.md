@@ -5,14 +5,23 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Minor]
+## [Unreleased]
+
+## [18.28.0] - 2026-12-31
 
 ### Added
 
+- feat(relay-node): show where each session can be reached in its own harness (#2620, willwashburn, 2026-12-31)
+- feat(relay-node): name a webhook and its event in a relayed message&#39;s header (#2622, willwashburn, 2026-12-31)
 - feat(relay-node): put Aside chats on the relay (#2532, willwashburn, 2026-12-30)
 
 ### Changed
 
+- test(relay-node): wait for the delivery journal in the failed-delivery approval test (#2221, graphide-review&#91;bot&#93;, 2026-12-31)
+- test(sdk): run SDK tests in root vitest suite (#1509) (#2598, hallzyx, 2026-12-31)
+- test(relay-node): catch a send that does not wake the Connect inbox (#2608, khaliqgant, 2026-12-31)
+- test(relay-node): cover verified native send rechecks (#2613, saswattulo, 2026-12-31)
+- test(relay-node): scope codex&#95;stop escalation-off counter to its own turn (#2625, Rythamo8055, 2026-12-31)
 - ci(relay-node): run unit and integration tests as parallel jobs to finish under 10 minutes (#2615, willwashburn, 2026-12-31)
 - refactor(relay-node): eliminate rust-oleum baseline exceptions (#2601, willwashburn, 2026-12-31)
 - test(relay-node): fix flaky idle Connect inbox test (#2605, khaliqgant, 2026-12-30)
@@ -20,6 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(sdk): retain DM classification on generic message readback (#1991, AyobamiH, 2026-12-31)
+- fix(relay-node): preserve retry backoff count across channel batch failures (#2453, crubn, 2026-12-31)
+- fix(relay-node): prevent integer overflow panic in OpenCode chunked HTTP parser (#2452, crubn, 2026-12-31)
+- fix(relay-node): retain pending Gate cleanups when a retry pass is cancelled (#2617, N-NeelPatel, 2026-12-31)
+- fix(relay-node): keep OpenCode and Grok startup tied to the launched process (#2635, willwashburn, 2026-12-31)
+- fix(relay-node): avoid misidentifying reused OpenCode server pids (#2577, N-NeelPatel, 2026-12-31)
+- fix(relay-node): show Bash execution options and reveal invisible characters in command previews (#2533, Mahadevan2005, 2026-12-31)
+- fix(relay-node): keep macOS startup responsive during Codex discovery (#2603, agent-relay-code&#91;bot&#93;, 2026-12-31)
+- fix(sdk): preserve distinct message edits across agent streams (#2600, karanmrn, 2026-12-31)
+- fix(deps): upgrade to flows 3.1 and ai-hist 0.67, and drop every npm override (#2614, willwashburn, 2026-12-31)
+- fix(relay-node): stop reading every process&#39;s environment in Codex host checks (#2626, willwashburn, 2026-12-31)
+- fix(core): confirm refusal settlement per delivery (#2629, kjgbot, 2026-12-31)
+- fix(core): restore managed Claude Chat MCP startup (#2619, kjgbot, 2026-12-31)
 - fix(relay-node): bind socket registration and credential lookup to one target (#2621, Rythamo8055, 2026-12-31)
 - fix(relay-node): stop re-verifying the Antigravity app&#39;s signature on every discovery pass (#2618, willwashburn, 2026-12-31)
 - fix(relay-node): preserve OpenCode 2 successful retries (#2606, N-NeelPatel, 2026-12-30)

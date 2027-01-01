@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import type { RelayMessagingEvent, RelayMessagingEventMap, RelayMessagingEventsSurface } from './types.js';
 
 /**
@@ -55,8 +57,15 @@ const DEFAULT_NO_SOURCE_WARNING_MS = 10_000;
  */
 function dedupeKey(event: RelayMessagingEvent): string | null {
   switch (event.type) {
+    case 'messageUpdated': {
+      if (!event.message?.messageId) return null;
+      const { messageId, updatedAt, text } = event.message;
+      if (updatedAt == null) return `${event.type}:${messageId}`;
+      // Edits can share a timestamp. Distinguish them without retaining message bodies in the cache.
+      const textHash = createHash('sha256').update(text).digest('hex');
+      return JSON.stringify([event.type, messageId, updatedAt, textHash]);
+    }
     case 'messageCreated':
-    case 'messageUpdated':
     case 'threadReply':
       return event.message?.messageId ? `${event.type}:${event.message.messageId}` : null;
     case 'dmReceived':

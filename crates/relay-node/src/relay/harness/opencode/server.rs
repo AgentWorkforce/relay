@@ -8,16 +8,16 @@
 use crate::relay::claude::AgentEnvironment;
 use crate::relay::opencode::{managed::spawned, OpenCodeConfig};
 use crate::relay::opencode_existing::{
-    inspect_session, route_authorization, transport, Api, Binding, Failure, HttpResponse,
-    HttpTransport, OpenCodeInjector, Outcome, Request, SystemClock,
+    inspect_session, prove_route_authorization, route_authorization, transport, Api, Binding,
+    Failure, HttpResponse, HttpTransport, OpenCodeInjector, Outcome, Request, RouteProofFailure,
+    SystemClock,
 };
 use crate::relay::opencode_serve::{self, Serve, Served};
 use crate::relay::process::{ProcessInfo, ProcessTable};
-use crate::relay::spawn::launch::{
-    scope_unit, start_scoped_or_plain, stop_process, SpawnedProcess,
-};
+use crate::relay::spawn::launch::{scope_unit, start_scoped_or_plain, SpawnedProcess};
 use crate::relay::store::random_uuid;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -129,7 +129,7 @@ impl SystemServer {
     }
 
     /// Starts `opencode` detached, in a scope of its own where a systemd
-    /// user manager runs, and records it as pending.
+    /// user manager runs. The shared startup watch makes the first PID read.
     fn launch(
         &self,
         start: &ServerStart,
@@ -141,18 +141,13 @@ impl SystemServer {
             let (executable, directory) = (&start.executable, &start.directory);
             crate::relay::detach::start(scope, executable, arguments, log, directory, environment)
         };
-        let pid = match &self.systemd_run {
+        match &self.systemd_run {
             Some(systemd_run) => {
                 start_scoped_or_plain(systemd_run, &scope_unit(&random_uuid()), run)
             }
             None => run(None),
         }
-        .map_err(|_| ())?;
-        if let Some(process) = self.table.process(pid) {
-            let record = serde_json::to_vec(&SpawnedProcess::of(process)).unwrap_or_default();
-            let _ = std::fs::write(pending_path(&self.logs, &start.spawn_id), record);
-        }
-        Ok(pid)
+        .map_err(|_| ())
     }
 
     /// Ready once the session exists on the proved server and reads back.
@@ -174,14 +169,17 @@ impl SystemServer {
         };
         let on_this_server = created
             .as_ref()
-            .filter(|(process, _)| *process == served.process)
+            .filter(|(process, _)| process.same_identity(served.process))
             .map(|(_, id)| id.clone());
         let id = match on_this_server {
             Some(id) => id,
             None => {
                 let probe = candidate("ses_pending");
-                let authorization = route_authorization(&*self.table, &probe)
-                    .map_err(|failure| NotReady::Unproved(self.unproved(&probe, failure)))?;
+                let authorize = || {
+                    prove_route_authorization(&*self.table, &probe)
+                        .map_err(|failure| NotReady::Unproved(Self::unproved(&probe, failure)))
+                };
+                let authorization = authorize()?;
                 let status = format!("{}/session/status", probe.endpoint);
                 let serving = self
                     .request(&probe, "GET", &status, &authorization, start, None)
@@ -189,6 +187,7 @@ impl SystemServer {
                 if serving.status != 200 {
                     return Err(NotReady::StatusRefused(serving.status));
                 }
+                let authorization = authorize()?;
                 let id = match self.create(&probe, &authorization, start) {
                     Ok(id) => id,
                     Err(reason) => return Ok(Err(reason)),
@@ -209,34 +208,19 @@ impl SystemServer {
         }))
     }
 
-    /// Why the server's process could not be proved, as precisely as the
-    /// kernel can say without reading its credentials: the binary it runs,
-    /// then its listener, then the proof's own failure.
-    fn unproved(&self, probe: &Binding, failure: Failure) -> String {
-        let pid = probe.server_pid;
-        let canonical = |path: &Path| std::fs::canonicalize(path).ok();
-        let runs = self.table.executable(pid);
-        let pinned = canonical(&probe.executable);
-        if let Some(runs) = runs.filter(|runs| canonical(runs) != pinned) {
-            if failure == Failure::StaleServer {
-                return format!(
-                    "its process runs {} where {} was pinned",
-                    runs.display(),
-                    probe.executable.display()
-                );
+    /// Describe the failure observed by the route proof.
+    fn unproved(probe: &Binding, failure: RouteProofFailure) -> String {
+        match failure {
+            RouteProofFailure::Refused(failure) => format!("{failure:?}"),
+            RouteProofFailure::ExecutableMismatch { running } => format!(
+                "its process runs {} where {} was pinned",
+                running.display(),
+                probe.executable.display()
+            ),
+            RouteProofFailure::ListenerMissing => {
+                "its process does not hold its port's listener".into()
             }
         }
-        let port = probe
-            .endpoint
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.parse().ok());
-        if failure == Failure::StaleServer
-            && port.is_some_and(|port| !self.table.owns_tcp_listener(pid, "127.0.0.1", port))
-        {
-            return "its process does not hold its port's listener".into();
-        }
-        format!("{failure:?}")
     }
     /// `POST /session`, once, with the spawn's title and permission rules.
     fn create(
@@ -325,16 +309,20 @@ impl OpenCodeServer for SystemServer {
         std::fs::create_dir_all(&self.logs)
             .map_err(|error| format!("could not make the spawn log folder: {error}"))?;
         let log = self.logs.join(format!("{}.log", start.spawn_id));
-        let argv = std::sync::Mutex::new(Vec::new());
+        let argv = RefCell::new(Vec::new());
+        let waiting = RefCell::new(None);
         let launch = |arguments: &[OsString], environment: &BTreeMap<String, String>| {
-            *argv.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = arguments
+            waiting.take();
+            *argv.borrow_mut() = arguments
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
             self.launch(start, &log, arguments, environment)
         };
         let terminate = |process: ProcessInfo| {
-            stop_process(&*self.table, process.pid, Some(process.start));
+            if process.is_current(&*self.table) {
+                crate::platform::process::terminate(process.pid as u32);
+            }
         };
         let serve = Serve {
             table: &*self.table,
@@ -345,18 +333,25 @@ impl OpenCodeServer for SystemServer {
             terminate: &terminate,
         };
         let mut created = None;
-        let mut last = None;
-        let mut waiting = None;
+        let mut last: Option<ProcessInfo> = None;
         let result = opencode_serve::serve(&serve, &mut |served| {
-            last = Some(served.process);
+            if !last.is_some_and(|last| last.same_identity(served.process)) {
+                // Persist the identity the watch proved, never a separate PID read.
+                let record =
+                    serde_json::to_vec(&SpawnedProcess::of(served.process)).unwrap_or_default();
+                let _ = std::fs::write(pending_path(&self.logs, &start.spawn_id), record);
+                last = Some(served.process);
+            }
             match self.ready(served, start, &mut created) {
                 Ok(ready) => Some(ready),
                 Err(reason) => {
-                    waiting = Some(reason);
+                    waiting.replace(Some(reason));
                     None
                 }
             }
         });
+        let argv = argv.into_inner();
+        let waiting = waiting.into_inner();
         match result {
             Ok(Ok(binding)) => Ok(binding),
             Ok(Err(reason)) => {
@@ -366,14 +361,14 @@ impl OpenCodeServer for SystemServer {
                 Err(super::super::diagnostics::launch_failure(
                     &reason,
                     &start.executable,
-                    &argv.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    &argv,
                     &log,
                 ))
             }
             Err(_) => Err(super::super::diagnostics::launch_failure(
                 &not_up(waiting.as_ref()),
                 &start.executable,
-                &argv.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                &argv,
                 &log,
             )),
         }
@@ -455,8 +450,10 @@ impl std::fmt::Display for NotReady {
 pub(super) fn not_up(waiting: Option<&NotReady>) -> String {
     match waiting {
         Some(step) => format!("its server did not come up with a session; last step: {step}"),
-        None => "its server did not come up with a session; its process never started as this user"
-            .into(),
+        None => {
+            "its server did not come up with a session; its launched process could not be verified"
+                .into()
+        }
     }
 }
 

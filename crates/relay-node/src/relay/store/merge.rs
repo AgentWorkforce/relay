@@ -233,14 +233,11 @@ impl Store {
     }
 
     fn finish_merged(&mut self, base: &Store, ours: &Store, theirs: &Store) {
-        for list in [
-            &mut self.in_doubt_delivery_ids,
-            &mut self.refused_delivery_ids,
-        ] {
-            if list.len() > REMEMBERED_DELIVERIES {
-                list.drain(..list.len() - REMEMBERED_DELIVERIES);
-            }
+        if self.in_doubt_delivery_ids.len() > REMEMBERED_DELIVERIES {
+            self.in_doubt_delivery_ids
+                .drain(..self.in_doubt_delivery_ids.len() - REMEMBERED_DELIVERIES);
         }
+        self.trim_refusal_history();
         self.keep_one_registration_per_target(ours);
         self.release_dropped_aliases(base, &[ours, theirs]);
         let live_ids: HashSet<&str> = self

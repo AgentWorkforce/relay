@@ -82,6 +82,7 @@ pub type SettingsChanged = Arc<dyn Fn() + Send + Sync>;
 /// settings extension, given its [`SettingsChanged`].
 pub(crate) fn attach_plugins(core: &Arc<Core>) {
     watch_store_errors(core);
+    core.plugins.spawner.attach(core);
     // The session directory reads the organization's forced repositories
     // from the core on every check.
     let reader = Arc::downgrade(core);

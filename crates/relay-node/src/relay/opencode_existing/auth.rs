@@ -9,23 +9,45 @@ use crate::relay::existing_session::platform::MetadataExt;
 use crate::relay::process::{ProcessInfo, ProcessTable};
 use crate::relay::workspace::Secret;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use url::Url;
+
+/// Failure from the checks actually performed for a route. Process-specific
+/// details are retained only when the identity still matches after the read.
+#[derive(Debug)]
+pub(crate) enum RouteProofFailure {
+    Refused(Failure),
+    ExecutableMismatch { running: PathBuf },
+    ListenerMissing,
+}
+
+impl From<RouteProofFailure> for Failure {
+    fn from(failure: RouteProofFailure) -> Self {
+        match failure {
+            RouteProofFailure::Refused(failure) => failure,
+            RouteProofFailure::ExecutableMismatch { .. } | RouteProofFailure::ListenerMissing => {
+                Self::StaleServer
+            }
+        }
+    }
+}
 
 fn verify_server_process(
     table: &dyn ProcessTable,
     binding: &Binding,
-) -> Result<ProcessInfo, Failure> {
+) -> Result<ProcessInfo, RouteProofFailure> {
     let process = table
         .process(binding.server_pid)
         .filter(|process| {
             process.uid == binding.server_uid
                 && process.start == binding.server_start
                 && process.uid == crate::relay::peer::current_uid()
+                && process.pid == binding.server_pid
         })
-        .ok_or(Failure::StaleServer)?;
-    let executable = table
-        .executable(binding.server_pid)
+        .ok_or(RouteProofFailure::Refused(Failure::StaleServer))?;
+    let running = table.executable(binding.server_pid);
+    let executable = running
+        .as_ref()
         .and_then(|path| fs::canonicalize(path).ok());
     let expected = fs::canonicalize(&binding.executable).ok();
     let trusted = expected.as_ref().is_some_and(|path| {
@@ -34,8 +56,16 @@ fn verify_server_process(
                 && metadata.mode() & 0o022 == 0
         })
     });
-    if executable != expected || !trusted {
-        return Err(Failure::StaleServer);
+    if executable != expected {
+        if let Some(running) = running {
+            if process.is_current(table) {
+                return Err(RouteProofFailure::ExecutableMismatch { running });
+            }
+        }
+        return Err(RouteProofFailure::Refused(Failure::StaleServer));
+    }
+    if !trusted {
+        return Err(RouteProofFailure::Refused(Failure::StaleServer));
     }
     Ok(process)
 }
@@ -102,25 +132,33 @@ fn read_server_credentials(
 pub(super) fn exact_process_credentials(
     table: &dyn ProcessTable,
     binding: &Binding,
-) -> Result<Credentials, Failure> {
+) -> Result<Credentials, RouteProofFailure> {
     let process = verify_server_process(table, binding)?;
     let arguments = table.arguments(binding.server_pid);
     let serves = arguments.iter().any(|value| value == "serve")
         && arguments.iter().any(|value| value.contains("opencode"));
     if !serves {
-        return Err(Failure::StaleServer);
+        return Err(RouteProofFailure::Refused(Failure::StaleServer));
     }
-    let (host, port) = parse_loopback_endpoint(&binding.endpoint)?;
+    let (host, port) =
+        parse_loopback_endpoint(&binding.endpoint).map_err(RouteProofFailure::Refused)?;
     let port_text = port.to_string();
     if argument_value(&arguments, "--port") != Some(port_text.as_str())
         || argument_value(&arguments, "--hostname") != Some(host.as_str())
-        || !table.owns_tcp_listener(binding.server_pid, &host, port)
     {
-        return Err(Failure::StaleServer);
+        return Err(RouteProofFailure::Refused(Failure::StaleServer));
     }
-    let credentials = read_server_credentials(table, binding)?;
-    if table.process(binding.server_pid) != Some(process) {
-        return Err(Failure::StaleServer);
+    let owns_listener = table.owns_tcp_listener(binding.server_pid, &host, port);
+    if !process.is_current(table) {
+        return Err(RouteProofFailure::Refused(Failure::StaleServer));
+    }
+    if !owns_listener {
+        return Err(RouteProofFailure::ListenerMissing);
+    }
+    let credentials =
+        read_server_credentials(table, binding).map_err(RouteProofFailure::Refused)?;
+    if !process.is_current(table) {
+        return Err(RouteProofFailure::Refused(Failure::StaleServer));
     }
     Ok(credentials)
 }
@@ -129,8 +167,16 @@ pub(super) fn exact_process_credentials(
 /// proven: Basic auth for a probe-launched server, none for the plugin
 /// socket, whose private directory and peer check stand in for it.
 pub fn route_authorization(table: &dyn ProcessTable, binding: &Binding) -> Result<String, Failure> {
+    prove_route_authorization(table, binding).map_err(Failure::from)
+}
+
+pub(crate) fn prove_route_authorization(
+    table: &dyn ProcessTable,
+    binding: &Binding,
+) -> Result<String, RouteProofFailure> {
+    let table = table.uncached().unwrap_or(table);
     if binding.endpoint.starts_with("unix:") {
-        plugin_authority(table, binding)?;
+        plugin_authority(table, binding).map_err(RouteProofFailure::Refused)?;
         return Ok(String::new());
     }
     exact_process_credentials(table, binding).map(|credentials| authorization(&credentials))
@@ -169,7 +215,7 @@ fn plugin_authority(table: &dyn ProcessTable, binding: &Binding) -> Result<(), F
     if binding.credential_reference != credential_reference(binding, &marker) {
         return Err(Failure::StaleServer);
     }
-    if table.process(binding.server_pid) != Some(process) {
+    if !process.is_current(table) {
         return Err(Failure::StaleServer);
     }
     Ok(())

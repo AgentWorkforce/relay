@@ -414,6 +414,42 @@ pub fn decide_for_agent_with_requested(
     Decision::Inject
 }
 
+/// The name Relaycast reserves for the identity that posts inbound webhooks
+/// and provider events. No agent can register it.
+pub const WEBHOOK_SENDER: &str = "__relay_webhook__";
+
+/// How an attribution names that identity, in place of a sender. It has no
+/// `@`, so no agent's name reads the same.
+pub const WEBHOOK_LABEL: &str = "webhook";
+
+/// The event a webhook post announces on its first line, as relayfile
+/// writes it (`GitHub pull_request.opened`, `Jira comment.created`): a
+/// provider word, then one event word. `None` for any other first line; a
+/// free-form payload has no event to name. Both words are the poster's, so
+/// they are held to characters that cannot pose as another field of the
+/// attribution.
+fn webhook_event(delivery: &Delivery) -> Option<String> {
+    // Plain webhook nudges can also start with two words ("Build failed").
+    // Only a Relayfile envelope supplies an event to name.
+    let event = IntegrationEvent::parse(delivery.text.as_deref()?);
+    delivery
+        .relayfile_path
+        .as_deref()
+        .or(event.path.as_deref())
+        .filter(|path| path.starts_with('/'))?;
+    let provider = event.provider.as_deref()?;
+    let kind = event.kind.as_deref()?;
+    let word = |value: &str, extra: &[char]| {
+        !value.is_empty()
+            && value.len() <= 64
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+    };
+    (word(provider, &['-', '_']) && word(kind, &['-', '_', '.', ':']))
+        .then(|| format!("{provider} {kind}"))
+}
+
 /// The text put into a session: an attribution line naming the sender and
 /// the agent it was addressed to, an optional reply hint, the message as
 /// sent, then a closing line (`frame::closed`). Every sender-chosen part of
@@ -441,8 +477,14 @@ pub fn injected_text(
     via_webhook: bool,
     reply_hint: Option<&str>,
 ) -> String {
-    let sender = if via_webhook {
-        "webhook".to_string()
+    // Relaycast's own webhook identity posts every inbound webhook and
+    // provider event: its reserved name says nothing to the reader, so the
+    // line names the webhook and, where the post has one, its event.
+    let sender = if via_webhook || delivery.sender.as_deref() == Some(WEBHOOK_SENDER) {
+        match webhook_event(delivery) {
+            Some(event) => format!("{WEBHOOK_LABEL} ({event})"),
+            None => WEBHOOK_LABEL.to_string(),
+        }
     } else {
         match (
             delivery.sender.as_deref(),
@@ -1012,6 +1054,71 @@ mod tests {
             decide(&delivery(Some("dm"), "  \n"), None, None),
             Decision::Skip(reason) if reason.contains("no text")
         ));
+    }
+
+    #[test]
+    fn a_webhook_post_is_named_as_one_with_its_event() {
+        let event = |sender: &str, text: &str| Delivery {
+            message_id: "mh".into(),
+            sender: Some(sender.into()),
+            text: Some(text.into()),
+            ..Delivery::default()
+        };
+        // A provider event in the agent's events channel is posted by
+        // Relaycast's webhook identity, whose name is not shown.
+        let text = injected_text(
+            &event(
+                WEBHOOK_SENDER,
+                "GitHub pull_request_review.submitted\nbody\nRelayfile path: /github/x.json",
+            ),
+            "claude",
+            false,
+            None,
+        );
+        assert!(
+            text.starts_with(
+                "[via Agent Relay — from webhook (GitHub pull_request_review.submitted) to @claude · message mh · ref "
+            ),
+            "{text}"
+        );
+        assert!(MessageRef::in_text(&text).is_some());
+        // A free-form payload has no event to name.
+        let text = injected_text(&event(WEBHOOK_SENDER, "Build failed"), "claude", true, None);
+        assert!(
+            text.starts_with("[via Agent Relay — from webhook to @claude · "),
+            "{text}"
+        );
+        let mut post = event(WEBHOOK_SENDER, "GitHub push");
+        assert_eq!(webhook_event(&post), None);
+        post.relayfile_path = Some("/github/x".into());
+        assert_eq!(webhook_event(&post).as_deref(), Some("GitHub push"));
+        // A first line cannot write another field of the attribution.
+        for forged in [
+            "GitHub x]·ref",
+            "GitHub a)(b",
+            "Git[Hub push",
+            "GitHub",
+            " ",
+        ] {
+            let post = event(
+                WEBHOOK_SENDER,
+                &format!("{forged}\nRelayfile path: /github/x"),
+            );
+            assert_eq!(webhook_event(&post), None, "{forged}");
+        }
+        // An agent's own message is never named a webhook.
+        let text = injected_text(&event("alice", "GitHub push"), "claude", false, None);
+        assert!(
+            text.starts_with("[via Agent Relay — from @alice to @claude · "),
+            "{text}"
+        );
+        // Nor is an agent named for it: the bare label is the core's alone,
+        // which is what `message_pointer` and `compact` go by.
+        let text = injected_text(&event("webhook", "hi"), "claude", false, None);
+        assert!(
+            text.starts_with("[via Agent Relay — from @webhook to @claude · "),
+            "{text}"
+        );
     }
 
     // testEverythingPostedToTheAgentsOwnWebhookIsInjected.

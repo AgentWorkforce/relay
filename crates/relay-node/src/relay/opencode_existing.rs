@@ -35,6 +35,7 @@ mod v2;
 #[cfg(test)]
 use auth::exact_process_credentials;
 pub use auth::route_authorization;
+pub(crate) use auth::{prove_route_authorization, RouteProofFailure};
 #[cfg(test)]
 use http::parse_http_response;
 pub use http::SystemHttp;
@@ -931,7 +932,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let held = listener.try_clone().unwrap();
         let (mut child, binding, table) = claimed_server(listener, false);
-        let squatted = exact_process_credentials(&table, &binding);
+        let squatted = exact_process_credentials(&table, &binding).map_err(Failure::from);
         let _ = child.kill();
         let _ = child.wait();
         drop(held);
@@ -1105,6 +1106,55 @@ mod tests {
         assert_eq!(parse_http_response(b"SSH-2.0\r\n\r\n"), None);
         assert_eq!(
             parse_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nabc"),
+            None
+        );
+    }
+
+    #[test]
+    fn chunked_response_rejects_overflow_after_a_valid_chunk() {
+        // Adding the two CRLF bytes to MAX - 2 fits. Adding the three decoded bytes overflows.
+        for size in [usize::MAX - 2, usize::MAX] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 3\r\nabc\r\n{size:x};x=y\r\ndef\r\n0\r\n\r\n"
+            );
+            assert_eq!(parse_http_response(raw.as_bytes()), None, "size {size:x}");
+        }
+    }
+
+    #[test]
+    fn chunked_response_rejects_overflowing_chunk_size_without_panicking() {
+        let max_hex = format!("{:x}", usize::MAX);
+        let max_minus_one_hex = format!("{:x}", usize::MAX - 1);
+        for size in [max_hex, max_minus_one_hex] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nabc\r\n0\r\n\r\n"
+            );
+            assert_eq!(parse_http_response(raw.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn chunked_response_enforces_cumulative_max_body_boundary() {
+        let first = MAX_BODY / 2;
+        let second = MAX_BODY - first;
+        let make_response = |chunks: &[usize]| {
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for &len in chunks {
+                raw.extend_from_slice(format!("{len:x}\r\n").as_bytes());
+                raw.resize(raw.len() + len, b'a');
+                raw.extend_from_slice(b"\r\n");
+            }
+            raw.extend_from_slice(b"0\r\n\r\n");
+            raw
+        };
+
+        let at_limit = parse_http_response(&make_response(&[first, second])).unwrap();
+        assert_eq!(at_limit.status, 200);
+        assert_eq!(at_limit.body.len(), MAX_BODY);
+
+        assert_eq!(
+            parse_http_response(&make_response(&[first, second + 1])),
             None
         );
     }

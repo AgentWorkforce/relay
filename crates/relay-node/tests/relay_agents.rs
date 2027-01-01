@@ -526,6 +526,64 @@ async fn a_refusal_after_a_stopped_core_legacy_save_fails_and_never_acks_or_inje
 }
 
 #[tokio::test]
+async fn two_legacy_refusals_settle_even_after_the_first_creates_a_modern_journal() {
+    let mut delivery_ids = Vec::new();
+    let h = Harness::start_with_fake(
+        |_| None,
+        |home, fake| {
+            let agent = fake.seed_agent("codex-api", "agent", json!({}));
+            let mut store: agent_relay_node::relay::store::Store = serde_json::from_value(json!({
+                "registrations": [{"name":"codex-api", "agentID":agent.id,
+                    "target":{"kind":"codex", "id":CODEX}, "title":"codex-api",
+                    "baseURL":fake.base_url, "registeredAt":1790853200.0,
+                    "workspaceKey":WORKSPACE_KEY, "machinePrefix":"test-desk"}],
+                "tokens":{"codex-api":agent.token}
+            }))
+            .unwrap();
+            for text in ["first legacy refusal", "second legacy refusal"] {
+                let id = fake.queue("codex-api", "dm", None, "bob", text).0;
+                store.record_refused(&id);
+                delivery_ids.push(id);
+            }
+            let mut legacy = serde_json::to_value(store).unwrap();
+            for field in [
+                "refusedDeliveryIDs",
+                "pendingRefusalSettlements",
+                "inDoubtDeliveryIDs",
+            ] {
+                legacy.as_object_mut().unwrap().remove(field);
+            }
+            let data = home.join("app-data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("injectable-agents.json"), legacy.to_string()).unwrap();
+        },
+    )
+    .await;
+    eventually("both legacy refusals settle", || {
+        delivery_ids
+            .iter()
+            .all(|id| delivered(&h.fake, id).as_deref() == Some("failed"))
+    })
+    .await;
+    assert!(h.injector.injected().is_empty());
+    for id in delivery_ids {
+        assert_eq!(h.fake.delivery_state(&id).unwrap().retryable, Some(false));
+        assert_eq!(
+            h.fake
+                .calls("POST", &format!("/v1/deliveries/{id}/fail"))
+                .len(),
+            1,
+            "each legacy refusal settles exactly once"
+        );
+        assert!(h
+            .fake
+            .calls("POST", &format!("/v1/deliveries/{id}/ack"))
+            .is_empty());
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_legacy_save_cannot_drop_an_archived_agents_pending_refusal() {
     const CLOUD: &str = "session_01ABCdef234567";
     let mut delivery_id = String::new();
@@ -1469,12 +1527,21 @@ async fn a_failed_delivery_record_keeps_its_approval_decision() {
             .any(|injected| injected.message_id == message)
     })
     .await;
+    // The injection is visible before its outcome is journalled, so wait for
+    // the journal entry rather than reading the file once.
+    let policy_path = h.home.join("app-data/claude-delivery-policy.json");
+    let read_policy = || -> Value {
+        std::fs::read(&policy_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(Value::Null)
+    };
+    eventually("delivery outcome is journalled", || {
+        !read_policy()["consumed"][&delivery].is_null()
+    })
+    .await;
     assert_eq!(delivered(&h.fake, &delivery).as_deref(), Some("queued"));
-    let policy: Value = serde_json::from_slice(
-        &std::fs::read(h.home.join("app-data/claude-delivery-policy.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(policy["consumed"][&delivery]["kind"], "delivered");
+    assert_eq!(read_policy()["consumed"][&delivery]["kind"], "delivered");
     h.stop().await;
 }
 

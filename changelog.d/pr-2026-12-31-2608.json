@@ -1,0 +1,10 @@
+{
+  "number": 2608,
+  "title": "test(relay-node): catch a send that does not wake the Connect inbox",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-31T19:08:39Z",
+  "mergeCommit": "73ede427427aa3f8e708e46f77530a2d0d810b56",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

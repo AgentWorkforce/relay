@@ -9,7 +9,7 @@ use crate::relay::claude::AgentEnvironment;
 use crate::relay::existing_session::platform::{FileTypeExt, MetadataExt};
 use crate::relay::existing_session::{self, grok, Provider, Transport};
 use crate::relay::peer::current_uid;
-use crate::relay::process::{ProcessInfo, ProcessTable};
+use crate::relay::process::{ProcessInfo, ProcessTable, ProcessWatch};
 use crate::relay::store::{random_hex, SessionKind};
 use crate::relay::{opencode_existing, opencode_serve};
 use std::collections::BTreeMap;
@@ -125,14 +125,8 @@ impl SystemManagedRuntime {
         })
     }
 
-    pub(super) fn process(&self, pid: i32, expected_uid: u32) -> Option<ProcessInfo> {
-        self.table.process(pid).filter(|process| {
-            process.uid == expected_uid && self.table.process(pid) == Some(*process)
-        })
-    }
-
     fn terminate_process(&self, process: ProcessInfo) {
-        if self.table.process(process.pid) == Some(process) {
+        if process.is_current(&*self.table) {
             // The kernel identity was read twice at launch and again
             // immediately before signalling, including uid and start time.
             terminate_pid(process.pid);
@@ -246,15 +240,20 @@ impl SystemManagedRuntime {
         let socket_path = grok_socket_path(runtime_dir)?;
         let marker = random_hex(64);
         let mut environment = self.environment(executable);
-        environment.insert("AGENT_RELAY_MANAGED_SESSION_MARKER".into(), marker.clone());
+        environment.insert(grok::MANAGED_MARKER.into(), marker.clone());
         let arguments = grok_leader_arguments(&socket_path);
         let pid = spawn_detached(executable, &arguments, directory, &environment)?;
         let deadline = Instant::now() + LAUNCH_TIMEOUT;
-        let mut launched_process = None;
-        while Instant::now() < deadline {
-            if let Some(process) = self.process(pid, request.authority.owner_uid) {
-                launched_process.get_or_insert(process);
-                if let Some(binding) = self.try_inspect_grok_socket(
+        let watch = ProcessWatch::new(pid, request.authority.owner_uid);
+        let binding = watch.wait_until(
+            &*self.table,
+            deadline,
+            |table, pid| {
+                (table.environment_var(pid, grok::MANAGED_MARKER).as_deref() == Some(&marker))
+                    .then_some(())
+            },
+            |process, ()| {
+                self.try_inspect_grok_socket(
                     request,
                     executable,
                     directory,
@@ -262,14 +261,12 @@ impl SystemManagedRuntime {
                     &socket_path,
                     &marker,
                     deadline,
-                ) {
-                    return Ok(binding);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if let Some(process) = launched_process {
-            self.terminate_process(process);
+                )
+            },
+            &|process| self.terminate_process(process),
+        );
+        if let Some(binding) = binding {
+            return Ok(binding);
         }
         let _ = fs::remove_file(socket_path);
         Err(())

@@ -610,15 +610,20 @@ mod tests {
                 return self.holds_codex_thread(pid, thread);
             }
             if turn.starts_with("question-turn") {
-                QUESTION_CHECKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if turn == "question-turn-off" {
+                    QUESTION_OFF_CHECKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 return self.holds_codex_thread(pid, thread) && turn == "question-turn";
             }
             self.holds_codex_thread(pid, thread) && turn == "fixture-turn"
         }
     }
 
-    /// How many times the question hook asked the directory about a turn.
-    static QUESTION_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// How many times the question hook asked the directory about the
+    /// escalation-off turn (`question-turn-off`). Scoped to that turn so
+    /// concurrent tests using `question-turn` cannot perturb the count.
+    static QUESTION_OFF_CHECKS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
     struct Direct;
     impl DirectDelivery for Direct {
         fn delivers_directly(&self) -> bool {
@@ -1585,7 +1590,7 @@ mod tests {
             .store
             .remember(|store| store.extras.question_escalation = Some(false))
             .unwrap();
-        let before = QUESTION_CHECKS.load(std::sync::atomic::Ordering::SeqCst);
+        let before = QUESTION_OFF_CHECKS.load(std::sync::atomic::Ordering::SeqCst);
         let sent = hits.lock().unwrap().len();
         assert_eq!(
             ask(question(
@@ -1598,7 +1603,7 @@ mod tests {
             json!({})
         );
         assert_eq!(
-            QUESTION_CHECKS.load(std::sync::atomic::Ordering::SeqCst),
+            QUESTION_OFF_CHECKS.load(std::sync::atomic::Ordering::SeqCst),
             before
         );
         assert_eq!(hits.lock().unwrap().len(), sent);

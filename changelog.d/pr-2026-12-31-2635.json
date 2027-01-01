@@ -1,0 +1,10 @@
+{
+  "number": 2635,
+  "title": "fix(relay-node): keep OpenCode and Grok startup tied to the launched process",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-31T17:26:25Z",
+  "mergeCommit": "244ed0929bfae518596a5f75dbf1520b8ada2e83",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -346,6 +346,7 @@ mod tests {
         let config = CodexConfig {
             home: home.path().into(),
             sqlite_home: home.path().into(),
+            startup_executable: None,
             executable: None,
             ipc_socket: home.path().join("unused.sock"),
         };
@@ -433,6 +434,7 @@ mod tests {
         let config = |home: &std::path::Path| CodexConfig {
             home: home.into(),
             sqlite_home: home.into(),
+            startup_executable: None,
             executable: None,
             ipc_socket: home.join("unused.sock"),
         };

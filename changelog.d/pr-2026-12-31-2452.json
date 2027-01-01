@@ -1,0 +1,10 @@
+{
+  "number": 2452,
+  "title": "fix(relay-node): prevent integer overflow panic in OpenCode chunked HTTP parser",
+  "author": "crubn",
+  "mergedAt": "2026-12-31T17:35:56Z",
+  "mergeCommit": "4729695b77be6360e5adf33c83d03d64724e1a22",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

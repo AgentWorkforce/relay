@@ -879,6 +879,7 @@ fn native_codex_lost_response_reconciles_exact_client_id_from_real_rollout() {
     let config = CodexConfig {
         home: temp.path().join("codex"),
         sqlite_home: temp.path().join("codex"),
+        startup_executable: None,
         executable: None,
         ipc_socket: temp.path().join("unused.sock"),
     };
@@ -1039,6 +1040,7 @@ fn native_retry_settles_original_marker_only_peer_rollout_without_another_turn()
     let config = CodexConfig {
         home: temp.path().join("codex"),
         sqlite_home: temp.path().join("codex"),
+        startup_executable: None,
         executable: None,
         ipc_socket: temp.path().join("unused.sock"),
     };

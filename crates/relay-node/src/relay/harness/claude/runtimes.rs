@@ -179,7 +179,7 @@ pub(super) fn navigate(local: &LocalSessions, target: &Target) -> SessionNavigat
 
 /// Claude's Desktop id is different from the CLI id. Match the unarchived
 /// metadata across accounts and refuse conflicting or malformed identities.
-fn desktop_id(root: &Path, id: &str) -> Option<String> {
+pub(crate) fn desktop_id(root: &Path, id: &str) -> Option<String> {
     let mut found = None;
     for org in dir_entries(root)?.into_iter().filter(|p| p.is_dir()) {
         for account in dir_entries(&org)?.into_iter().filter(|p| p.is_dir()) {
