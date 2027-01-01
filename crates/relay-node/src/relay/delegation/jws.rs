@@ -1,8 +1,8 @@
 //! EdDSA JWS verification and JWKS caching for Agent Relay Cloud delegation keys.
 use super::{
     Action, Claims, Condition, CLASSES, CONFIG_CHANGE, FAILED_READ_FOR, KEYS_FOR, KEYS_TIMEOUT,
-    MAX_ACTIONS, MAX_CONDITIONS, MAX_LIFETIME_SECS, MAX_TARGET, PROMPT_APPROVAL, PR_OPS, PUSH,
-    SKEW_SECS, UNKNOWN_KID_EVERY,
+    MAX_ACTIONS, MAX_APPROVAL_SECS, MAX_CONDITIONS, MAX_LIFETIME_SECS, MAX_TARGET, PROMPT_APPROVAL,
+    PR_OPS, PUSH, SKEW_SECS, UNKNOWN_KID_EVERY,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -229,6 +229,16 @@ fn check_lifetime(claims: &Claims, now: i64) -> Result<(), Refusal> {
             .is_none_or(|life| life > MAX_LIFETIME_SECS)
         || claims.exp < claims.iat
     {
+        return Err(Refusal::Lifetime);
+    }
+    // The approval's own window, when signed, never ends before this
+    // attestation does, nor later than any approval lives.
+    if claims.approval_exp.is_some_and(|until| {
+        until < claims.exp
+            || until
+                .checked_sub(claims.iat)
+                .is_none_or(|life| life > MAX_APPROVAL_SECS)
+    }) {
         return Err(Refusal::Lifetime);
     }
     Ok(())

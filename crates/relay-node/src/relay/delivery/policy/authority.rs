@@ -336,7 +336,7 @@ pub fn delegate_line(delegate: &str, claims: &crate::relay::delegation::Claims) 
         "O" => "tier O: the owner approved these exact actions in Agent Relay",
         _ => "tier D: Relay verified the delegate, not the quote",
     };
-    let until = chrono::DateTime::from_timestamp(claims.exp, 0)
+    let until = chrono::DateTime::from_timestamp(claims.redeemable_until(), 0)
         .map(|at| at.format("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| "now".into());
     let end = match claims.changes_config() {
