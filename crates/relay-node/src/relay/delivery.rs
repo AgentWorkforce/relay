@@ -118,12 +118,16 @@ pub enum DeliverySettlement {
 }
 
 impl DeliverySettlement {
-    /// The settlement an injection outcome proves, if any.
+    /// The settlement an injection outcome proves, if any. A spawned
+    /// harness's busy wait (`turn_wait_taken` false) took nothing, so it
+    /// proves none: the message is not with the session's queue.
     pub fn of(outcome: &InjectOutcome) -> Option<DeliverySettlement> {
         match outcome {
             InjectOutcome::Delivered => Some(DeliverySettlement::Visible),
             InjectOutcome::Accepted(_) => Some(DeliverySettlement::HandedOff),
-            InjectOutcome::WaitingForTurn(_) => Some(DeliverySettlement::WaitingForTurn),
+            InjectOutcome::WaitingForTurn(reason) if turn_wait_taken(reason) => {
+                Some(DeliverySettlement::WaitingForTurn)
+            }
             _ => None,
         }
     }
@@ -892,5 +896,36 @@ impl Core {
 
     pub(crate) async fn drain_native_fixture(self: &Arc<Self>, registration: &Registration) {
         self.drain(&registration.name).await;
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::DeliverySettlement;
+    use crate::relay::inject::{
+        InjectOutcome, SPAWNED_CLAUDE_BUSY, SPAWNED_CLAUDE_REQUEST_OPEN, SPAWNED_CODEX_BUSY,
+    };
+
+    // A spawned harness's busy wait wrote nothing: activity must not say the
+    // session's queue holds the message, as a provider's own queue wait does.
+    #[test]
+    fn a_busy_spawned_wait_proves_no_settlement_but_a_queued_turn_does() {
+        for busy in [
+            SPAWNED_CODEX_BUSY,
+            SPAWNED_CLAUDE_BUSY,
+            SPAWNED_CLAUDE_REQUEST_OPEN,
+        ] {
+            assert_eq!(
+                DeliverySettlement::of(&InjectOutcome::WaitingForTurn(busy.into())),
+                None,
+                "{busy}"
+            );
+        }
+        assert_eq!(
+            DeliverySettlement::of(&InjectOutcome::WaitingForTurn(
+                "Waiting — queued behind the session's active turn".into()
+            )),
+            Some(DeliverySettlement::WaitingForTurn)
+        );
     }
 }
