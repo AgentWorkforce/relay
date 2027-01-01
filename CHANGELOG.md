@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - perf(relay-node): recheck a sealed Antigravity bundle without opening its folders (#2643, willwashburn, 2027-01-01)
 
+### Fixed
+
+- fix(relay-node): 识别 OpenIDEA 的 Codex app-server 会话 (#2163, yumengjh, 2027-01-01)
+
 ## [18.28.0] - 2026-12-31
 
 ### Added
