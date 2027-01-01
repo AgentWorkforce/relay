@@ -2,6 +2,7 @@
 //! for `LocalSessions`.
 
 use super::*;
+use crate::relay::local::codex_homes::RuntimeCheck;
 
 /// A caller's title when its session's own state names none.
 fn fallback_title(kind: SessionKind) -> &'static str {
@@ -194,7 +195,7 @@ impl LocalSessions {
         self.listed_codex_configs()
             .iter()
             .flat_map(|config| self.codex_runtime_sessions_in(config))
-            .filter(|(_, proof)| self.runtime_home(proof).is_some())
+            .filter(|(_, proof)| self.runtime_home(proof, RuntimeCheck::Presence).is_some())
             .collect()
     }
 

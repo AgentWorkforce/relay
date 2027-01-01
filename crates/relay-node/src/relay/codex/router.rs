@@ -541,6 +541,7 @@ impl SystemCodexRoutes {
 mod tests {
     #[cfg(unix)]
     mod live_turn_hook;
+    mod openidea;
     mod spawned;
     mod stalls;
     mod turn_hook;

@@ -1,6 +1,7 @@
 //! Provider-specific `SessionDirectory` helper implementations for `LocalSessions`.
 
 use super::*;
+use crate::relay::local::codex_homes::RuntimeCheck;
 
 impl LocalSessions {
     pub(super) fn mobile_claude_runtime_impl(
@@ -157,12 +158,11 @@ impl LocalSessions {
                     || self.codex_candidate_current(&candidate.session.target.id));
         };
         // Rechecked in the shared Codex home the chat is proven in now.
-        let Some(home) = self.runtime_home(proof) else {
+        let Some(home) = self.runtime_home(proof, RuntimeCheck::Current) else {
             return false;
         };
         candidate.session.target.kind == SessionKind::Codex
             && candidate.session.target.id == proof.thread()
-            && proof.current(&*self.table, self.config.uid, &home.home)
             && codex::threads::read_runtime_user(&home, proof.thread(), || {
                 proof.has_native_user_turn(&*self.table)
             })
