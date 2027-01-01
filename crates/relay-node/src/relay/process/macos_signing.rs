@@ -282,6 +282,8 @@ impl Stamp {
 struct Sealed {
     seal: Seal,
     entries: Vec<(PathBuf, Stamp)>,
+    /// Whether every entry last changed well before the walk began.
+    settled: bool,
 }
 
 impl Sealed {
@@ -289,6 +291,10 @@ impl Sealed {
     /// renaming an entry changes the folder that holds it, and every folder
     /// is an entry here, so entries that all stand as recorded are all there
     /// is. Unlike the walk, this opens no folder.
+    ///
+    /// That needs a later change to move the folder's change time, which a
+    /// volume keeping whole seconds does not do for a change in the second
+    /// already recorded. So only a `settled` walk is kept (`BundleCache`).
     fn holds(&self) -> bool {
         // The first entry is the bundle itself, which the walk follows a
         // link to; no other entry is followed.
@@ -309,22 +315,37 @@ impl Sealed {
 /// its signature is verified every time.
 const SEAL_ENTRIES: usize = 200_000;
 
+/// How long after an entry's last change a walk of it is not kept.
+const UNSETTLED_SECONDS: i64 = 3;
+
+/// How many bundles' walks are kept at once. One holds a path for every
+/// entry of its bundle, and a computer has an install or two.
+const KEPT_WALKS: usize = 4;
+
 #[cfg(test)]
 fn seal(bundle: &Path) -> Option<Seal> {
-    walk(bundle).map(|sealed| sealed.seal)
+    walk(bundle, UNSETTLED_SECONDS).map(|sealed| sealed.seal)
 }
 
 /// The seal of `bundle` with its entries, or none when any of it cannot be
 /// read. Links are recorded, never followed, so the walk stays inside the
 /// bundle.
-fn walk(bundle: &Path) -> Option<Sealed> {
+fn walk(bundle: &Path, unsettled_seconds: i64) -> Option<Sealed> {
     use sha2::{Digest, Sha256};
     use std::os::unix::ffi::OsStrExt;
+    // A change time this close to the walk, or after it, may be given again
+    // to a later change: some volumes keep whole seconds, a few two.
+    let settled_before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs() as i64)
+        - unsettled_seconds;
+    let mut settled = true;
     let mut digest = Sha256::new();
     let mut entries = Vec::new();
     let mut record = |path: PathBuf, m: &std::fs::Metadata| {
         let name = path.strip_prefix(bundle).ok()?.as_os_str().as_bytes();
         let stamp = Stamp::of(m);
+        settled &= m.ctime() < settled_before;
         digest.update((name.len() as u64).to_le_bytes());
         digest.update(name);
         for field in stamp.0 {
@@ -366,6 +387,7 @@ fn walk(bundle: &Path) -> Option<Sealed> {
     Some(Sealed {
         seal: Seal(digest.finalize().into()),
         entries,
+        settled,
     })
 }
 
@@ -375,14 +397,30 @@ fn walk(bundle: &Path) -> Option<Sealed> {
 ///
 /// Sealing a bundle opens every folder in it, which is most of what a seal
 /// costs, and a caller asks several times a second. So the last walk of each
-/// bundle is kept, and its seal is given again while its entries hold.
-#[derive(Default)]
+/// bundle is kept, and its seal is given again while its entries hold. A
+/// bundle changed in the last few seconds is walked each time until it
+/// settles.
 struct BundleCache {
     verdicts: super::signature_cache::Cache<Seal>,
     walks: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Sealed>>>,
+    unsettled_seconds: i64,
+}
+
+impl Default for BundleCache {
+    fn default() -> Self {
+        Self::unsettled_for(UNSETTLED_SECONDS)
+    }
 }
 
 impl BundleCache {
+    fn unsettled_for(unsettled_seconds: i64) -> Self {
+        Self {
+            verdicts: Default::default(),
+            walks: Default::default(),
+            unsettled_seconds,
+        }
+    }
+
     fn trusted(&self, bundle: &Path, verify: impl Fn(&Path) -> bool) -> bool {
         self.verdicts.trusted(bundle, |bundle| self.seal(bundle), &verify)
             // A bundle that cannot be sealed is verified each time, as before.
@@ -395,17 +433,17 @@ impl BundleCache {
         if let Some(last) = last.filter(|last| last.holds()) {
             return Some(last.seal);
         }
-        match walk(bundle) {
-            Some(sealed) => {
-                let seal = sealed.seal;
-                walks().insert(bundle.to_path_buf(), sealed.into());
-                Some(seal)
+        let sealed = walk(bundle, self.unsettled_seconds);
+        let seal = sealed.as_ref().map(|sealed| sealed.seal);
+        let mut walks = walks();
+        walks.remove(bundle);
+        if let Some(sealed) = sealed.filter(|sealed| sealed.settled) {
+            if walks.len() >= KEPT_WALKS {
+                walks.clear();
             }
-            None => {
-                walks().remove(bundle);
-                None
-            }
+            walks.insert(bundle.to_path_buf(), sealed.into());
         }
+        seal
     }
 }
 
@@ -569,7 +607,7 @@ mod tests {
     #[test]
     fn a_kept_walk_gives_the_seal_a_new_walk_would_after_any_change() {
         let (temp, bundle) = fixture_bundle();
-        let cache = BundleCache::default();
+        let cache = settled_cache();
         let app = bundle.join("Contents/Resources/app");
         let changes: [&dyn Fn(); 9] = [
             &|| drop(std::fs::read(app.join("main.js")).unwrap()),
@@ -595,6 +633,7 @@ mod tests {
             change();
             let kept = cache.seal(&bundle).unwrap();
             assert!(Some(kept) == seal(&bundle));
+            assert!(cache.walks.lock().unwrap()[&bundle].holds());
             seals.push(kept);
         }
         // Only the read left the seal as it was.
@@ -606,6 +645,77 @@ mod tests {
         std::fs::remove_dir_all(&bundle).unwrap();
         assert!(cache.seal(&bundle).is_none());
         assert!(cache.walks.lock().unwrap().is_empty());
+    }
+
+    /// A cache that keeps the walk of a bundle made a moment ago, as the real
+    /// one keeps the walk of a bundle left alone for a few seconds. A test
+    /// cannot set a change time back.
+    fn settled_cache() -> BundleCache {
+        BundleCache::unsettled_for(-3600)
+    }
+
+    #[test]
+    fn a_bundle_changed_a_moment_ago_is_walked_again_and_its_walk_not_kept() {
+        let (_temp, bundle) = fixture_bundle();
+        let cache = BundleCache::default();
+        let first = cache.seal(&bundle).unwrap();
+        assert!(cache.walks.lock().unwrap().is_empty());
+        // An entry added within the second its folder last changed in: on a
+        // volume keeping whole seconds the folder's times stay as they were.
+        std::fs::write(bundle.join("Contents/Resources/app/added.js"), b"").unwrap();
+        assert!(cache.seal(&bundle).unwrap() != first);
+        assert!(cache.walks.lock().unwrap().is_empty());
+        // The same bundle's walk is kept once it counts as settled.
+        let settled = settled_cache();
+        settled.seal(&bundle).unwrap();
+        assert!(settled.walks.lock().unwrap().contains_key(&bundle));
+    }
+
+    #[test]
+    fn only_a_few_bundles_walks_are_kept() {
+        let cache = settled_cache();
+        let bundles: Vec<_> = (0..KEPT_WALKS + 2).map(|_| fixture_bundle()).collect();
+        for (_temp, bundle) in &bundles {
+            cache.seal(bundle).unwrap();
+            assert!(cache.walks.lock().unwrap().contains_key(bundle));
+            assert!(cache.walks.lock().unwrap().len() <= KEPT_WALKS);
+        }
+        // One dropped to make room is walked and kept again.
+        let first = &bundles[0].1;
+        assert!(!cache.walks.lock().unwrap().contains_key(first));
+        assert!(cache.seal(first) == seal(first));
+        assert!(cache.walks.lock().unwrap().contains_key(first));
+    }
+
+    /// The times a program can set are not all a seal goes by (#2627).
+    #[test]
+    fn a_rewrite_with_its_modified_time_put_back_still_changes_the_seal() {
+        let (_temp, bundle) = fixture_bundle();
+        let cache = settled_cache();
+        let resource = bundle.join("Contents/Resources/app/main.js");
+        let before = std::fs::metadata(&resource).unwrap();
+        let sealed = cache.seal(&bundle).unwrap();
+        // Let the change time move even on a volume keeping coarse times.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(&resource, b"evil").unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&resource)
+            .unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        drop(file);
+        let after = std::fs::metadata(&resource).unwrap();
+        assert_eq!(
+            (after.ino(), after.size(), after.mtime(), after.mtime_nsec()),
+            (
+                before.ino(),
+                before.size(),
+                before.mtime(),
+                before.mtime_nsec()
+            )
+        );
+        assert!(seal(&bundle).unwrap() != sealed);
+        assert!(cache.seal(&bundle).unwrap() != sealed);
     }
 
     #[test]
