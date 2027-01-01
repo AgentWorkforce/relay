@@ -31,7 +31,7 @@ pub fn is_app(executable: &Path) -> bool {
 /// snapshot may outlive the processes it contains, so check the chain again
 /// against the live table before accepting the server.
 fn under_app(table: &dyn ProcessTable, child: ProcessInfo) -> bool {
-    let mut chain = vec![child];
+    let mut chain = Vec::new();
     let mut pid = child.parent;
     for _ in 1..MAX_ANCESTRY {
         let Some(parent) = table.process(pid).filter(|p| p.uid == child.uid && pid > 1) else {
@@ -40,13 +40,18 @@ fn under_app(table: &dyn ProcessTable, child: ProcessInfo) -> bool {
         let Some(executable) = table.executable(pid) else {
             return false;
         };
-        chain.push(parent);
-        if is_app(&executable) {
-            let fresh = table.uncached().unwrap_or(table);
-            return chain.iter().all(|p| fresh.process(p.pid) == Some(*p));
-        }
-        if table.is_trusted_codex(&executable) {
+        let host = is_app(&executable);
+        if !host && table.is_trusted_codex(&executable) {
             return false;
+        }
+        chain.push((parent, executable));
+        if host {
+            let fresh = table.uncached().unwrap_or(table);
+            return fresh.process(child.pid) == Some(child)
+                && chain.iter().all(|(p, exe)| {
+                    fresh.process(p.pid) == Some(*p)
+                        && fresh.executable(p.pid).as_ref() == Some(exe)
+                });
         }
         pid = parent.parent;
     }
@@ -118,7 +123,7 @@ pub(super) fn writer(
     table: &dyn ProcessTable,
     uid: u32,
     session: &CodexProcessSession,
-    config: Option<&CodexConfig>,
+    config: &CodexConfig,
 ) -> Option<Server> {
     if session.authorizes_callers {
         return None;
@@ -127,12 +132,9 @@ pub(super) fn writer(
     if server.process.start != session.start {
         return None;
     }
-    if let Some(config) = config {
-        if !server.holds(table, config, &session.thread) {
-            return None;
-        }
-    }
-    Some(server)
+    server
+        .holds(table, config, &session.thread)
+        .then_some(server)
 }
 
 impl Server {
@@ -474,9 +476,9 @@ mod checks {
             start: task.start,
             authorizes_callers: false,
         };
-        assert!(writer(&table, UID, &session, Some(&config)).is_some());
+        assert!(writer(&table, UID, &session, &config).is_some());
         session.start -= 1;
-        assert!(writer(&table, UID, &session, Some(&config)).is_none());
+        assert!(writer(&table, UID, &session, &config).is_none());
     }
 
     #[cfg(unix)]
@@ -516,6 +518,31 @@ mod checks {
                 queue_host(&table, UID, SESSION, &config(home.path())),
                 Some(QueueHost::OpenIdea(_))
             ));
+        }
+    }
+
+    #[test]
+    fn an_exec_without_a_pid_or_start_change_invalidates_the_ancestry() {
+        let home = tempfile::tempdir().unwrap();
+        for pid in [500, 550] {
+            let (table, mut task) = task(home.path());
+            task.parent = 550;
+            table.insert(600, task);
+            table.insert(
+                550,
+                FakeProcess {
+                    executable: Some("/bin/sh".into()),
+                    ..process(500, 6)
+                },
+            );
+            let mut replacement = table.processes.lock().unwrap()[&pid].clone();
+            replacement.executable = Some("/bin/other".into());
+            table
+                .replace_after_executable
+                .lock()
+                .unwrap()
+                .insert(pid, replacement);
+            assert!(server(&table, UID, 600).is_none(), "changed ancestor {pid}");
         }
     }
 

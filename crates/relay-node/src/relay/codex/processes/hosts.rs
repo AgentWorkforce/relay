@@ -30,21 +30,20 @@ pub(in crate::relay::codex) fn session_drains_queue(
     session: &CodexProcessSession,
     config: Option<&CodexConfig>,
 ) -> bool {
-    drains_queue(table, uid, session.pid) || openidea::writer(table, uid, session, config).is_some()
+    drains_queue(table, uid, session.pid)
+        || config.is_some_and(|config| openidea::writer(table, uid, session, config).is_some())
 }
 
 /// A runtime proof binds a rollout to its writer. An alternate home's
 /// OpenIDEA task must also be draining that home's SQLite queue.
-pub(crate) fn runtime_drains_queue(
+pub(crate) fn openidea_runtime_writer(
     table: &dyn ProcessTable,
     uid: u32,
     proof: &CodexRuntimeProof,
     config: &CodexConfig,
 ) -> bool {
-    let pid = proof.process_id();
-    drains_queue(table, uid, pid)
-        || openidea::server(table, uid, pid)
-            .is_some_and(|server| server.holds(table, config, proof.thread()))
+    openidea::server(table, uid, proof.process_id())
+        .is_some_and(|server| server.holds(table, config, proof.thread()))
 }
 
 /// `process_sessions` among this user's trusted Codex processes alone. A
@@ -613,7 +612,7 @@ pub(in crate::relay::codex) fn queue_host(
         .map(QueueHost::Bundled)
         .or_else(|| {
             sessions.iter().find_map(|session| {
-                openidea::writer(table, uid, session, Some(config)).map(QueueHost::OpenIdea)
+                openidea::writer(table, uid, session, config).map(QueueHost::OpenIdea)
             })
         })
 }

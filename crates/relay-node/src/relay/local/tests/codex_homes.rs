@@ -1467,6 +1467,27 @@ fn openidea_checks_the_shared_sqlite_home_for_catalog_and_runtime_candidates() {
         assert_eq!(candidate.runtime.is_some(), runtime);
         assert!(sessions.automatic_candidate_current(&candidate));
 
+        if runtime {
+            // The runtime enumeration sees the rollout and lock both times,
+            // then the writer exits during the OpenIDEA profile check.
+            let files = world.table.opened_files(600);
+            let target = &candidate.session.target;
+            assert!(sessions.present_targets(&[]).contains(target));
+            world
+                .table
+                .opened_files_sequence
+                .lock()
+                .unwrap()
+                .insert(600, vec![files.clone(), files, Vec::new()]);
+            assert!(!sessions.present_targets(&[]).contains(target));
+            world
+                .table
+                .opened_files_sequence
+                .lock()
+                .unwrap()
+                .remove(&600);
+        }
+
         task.environment.insert(
             "CODEX_SQLITE_HOME".into(),
             world._temp.path().display().to_string(),

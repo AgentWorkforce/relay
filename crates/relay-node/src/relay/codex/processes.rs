@@ -18,7 +18,7 @@ use std::time::Instant;
 mod hosts;
 mod openidea;
 pub(super) use hosts::is_stdio_app_server;
-pub(crate) use hosts::runtime_drains_queue;
+pub(crate) use hosts::openidea_runtime_writer;
 pub use hosts::{
     app_server_login_problem, codex_app_executable, conductor_executable, drains_queue,
     is_codex_app_codex, is_conductor_codex, is_paseo_codex, is_proxied_app_server,
@@ -1697,15 +1697,22 @@ pub(crate) mod tests {
         );
     }
 
-    fn openidea_executable(table: &dyn ProcessTable, uid: u32, thread: &str) -> Option<PathBuf> {
+    fn openidea_executable(
+        table: &dyn ProcessTable,
+        uid: u32,
+        thread: &str,
+        config: &super::super::CodexConfig,
+    ) -> Option<PathBuf> {
         hosts::codex_sessions(table, uid, &threads(&[thread]))
             .iter()
-            .find_map(|s| openidea::writer(table, uid, s, None))
+            .find_map(|s| openidea::writer(table, uid, s, config))
             .map(|server| server.executable)
     }
 
     #[test]
     fn an_environment_authorized_openidea_server_keeps_all_its_writer_locks() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::codex::threads::tests::config(home.path());
         let table = trusted_table();
         table.insert(
             500,
@@ -1719,7 +1726,7 @@ pub(crate) mod tests {
             FakeProcess {
                 parent: 500,
                 environment: [("CODEX_THREAD_ID".into(), SESSION.into())].into(),
-                open_files: vec![lock(SESSION), lock(OTHER)],
+                open_files: vec![writer(home.path(), SESSION), writer(home.path(), OTHER)],
                 ..codex_process(10, &["codex", "app-server"])
             },
         );
@@ -1728,12 +1735,20 @@ pub(crate) mod tests {
         assert!(sessions.contains(&session(SESSION, 600, 10, true)));
         assert!(sessions.contains(&session(SESSION, 600, 10, false)));
         assert!(sessions.contains(&session(OTHER, 600, 10, false)));
-        assert_eq!(openidea_executable(&table, UID, SESSION), Some(codex()));
-        assert_eq!(openidea_executable(&table, UID, OTHER), Some(codex()));
+        assert_eq!(
+            openidea_executable(&table, UID, SESSION, &config),
+            Some(codex())
+        );
+        assert_eq!(
+            openidea_executable(&table, UID, OTHER, &config),
+            Some(codex())
+        );
     }
 
     #[test]
     fn an_openidea_app_server_drains_only_its_locked_threads() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::codex::threads::tests::config(home.path());
         let table = trusted_table();
         table.insert(
             500,
@@ -1744,7 +1759,7 @@ pub(crate) mod tests {
         );
         let server = |parent| FakeProcess {
             parent,
-            open_files: vec![lock(SESSION)],
+            open_files: vec![writer(home.path(), SESSION)],
             ..codex_process(10, &["codex", "app-server"])
         };
         table.insert(600, server(500));
@@ -1753,12 +1768,22 @@ pub(crate) mod tests {
             !drains_queue(&table, UID, 600),
             "a PID alone is insufficient"
         );
-        assert!(terminal_thread_is_live(&table, UID, SESSION));
-        assert!(!terminal_thread_is_live(&table, UID, OTHER));
-        assert_eq!(openidea_executable(&table, UID, SESSION), Some(codex()));
-        assert_eq!(openidea_executable(&table, UID, OTHER), None);
-        assert_eq!(openidea_executable(&table, UID + 1, SESSION), None);
-        assert_eq!(openidea_executable(&table, UID, "not-a-thread"), None);
+        assert!(
+            !terminal_thread_is_live(&table, UID, SESSION),
+            "no profile selected"
+        );
+        assert!(terminal_live(&table, UID, SESSION, Some(&config)));
+        assert!(!terminal_live(&table, UID, OTHER, Some(&config)));
+        assert_eq!(
+            openidea_executable(&table, UID, SESSION, &config),
+            Some(codex())
+        );
+        assert_eq!(openidea_executable(&table, UID, OTHER, &config), None);
+        assert_eq!(openidea_executable(&table, UID + 1, SESSION, &config), None);
+        assert_eq!(
+            openidea_executable(&table, UID, "not-a-thread", &config),
+            None
+        );
         // A launcher between the host and its app-server also counts.
         table.insert(
             550,
@@ -1768,7 +1793,7 @@ pub(crate) mod tests {
             },
         );
         table.insert(600, server(550));
-        assert!(terminal_thread_is_live(&table, UID, SESSION));
+        assert!(terminal_live(&table, UID, SESSION, Some(&config)));
         table.insert(
             600,
             FakeProcess {
@@ -1776,16 +1801,16 @@ pub(crate) mod tests {
                 ..server(550)
             },
         );
-        assert!(!terminal_thread_is_live(&table, UID, SESSION));
-        assert_eq!(openidea_executable(&table, UID, SESSION), None);
+        assert!(!terminal_live(&table, UID, SESSION, Some(&config)));
+        assert_eq!(openidea_executable(&table, UID, SESSION, &config), None);
         table.insert(600, server(550));
         table.trusted_codex.lock().unwrap().clear();
         assert!(
             openidea::server(&table, UID, 600).is_none(),
             "an untrusted binary"
         );
-        assert!(!terminal_thread_is_live(&table, UID, SESSION));
-        assert_eq!(openidea_executable(&table, UID, SESSION), None);
+        assert!(!terminal_live(&table, UID, SESSION, Some(&config)));
+        assert_eq!(openidea_executable(&table, UID, SESSION, &config), None);
         table.trust(codex());
         table.insert(
             500,
@@ -1810,7 +1835,7 @@ pub(crate) mod tests {
             600,
             FakeProcess {
                 parent: 500,
-                open_files: vec![lock(SESSION)],
+                open_files: vec![writer(home.path(), SESSION)],
                 ..codex_process(10, &["codex", "exec", "resume", SESSION])
             },
         );
@@ -1819,11 +1844,13 @@ pub(crate) mod tests {
             "exec is not a chat"
         );
         table.remove(600);
-        assert!(!terminal_thread_is_live(&table, UID, SESSION));
+        assert!(!terminal_live(&table, UID, SESSION, Some(&config)));
     }
 
     #[test]
     fn an_integrated_terminals_app_server_needs_a_loaded_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::codex::threads::tests::config(home.path());
         let table = trusted_table();
         table.insert(
             500,
@@ -1847,20 +1874,23 @@ pub(crate) mod tests {
             ..codex_process(10, &["codex", "app-server"])
         };
         table.insert(600, server.clone());
-        assert!(!terminal_thread_is_live(&table, UID, SESSION));
-        assert_eq!(openidea_executable(&table, UID, SESSION), None);
+        assert!(!terminal_live(&table, UID, SESSION, Some(&config)));
+        assert_eq!(openidea_executable(&table, UID, SESSION, &config), None);
         // Ancestry identifies the host, not whether its task UI or a
         // terminal client loaded the thread. Either needs the same lock.
         table.insert(
             600,
             FakeProcess {
-                open_files: vec![lock(SESSION)],
+                open_files: vec![writer(home.path(), SESSION)],
                 ..server
             },
         );
-        assert!(terminal_thread_is_live(&table, UID, SESSION));
-        assert!(!terminal_thread_is_live(&table, UID, OTHER));
-        assert_eq!(openidea_executable(&table, UID, SESSION), Some(codex()));
+        assert!(terminal_live(&table, UID, SESSION, Some(&config)));
+        assert!(!terminal_live(&table, UID, OTHER, Some(&config)));
+        assert_eq!(
+            openidea_executable(&table, UID, SESSION, &config),
+            Some(codex())
+        );
     }
 
     // CodexBridge.openThreadIDs (the process half).
