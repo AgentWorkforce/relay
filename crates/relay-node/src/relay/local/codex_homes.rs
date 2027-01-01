@@ -29,7 +29,7 @@ mod discovery;
 mod proof;
 mod routing;
 
-pub(super) use discovery::OtherHomeThreads;
+pub(super) use discovery::{OtherHomeThreads, RuntimeCheck};
 pub(super) use proof::{HomeProof, HomeSet};
 pub(crate) use routing::proven_config;
 pub(super) use routing::{system_home_routes, CodexRoute, HomeCodexRouter, HomeRoutes};

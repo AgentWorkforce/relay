@@ -3,6 +3,13 @@
 use super::proof::catalog_missing;
 use super::*;
 
+/// Presence can reuse a freshly collected runtime proof for standard hosts.
+/// Admission and the catalog merge always revalidate it.
+pub(in crate::relay::local) enum RuntimeCheck {
+    Presence,
+    Current,
+}
+
 /// The other shared homes' threads as last listed, each with its home,
 /// kept while one of their catalogs cannot be read (`codex_sessions`).
 #[derive(Default)]
@@ -300,9 +307,7 @@ impl LocalSessions {
         for (mut session, proof) in self.codex_runtime_sessions_in(config) {
             // Another home has no hook yet: its runtime-only chats are
             // live only while their runtime drains the queue.
-            session.live =
-                codex::processes::drains_queue(&*self.table, self.config.uid, proof.process_id())
-                    && proof.current(&*self.table, self.config.uid, &config.home);
+            session.live = self.other_home_runtime(&proof, config, RuntimeCheck::Current);
             if let Some(row) = rows.iter_mut().find(|row| row.target == session.target) {
                 row.live |= session.live;
             } else {
@@ -321,47 +326,70 @@ impl LocalSessions {
             .collect()
     }
 
+    fn other_home_runtime(
+        &self,
+        proof: &crate::relay::process::CodexRuntimeProof,
+        config: &CodexConfig,
+        check: RuntimeCheck,
+    ) -> bool {
+        let table = &*self.table;
+        let uid = self.config.uid;
+        if codex::processes::drains_queue(table, uid, proof.process_id()) {
+            return matches!(check, RuntimeCheck::Presence)
+                || proof.current(table, uid, &config.home);
+        }
+        // The task may have released the writer during the profile scan.
+        codex::processes::openidea_runtime_writer(table, uid, proof, config)
+            && proof.current(table, uid, &config.home)
+    }
+
     /// The configuration of the shared home a runtime proof holds its chat
     /// in, when that is the one home the chat is proven in now: the
     /// default home's only while it is shared.
     pub(in crate::relay::local) fn runtime_home(
         &self,
         proof: &crate::relay::process::CodexRuntimeProof,
+        check: RuntimeCheck,
     ) -> Option<CodexConfig> {
         let homes = HomeSet::read(&self.config);
-        let config = match homes.prove(&self.codex_home_index, proof.thread()) {
-            HomeProof::Default if homes.default_shared => self.config.codex.clone(),
-            // Another home is reached only through its queue: a runtime
-            // that does not drain it (a T3 app-server, say) cannot be sent
-            // to, so it is no candidate.
-            HomeProof::Home(_, config)
-                if codex::processes::drains_queue(
-                    &*self.table,
-                    self.config.uid,
-                    proof.process_id(),
-                ) =>
-            {
-                config
+        match homes.prove(&self.codex_home_index, proof.thread()) {
+            HomeProof::Default if homes.default_shared => {
+                let config = &self.config.codex;
+                let valid = match check {
+                    RuntimeCheck::Presence => proof.in_home(&config.home),
+                    RuntimeCheck::Current => {
+                        proof.current(&*self.table, self.config.uid, &config.home)
+                    }
+                };
+                valid.then(|| config.clone())
             }
-            _ => return None,
-        };
-        proof.in_home(&config.home).then_some(config)
+            HomeProof::Home(_, config)
+                if proof.in_home(&config.home)
+                    && self.other_home_runtime(proof, &config, check) =>
+            {
+                Some(config)
+            }
+            _ => None,
+        }
     }
 
     /// Whether a Codex candidate without a runtime proof may be admitted
     /// now: proven in the default home while it is shared (whose liveness
     /// is checked as before), or in one other shared home while a trusted
     /// Codex of this user that drains the queue still holds its writer
-    /// lock there (`codex::processes::queue_drained_in_home`).
+    /// lock there (`codex::processes::queue_drained_in_profile`).
     pub(in crate::relay::local) fn codex_candidate_current(&self, thread: &str) -> bool {
         let homes = HomeSet::read(&self.config);
         match homes.prove(&self.codex_home_index, thread) {
             HomeProof::Default => homes.default_shared,
-            HomeProof::Home(_, config) => {
-                codex::processes::queue_drained_in_home(&*self.table, self.config.uid, &config.home)
-                    .iter()
-                    .any(|held| held.eq_ignore_ascii_case(thread))
-            }
+            HomeProof::Home(_, config) => codex::processes::queue_drained_in_profile(
+                &*self.table,
+                self.config.uid,
+                &config.home,
+                &config.sqlite_home,
+            )
+            .iter()
+            .any(|held| held.eq_ignore_ascii_case(thread)),
             HomeProof::Unavailable(_) | HomeProof::Refused(_) => false,
         }
     }

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [18.28.1] - 2027-01-01
+
+### Changed
+
+- perf(relay-node): reuse the core library&#39;s build output across release versions (#2624, willwashburn, 2027-01-01)
+- perf(relay-node): recheck a sealed Antigravity bundle without opening its folders (#2643, willwashburn, 2027-01-01)
+
+### Fixed
+
+- fix(cli): accept every listed type in MCP action tool inputs (#2560, zuraiz-anjum, 2027-01-01)
+- fix(relay-node): 识别 OpenIDEA 的 Codex app-server 会话 (#2163, yumengjh, 2027-01-01)
+
 ## [18.28.0] - 2026-12-31
 
 ### Added

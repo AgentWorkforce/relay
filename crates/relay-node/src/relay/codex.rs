@@ -290,7 +290,7 @@ fn discover_with_signals(
     let paseo_threads = processes::paseo_threads(table, uid, &process_sessions);
     let mut live: BTreeSet<String> = process_sessions
         .iter()
-        .filter(|session| processes::drains_queue(table, uid, session.pid))
+        .filter(|session| processes::session_drains_queue(table, uid, session, Some(config)))
         .map(|session| session.thread.clone())
         .collect();
     let mut signals = RunningSignals {
@@ -393,7 +393,7 @@ fn session(thread: CodexThread, live: bool, host: Option<String>) -> DiscoveredS
 /// home's database cannot be read. Its threads are reached only through the
 /// queue, so a thread is live only while a trusted Codex of this user that
 /// runs queued messages holds its writer lock under this home's
-/// `thread-writer-locks/` (`processes::queue_drained_in_home`). The app's
+/// `thread-writer-locks/` (`processes::queue_drained_in_profile`). The app's
 /// window router, the shared app-server and the command watcher stay the
 /// default home's.
 pub fn try_discover_other_home(
@@ -402,7 +402,7 @@ pub fn try_discover_other_home(
     uid: u32,
 ) -> Option<Vec<DiscoveredSession>> {
     let threads = threads::read_recent(config, DISCOVERY_LIMIT)?;
-    let live = processes::queue_drained_in_home(table, uid, &config.home);
+    let live = processes::queue_drained_in_profile(table, uid, &config.home, &config.sqlite_home);
     Some(
         threads
             .into_iter()
@@ -1026,6 +1026,62 @@ mod tests {
         }
         #[cfg(windows)]
         let _ = &mut config;
+    }
+
+    #[test]
+    fn discovery_follows_an_openidea_tasks_writer_lock_lifecycle() {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        let db = seed(home.path(), "wal");
+        add_thread(&db, SECOND, 1_790_659_487);
+        let table = trusted_table();
+        table.insert(
+            500,
+            FakeProcess {
+                executable: Some(processes::openidea_app()),
+                ..process(1, 5)
+            },
+        );
+        let server = FakeProcess {
+            parent: 500,
+            open_files: vec![processes::tests::writer(home.path(), THREAD)],
+            ..codex_process(10, &["codex", "app-server"])
+        };
+        table.insert(600, server.clone());
+        // No proxy or IPC router can vouch for these stdio threads.
+        let discover = || {
+            try_discover_with(
+                &config,
+                &table,
+                UID,
+                &LoadedThreads::default(),
+                &FakeRunner::default(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|session| (session.target.id, session.live))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(discover(), [(SECOND.into(), false), (THREAD.into(), true)]);
+        table.insert(
+            600,
+            FakeProcess {
+                open_files: vec![],
+                ..server.clone()
+            },
+        );
+        assert!(discover().iter().all(|(_, live)| !live));
+        table.remove(600);
+        assert!(discover().iter().all(|(_, live)| !live));
+        // OpenIDEA restarts its idle app-server and resumes the same task.
+        table.insert(
+            601,
+            FakeProcess {
+                start: 11,
+                ..server
+            },
+        );
+        assert_eq!(discover(), [(SECOND.into(), false), (THREAD.into(), true)]);
     }
 
     /// A runner whose proxies answer `loaded` in turn.

@@ -376,6 +376,7 @@ jobs:
         run: >-
           cargo test --locked --lib --
           relay::codex::tests::windows_
+          openidea
           relay::codex::t3::tests::
           relay::t3_code::tests::
           relay::codex::runner::tests::t3_runner_

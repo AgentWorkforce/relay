@@ -1,0 +1,10 @@
+{
+  "number": 2163,
+  "title": "fix(relay-node): 识别 OpenIDEA 的 Codex app-server 会话",
+  "author": "yumengjh",
+  "mergedAt": "2027-01-01T04:07:35Z",
+  "mergeCommit": "4eb9ebfe4260e17a584ce369f68b5a959c63b3a8",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
