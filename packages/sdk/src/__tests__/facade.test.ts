@@ -112,6 +112,20 @@ describe('AgentRelay facade (Phase A)', () => {
     );
   });
 
+  it('messages.send adds a handle when the text only mentions a longer name', async () => {
+    const { messaging, messages } = createMessagingMock();
+    const relay = new AgentRelay({ messaging });
+
+    await relay.messages.send({
+      to: '#ops',
+      text: '@worker-10 is done',
+      mentions: ['worker-1', 'worker-10'],
+    });
+    expect(messages.send).toHaveBeenCalledWith(
+      expect.objectContaining({ channel: 'ops', text: '@worker-1 @worker-10 is done' })
+    );
+  });
+
   it('messages.reply accepts a thread reference and react accepts the object form', async () => {
     const { messaging, messages } = createMessagingMock();
     const relay = new AgentRelay({ messaging });

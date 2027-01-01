@@ -1,5 +1,6 @@
 import type { ActionListenerEvent } from './actions/index.js';
 import { resolveAgentName, type AgentLike } from './facade.js';
+import { mentionsAgent } from './mentions.js';
 import type {
   RelayMessage,
   RelayMessageChannelRef,
@@ -132,7 +133,7 @@ export class MessageCreatedPredicate implements ListenerPredicate<RelayMessageCr
 function messageMentions(event: RelayMessageCreatedEvent, name: string): boolean {
   const mentions = event.message.mentions ?? [];
   if (mentions.some((mention) => stripSigil(mention) === name)) return true;
-  return event.message.text?.includes(`@${name}`) ?? false;
+  return mentionsAgent(event.message.text ?? '', name);
 }
 
 export class MessageReadPredicate implements ListenerPredicate<RelayMessageReadEvent> {
