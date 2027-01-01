@@ -1,3 +1,6 @@
+// The published types use Node's. TypeScript 6 and later load those only when told to.
+/// <reference types="node" preserve="true" />
+
 export {
   BRIDGE_VERSION,
   CORE_SOCKET_ENV,
@@ -114,6 +117,7 @@ export {
   type InboxSettleState,
 } from './service-callers.js';
 export {
+  isActive,
   watchSessions,
   type CoreState,
   type CoreUnavailableReason,

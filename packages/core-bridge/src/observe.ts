@@ -6,7 +6,11 @@ import { ensureObserveBinary, type ObserveBinaryInput } from './install.js';
 
 /** One session, as the core names it. */
 export interface SessionTarget {
-  /** The provider, e.g. `codex` or `claude-terminal`. More may be added. */
+  /**
+   * The provider, e.g. `codex` or `claude-terminal`. More may be added. It
+   * does not say which app the session is in: local chats of the Claude
+   * desktop app are `claude-terminal` too (see {@link SessionNavigation.runtime}).
+   */
   kind: string;
   id: string;
 }
@@ -42,7 +46,14 @@ export interface Session {
   title: string;
   project: string | null;
   directory: string | null;
+  /** It can take a message now. */
   live: boolean;
+  /**
+   * `false` when no process was found here: it ended, or is known only from a
+   * status report. Missing (an older core) means running. `true` can currently
+   * mean only that the session is listed, as recent Codex history is, so use
+   * {@link isActive} to choose what to show.
+   */
   running?: boolean;
   host?: string;
   updated_at_ms: number | null;
@@ -53,10 +64,22 @@ export interface Session {
 /** How to bring a session to the front, right now (`sessions.navigation`). */
 export interface SessionNavigation {
   action: 'unavailable' | 'focus_terminal' | 'open_link' | (string & {});
+  /**
+   * What runs the session, more exactly than its target's `kind`: a
+   * `claude-terminal` session is in a terminal with runtime `claude-terminal`,
+   * and in the Claude desktop app with `claude-desktop-local`.
+   */
   runtime: string | null;
   pid: number | null;
+  /**
+   * When process `pid` started, to recognize a reused `pid`. Microseconds
+   * since the Unix epoch on macOS and Windows; clock ticks since boot on Linux
+   * (field 22 of `/proc/<pid>/stat`).
+   */
   process_start: number | null;
+  /** With `focus_terminal`, the terminal's device, e.g. `/dev/ttys004`, when it is known. */
   tty: string | null;
+  /** With `open_link`, the link to open. */
   url: string | null;
 }
 
@@ -111,10 +134,30 @@ export interface SessionWatcher {
    * @returns A function that removes the listener
    */
   onCore(listener: (core: CoreState) => void): () => void;
-  /** How to bring a session to the front, asked afresh. */
+  /**
+   * How to bring a session to the front, asked afresh. Rejects with a
+   * `CoreBridgeError`: code `closed` or `unavailable` while no core is
+   * connected, `timeout`, or the core's own error kind.
+   */
   navigation(target: SessionTarget, options?: { timeoutMs?: number }): Promise<SessionNavigation>;
   close(): void;
   [Symbol.dispose](): void;
+}
+
+/**
+ * Whether a session is worth showing: it can take a message, or the core knows
+ * what it is doing or that it has a question open. {@link Session.running}
+ * does not count: it can be true for old history and false for a session
+ * known only from a status report.
+ * @param session - A session from {@link SessionWatcher.sessions}
+ * @returns false for one that ended, is only listed or has only old evidence
+ * @example
+ * watcher.onSessions((sessions) => render(sessions.filter(isActive)));
+ */
+export function isActive(session: Session): boolean {
+  if (session.live) return true;
+  const work = session.work_status;
+  return !!work && !work.stale && (work.state !== 'unknown' || work.has_pending_question === true);
 }
 
 const RETRY_FIRST_MS = 1_000;

@@ -12,7 +12,15 @@ import {
   ensureReleaseBinary,
   type ReleasePlatform,
 } from './install.js';
-import { Watcher, watchSessions, type CoreState, type SessionWatcher } from './observe.js';
+import {
+  Watcher,
+  isActive,
+  watchSessions,
+  type CoreState,
+  type Session,
+  type SessionWatcher,
+  type SessionWorkStatus,
+} from './observe.js';
 
 const launched = vi.hoisted((): string[] => []);
 // Records what `promisify(execFile)` starts, and starts it.
@@ -37,6 +45,42 @@ function script(file: string, body: string): string {
   fs.writeFileSync(file, `#!${process.execPath}\n${body}`, { mode: 0o755 });
   return file;
 }
+
+describe('isActive', () => {
+  const session = (fields: Partial<Session>, work?: Partial<SessionWorkStatus>): Session => ({
+    target: { kind: 'codex', id: 'a' },
+    title: 'One',
+    project: null,
+    directory: null,
+    live: false,
+    running: true,
+    updated_at_ms: null,
+    ...fields,
+    work_status: work && {
+      state: 'unknown',
+      source: 'unknown',
+      observed_at_ms: null,
+      stale: false,
+      revision: 1,
+      ...work,
+    },
+  });
+
+  it.each<[string, boolean, Session]>([
+    ['can take a message', true, session({ live: true })],
+    ['can take a message, from a core that omits running', true, session({ live: true, running: undefined })],
+    ['reports a state', true, session({}, { state: 'working' })],
+    ['reports a state added later', true, session({}, { state: 'dreaming' })],
+    ['has a question open', true, session({}, { has_pending_question: true })],
+    ['is only listed, like old history', false, session({}, { state: 'unknown' })],
+    ['has no work status', false, session({})],
+    ['has only old evidence', false, session({}, { state: 'working', stale: true })],
+    ['has ended', false, session({ running: false })],
+    ['is known from a status report', true, session({ running: false }, { state: 'in_progress' })],
+  ])('a session that %s: %s', (_, expected, given) => {
+    expect(isActive(given)).toBe(expected);
+  });
+});
 
 describe.skipIf(process.platform === 'win32')('observe', () => {
   let dir: string;

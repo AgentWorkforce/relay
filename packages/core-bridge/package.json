@@ -24,18 +24,28 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc && tsc -p tsconfig.type-tests.json",
+    "build": "tsc && node scripts/write-version.mjs && tsc -p tsconfig.type-tests.json",
     "clean": "rm -rf dist",
     "test": "vitest run --root ../.. packages/core-bridge/",
     "test:watch": "vitest --root ../.. packages/core-bridge/"
   },
+  "peerDependencies": {
+    "@types/node": "*"
+  },
+  "peerDependenciesMeta": {
+    "@types/node": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@types/node": "^22.19.3",
+    "esbuild": "^0.28.1",
     "vitest": "^4.1.0"
   },
   "publishConfig": {
     "access": "public"
   },
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/AgentWorkforce/relay.git",

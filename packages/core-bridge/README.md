@@ -5,7 +5,9 @@ newline-delimited JSON, on a Unix socket (macOS, Linux) or a named pipe
 (Windows). It is the client the `agent-relay` CLI uses to find, greet and drive
 the core that the Agent Relay desktop app or `agent-relay init` started.
 
-ESM only, Node 22 or later, no runtime dependencies.
+ESM only, Node 22 or later, no runtime dependencies. It can be bundled. In
+TypeScript, also install `@types/node` (`npm i -D @types/node`), which the
+types use.
 
 ```ts
 import { connectCore, spawnTargets } from '@agent-relay/core-bridge';
@@ -23,18 +25,37 @@ already running, and otherwise starts a small read-only observer that
 sends no messages and changes no settings.
 
 ```ts
-import { watchSessions } from '@agent-relay/core-bridge';
+import { isActive, watchSessions } from '@agent-relay/core-bridge';
 
 const watcher = watchSessions();
 watcher.onSessions((sessions) => {
-  for (const session of sessions) console.log(session.title, session.work_status?.state ?? 'unknown');
+  for (const session of sessions.filter(isActive)) {
+    console.log(session.title, session.work_status?.state ?? 'unknown');
+  }
 });
 watcher.onCore((core) => console.log(core.state));
 ```
 
+The list also has sessions that ended, often most of it. `isActive` leaves those
+out: it keeps sessions that can take a message, whose state is known and recent,
+or that have a question open. Do not filter on `running` instead: `true` can
+currently mean only that a session is listed, as recent Codex history is, and
+`false` that it is known only from a status report. Missing means running.
+
 `watcher.navigation(session.target)` says how to bring one of those sessions to
 the front: a link to open, or a terminal to focus. Call `watcher.close()` when
 done; until then the watcher keeps the process running.
+
+- The answer's `action` is `open_link` (with `url`), `focus_terminal` (with
+  `pid`, and `tty` when the terminal's device is known) or `unavailable`, also
+  for a session that is not found.
+- Use its `runtime`, not the session's kind, to tell apps apart:
+  `claude-terminal` is also the kind of the Claude desktop app's local chats,
+  whose runtime is `claude-desktop-local`.
+- `process_start` tells whether `pid` is still the same process. It is in
+  microseconds since the Unix epoch on macOS and Windows, and in clock ticks
+  since boot on Linux.
+- It rejects when there is no answer; see [Errors](#errors).
 
 - `core: 'auto'` (default) reads from the running core when it reports session
   states, else from an observer shared by every tool that needs one, and moves
@@ -132,6 +153,16 @@ Every error extends `CoreBridgeError` and carries a `code`:
 | `CoreRequestTooLargeError` (`method`, `bytes`, `limit`)                | `request_too_large`       | see Size limits                                                                             |
 | `CoreClosedError`                                                      | `closed`                  | a call after close, or the connection closed or failed with calls pending                   |
 | `CoreBridgeError`                                                      | `invalid_params`          | a spawn helper refused its params locally                                                   |
+
+`watcher.navigation()` rejects with:
+
+| Class              | `code`           | When                                                                                 |
+| ------------------ | ---------------- | ------------------------------------------------------------------------------------ |
+| `CoreClosedError`  | `closed`         | `agent-relay-node observe` is not running, stopped before it answered, or was closed |
+| `CoreTimeoutError` | `timeout`        | no answer in `timeoutMs` (default 10 000 ms)                                         |
+| `CoreBridgeError`  | `unavailable`    | `observe` runs, but no core is connected, or it was lost before it answered          |
+| `CoreBridgeError`  | `invalid_params` | the core does not know the target's `kind`                                           |
+| `CoreBridgeError`  | any `ErrorKind`  | the core refused for another reason; the code is its `data.kind`                     |
 
 `CoreRpcError.kind` is the core's `data.kind` (`ErrorKind`; unknown kinds are
 passed through as strings). With kind `refused`, `CoreRpcError.reason` is the
