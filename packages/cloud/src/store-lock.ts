@@ -120,7 +120,7 @@ export async function withStoreLock<T>(
   options: { signal?: AbortSignal; timeoutMs?: number } = {}
 ): Promise<T> {
   const lock = `${file}.lock`;
-  const owner = `${process.pid}-${randomUUID()}`;
+  let owner = `${process.pid}-${randomUUID()}`;
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const requested = options.timeoutMs ?? LOCK_TIMEOUT_MS;
   const timeout =
@@ -137,19 +137,49 @@ export async function withStoreLock<T>(
     await delay(LOCK_RETRY_DELAY_MS, undefined, { signal: options.signal });
   }
 
-  const marker = path.join(lock, owner);
+  // Renewal and reclamation compete for the same directory entry. Rename
+  // publishes a new version atomically: either rmdir wins and renewal fails,
+  // or a waiter using the old name can no longer remove the renewed lease.
+  let renewedAt = Date.now();
+  let pending: Promise<void> | undefined;
+  const renew = () => {
+    if (pending) return pending;
+    const current = path.join(lock, owner);
+    const next = `${process.pid}-${randomUUID()}`;
+    const now = new Date(Date.now());
+    pending = fs
+      .utimes(current, now, now)
+      .then(() => fs.rename(current, path.join(lock, next)))
+      .then(() => {
+        owner = next;
+        renewedAt = now.getTime();
+      })
+      .finally(() => {
+        pending = undefined;
+      });
+    return pending;
+  };
   const renewal = setInterval(() => {
-    const now = new Date();
-    void fs.utimes(marker, now, now).catch(() => undefined);
+    void renew().catch(() => undefined);
   }, RENEW_MS);
   renewal.unref();
   try {
     options.signal?.throwIfAborted();
     return await callback(async () => {
-      if (!(await fs.readdir(lock)).includes(owner)) throw new Error('Lost cloud store lock');
+      // A suspended process may resume before the timer callback executes.
+      // Finish any outstanding renewal before authorizing a write.
+      while (true) {
+        if (pending || !isFresh(renewedAt, RENEW_MS)) await renew();
+        const observed = owner;
+        const entries = await fs.readdir(lock);
+        if (pending || observed !== owner || !isFresh(renewedAt, RENEW_MS)) continue;
+        if (!entries.includes(owner)) throw new Error('Lost cloud store lock');
+        return;
+      }
     });
   } finally {
     clearInterval(renewal);
+    await pending?.catch(() => undefined);
     await releaseLock(lock, owner);
   }
 }

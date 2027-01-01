@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { withStoreLock } from './store-lock.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -241,6 +241,41 @@ describe('writeStoredIdentity / readStoredIdentity', () => {
       await expect(assertOwned()).rejects.toThrow('Lost cloud store lock');
     });
     expect(fs.readdirSync(lock)).toEqual(['replacement']);
+  });
+
+  it('cannot reclaim a renewed lease using an earlier expiry observation', async () => {
+    const target = identityFilePath(env);
+    const lock = `${target}.lock`;
+    await withStoreLock(target, async (assertOwned) => {
+      const old = path.join(lock, fs.readdirSync(lock)[0]);
+      fs.utimesSync(old, 0, 0);
+      fs.utimesSync(lock, 0, 0);
+      const lstat = fsp.lstat.bind(fsp);
+      let renewed = false;
+      const probe = vi.spyOn(fsp, 'lstat').mockImplementation((async (file) => {
+        const snapshot = await lstat(file);
+        if (file === old && !renewed) {
+          const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60_000);
+          try {
+            await assertOwned();
+            renewed = true;
+          } finally {
+            clock.mockRestore();
+          }
+        }
+        return snapshot;
+      }) as typeof fsp.lstat);
+      try {
+        await expect(withStoreLock(target, async () => true, { timeoutMs: 100 })).rejects.toThrow(
+          'Timed out'
+        );
+        expect(renewed).toBe(true);
+        expect(fs.existsSync(old)).toBe(false);
+        await assertOwned();
+      } finally {
+        probe.mockRestore();
+      }
+    });
   });
 
   it('protects a live refresh across a backwards clock correction', async () => {
