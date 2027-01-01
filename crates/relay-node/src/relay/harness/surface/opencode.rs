@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn the_data_home_is_named_so_the_same_database_is_read() {
-        let (_home, config) = database("session", &[(ID, None, None)]);
+        let (home, config) = database("session", &[(ID, None, None)]);
         let expected = config.data_dir.parent().unwrap().display().to_string();
         let surface = facet(config);
         match plan(&surface, SessionKind::OpenCode, false).terminal {
