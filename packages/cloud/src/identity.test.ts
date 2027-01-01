@@ -1,3 +1,4 @@
+import { withStoreLock } from './store-lock.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -192,6 +193,40 @@ describe('writeStoredIdentity / readStoredIdentity', () => {
     await fsp.writeFile(identityFilePath(env), 'not json');
     expect(await readStoredIdentity(env)).toBeNull();
     expect(readStoredIdentitySync(env)).toBeNull();
+  });
+
+  it('waits for a slow live lock owner before invalidating a snapshot', async () => {
+    await writeStoredIdentity(IDENTITY, env);
+    const target = identityFilePath(env);
+    let clearing!: Promise<void>;
+    await withStoreLock(target, async () => {
+      // Simulate an owner older than the stale threshold and hold it past
+      // the former 250 ms fallback that cleared without a lock.
+      fs.utimesSync(`${target}.lock`, 0, 0);
+      clearing = clearStoredIdentity(env);
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect(readStoredIdentitySync(env)).toEqual(IDENTITY);
+    });
+    await clearing;
+    expect(readStoredIdentitySync(env)).toBeNull();
+  });
+
+  it('leaves a replacement lock intact when an earlier owner releases', async () => {
+    const target = identityFilePath(env);
+    const lock = `${target}.lock`;
+    await withStoreLock(target, async () => {
+      await fsp.rename(lock, `${lock}.old`);
+      await fsp.mkdir(path.join(lock, 'replacement'), { recursive: true });
+    });
+    expect(fs.readdirSync(lock)).toEqual(['replacement']);
+  });
+
+  it('recovers an abandoned empty lock from a previous client', async () => {
+    const target = identityFilePath(env);
+    fs.mkdirSync(`${target}.lock`);
+    fs.utimesSync(`${target}.lock`, 0, 0);
+    await withStoreLock(target, async () => true, { timeoutMs: 500 });
+    expect(fs.existsSync(`${target}.lock`)).toBe(false);
   });
 
   it('clears the stored identity', async () => {

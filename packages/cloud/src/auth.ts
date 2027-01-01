@@ -161,8 +161,10 @@ export async function writeStoredAuth(auth: StoredAuth): Promise<void> {
 }
 
 export async function clearStoredAuth(): Promise<void> {
-  await fs.rm(AUTH_FILE_PATH, { force: true });
-  await clearStoredIdentity();
+  await withStoreLock(AUTH_FILE_PATH, async () => {
+    await fs.rm(AUTH_FILE_PATH, { force: true });
+    await clearStoredIdentity();
+  });
 }
 
 // ── Identity ────────────────────────────────────────────────────────────────
@@ -691,11 +693,13 @@ async function completeLogin(
   // or sending its new bearer to whoami. This is the final common boundary for
   // both browser callbacks and device-code grants.
   options.validateApiUrl?.(auth.apiUrl);
-  await writeStoredAuth(auth);
-  // Keep the revision this login issued. Re-reading after the await could
-  // pick up a competing login's revision and stamp our response with it.
+  // Order the credential replacement and revision together across login,
+  // logout and token refresh. Keep the network request outside the lock.
   const revision = randomUUID();
-  await clearStoredIdentity(process.env, revision);
+  await withStoreLock(AUTH_FILE_PATH, async () => {
+    await writeStoredAuth(auth);
+    await clearStoredIdentity(process.env, revision);
+  });
   loginRevisions.set(auth, revision);
   // Record who just logged in so subsequent CLI runs can attribute
   // telemetry to this user and org. Never blocks the login from succeeding.

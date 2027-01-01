@@ -217,6 +217,7 @@ export interface InitTelemetryOptions {
 export function initTelemetry(options: InitTelemetryOptions = {}): void {
   if (initialized) return;
   initialized = true;
+  identityOverride = options.identity;
 
   const posthogConfig = getPostHogConfig();
   if (!posthogConfig) return;
@@ -242,7 +243,6 @@ export function initTelemetry(options: InitTelemetryOptions = {}): void {
     },
   });
 
-  identityOverride = options.identity;
   commonProps = buildCommonProperties(options);
 
   if (firstRunDetected) {
@@ -287,14 +287,16 @@ export function track<E extends TelemetryEventName>(
   event: E,
   properties?: TelemetryEventMap[E] & Partial<CommonProperties>
 ): void {
-  if (!client || !commonProps) return;
+  if (!initialized) return;
   const context = syncTelemetryIdentity(identityOverride);
+  if (!client || !commonProps) return;
   if (!context) {
     clearPendingEvents();
     return;
   }
   const { identity, distinctId } = context;
   const groups = identityGroups(identity);
+  const agentActor = process.env.AGENT_RELAY_ORIGIN_ACTOR?.includes('/agent/');
   const {
     user_id: _user,
     organization_id: _org,
@@ -313,8 +315,8 @@ export function track<E extends TelemetryEventName>(
       analytics_contract_version: 2,
       emitter: `relay-${commonProps.app}`,
       identity_source: identity ? 'cloud_session' : 'anonymous_generation',
-      actor_kind: process.env.AGENT_RELAY_ORIGIN_ACTOR?.includes('/agent/') ? 'agent' : 'human',
-      ...(process.env.AGENT_RELAY_ORIGIN_ACTOR?.includes('/agent/')
+      actor_kind: agentActor ? 'agent' : 'human',
+      ...(agentActor
         ? {
             actor_id: process.env.AGENT_RELAY_ORIGIN_ACTOR,
             ...(identity ? { owner_user_id: identity.userId } : {}),
@@ -348,6 +350,7 @@ function clearPendingEvents(): void {
 export async function shutdown(): Promise<void> {
   if (!client) {
     initialized = false;
+    identityOverride = undefined;
     return;
   }
   if (!isTelemetryEnabled()) clearPendingEvents();

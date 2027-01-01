@@ -1,68 +1,80 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const AUTH_LOCK_RETRY_DELAY_MS = 50;
-const AUTH_LOCK_STALE_MS = 30_000;
-const AUTH_LOCK_TIMEOUT_MS = 30_000;
+const LOCK_RETRY_DELAY_MS = 50;
+const LOCK_STALE_MS = 30_000;
+const LOCK_TIMEOUT_MS = 30_000;
 
-function isNodeErrorWithCode(error: unknown, code: string): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code: unknown }).code === code
-  );
+function hasCode(error: unknown, ...codes: string[]): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && codes.includes(String(error.code));
 }
 
-async function removeStaleStoredAuthLock(lockPath: string): Promise<boolean> {
+function ownerExited(entry: string): boolean {
+  const match = /^(\d+)-[a-f0-9-]{36}$/.exec(entry);
+  if (!match) return false;
+  const pid = Number(match[1]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
-    const lockStats = await fs.stat(lockPath);
-    if (Date.now() - lockStats.mtimeMs < AUTH_LOCK_STALE_MS) {
-      return false;
-    }
+    process.kill(pid, 0); // Existence check only. A slow refresh may still own the lock.
+    return false;
   } catch (error) {
-    if (isNodeErrorWithCode(error, 'ENOENT')) {
-      return true;
-    }
-    throw error;
+    return hasCode(error, 'ESRCH');
   }
-
-  await fs.rm(lockPath, { recursive: true, force: true });
-  return true;
 }
 
-async function acquireStoredAuthLock(
-  lockPath: string,
-  timeoutMs: number,
-  signal?: AbortSignal
-): Promise<void> {
-  const startedAt = Date.now();
-
-  while (true) {
-    if (signal?.aborted) {
-      throw signal.reason ?? new Error('Cloud auth lock acquisition aborted');
-    }
-
-    try {
-      await fs.mkdir(lockPath, { mode: 0o700 });
-      return;
-    } catch (error) {
-      if (!isNodeErrorWithCode(error, 'EEXIST')) {
-        throw error;
-      }
-    }
-
-    if (await removeStaleStoredAuthLock(lockPath)) {
-      continue;
-    }
-
-    if (Date.now() - startedAt >= timeoutMs) {
-      throw new Error(`Timed out waiting for cloud auth lock at ${lockPath}`);
-    }
-
-    await delay(AUTH_LOCK_RETRY_DELAY_MS, undefined, { signal });
+async function removeEmptyDirectory(directory: string): Promise<void> {
+  try {
+    await fs.rmdir(directory);
+  } catch (error) {
+    // Another waiter may have removed it or a new owner may have moved in.
+    if (!hasCode(error, 'ENOENT', 'ENOTEMPTY', 'EEXIST')) throw error;
   }
+}
+
+async function recoverAbandonedLock(lock: string): Promise<void> {
+  try {
+    const stats = await fs.lstat(lock);
+    if (!stats.isDirectory() || Date.now() - stats.mtimeMs < LOCK_STALE_MS) return;
+    // Remove only the specific dead owners observed here. A fresh lock at the
+    // same path has a different marker, so the final rmdir cannot remove it.
+    for (const entry of await fs.readdir(lock)) {
+      if (ownerExited(entry)) await removeEmptyDirectory(path.join(lock, entry));
+    }
+    await removeEmptyDirectory(lock);
+  } catch (error) {
+    if (!hasCode(error, 'ENOENT')) throw error;
+  }
+}
+
+async function claimLock(lock: string, owner: string): Promise<boolean> {
+  try {
+    await fs.mkdir(lock, { mode: 0o700 });
+  } catch (error) {
+    if (!hasCode(error, 'EEXIST')) throw error;
+    await recoverAbandonedLock(lock);
+    return false;
+  }
+
+  try {
+    await fs.mkdir(path.join(lock, owner), { mode: 0o700 });
+    // A stale-lock waiter could have removed the empty directory between
+    // the two mkdir calls. Never enter alongside a replacement owner.
+    const entries = await fs.readdir(lock);
+    if (entries.length === 1 && entries[0] === owner) return true;
+  } catch (error) {
+    await releaseLock(lock, owner);
+    if (!hasCode(error, 'ENOENT')) throw error;
+    return false;
+  }
+  await releaseLock(lock, owner);
+  return false;
+}
+
+async function releaseLock(lock: string, owner: string): Promise<void> {
+  await removeEmptyDirectory(path.join(lock, owner));
+  await removeEmptyDirectory(lock);
 }
 
 /**
@@ -77,16 +89,23 @@ export async function withStoreLock<T>(
   callback: () => Promise<T>,
   options: { signal?: AbortSignal; timeoutMs?: number } = {}
 ): Promise<T> {
-  const lockPath = `${file}.lock`;
-  await fs.mkdir(path.dirname(file), {
-    recursive: true,
-    mode: 0o700,
-  });
-  await acquireStoredAuthLock(lockPath, options.timeoutMs ?? AUTH_LOCK_TIMEOUT_MS, options.signal);
+  const lock = `${file}.lock`;
+  const owner = `${process.pid}-${randomUUID()}`;
+  await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const startedAt = Date.now();
+  while (true) {
+    options.signal?.throwIfAborted();
+    if (await claimLock(lock, owner)) break;
+    if (Date.now() - startedAt >= (options.timeoutMs ?? LOCK_TIMEOUT_MS)) {
+      throw new Error(`Timed out waiting for cloud auth lock at ${lock}`);
+    }
+    await delay(LOCK_RETRY_DELAY_MS, undefined, { signal: options.signal });
+  }
 
   try {
+    options.signal?.throwIfAborted();
     return await callback();
   } finally {
-    await fs.rm(lockPath, { recursive: true, force: true });
+    await releaseLock(lock, owner);
   }
 }

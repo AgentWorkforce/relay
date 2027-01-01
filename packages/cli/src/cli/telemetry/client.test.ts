@@ -115,6 +115,21 @@ describe('telemetry client events', () => {
     });
   });
 
+  it('refreshes child hints without a local PostHog key', async () => {
+    vi.stubEnv('POSTHOG_API_KEY', '');
+    initTelemetry();
+    // Model a login and logout in another process.
+    const env = { AGENT_RELAY_DATA_DIR: dataDir };
+    await writeStoredIdentity(IDENTITY, env);
+    track('cli_command_run', { command_name: 'cloud', flags: [] });
+    expect(process.env.AGENT_RELAY_USER_ID).toBe(IDENTITY.userId);
+    await clearStoredIdentity(env);
+    track('cli_command_run', { command_name: 'cloud', flags: [] });
+    expect(process.env.AGENT_RELAY_USER_ID).toBeUndefined();
+    expect(process.env.AGENT_RELAY_DISTINCT_ID).not.toBe(IDENTITY.userId);
+    expect(posthogMocks.capture).not.toHaveBeenCalled();
+  });
+
   it('tracks cli_install on first telemetry initialization only', async () => {
     initTelemetry({
       cliVersion: '1.2.3',

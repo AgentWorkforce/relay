@@ -11,7 +11,9 @@ const fsMocks = vi.hoisted(() => ({
   rename: vi.fn(),
   mkdir: vi.fn(),
   rm: vi.fn(),
-  stat: vi.fn(),
+  lstat: vi.fn(),
+  readdir: vi.fn(),
+  rmdir: vi.fn(),
 }));
 
 const childProcessMocks = vi.hoisted(() => ({
@@ -110,10 +112,15 @@ beforeEach(() => {
   fsMocks.rename.mockResolvedValue(undefined);
   fsMocks.mkdir.mockReset();
   fsMocks.mkdir.mockResolvedValue(undefined);
+  fsMocks.rmdir.mockReset().mockResolvedValue(undefined);
+  fsMocks.readdir.mockReset().mockImplementation(async (directory: string) => {
+    const marker = [...fsMocks.mkdir.mock.calls].reverse().find(([file]) => path.dirname(file) === directory);
+    return marker ? [path.basename(marker[0])] : [];
+  });
   fsMocks.rm.mockReset();
   fsMocks.rm.mockResolvedValue(undefined);
-  fsMocks.stat.mockReset();
-  fsMocks.stat.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+  fsMocks.lstat.mockReset();
+  fsMocks.lstat.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
   childProcessMocks.spawn.mockClear();
 });
 
@@ -410,6 +417,15 @@ describe('ensureAuthenticated', () => {
       refreshTokenExpiresAt: '2999-04-01T00:00:00.000Z',
     });
     expect(fsMocks.writeFile).toHaveBeenCalledOnce();
+    const lockStart = fsMocks.mkdir.mock.calls.findIndex(([file]) => file === AUTH_LOCK_PATH);
+    const lockEnd = fsMocks.rmdir.mock.calls.findIndex(([file]) => file === AUTH_LOCK_PATH);
+    const invalidation = fsMocks.rm.mock.calls.findIndex(([file]) => file.endsWith('cloud-identity.json'));
+    expect(fsMocks.mkdir.mock.invocationCallOrder[lockStart]).toBeLessThan(
+      fsMocks.rename.mock.invocationCallOrder[0]
+    );
+    expect(fsMocks.rm.mock.invocationCallOrder[invalidation]).toBeLessThan(
+      fsMocks.rmdir.mock.invocationCallOrder[lockEnd]
+    );
 
     logSpy.mockRestore();
   });
@@ -902,9 +918,9 @@ describe('refreshStoredAuth', () => {
       }
       return undefined;
     });
-    fsMocks.stat.mockImplementation(async (file: string) => {
+    fsMocks.lstat.mockImplementation(async (file: string) => {
       if (file === AUTH_LOCK_PATH && lockHeld) {
-        return { mtimeMs: Date.now() };
+        return { mtimeMs: Date.now(), isDirectory: () => true };
       }
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     });
@@ -913,7 +929,7 @@ describe('refreshStoredAuth', () => {
         canonicalAuth = freshAuth;
       }
     });
-    fsMocks.rm.mockImplementation(async (file: string) => {
+    fsMocks.rmdir.mockImplementation(async (file: string) => {
       if (file === AUTH_LOCK_PATH) {
         lockHeld = false;
       }
@@ -962,7 +978,7 @@ describe('refreshStoredAuth', () => {
     await expect(refreshStoredAuth(auth)).rejects.toThrow('socket closed');
 
     expect(fsMocks.mkdir).toHaveBeenCalledWith(AUTH_LOCK_PATH, { mode: 0o700 });
-    expect(fsMocks.rm).toHaveBeenCalledWith(AUTH_LOCK_PATH, { recursive: true, force: true });
+    expect(fsMocks.rmdir).toHaveBeenCalledWith(AUTH_LOCK_PATH);
   });
 });
 

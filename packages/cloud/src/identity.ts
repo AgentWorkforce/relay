@@ -211,10 +211,10 @@ export async function clearStoredIdentity(
     await fsp.rm(target, { force: true }).catch(() => undefined);
   };
   try {
-    await withStoreLock(target, invalidate, { timeoutMs: 250 });
+    // Unlike optional cache writes, invalidation waits for the full lock budget.
+    await withStoreLock(target, invalidate);
   } catch {
-    // Logout must still invalidate a cached account if the lock is unavailable.
-    await invalidate();
+    // Never remove another writer's snapshot without owning the lock.
   }
 }
 
