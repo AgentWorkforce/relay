@@ -18,7 +18,15 @@ fn rust_files(directory: &Path, found: &mut Vec<PathBuf>) {
 #[test]
 fn the_core_does_not_reach_into_the_app() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = vec![root.join("build.rs"), root.join("build_version.rs")];
+    let build_info = root.join("build-info");
+    let mut files = vec![
+        root.join("build.rs"),
+        root.join("build_site.rs"),
+        build_info.join("build.rs"),
+        build_info.join("build_version.rs"),
+        build_info.join("stamp.rs"),
+    ];
+    rust_files(&build_info.join("src"), &mut files);
     rust_files(&root.join("src"), &mut files);
     rust_files(&root.join("examples"), &mut files);
     let reaching: Vec<_> = files
@@ -31,6 +39,8 @@ fn the_core_does_not_reach_into_the_app() {
         })
         .collect();
     assert!(reaching.is_empty(), "{reaching:#?}");
-    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
-    assert!(!manifest.contains("agent-relay-app"));
+    for directory in [root, build_info.as_path()] {
+        let manifest = fs::read_to_string(directory.join("Cargo.toml")).unwrap();
+        assert!(!manifest.contains("agent-relay-app"), "{directory:?}");
+    }
 }

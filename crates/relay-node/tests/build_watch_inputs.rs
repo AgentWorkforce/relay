@@ -1,4 +1,4 @@
-//! Exercise the actual build script without compiling the relay dependency graph.
+//! Exercise the actual version stamp (`build-info/build.rs`) without compiling the relay dependency graph.
 
 use std::{
     fs,
@@ -99,7 +99,26 @@ fn stamped<'a>(output: &'a str, name: &str) -> &'a str {
         .unwrap()
 }
 
+/// Cargo reruns a build script for an environment change only when the
+/// script names the variable. Without these lines a warm target directory
+/// keeps the previous release's version.
+fn assert_environment_watches(output: &str) {
+    for name in [
+        "AGENT_RELAY_PROBE_VERSION",
+        "AGENT_RELAY_PROBE_BASE_VERSION",
+        "AGENT_RELAY_PROBE_CHANGELOG",
+        "AGENT_RELAY_PROBE_GIT_DIR",
+    ] {
+        let line = format!("cargo:rerun-if-env-changed={name}");
+        assert!(
+            output.lines().any(|found| found == line),
+            "{name} must still invalidate build identity"
+        );
+    }
+}
+
 fn assert_git_watches(output: &str, repo: &Path, runner: &Path, attached: bool) {
+    assert_environment_watches(output);
     let paths: Vec<_> = output
         .lines()
         .filter_map(|line| line.strip_prefix("cargo:rerun-if-changed="))
@@ -165,7 +184,7 @@ fn index_changes_preserve_identity_and_commits_update_it() {
     successful(
         Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
             .arg("--edition=2021")
-            .arg(manifest.join("build.rs"))
+            .arg(manifest.join("build-info/build.rs"))
             .arg("-o")
             .arg(&executable),
     );

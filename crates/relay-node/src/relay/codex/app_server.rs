@@ -167,7 +167,7 @@ impl<'a> Client<'a> {
             client.read(deadline)?;
         }
         let mut initialize = json!({"method": "initialize", "id": 1, "params": {"clientInfo": {
-            "name": "agent-relay-desktop", "title": "Agent Relay", "version": crate::VERSION,
+            "name": "agent-relay-desktop", "title": "Agent Relay", "version": crate::version(),
         }}});
         if experimental {
             initialize["params"]["capabilities"] = json!({"experimentalApi":true});

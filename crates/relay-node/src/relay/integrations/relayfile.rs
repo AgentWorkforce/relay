@@ -97,7 +97,7 @@ fn call_blocking(
         .set("Authorization", &format!("Bearer {}", token.expose()))
         .set(
             "User-Agent",
-            &format!("AgentRelayDesktop/{}", crate::VERSION),
+            &format!("AgentRelayDesktop/{}", crate::version()),
         );
     // Follows no redirect, so the headers stay with the site's origin.
     let request = crate::relay::cf_access::hops::with_headers(
