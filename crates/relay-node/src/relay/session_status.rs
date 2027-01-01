@@ -51,8 +51,10 @@ pub struct SessionWorkStatus {
     /// Last successful verification, not the time of the last user message.
     pub observed_at_ms: Option<i64>,
     pub stale: bool,
-    /// An open escalation may outlive its tool call. Only blocking requests
-    /// also change state. Omitted when no question is waiting.
+    /// A question to the session's person is open: an escalation, which may
+    /// outlive its tool call, or one its agent ended a turn with, where
+    /// Relay can tell. Only blocking requests also change state. Omitted
+    /// when no question is known to be waiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_pending_question: Option<bool>,
     /// Semantic changes only. Scoped to the lifetime of this core.
@@ -79,6 +81,25 @@ impl State {
 pub struct WorkObservation {
     pub state: SessionWorkState,
     pub source: SessionWorkSource,
+    /// A turn ended with a question to the session's person that is still
+    /// open. Independent of `state`: another agent's message can start the
+    /// next turn first. `false` also when the adapter cannot tell.
+    pub asked: bool,
+}
+
+impl WorkObservation {
+    pub fn new(state: SessionWorkState, source: SessionWorkSource) -> Self {
+        Self {
+            state,
+            source,
+            asked: false,
+        }
+    }
+
+    pub fn asking(mut self, asked: bool) -> Self {
+        self.asked = asked;
+        self
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,10 +275,7 @@ impl WorkBook {
             }
             let (at, observation) = read(&target).unwrap_or((
                 batch.at_ms,
-                WorkObservation {
-                    state: State::Unknown,
-                    source: Source::Unknown,
-                },
+                WorkObservation::new(State::Unknown, Source::Unknown),
             ));
             entry.sample = Some((batch.started, at, observation));
         }
@@ -284,7 +302,7 @@ impl WorkBook {
             let question = questions.get(target);
             requests.input |= question.is_some_and(|q| q.blocking);
             let mut status = entry.resolve(now, at_ms, requests, harness.get(target).copied());
-            if !status.stale && question.is_some() {
+            if !status.stale && (question.is_some() || entry.asked(now, at_ms)) {
                 status.has_pending_question = Some(true);
             }
             let revision = match entry.last {
@@ -309,6 +327,16 @@ impl WorkBook {
 }
 
 impl Entry {
+    /// Whether a fresh, unambiguous sample says a question is open.
+    fn asked(&self, now: Instant, at_ms: i64) -> bool {
+        self.sample.is_some_and(|(start, ts, sample)| {
+            sample.asked
+                && sample.state != State::Unknown
+                && now.saturating_duration_since(start) < TTL
+                && fresh(ts, at_ms)
+        })
+    }
+
     fn resolve(
         &self,
         now: Instant,

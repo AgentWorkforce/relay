@@ -74,10 +74,10 @@ static CLOUD: Adapter = Adapter {
 pub(super) const ALL: &[&Adapter] = &[&MANAGED, &DESKTOP, &TERMINAL, &CLOUD];
 
 fn status(session: &TerminalSession) -> WorkObservation {
-    WorkObservation {
-        state: super::sessions::registry(session.status.as_deref()),
-        source: SessionWorkSource::ClaudeRegistry,
-    }
+    WorkObservation::new(
+        super::sessions::registry(session.status.as_deref()),
+        SessionWorkSource::ClaudeRegistry,
+    )
 }
 
 fn managed(config: &LocalConfig, id: &str) -> bool {

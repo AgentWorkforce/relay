@@ -135,10 +135,7 @@ impl SessionFacet for FooSessions {
             .map(|t| {
                 (
                     t.clone(),
-                    WorkObservation {
-                        state: SessionWorkState::Idle,
-                        source: SessionWorkSource::Harness,
-                    },
+                    WorkObservation::new(SessionWorkState::Idle, SessionWorkSource::Harness),
                 )
             })
             .collect()

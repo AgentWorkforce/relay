@@ -28,10 +28,7 @@ fn apply(book: &mut WorkBook, b: Batch, r: &DiscoveredSession, state: State) {
         b,
         HashMap::from([(
             r.target.clone(),
-            WorkObservation {
-                state,
-                source: Source::ClaudeRegistry,
-            },
+            WorkObservation::new(state, Source::ClaudeRegistry),
         )]),
     );
 }
@@ -84,10 +81,7 @@ fn codex_turn_is_never_proof_of_active_execution() {
         batch,
         HashMap::from([(
             r.target.clone(),
-            WorkObservation {
-                state: summary.work_state(),
-                source: Source::CodexRollout,
-            },
+            WorkObservation::new(summary.work_state(), Source::CodexRollout),
         )]),
     );
     assert_eq!(status(&mut book, &r).state, State::InProgress);
@@ -298,6 +292,38 @@ fn an_open_hook_question_can_coexist_with_work_and_native_requests_take_preceden
 }
 
 #[test]
+fn a_question_that_ended_a_turn_is_shown_while_its_evidence_is_fresh() {
+    let mut book = WorkBook::default();
+    let r = row(
+        SessionKind::ClaudeTerminal,
+        "10000000-0000-4000-8000-000000000009",
+    );
+    let mut observe = |state, asked| {
+        let batch = sample(&mut book, &r);
+        let observation = WorkObservation::new(state, Source::ClaudeRegistry).asking(asked);
+        book.apply(batch, HashMap::from([(r.target.clone(), observation)]));
+        status(&mut book, &r)
+    };
+    let quiet = observe(State::Idle, false);
+    assert_eq!(quiet.has_pending_question, None);
+    let asking = observe(State::Idle, true);
+    assert_eq!(
+        (asking.state, asking.has_pending_question),
+        (State::Idle, Some(true))
+    );
+    assert!(asking.revision > quiet.revision);
+    // Another agent's message started the next turn: still open.
+    let working = observe(State::Working, true);
+    assert_eq!(working.has_pending_question, Some(true));
+    // Two processes claim the session, so its transcript proves nothing.
+    assert_eq!(observe(State::Unknown, true).has_pending_question, None);
+    assert_eq!(observe(State::Idle, false).has_pending_question, None);
+    observe(State::Idle, true);
+    book.reconcile(&[r.clone()], SessionPartition::All, false);
+    assert_eq!(status(&mut book, &r).has_pending_question, None);
+}
+
+#[test]
 fn rediscovery_does_not_extend_the_lifetime_of_event_or_heartbeat_evidence() {
     for kind in [
         SessionKind::GrokOpen,
@@ -314,13 +340,7 @@ fn rediscovery_does_not_extend_the_lifetime_of_event_or_heartbeat_evidence() {
                 batch,
                 HashMap::from([(
                     r.target.clone(),
-                    (
-                        at,
-                        WorkObservation {
-                            state: State::InProgress,
-                            source: Source::Harness,
-                        },
-                    ),
+                    (at, WorkObservation::new(State::InProgress, Source::Harness)),
                 )]),
             );
             let stale = status(&mut book, &r);

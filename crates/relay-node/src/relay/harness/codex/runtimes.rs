@@ -25,10 +25,8 @@ fn messages(local: Arc<LocalInjector>, runtime: &'static str) -> Arc<dyn Messagi
 }
 
 fn status(summary: &RolloutSummary) -> WorkObservation {
-    WorkObservation {
-        state: summary.work_state(),
-        source: SessionWorkSource::CodexRollout,
-    }
+    WorkObservation::new(summary.work_state(), SessionWorkSource::CodexRollout)
+        .asking(summary.has_open_question())
 }
 
 // Keep the original id for the shared router when only a hook, fleet or

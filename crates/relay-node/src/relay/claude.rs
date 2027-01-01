@@ -130,6 +130,7 @@ pub mod inbox;
 mod inbox_socket;
 pub mod status;
 pub mod transcript;
+pub(crate) mod turn_end;
 pub use app::{is_app_hosted_chat, is_paseo_chat};
 pub use clear::{cleared, started_before_clear, Cleared};
 pub use hold::{predicted_hold, Hold};
