@@ -248,7 +248,9 @@ const MAX_SUBSTITUTION_DEPTH: usize = 8;
 
 /// Every likely secret in `text`. A value the shell computes with a
 /// substitution keeps that code visible, since hiding it would hide what
-/// the approver lets run, and the code is scanned as a command of its own.
+/// the approver lets run. The inside of every substitution is also
+/// scanned as a command of its own, so a secret written in code stays
+/// hidden however the text around it reads.
 fn secret_spans(text: &str, depth: usize) -> Vec<Range<usize>> {
     let (mut formats, mut values) = (Vec::new(), Vec::new());
     private_keys(text, &mut formats);
@@ -260,23 +262,16 @@ fn secret_spans(text: &str, depth: usize) -> Vec<Range<usize>> {
         return formats;
     }
     let subs = substitutions(text);
-    let mut spans = Vec::new();
-    let mut shown = Vec::new();
-    for (span, value) in formats
+    let mut spans: Vec<_> = formats
         .into_iter()
         .map(|span| (span, false))
         .chain(values.into_iter().map(|span| (span, true)))
-    {
-        let (parts, held) = split_span(text, span, &subs, value);
-        spans.extend(parts);
-        shown.extend(held);
-    }
-    shown.sort_by_key(|inner| (inner.start, inner.end));
-    shown.dedup();
-    for inner in shown {
-        let offset = inner.start;
+        .flat_map(|(span, value)| split_span(text, span, &subs, value))
+        .collect();
+    for sub in &subs {
+        let offset = sub.inner.start;
         spans.extend(
-            secret_spans(&text[inner], depth + 1)
+            secret_spans(&text[sub.inner.clone()], depth + 1)
                 .into_iter()
                 .map(|span| span.start + offset..span.end + offset),
         );

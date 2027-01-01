@@ -8,6 +8,9 @@ use std::ops::Range;
 use super::values::split_words;
 use super::words::script_flag;
 
+/// Programs that run a `-c` script as shell code.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
+
 /// A substitution: its bytes, delimiters included, and its inside.
 #[derive(Clone, Debug)]
 pub(super) struct Substitution {
@@ -23,9 +26,22 @@ pub(super) fn substitutions(text: &str) -> Vec<Substitution> {
     let mut found = Vec::new();
     scan(bytes, 0, bytes.len(), None, Some(&mut found));
     let words = split_words(text);
-    for pair in words.windows(2) {
-        let (flag, script) = (&pair[0], &pair[1]);
+    for i in 1..words.len() {
+        let (flag, script) = (&words[i - 1], &words[i]);
         if bytes[script.range.start] != b'\'' || !script_flag(&text[flag.core.clone()]) {
+            continue;
+        }
+        // Only a shell runs its `-c` script as shell code (`python -c '…'`
+        // does not): the program is the word before the flags.
+        let program = words[..i - 1]
+            .iter()
+            .rev()
+            .find(|word| !text[word.core.clone()].starts_with('-'));
+        let is_shell = program.is_some_and(|word| {
+            let core = &text[word.core.clone()];
+            SHELLS.contains(&core.rsplit('/').next().unwrap_or(core))
+        });
+        if !is_shell {
             continue;
         }
         let open = script.range.start;
@@ -133,30 +149,30 @@ fn scan(
     close.is_none().then_some(end)
 }
 
-/// The parts of the hidden `span` that are not substitutions it holds,
-/// and the insides of those it holds. A span holds one that lies inside
-/// it whole; a `value` span (a named value, not a token format) also holds
-/// one it starts with, since some scanners hide a word less its `$(` or
-/// only up to a space in it. A span that starts inside one is a value
-/// written in the code and is kept as it is. Parts that are only quotes or
-/// spaces are dropped.
+/// The parts of the hidden `span` that are not substitutions it holds. A
+/// span holds one that lies inside it whole; a `value` span (a named value,
+/// not a token format) also holds one it starts with, since some scanners
+/// hide a word less its `$(` or only up to a space in it. A span that
+/// starts inside one is a value written in the code and is kept as it is.
+/// Parts that are only quotes or spaces are dropped.
 pub(super) fn split_span(
     text: &str,
     span: Range<usize>,
     subs: &[Substitution],
     value: bool,
-) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-    let (mut parts, mut held) = (Vec::new(), Vec::new());
+) -> Vec<Range<usize>> {
+    let mut parts = Vec::new();
     let mut at = span.start;
     for sub in subs {
         let whole = span.start <= sub.outer.start && sub.outer.end <= span.end;
         let starts = (sub.outer.start..=sub.inner.start).contains(&span.start);
-        if !(whole || (value && starts)) || sub.outer.start < at {
+        // Skip one that is not held, or that starts before what is left
+        // of the span (a span may start inside the `$(` it holds).
+        if !(whole || (value && starts)) || sub.inner.start < at {
             continue;
         }
         parts.push(at..sub.outer.start.max(at));
         at = sub.outer.end.min(span.end).max(at);
-        held.push(sub.inner.clone());
     }
     parts.push(at..span.end);
     parts.retain(|part| {
@@ -164,5 +180,5 @@ pub(super) fn split_span(
             .bytes()
             .any(|b| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\''))
     });
-    (parts, held)
+    parts
 }
