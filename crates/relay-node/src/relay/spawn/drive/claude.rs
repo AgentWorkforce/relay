@@ -1,12 +1,10 @@
-//! Relay transport for a spawned Claude's own channel: the verified machine
-//! owner's native turns (`Core::owner_sent` admits a driven Claude), its
-//! permission requests relayed to that owner (and to the spawning agent when
-//! it may answer, `Core::approving_requester`), their replies, and what a
-//! message to a Claude that has ended comes to.
+//! Relay transport for a spawned Claude's own channel: native owner turns,
+//! approval and input requests, replies, and messages to a session that
+//! has ended. Permission requests use the shared requester and owner routing
+//! in `Core::send_approval`.
 
-use super::{direct_from, watching, who_may_answer, OwnerReply, ReplyDecision};
+use super::{direct_from, watching, who_may_answer_with, Leaders, OwnerReply};
 use crate::relay::client;
-use crate::relay::codex::app_server::drive::ReplyResult;
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::{Delivery, MessageRef};
 use crate::relay::harness::claude::{self, requests};
@@ -39,6 +37,17 @@ pub(crate) fn approval_text_for(
     notice: &requests::Notice,
     requester: Option<&str>,
 ) -> String {
+    approval_text_with(agent, notice, requester, Leaders::Not)
+}
+
+/// [`approval_text_for`], saying which workspace leaders may answer too
+/// (`leaders`).
+pub(crate) fn approval_text_with(
+    agent: &str,
+    notice: &requests::Notice,
+    requester: Option<&str>,
+    leaders: Leaders,
+) -> String {
     let reference = &notice.reference;
     let response = if notice.approvable {
         format!("Reply `approve {reference}` or `deny {reference}` within five minutes.")
@@ -53,43 +62,14 @@ pub(crate) fn approval_text_for(
     format!(
         "[Claude approval {reference} for @{agent}]\n{}\n{response} {}",
         notice.description,
-        who_may_answer(requester)
+        who_may_answer_with(requester, leaders)
     )
 }
 
-/// The `approve`, `deny` or `choose` reply to a spawned Claude's request
-/// from the one allowed to answer (`allowed_id`), answered.
-pub(super) fn answer(
-    session: &str,
-    (decision, reference): (ReplyDecision, &str),
-    sender: Option<&str>,
-    allowed_id: &str,
-) -> ReplyResult {
-    let owner = Some(allowed_id);
-    match decision {
-        ReplyDecision::Choose(choice) => {
-            requests::answer_choice(session, reference, sender, owner, choice)
-        }
-        decision => requests::answer(
-            session,
-            reference,
-            sender,
-            owner,
-            matches!(decision, ReplyDecision::Approve),
-        ),
-    }
-}
-
 impl Core {
-    /// A spawned Claude the desktop drives through its own input, which a
-    /// Claude spawned before that input existed has not.
-    pub(super) fn driven_claude(&self, registration: &Registration) -> bool {
-        spawned_claude(registration) && self.plugins.spawner.native_input(&registration.target)
-    }
-
     /// Whether `registration` is a spawned Claude whose recorded process
     /// ended. Without a recorded process, nothing says it did.
-    pub(super) async fn claude_ended(&self, registration: &Registration) -> bool {
+    pub(crate) async fn claude_ended(&self, registration: &Registration) -> bool {
         let Some(process) = registration
             .spawn
             .as_ref()
@@ -141,21 +121,14 @@ impl Core {
         OwnerReply::Settled("Spawned Claude has ended; not delivered".into())
     }
 
-    /// Starts relaying `registration`'s pending requests, whatever its
-    /// harness. Idempotent; a restarted core starts again on its first look
-    /// at its spawned agents or its first delivery.
-    pub(crate) fn watch_spawned(&self, registration: &Registration) {
-        self.watch_spawned_codex(registration);
-        self.watch_spawned_claude(registration);
-    }
-
     /// Relays a spawned Claude's requests to the owner while it runs.
     pub(crate) fn watch_spawned_claude(&self, registration: &Registration) {
         let Some(core) = self.arc().filter(|_| spawned_claude(registration)) else {
             return;
         };
         let session = registration.target.id.clone();
-        if !watching().insert(session.clone()) {
+        let watched = registration.target.clone();
+        if !watching().insert(watched.clone()) {
             return;
         }
         let (agent_id, agent_name) = (registration.agent_id.clone(), registration.name.clone());
@@ -181,7 +154,7 @@ impl Core {
                 tokio::time::sleep(POLL).await;
             }
             claude::channel::close(&session);
-            watching().remove(&session);
+            watching().remove(&watched);
         });
     }
 
@@ -195,23 +168,55 @@ impl Core {
             .filter(|(current, _)| current.agent_id == agent_id && spawned_claude(current))
     }
 
-    /// Sends `notice` to the verified owner and, when it may answer, the
-    /// spawning agent. With neither it is never forwarded, and the request
-    /// expires to a refusal.
-    async fn forward_request(
+    /// Routes `notice` using `Core::send_approval` and schedules any
+    /// eligible leader or delegate copies. The watcher retries the main
+    /// copy until it is delivered or the request expires.
+    pub(crate) async fn forward_request(
         &self,
         registration: &Registration,
         token: &Secret,
         notice: &requests::Notice,
     ) {
-        let requester = self.approving_requester(registration);
-        let text = approval_text_for(
-            &registration.name,
-            notice,
-            requester.as_ref().map(|r| r.name.as_str()),
+        // Its spawning agent, if the launch's lookup missed it; a lookup in
+        // flight or failing leaves the notice pending for the next tick.
+        let registration = &if notice.approvable {
+            match self
+                .with_recovered_requester(registration, &notice.reference)
+                .await
+            {
+                Some(registration) => registration,
+                None => return,
+            }
+        } else {
+            registration.clone()
+        };
+        let requester = notice
+            .approvable
+            .then(|| self.approving_requester(registration))
+            .flatten();
+        let text = self.approval_plan(
+            registration,
+            token,
+            &notice.reference,
+            notice.approvable,
+            |leaders| {
+                approval_text_with(
+                    &registration.name,
+                    notice,
+                    requester.as_ref().map(|r| r.name.as_str()),
+                    leaders,
+                )
+            },
         );
         if self
-            .send_approval(registration, token, &notice.reference, &text, requester)
+            .send_approval(
+                registration,
+                token,
+                &notice.reference,
+                &text,
+                requester,
+                notice.approvable,
+            )
             .await
         {
             requests::mark_forwarded(&notice.reference);

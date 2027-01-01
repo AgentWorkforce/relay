@@ -1,0 +1,237 @@
+{
+  "version": "18.23.0",
+  "startedAt": "2026-12-15T22:14:29Z",
+  "source": "dcb72310dad207799fb18f19988fe26859494e67",
+  "pullRequests": [
+    {
+      "number": 2315,
+      "title": "feat(relay-node): implement MessagingHarness for all runtimes and simplify LocalInjector",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-15T13:24:59Z",
+      "mergeCommit": "6c75c78e67266e9cd5b762ac17cb6d7ff3616150",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2390,
+      "title": "fix(relay-node): no per-command prompts to the machine owner from agent spawns",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-15T12:33:23Z",
+      "mergeCommit": "8c309222a4d4eb91876c7f13713f1340fc404000",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2400,
+      "title": "fix(core): claim Devin inbox deliveries exclusively",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-10T08:27:14Z",
+      "mergeCommit": "46890f694c1b4ff659a3d8049659a586279930a6",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2403,
+      "title": "Generate the Relay changelog from append-only records",
+      "author": "AgentRelayBot",
+      "mergedAt": "2026-12-15T08:05:44Z",
+      "mergeCommit": "1d0e80c88ea6ec6e5af0ba6a60fff69c732699c2",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2404,
+      "title": "Fix VS Code Copilot runtime detection for @microsoft on macOS",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-15T20:38:03Z",
+      "mergeCommit": "9b3f1d3d33d38409435072341300712b77605484",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2405,
+      "title": "Bound Antigravity Stop hook wait to five seconds",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-10T08:26:43Z",
+      "mergeCommit": "4bda4477e9278ef6d222ff7289c74bf0bb8a62ab",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2408,
+      "title": "Wake idle Antigravity App chats through a managed sidecar",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-11T05:00:08Z",
+      "mergeCommit": "3a6a4d00616d76e760c2969a14c030e545180944",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2409,
+      "title": "Windows T3 Code: installed layout, listener table, receipt escapes, tool-origin notice",
+      "author": "agent-relay-code[bot]",
+      "mergedAt": "2026-12-12T02:20:25Z",
+      "mergeCommit": "3721d089613ace448529a7c00e90569553311de3",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2414,
+      "title": "fix(core): route managed Devin ACP requests to Desktop",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-11T19:49:26Z",
+      "mergeCommit": "6357f8b4b4da17ea57671a5753ba01775c928b59",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2415,
+      "title": "feat(relay-node): Cloudflare Access service-token headers for headless clients",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-12T09:41:04Z",
+      "mergeCommit": "8361e66ac5f55e425628339b3e6e37c64ef09d1b",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2417,
+      "title": "Fix macOS VS Code Copilot identity with @microsoft SDK",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-11T21:23:21Z",
+      "mergeCommit": "79a5eef4aec26150fced9545cc52dd912d568933",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2418,
+      "title": "fix(core): deliver owner DMs to person-opened Antigravity chats through their hooks",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-11T22:23:30Z",
+      "mergeCommit": "540954bf0c45fe51f082f8bbac78fecfb48d06c4",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2419,
+      "title": "fix(core): recheck and defer unwritten Devin admissions",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-12T02:20:06Z",
+      "mergeCommit": "463083cb95a31f795bd442e1b852775bd21e271c",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2420,
+      "title": "ci: migrate to GitHub-hosted runners",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-15T10:45:54Z",
+      "mergeCommit": "dca79377bb506642db0b2ca0a0eb9ef6cc7324b0",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2422,
+      "title": "fix(relay-node, sdk): pass Cloud's approver claim through redeem",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-15T08:32:42Z",
+      "mergeCommit": "2408e7874793d5fdb2830697f38967eee7b4a7db",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2423,
+      "title": "feat(cli): Cloudflare Access service-token headers for the Node.js CLI",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-12T17:12:47Z",
+      "mergeCommit": "c62ad41536525a809b5b47bc9b8786d9f21b6e98",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2436,
+      "title": "Show when a delivered owner approval could not be verified",
+      "author": "AgentRelayBot",
+      "mergedAt": "2026-12-14T11:44:00Z",
+      "mergeCommit": "3a99cff686895cc6456597d2f1682d620b0e2410",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2437,
+      "title": "fix(relay-node): recognize npm's native Claude Code binary",
+      "author": "agent-relay-code[bot]",
+      "mergedAt": "2026-12-14T21:52:18Z",
+      "mergeCommit": "52681c432d8cc39cbeb6f6897e2316317ab40c2a",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2438,
+      "title": "fix(relay-node): socket-request survives Git Bash path rewriting on Windows (customer-success #12)",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-14T19:14:54Z",
+      "mergeCommit": "def6d62789ffe9c32a6e487ffaa8b0bda41d8515",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2440,
+      "title": "fix(relay-node): Claude hooks run without Git Bash on Windows (customer-success #8/#4)",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-15T21:15:59Z",
+      "mergeCommit": "dcb72310dad207799fb18f19988fe26859494e67",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2441,
+      "title": "fix(relay-node): keep Orca Codex terminals reachable for idle messages",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-14T23:34:40Z",
+      "mergeCommit": "842174a2dc26846443c608c6efb62c82561ef2d3",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2454,
+      "title": "fix(relay-node): allow an agent stop with exact redeemed approval",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-15T20:43:14Z",
+      "mergeCommit": "5775325c124b8f47edfd6bbe652d3b9ba16b967a",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2456,
+      "title": "fix(relay-node): Preserve delegated approvals in compact native input",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-15T19:16:39Z",
+      "mergeCommit": "afde8e04b197428ca576213d06983af3f41f1142",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    }
+  ]
+}

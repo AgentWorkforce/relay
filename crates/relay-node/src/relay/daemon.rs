@@ -13,38 +13,43 @@
 
 mod watchers;
 use crate::relay::agents::KeyedLocks;
-use crate::relay::backoff::{BackoffNotice, RelaycastBackoff, WorkspaceScope};
+use crate::relay::backoff::{RelaycastBackoff, WorkspaceScope};
 use crate::relay::claude_delivery_policy::ClaudeDeliveryPolicy;
 use crate::relay::connect::{ConnectState, CONNECT_STORE_FILE};
 use crate::relay::delivery::{DeliveryState, DeliveryTiming};
 use crate::relay::messaging::MessagingState;
-use crate::relay::outbound::{Outbound, RelaySocket};
 use crate::relay::paths::{self, CorePaths};
 use crate::relay::protocol::{ErrorKind, RpcError, BRIDGE_VERSION};
-use crate::relay::push::{PushContext, PushManager, PushSignal, PushTarget, PushTiming};
+use crate::relay::push::{PushContext, PushManager, PushSignal, PushTiming};
 use crate::relay::state::{
-    now_ms, DaemonInfo, Hub, Level, MachineInfo, Status, Verification, WorkspaceStatus,
+    now_ms, DaemonInfo, Hub, Level, MachineInfo, Verification, WorkspaceStatus,
 };
 use crate::relay::store::{PublishedJournal, Registration, StoreHandle};
-use crate::relay::transport::CoreListener;
-use crate::relay::workspace::{self, Secret, Workspace};
-use crate::relay::{app_store, client, machine, server};
-use anyhow::{Context, Result};
-use fs2::FileExt;
+use crate::relay::workspace::{Secret, Workspace};
+use crate::relay::{app_store, client, machine};
+use anyhow::Result;
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
+mod core_state;
 pub mod key_rotation;
+mod lifecycle;
+pub(crate) use lifecycle::stop_on_signals;
+#[cfg(test)]
+use lifecycle::{own_defaults, OwnDefaults};
+pub use lifecycle::{
+    serve, serve_with, set_plugin_builder, BoundSocket, InstanceLock, PluginBuilder, StopSignals,
+};
 mod plugins;
 pub use plugins::{
-    AccountPlugin, CallContext, ConnectionCaller, ExternalCaller, MethodExtension, Permit, Plugins,
-    SessionPolicy, SpawnCall, SpawnCallers, SpawnRequest,
+    AccountPlugin, CallContext, ConnectSeats, ConnectionCaller, ExternalCaller, MethodExtension,
+    NoConnectSeats, Permit, Plugins, SessionPolicy, SpawnCall, SpawnCallers, SpawnRequest,
+    TurnEndAdvisories, TurnEndAdvisory,
 };
 mod relaycast_writes;
 mod workspace_verification;
@@ -80,6 +85,9 @@ pub struct ServeOptions {
     /// are applied, because the CLI turns on exactly the settings the person
     /// chose (and turns them off again on `relay init --uninstall`).
     pub cli_managed: bool,
+    /// Only discover sessions and report on them (`relay::observer`), beside
+    /// whichever core owns messaging here.
+    pub observer: bool,
 }
 
 /// Everything the core reads from its surroundings, fixed at start. Its
@@ -121,8 +129,18 @@ impl Config {
         let lookup = |key: &str| env.get(key).cloned();
         let paths = CorePaths::resolve(options.socket.as_deref(), lookup, &home)
             .map_err(|error| SafeError(error.to_string()))?;
-        let app_data_dir =
-            app_store::resolve_data_dir(options.app_data_dir.as_deref(), &lookup, &home);
+        // An observer never opens the store of a core that owns messaging.
+        let data_dir = options.app_data_dir.as_deref().or(options
+            .observer
+            .then_some(Path::new(crate::relay::observer::DATA_DIR)));
+        let app_data_dir = app_store::resolve_data_dir(data_dir, &lookup, &home);
+        if options.observer && !crate::relay::observer::is_data_dir(&app_data_dir) {
+            return Err(SafeError(format!(
+                "An observer's --app-data-dir must be a folder named {}, not a link to one.",
+                crate::relay::observer::DATA_DIR
+            ))
+            .into());
+        }
         Ok(Config {
             paths,
             home,
@@ -148,14 +166,31 @@ pub struct Core {
     pub(crate) workspace: Mutex<Option<Workspace>>,
     /// Why the last discovery could not use the CLI's workspace, once
     /// reported, so the same reason is not repeated every pass.
-    discovery_problem: Mutex<Option<String>>,
-    push: tokio::sync::Mutex<PushManager>,
-    shutdown: watch::Sender<bool>,
+    pub(super) discovery_problem: Mutex<Option<String>>,
+    pub(super) push: tokio::sync::Mutex<PushManager>,
+    pub(super) shutdown: watch::Sender<bool>,
     pub machine_prefix: String,
     #[doc(hidden)]
     pub store: StoreHandle,
     #[doc(hidden)]
     pub plugins: Plugins,
+    pub(crate) native_input_cursor: std::sync::atomic::AtomicUsize,
+    pub(crate) native_recovery_cursor: std::sync::atomic::AtomicUsize,
+    pub(crate) native_unsaved_inputs: Mutex<
+        std::collections::BTreeMap<
+            std::path::PathBuf,
+            crate::relay::native_consumption::RecoveredInput,
+        >,
+    >,
+    /// Retry fences for native selections whose durable save failed.
+    /// Separate from the store so a failed pin cannot poison later writes.
+    pub(crate) owner_input_unsaved: Mutex<std::collections::BTreeSet<(String, String, String)>>,
+    #[cfg(test)]
+    pub(crate) owner_input_clock: std::sync::atomic::AtomicI64,
+    #[cfg(test)]
+    pub(crate) owner_input_before_mobile_journal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(all(test, unix))]
+    pub(crate) owner_input_before_mobile_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Project metadata shared by local discovery and upload history.
     #[doc(hidden)]
     pub project_names: crate::relay::project::Names,
@@ -198,6 +233,10 @@ pub struct Core {
     /// `idle` or `active`. Retried every lifecycle pass until the update
     /// succeeds, so an outage never leaves an ended agent shown active.
     pub(crate) presence_pending: std::sync::Mutex<std::collections::BTreeMap<String, &'static str>>,
+    /// Desktop agents whose owner recovery could not be settled yet, by id.
+    /// Tried again every discovery pass until Relaycast answers.
+    pub(crate) desktop_recovery_pending: std::sync::Mutex<BTreeMap<String, u64>>,
+    pub(crate) desktop_recovery_sequence: std::sync::atomic::AtomicU64,
     /// Agents being renamed away from: what is already addressed to them
     /// is still delivered, to the same session, until they are removed.
     pub(crate) retiring: Mutex<BTreeMap<String, (Registration, Secret)>>,
@@ -217,6 +256,8 @@ pub struct Core {
     /// Accountless Connect credentials are isolated from workspace registrations.
     pub(crate) connect: Mutex<ConnectState>,
     pub(crate) connect_lifetime: super::connect_lifetime::ConnectLifetime,
+    /// Per-session send tokens handed out while `session_send_tokens` is on.
+    pub(crate) session_tokens: super::session_tokens::SessionTokens,
     #[doc(hidden)]
     pub messaging: Mutex<MessagingState>,
     /// One relayfile subscription change at a time: they share workspace
@@ -226,8 +267,25 @@ pub struct Core {
     /// (`apply_integration_defaults`). Off for a core the relay CLI manages
     /// (`--cli-managed`): it turns on only the tools the person chose.
     pub(crate) integration_defaults: std::sync::atomic::AtomicBool,
+    /// This core only observes (`--observer`): the bridge answers
+    /// `observer::METHODS` and nothing shared with other cores is written.
+    pub(crate) observer: std::sync::atomic::AtomicBool,
+    /// Bridge connections open now; an observer stops once it has none.
+    pub(crate) bridge_clients: tokio::sync::watch::Sender<usize>,
     /// The spawn node, while spawns are on (`relay::spawn`).
     pub(crate) spawn_node: tokio::sync::Mutex<Option<crate::relay::spawn::node::SpawnNode>>,
+    /// The workspace's leaders, read on first need (`relay::leaders`).
+    pub(crate) leaders: crate::relay::leaders::Cache,
+    /// Cloud's delegation keys, read on first need (`relay::delegation`).
+    pub(crate) delegation_keys: crate::relay::delegation::Keys,
+    /// Which of a session's identities received each verified approval.
+    pub(crate) delegation_recipients: crate::relay::delegation::Recipients,
+    /// Provider credentials leased to this computer's sessions, in memory
+    /// only (`relay::credential_lease`).
+    pub(crate) credential_leases: crate::relay::credential_lease::Leases,
+    /// Leaders' and delegates' approval DM copies whose tries are over.
+    #[cfg(test)]
+    pub(crate) notice_copies_settled: std::sync::atomic::AtomicUsize,
     pub(crate) me: std::sync::Weak<Core>,
 }
 
@@ -264,7 +322,7 @@ impl Core {
         let relaycast_backoff = Arc::new(RelaycastBackoff::default());
         let (shutdown, _) = watch::channel(false);
         let store = StoreHandle::open_agent_store(
-            config.app_data_dir.join(app_store::STORE_FILE),
+            app_store::store_path(&config.app_data_dir),
             &machine_prefix,
         );
         // Persist the installation-scoped Cloud reconciliation id before
@@ -317,6 +375,16 @@ impl Core {
             session_snapshot: Default::default(),
             runtime_presence: Default::default(),
             roster_revision: std::sync::atomic::AtomicU64::new(0),
+            native_input_cursor: Default::default(),
+            native_recovery_cursor: Default::default(),
+            native_unsaved_inputs: Default::default(),
+            owner_input_unsaved: Mutex::default(),
+            #[cfg(test)]
+            owner_input_clock: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            owner_input_before_mobile_journal: Mutex::new(None),
+            #[cfg(all(test, unix))]
+            owner_input_before_mobile_commit: Mutex::new(None),
             codex_discovery_refresh: std::sync::atomic::AtomicBool::new(false),
             target_locks: KeyedLocks::default(),
             agent_locks: KeyedLocks::default(),
@@ -326,6 +394,8 @@ impl Core {
             presence_announced: std::sync::atomic::AtomicBool::new(false),
             integration_settings: std::sync::Mutex::new(()),
             presence_pending: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            desktop_recovery_pending: std::sync::Mutex::default(),
+            desktop_recovery_sequence: std::sync::atomic::AtomicU64::new(0),
             retiring: Mutex::default(),
             gate_locks: KeyedLocks::default(),
             gate_renewals: Mutex::default(),
@@ -336,10 +406,19 @@ impl Core {
             relaycast_backoff,
             connect: Mutex::new(connect),
             connect_lifetime: Default::default(),
+            session_tokens: Default::default(),
             messaging: Mutex::default(),
             integration_lock: tokio::sync::Mutex::new(()),
             integration_defaults: std::sync::atomic::AtomicBool::new(true),
+            observer: Default::default(),
+            bridge_clients: Default::default(),
             spawn_node: tokio::sync::Mutex::new(None),
+            leaders: Default::default(),
+            delegation_keys: Default::default(),
+            delegation_recipients: Default::default(),
+            credential_leases: Default::default(),
+            #[cfg(test)]
+            notice_copies_settled: Default::default(),
             me: me.clone(),
         });
         if let Some(trusted) = &core.plugins.trusted {
@@ -348,443 +427,10 @@ impl Core {
         crate::relay::settings_watch::attach_plugins(&core);
         (core, signal_rx)
     }
-
-    /// This core, for work that outlives the call that starts it.
-    pub(crate) fn arc(&self) -> Option<Arc<Core>> {
-        self.me.upgrade()
-    }
-
-    /// The workspace last discovered.
-    pub fn workspace(&self) -> Option<Workspace> {
-        self.workspace.lock().unwrap().clone()
-    }
-
-    pub fn hub(&self) -> &Hub {
-        &self.hub
-    }
-
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
-    pub fn status(&self) -> Status {
-        self.hub.snapshot()
-    }
-
-    pub fn relaycast_scope(&self, base_url: &str, key: &Secret) -> WorkspaceScope {
-        let label = self
-            .workspace()
-            .filter(|workspace| workspace.base_url == base_url && workspace.key == *key)
-            .and_then(|_| {
-                let workspace = self.status().workspace;
-                workspace.workspace_name.or(workspace.workspace_id)
-            })
-            .unwrap_or_else(|| "this workspace".into());
-        WorkspaceScope::credential(base_url, key, label)
-    }
-
-    pub(crate) fn relaycast_registration_scope(
-        &self,
-        registration: &Registration,
-        agent_token: &Secret,
-    ) -> WorkspaceScope {
-        if registration.gate.is_some() {
-            return self.relaycast_gate_scope(&registration.base_url);
-        }
-        let key = self
-            .key_for(registration)
-            .unwrap_or_else(|| agent_token.clone());
-        self.relaycast_scope(&registration.base_url, &key)
-    }
-
-    /// The one backoff scope of every agent enrolled through the gate at
-    /// `gate_url`: Relaycast's 429s pass through the gate for its one
-    /// workspace, not for one agent's rotating token. Keyed by the gate
-    /// alone, so it is the same before and after the device token is first
-    /// read (a delivery read after a restart can come first).
-    pub(crate) fn relaycast_gate_scope(&self, gate_url: &str) -> WorkspaceScope {
-        let label = self
-            .workspace()
-            .filter(|workspace| {
-                workspace.gate_url.as_deref() == Some(gate_url) || workspace.base_url == gate_url
-            })
-            .and_then(|_| {
-                let workspace = self.status().workspace;
-                workspace.workspace_name.or(workspace.workspace_id)
-            })
-            .unwrap_or_else(|| "this workspace".into());
-        WorkspaceScope::id(gate_url, "relaygate", label)
-    }
-
-    pub(crate) fn relaycast_workspace_id_scope(
-        &self,
-        base_url: &str,
-        workspace_id: &str,
-        label: impl Into<String>,
-    ) -> WorkspaceScope {
-        WorkspaceScope::id(base_url, workspace_id, label)
-    }
-
-    pub(crate) fn relaycast_poll_allowed(&self, workspace: &WorkspaceScope) -> bool {
-        self.relaycast_backoff.allowed(workspace)
-    }
-
-    pub(crate) fn relaycast_write_allowed(&self, workspace: &WorkspaceScope) -> bool {
-        self.relaycast_backoff.allowed_write(workspace)
-    }
-
-    pub fn observe_relaycast_result<T>(
-        &self,
-        workspace: &WorkspaceScope,
-        result: &relaycast::Result<T>,
-    ) {
-        match result {
-            Ok(_) => self.relaycast_backoff.record_success(workspace),
-            Err(error) => {
-                if let Some(notice) = self.relaycast_backoff.record_error(workspace, error) {
-                    self.report_relaycast_backoff(workspace, &notice);
-                }
-                self.schedule_verification_after_refusal(workspace, error);
-            }
-        }
-    }
-
-    fn report_relaycast_backoff(&self, workspace: &WorkspaceScope, notice: &BackoffNotice) {
-        self.hub
-            .activity(Level::Warning, notice.message(workspace.label()));
-    }
-
-    /// The workspace this daemon uses now: the `agent-relay` CLI's when it
-    /// selects one, else the signed-in account's (`workspace::resolve`).
-    /// `None` when neither names one or the one selected may not be used.
-    pub fn discover(&self) -> Option<Workspace> {
-        self.discovery().ok().flatten()
-    }
-
-    /// Like [`Core::discover`], with the printable reason the selected
-    /// workspace may not be used: the CLI's, or in a build for its own site
-    /// the account's.
-    fn discovery(&self) -> Result<Option<Workspace>, workspace::Refusal> {
-        let env = |key: &str| self.config.env.get(key).cloned();
-        workspace::resolve_for_site(
-            app_store::load_cloud(&self.config.app_data_dir).as_ref(),
-            &env,
-            &self.config.home,
-            crate::relay::links::built_in_site_url(),
-        )
-    }
-
-    /// The local half of `refresh_workspace`: records the workspace
-    /// discovery finds now, and answers whether Relaycast is still to be
-    /// asked about it. Nothing here waits on the network.
-    pub fn rediscover_workspace(&self) -> bool {
-        let (found, problem) = match self.discovery() {
-            Ok(found) => (found, None),
-            Err(refusal) => (None, Some(refusal.activity())),
-        };
-        let new_problem = {
-            let mut reported = self.discovery_problem.lock().unwrap();
-            let new = problem.is_some() && *reported != problem;
-            *reported = problem.clone();
-            new
-        };
-        if let (true, Some(problem)) = (new_problem, &problem) {
-            self.hub.activity(Level::Warning, problem.clone());
-        }
-        let changed = {
-            let mut current = self.workspace.lock().unwrap();
-            let changed = *current != found;
-            *current = found.clone();
-            changed
-        };
-        if changed {
-            self.publish_rediscovered_workspace(found.as_ref());
-            match &found {
-                Some(workspace) => self.hub.activity(
-                    Level::Info,
-                    format!(
-                        "Using the Agent Relay workspace from {} at {}.",
-                        workspace.source.describe(),
-                        workspace.base_url
-                    ),
-                ),
-                // A refused selection was reported above.
-                None if problem.is_some() => {}
-                None => self.hub.activity(
-                    Level::Warning,
-                    "Run `relay init` or sign in to use an Agent Relay workspace.",
-                ),
-            }
-            // The spawn node follows the workspace. At start the first agent
-            // sync can run before discovery, and nothing else would bring
-            // the node up once the workspace is found.
-            self.sync_spawn_node_soon();
-        } else if found.as_ref().is_some_and(Workspace::is_gate_only) && self.spawn_node_outdated()
-        {
-            // A gate-only install's node follows the desktop's relay-node
-            // credential (`CloudAccess::relay_node_credential`), which can
-            // be minted, replaced or forgotten while the workspace stays
-            // the same: the desktop rediscovers to have it read again.
-            self.sync_spawn_node_soon();
-        }
-        let verification = self.status().workspace.verification;
-        found.is_some()
-            && (changed
-                || matches!(
-                    verification,
-                    Verification::Pending | Verification::Unreachable
-                ))
-    }
-
-    /// Reconciles the spawn node in the background, when there is a
-    /// runtime to do it on.
-    fn sync_spawn_node_soon(&self) {
-        if let (Some(core), Ok(runtime)) = (self.arc(), tokio::runtime::Handle::try_current()) {
-            runtime.spawn(async move { core.sync_spawn_node().await });
-        }
-    }
-
-    /// Keeps one push channel per target (the delivery runtime's call). A
-    /// stopped channel leaves the snapshot through its `Stopped` signal.
-    pub async fn sync_push(&self, targets: Vec<PushTarget>) {
-        self.push.lock().await.sync(targets).await;
-    }
-
-    /// Folds push signals into the status snapshot, handing wakes to
-    /// `on_wake`, for the daemon's life.
-    pub async fn pump_push_signals(
-        self: Arc<Core>,
-        mut signals: mpsc::UnboundedReceiver<PushSignal>,
-        on_wake: impl Fn(String, Option<serde_json::Value>) + Send + 'static,
-    ) {
-        while let Some(signal) = signals.recv().await {
-            match signal {
-                PushSignal::State { agent, state } => {
-                    self.hub.update(|status| {
-                        status.push.insert(agent, state);
-                    });
-                }
-                PushSignal::Stopped { agent } => {
-                    self.hub.update(|status| {
-                        status.push.remove(&agent);
-                    });
-                }
-                PushSignal::Wake { agent, frame } => on_wake(agent, frame),
-                PushSignal::Presence { target, sent_at } => {
-                    self.record_push_presence(&target, sent_at);
-                }
-                PushSignal::Backoff { workspace, notice } => {
-                    self.report_relaycast_backoff(&workspace, &notice);
-                }
-            }
-        }
-    }
-
-    pub fn request_shutdown(&self) {
-        let _ = self.shutdown.send(true);
-    }
-
-    pub fn shutdown_requested(&self) -> watch::Receiver<bool> {
-        self.shutdown.subscribe()
-    }
-
-    /// Whether shutdown was requested: no new work starts.
-    pub(crate) fn stopping(&self) -> bool {
-        *self.shutdown.borrow()
-    }
-
-    /// Stops every push channel and tells clients the daemon is going.
-    pub async fn stop(&self) {
-        self.hub.shutting_down();
-        self.push.lock().await.stop().await;
-        self.stop_spawn_node().await;
-    }
-}
-
-/// Holds the single-instance lock for `paths` for as long as it lives.
-pub struct InstanceLock {
-    _file: fs::File,
-}
-
-impl InstanceLock {
-    pub fn acquire(paths: &CorePaths) -> Result<InstanceLock> {
-        paths::socket_directory(paths.directory()).map_err(|error| SafeError(error.to_string()))?;
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&paths.lock)?;
-        // Windows: the lock file inherits the user profile's private ACL.
-        #[cfg(unix)]
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.try_lock_exclusive().map_err(|_| {
-            SafeError("Agent Relay core is already running for this socket.".into())
-        })?;
-        Ok(InstanceLock { _file: file })
-    }
-}
-
-/// The bound socket; removes its own inode (and only that) when dropped.
-/// On Windows there is no file: the pipe goes when its last instance closes.
-pub struct BoundSocket {
-    listener: Option<CoreListener>,
-    path: PathBuf,
-    #[cfg(unix)]
-    inode: (u64, u64),
-}
-
-impl BoundSocket {
-    /// Binds `paths.socket`. The caller holds the instance lock, so a socket
-    /// already at the path belongs to a daemon that is gone and is replaced;
-    /// anything that is not a socket is never deleted.
-    #[cfg(unix)]
-    pub fn bind(paths: &CorePaths) -> Result<BoundSocket> {
-        if let Ok(metadata) = fs::symlink_metadata(&paths.socket) {
-            if !metadata.file_type().is_socket() {
-                return Err(SafeError(format!(
-                    "{} exists and is not a socket; move it aside.",
-                    paths.socket.display()
-                ))
-                .into());
-            }
-            fs::remove_file(&paths.socket)?;
-        }
-        let listener = CoreListener::bind(&paths.socket)
-            .with_context(|| format!("could not listen on {}", paths.socket.display()))?;
-        fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600))?;
-        let metadata = fs::symlink_metadata(&paths.socket)?;
-        Ok(BoundSocket {
-            listener: Some(listener),
-            path: paths.socket.clone(),
-            inode: (metadata.dev(), metadata.ino()),
-        })
-    }
-
-    /// Creates the named pipe for `paths.socket`. A pipe a process that is
-    /// gone created closed with it, so there is nothing stale to replace;
-    /// one another process holds is never joined.
-    #[cfg(windows)]
-    pub fn bind(paths: &CorePaths) -> Result<BoundSocket> {
-        let listener = CoreListener::bind(&paths.socket).with_context(|| {
-            format!(
-                "could not listen on {} for {}",
-                crate::relay::transport::pipe_name(&paths.socket),
-                paths.socket.display()
-            )
-        })?;
-        Ok(BoundSocket {
-            listener: Some(listener),
-            path: paths.socket.clone(),
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The listener, for the accept loop; the socket file stays owned here.
-    pub fn take_listener(&mut self) -> Option<CoreListener> {
-        self.listener.take()
-    }
-}
-
-#[cfg(unix)]
-impl Drop for BoundSocket {
-    fn drop(&mut self) {
-        if let Ok(metadata) = fs::symlink_metadata(&self.path) {
-            if (metadata.dev(), metadata.ino()) == self.inode {
-                let _ = fs::remove_file(&self.path);
-            }
-        }
-    }
-}
-
-/// Runs the daemon until it is told to stop.
-pub fn serve(options: ServeOptions) -> Result<()> {
-    serve_with(options, default_plugin_builder())
-}
-
-/// The plugins `serve` runs with: a build may set its own once, at
-/// start. Without one the core works from its workspace key, with no account.
-static PLUGIN_BUILDER: std::sync::OnceLock<PluginBuilder> = std::sync::OnceLock::new();
-
-/// Sets what this build adds to the core's plugins.
-pub fn set_plugin_builder(builder: PluginBuilder) {
-    let _ = PLUGIN_BUILDER.set(builder);
-}
-
-fn default_plugin_builder() -> PluginBuilder {
-    PLUGIN_BUILDER.get().copied().unwrap_or(PluginBuilder {
-        profile: |_| None,
-        session_sources: |_| Default::default(),
-        finish: |local, _, _| local,
-    })
-}
-
-/// What a build of the core adds to this computer's plugins before it serves.
-#[derive(Clone, Copy)]
-pub struct PluginBuilder {
-    /// Where this build's agent CLIs keep their settings.
-    pub profile: fn(&Config) -> Option<crate::relay::local::ClientProfile>,
-    /// What this build knows about sessions beyond this computer's discovery.
-    pub session_sources: fn(&Config) -> crate::relay::session_sources::SessionSources,
-    /// Adds this build's plugins to this computer's.
-    pub finish: fn(Plugins, &Config, &ServeOptions) -> Plugins,
-}
-
-/// Serves with the plugins `build` returns from this computer's.
-pub fn serve_with(options: ServeOptions, build: PluginBuilder) -> Result<()> {
-    let config = Config::from_process(&options)?;
-    let _lock = InstanceLock::acquire(&config.paths)?;
-    crate::relay::diagnostics::initialize(&config.home, &config.app_data_dir);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("relay-core")
-        .build()?;
-    let result = runtime.block_on(async move {
-        // Before the socket exists: a client that sees it may signal at once.
-        let stop_signals = StopSignals::register();
-        let socket = BoundSocket::bind(&config.paths)?;
-        // A CLI-managed core writes into Pi's folder only once relay init
-        // turns `pi_extension` on for a person who chose Pi.
-        let mut local = crate::relay::local::plugins_with_options(
-            &config,
-            None,
-            (build.profile)(&config),
-            !options.cli_managed,
-            (build.session_sources)(&config),
-        );
-        if let Some(relay_send) = &mut local.relay_send {
-            relay_send.agent_led_defaults_at_start = own_defaults(&options).agent_led;
-        }
-        let plugins = (build.finish)(local, &config, &options);
-        let (core, signals) = Core::with_plugins(config, plugins);
-        core.integration_defaults.store(
-            own_defaults(&options).integration,
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        // A user may install and open the app after a standalone probe was
-        // started. Once the app's launchd core is registered for this HOME,
-        // yield the socket so its KeepAlive job can take over.
-        #[cfg(target_os = "macos")]
-        if options.headless {
-            watch_macos_app_takeover(core.clone());
-        }
-        if options.connect_ephemeral {
-            watch_connect_idle(core.clone());
-        }
-        if options.exit_on_stdin_eof {
-            watch_stdin(core.clone());
-        }
-        run_with(core, socket, signals, stop_signals).await
-    });
-    runtime.shutdown_timeout(Duration::from_secs(2));
-    result
 }
 
 #[cfg(target_os = "macos")]
-fn watch_macos_app_takeover(core: Arc<Core>) {
+pub(super) fn watch_macos_app_takeover(core: Arc<Core>) {
     let home = core.config.home.clone();
     let mut stopping = core.shutdown_requested();
     tokio::spawn(async move {
@@ -866,237 +512,32 @@ pub async fn run(
     socket: BoundSocket,
     signals: mpsc::UnboundedReceiver<PushSignal>,
 ) -> Result<()> {
-    run_with(core, socket, signals, StopSignals::register()).await
-}
-
-async fn run_with(
-    core: Arc<Core>,
-    mut socket: BoundSocket,
-    signals: mpsc::UnboundedReceiver<PushSignal>,
-    stop_signals: Option<StopSignals>,
-) -> Result<()> {
-    let waker = core.clone();
-    let pump = tokio::spawn(
-        core.clone()
-            .pump_push_signals(signals, move |agent, frame| waker.wake(agent, frame)),
-    );
-    let refresher = tokio::spawn(refresh::run(core.clone()));
-    core.sync_agents().await;
-    let delivery = tokio::spawn(core.clone().delivery_loop());
-    let replies = tokio::spawn(core.clone().reply_loop());
-    let signal_watch = tokio::spawn(stop_on_signals(core.clone(), stop_signals));
-    let account = core
-        .plugins
-        .account
-        .clone()
-        .map(|account| tokio::spawn(account.run()));
-    core.hub.activity(Level::Info, "Agent Relay core started.");
-
-    let mut stopping = core.shutdown_requested();
-    let listener = socket
-        .take_listener()
-        .context("the socket is already being served")?;
-    let server = tokio::spawn(server::accept_loop(
-        listener,
-        core.clone(),
-        core.shutdown_requested(),
-    ));
-    let relay_send = serve_relay_send(&core);
-    let watchers = watchers::start(&core);
-
-    tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
-    let _ = stopping.wait_for(|stop| *stop).await;
-
-    if let Some(relay_send) = relay_send {
-        relay_send.stop().await;
-    }
-    drop(watchers);
-    if let Some(account) = account {
-        account.abort();
-    }
-    if let Some(account) = &core.plugins.account {
-        account.shutdown().await;
-    }
-    // Work in progress settles before the core stops: an injection is
-    // recorded and acknowledged (or a restart would inject it again), a
-    // registration is saved or removed, and an answer claimed is sent.
-    let settled = async {
-        let _ = delivery.await;
-        core.deliveries_stopped().await;
-        let _ = replies.await;
-    };
-    if tokio::time::timeout(Duration::from_secs(10), settled)
-        .await
-        .is_err()
-    {
-        core.hub.activity(
-            Level::Warning,
-            "Stopped before a delivery or automatic answer settled.",
-        );
-    }
-    core.stop().await;
-    refresher.abort();
-    signal_watch.abort();
-    // Connections flush the shutdown event and close; give them a moment.
-    let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
-    pump.abort();
-    drop(socket);
-    Ok(())
-}
-
-/// Serves the relay-send socket when the core is built with one; a socket
-/// another app already serves is left to it, and said so.
-fn serve_relay_send(core: &Arc<Core>) -> Option<RelaySocket> {
-    let relay_send = core.plugins.relay_send.as_ref()?;
-    let outbound = Arc::new(Outbound::new(
-        core.clone(),
-        relay_send.direct_delivery.clone(),
-    ));
-    if relay_send.agent_led_defaults_at_start {
-        let setup = outbound.clone();
-        tokio::spawn(async move { setup.setup().apply_defaults().await });
-    }
-    match RelaySocket::start(
-        outbound,
-        &relay_send.socket,
-        &relay_send.pointer,
-        relay_send.serving.clone(),
-    ) {
-        Ok(socket) => Some(socket),
-        Err(message) => {
-            core.hub.activity(Level::Warning, message);
-            None
-        }
-    }
-}
-
-/// SIGTERM and SIGINT, registered before the socket exists so neither can
-/// arrive while the default disposition would kill the daemon uncleanly.
-#[cfg(unix)]
-pub struct StopSignals {
-    terminate: tokio::signal::unix::Signal,
-    interrupt: tokio::signal::unix::Signal,
-}
-
-#[cfg(unix)]
-impl StopSignals {
-    /// Must run inside the runtime.
-    fn register() -> Option<StopSignals> {
-        use tokio::signal::unix::{signal, SignalKind};
-        Some(StopSignals {
-            terminate: signal(SignalKind::terminate()).ok()?,
-            interrupt: signal(SignalKind::interrupt()).ok()?,
-        })
-    }
-
-    async fn recv(&mut self) {
-        tokio::select! {
-            _ = self.terminate.recv() => {}
-            _ = self.interrupt.recv() => {}
-        }
-    }
-}
-
-/// Windows' console events, registered before the pipe exists: Ctrl-C and
-/// Ctrl-Break in a terminal, the console window closing, and the system
-/// shutting down. For the last two tokio holds the process open while the
-/// core stops, until Windows' own deadline.
-#[cfg(windows)]
-pub struct StopSignals {
-    interrupt: tokio::signal::windows::CtrlC,
-    interrupt_break: tokio::signal::windows::CtrlBreak,
-    close: tokio::signal::windows::CtrlClose,
-    shutdown: tokio::signal::windows::CtrlShutdown,
-}
-
-#[cfg(windows)]
-impl StopSignals {
-    /// Must run inside the runtime.
-    fn register() -> Option<StopSignals> {
-        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
-        Some(StopSignals {
-            interrupt: ctrl_c().ok()?,
-            interrupt_break: ctrl_break().ok()?,
-            close: ctrl_close().ok()?,
-            shutdown: ctrl_shutdown().ok()?,
-        })
-    }
-
-    async fn recv(&mut self) {
-        tokio::select! {
-            _ = self.interrupt.recv() => {}
-            _ = self.interrupt_break.recv() => {}
-            _ = self.close.recv() => {}
-            _ = self.shutdown.recv() => {}
-        }
-    }
-}
-
-async fn stop_on_signals(core: Arc<Core>, signals: Option<StopSignals>) {
-    let Some(mut signals) = signals else { return };
-    signals.recv().await;
-    core.request_shutdown();
-}
-
-/// A hosting app holds the daemon's stdin; its closing (the app quit or
-/// crashed) stops the daemon.
-fn watch_stdin(core: Arc<Core>) {
-    std::thread::Builder::new()
-        .name("relay-core-stdin".into())
-        .spawn(move || {
-            use std::io::Read;
-            let mut buffer = [0u8; 256];
-            let mut stdin = std::io::stdin();
-            while matches!(stdin.read(&mut buffer), Ok(read) if read > 0) {}
-            core.request_shutdown();
-        })
-        .expect("spawn the stdin watcher");
-}
-
-/// Only a core explicitly started for Connect may retire itself. A signed-in
-/// account or ordinary relay registration permanently adopts the core.
-fn watch_connect_idle(core: Arc<Core>) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            if core.stopping() {
-                return;
-            }
-            let shared = core.plugins.cloud.account().is_some()
-                || core.store.read(|store| !store.registrations.is_empty());
-            let active = !core.connect.lock().unwrap().sessions.is_empty();
-            if core
-                .connect_lifetime
-                .retire_if_idle(active, shared, std::time::Instant::now())
-            {
-                core.request_shutdown();
-                return;
-            }
-        }
-    });
-}
-
-/// The defaults a core turns on by itself.
-#[derive(Debug, PartialEq, Eq)]
-struct OwnDefaults {
-    /// The agent-led setup defaults, applied at start (headless only).
-    agent_led: bool,
-    /// The integration defaults, applied on each refresh pass.
-    integration: bool,
-}
-
-/// What a core started with `options` turns on by itself: nothing when the
-/// relay CLI manages it, since the CLI turns on only what the person chose.
-fn own_defaults(options: &ServeOptions) -> OwnDefaults {
-    OwnDefaults {
-        agent_led: options.headless && !options.cli_managed,
-        integration: !options.cli_managed,
-    }
+    lifecycle::run_with(core, socket, signals, StopSignals::register()).await
 }
 
 #[cfg(test)]
 mod connect_startup_tests {
     use super::*;
+
+    #[test]
+    fn an_ephemeral_connect_core_changes_no_automatic_settings() {
+        let options = ServeOptions {
+            socket: None,
+            app_data_dir: None,
+            exit_on_stdin_eof: false,
+            headless: true,
+            connect_ephemeral: true,
+            cli_managed: false,
+            observer: false,
+        };
+        assert_eq!(
+            own_defaults(&options),
+            OwnDefaults {
+                agent_led: false,
+                integration: false,
+            }
+        );
+    }
 
     #[test]
     fn a_cli_managed_core_turns_nothing_on_by_itself() {
@@ -1107,6 +548,7 @@ mod connect_startup_tests {
             headless,
             connect_ephemeral: false,
             cli_managed,
+            observer: false,
         };
         assert_eq!(
             own_defaults(&options(true, true)),
@@ -1165,6 +607,7 @@ mod key_migration_tests {
 
     fn registration(name: &str, key: &str) -> Registration {
         Registration {
+            owner_input_generation: None,
             name: name.into(),
             agent_id: format!("agent-{name}"),
             // Distinct session per registration: a merge keeps only one
@@ -1190,6 +633,7 @@ mod key_migration_tests {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            registered_target: None,
             gate: None,
             control_url: None,
         }

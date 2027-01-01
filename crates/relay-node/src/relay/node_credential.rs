@@ -147,8 +147,7 @@ pub fn rejects(kind: KeyKind, error: &RelayError) -> bool {
 /// Refuses to build a client that would send a node-scoped credential
 /// anywhere but a Control broker (`…/relay-node`): such a call is not
 /// available, and the credential never reaches Relaycast.
-#[allow(clippy::result_large_err)] // the SDK's own error type
-pub fn check_destination(options: &ClientOptions) -> relaycast::Result<()> {
+pub(crate) fn check_destination(options: &ClientOptions) -> Result<(), Box<RelayError>> {
     if !options.api_key.trim_start().starts_with(NODE_KEY_PREFIX) {
         return Ok(());
     }
@@ -159,7 +158,7 @@ pub fn check_destination(options: &ClientOptions) -> relaycast::Result<()> {
     if brokered {
         Ok(())
     } else {
-        Err(unavailable())
+        Err(Box::new(unavailable()))
     }
 }
 
@@ -176,22 +175,23 @@ pub fn check_destination(options: &ClientOptions) -> relaycast::Result<()> {
 /// carries relay-control 01614898, which serves envelopes.
 /// A body that is not JSON is the SDK's `invalid_response_body`, quoting it,
 /// for an error status.
-#[allow(clippy::result_large_err)] // the SDK's own error type
-pub fn broker_data(
+pub(crate) fn broker_data(
     status: u16,
     body: &[u8],
     request_id: Option<String>,
     retry_after_ms: Option<u64>,
-) -> relaycast::Result<Value> {
+) -> Result<Value, Box<RelayError>> {
     let failed = (400..=599).contains(&status);
-    let api = |code: String, message: String, details: Option<Value>| RelayError::Api {
-        code,
-        message,
-        status,
-        request_id: request_id.clone(),
-        attempts: 1,
-        retry_after_ms,
-        details,
+    let api = |code: String, message: String, details: Option<Value>| {
+        Box::new(RelayError::Api {
+            code,
+            message,
+            status,
+            request_id: request_id.clone(),
+            attempts: 1,
+            retry_after_ms,
+            details,
+        })
     };
     if status == 204 {
         return Ok(Value::Null);
@@ -208,15 +208,16 @@ pub fn broker_data(
                 None,
             ))
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(Box::new(error.into())),
     };
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
     match json.get("ok").and_then(Value::as_bool) {
         // The envelope.
-        Some(true) if !failed => json
-            .get("data")
-            .cloned()
-            .ok_or_else(|| RelayError::InvalidResponse("Response missing data field".into())),
+        Some(true) if !failed => json.get("data").cloned().ok_or_else(|| {
+            Box::new(RelayError::InvalidResponse(
+                "Response missing data field".into(),
+            ))
+        }),
         Some(_) => {
             let error = json.get("error");
             Err(api(
@@ -230,7 +231,7 @@ pub fn broker_data(
         // Today's broker: a bare body, or a flat error.
         None if !failed => Ok(json),
         None => match flat_error(status, &json, request_id.clone(), retry_after_ms) {
-            Some(error) => Err(error),
+            Some(error) => Err(Box::new(error)),
             None => Err(api(
                 "invalid_response_body".into(),
                 format!(
@@ -311,8 +312,8 @@ mod tests {
                 format!(r#"{{"ok":false,"error":{{"code":"{code}","message":"refused"}}}}"#);
             let read = [
                 broker_error(sdk_flat(403, &flat)),
-                broker_data(403, flat.as_bytes(), None, None).unwrap_err(),
-                broker_data(403, envelope.as_bytes(), None, None).unwrap_err(),
+                *broker_data(403, flat.as_bytes(), None, None).unwrap_err(),
+                *broker_data(403, envelope.as_bytes(), None, None).unwrap_err(),
             ];
             for error in read {
                 assert_eq!(error.code(), Some(code), "{error}");

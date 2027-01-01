@@ -33,29 +33,40 @@
 //! the hook. Taking the hook out leaves the file as the person had it: their
 //! own copy (`.relay-desktop-backup`) goes back byte for byte when nothing
 //! else changed, and a file Agent Relay created goes once it is empty.
+//!
+//! Beside it goes a PreToolUse hook for `AskUserQuestion`
+//! ([`QUESTION_SUBCOMMAND`]), which hands a question to
+//! `POST /claude/question` before Claude shows it: with question escalation
+//! on, the question goes to the question inbox and the tool call is refused
+//! with the reason; otherwise, or on any failure, the dialog is shown as
+//! usual. It comes and goes with the SessionStart hook and the same build
+//! marker, and Claude waits for it at most [`QUESTION_HOOK_TIMEOUT`].
 
 use crate::relay::agents::SettingsExtension;
 use crate::relay::claude::ClaudeConfig;
-use crate::relay::claude_settings::{
-    claude_settings_edit_lock, resolve_symlinks, write_keeping_file, ClaudeSettings,
-};
-use serde_json::{json, Map, Value};
+use crate::relay::claude_settings::ClaudeSettings;
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+mod files;
+mod hooks;
 mod output;
 #[cfg(test)]
 mod permission_tests;
 mod permissions;
 mod rollback;
+#[cfg(test)]
+use hooks::Event;
 pub use output::{
-    claude_ancestor, has_person, hook_output, joining, nudge, read_probe, read_status,
-    registration_off, StatusRead, JOINING_FOR_PERSON, NUDGE_FOR_PERSON, OBSERVE_HEADER,
-    OBSERVE_VALUE,
+    claude_ancestor, has_person, hook_output, is_hosted_chat, joining, nudge, question_hook_output,
+    read_probe, read_status, registration_off, StatusRead, JOINING_FOR_PERSON, NUDGE_FOR_PERSON,
+    OBSERVE_HEADER, OBSERVE_VALUE,
 };
 #[cfg(test)]
 pub use permissions::covers;
 pub use permissions::PermissionRules;
+#[cfg(test)]
 use rollback::store_planned;
 
 /// Appended to a settings file's name for the one-time copy of the person's
@@ -67,6 +78,19 @@ pub const SETTING: &str = "claude_session_hook";
 
 /// The subcommand the hook runs; also how the hook is recognized as ours.
 pub const SUBCOMMAND: &str = "claude-session-hook";
+pub const STOP_SUBCOMMAND: &str = "claude-stop-hook";
+
+/// The subcommand the `AskUserQuestion` PreToolUse hook runs; also how that
+/// hook is recognized as ours.
+pub const QUESTION_SUBCOMMAND: &str = "claude-question-hook";
+
+/// How long Claude Code waits for the question hook (its `timeout`). The
+/// route answers within `question::ROUTE_LIMIT`, well inside it, so Claude
+/// never gives up on a hook whose question was sent.
+pub const QUESTION_HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The tool the question hook matches.
+const QUESTION_TOOL: &str = "AskUserQuestion";
 
 /// Installs and removes the hook. The files are the source of truth, so the
 /// setting is on when any known login has this build's hook.
@@ -113,7 +137,7 @@ impl ClaudeSessionHookSettings {
     }
 
     /// Names the probe in the rules by `alias` when its path needs quoting.
-    pub fn with_probe_alias(
+    pub(crate) fn with_probe_alias(
         mut self,
         alias: std::sync::Arc<crate::relay::probe_alias::ProbeAlias>,
     ) -> Self {
@@ -215,428 +239,6 @@ impl ClaudeSessionHookSettings {
         self.lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    /// `settings.json` paths from `logins`, one per real file, skipping a
-    /// login whose directory does not exist.
-    fn paths_of(&self, logins: impl IntoIterator<Item = ClaudeSettings>) -> Vec<PathBuf> {
-        let mut seen = std::collections::HashSet::new();
-        logins
-            .into_iter()
-            .map(|login| login.user_settings)
-            .filter(|path| {
-                self.claude.dirs.settings_writable(path) && path.parent().is_some_and(Path::is_dir)
-            })
-            .filter(|path| {
-                seen.insert(std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
-            })
-            .collect()
-    }
-
-    /// Shared logins the hook is installed into. An unshared default is
-    /// left out, so turning a folder off stops new nudges there.
-    fn install_targets(&self) -> Vec<PathBuf> {
-        let Some(home) = self.claude.user_settings.parent() else {
-            return Vec::new();
-        };
-        let include_default = self.claude.dirs.default_shared(home);
-        self.paths_of(
-            self.claude
-                .login_settings()
-                .into_iter()
-                .filter(|login| include_default || login.user_settings.parent() != Some(home)),
-        )
-    }
-
-    /// Every watched login, shared or not. Turning the hook off and
-    /// reporting whether it is on use this, so a hook installed before a
-    /// folder was unshared is not forgotten.
-    fn removal_targets(&self) -> Vec<PathBuf> {
-        self.paths_of(self.claude.watched_logins())
-    }
-
-    fn applies(&self) -> bool {
-        !self.removal_targets().is_empty()
-    }
-
-    fn login_name(path: &Path) -> String {
-        path.parent()
-            .and_then(|dir| dir.file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Claude".into())
-    }
-
-    fn fail(path: &Path, why: &str) -> String {
-        format!("{}/settings.json {why}.", Self::login_name(path))
-    }
-
-    fn read_object(&self, path: &Path) -> Result<Map<String, Value>, String> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
-            Err(_) => return Err(Self::fail(path, "cannot be read")),
-        };
-        if bytes.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Map::new());
-        }
-        match serde_json::from_slice::<Value>(&bytes) {
-            Ok(Value::Object(object)) => Ok(object),
-            Ok(_) => Err(Self::fail(
-                path,
-                "is not a JSON object, so it was left unchanged",
-            )),
-            Err(_) => Err(Self::fail(
-                path,
-                "is not valid JSON, so it was left unchanged",
-            )),
-        }
-    }
-
-    /// Writes `value`, the first time copying the file as it was beside it
-    /// (`.relay-desktop-backup`). A file that already holds the hook is
-    /// never the person's own copy.
-    fn write(&self, path: &Path, value: &Value) -> Result<(), String> {
-        self.claude.check_write_target(path)?;
-        let path = resolve_symlinks(path);
-        let existing = match std::fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Err(Self::fail(&path, "cannot be read")),
-        };
-        let existing = existing.filter(|bytes| {
-            !serde_json::from_slice::<Value>(bytes).is_ok_and(|value| self.holds_ours(&value))
-        });
-        let mut bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
-        bytes.push(b'\n');
-        write_keeping_file(&path, existing.as_deref(), &bytes, BACKUP_SUFFIX, 0o600)
-            .map_err(|_| Self::fail(&path, "cannot be written"))
-    }
-
-    /// Whether `value` holds this build's hook. Its permission rules come
-    /// and go with it; a rule alone may be the person's own.
-    fn holds_ours(&self, value: &Value) -> bool {
-        value["hooks"]["SessionStart"]
-            .as_array()
-            .is_some_and(|groups| !self.our_commands(groups).is_empty())
-    }
-
-    /// `value` with this build's hook and its permission rules (the current
-    /// ones and `added`) taken out.
-    fn without_ours(&self, value: &Value, added: &[String]) -> Value {
-        let Some(mut object) = value.as_object().cloned() else {
-            return value.clone();
-        };
-        self.remove_from(&mut object);
-        let mut rules = self.rules();
-        rules.extend(added.iter().cloned());
-        permissions::take_out(&mut object, &rules);
-        Value::Object(object)
-    }
-
-    /// This build's hook, in any version of the executable: Agent Relay,
-    /// Agent Relay Dev (`--dev`) and each profile build (`--profile=<id>
-    /// --socket <its session socket>`, matched by its id) keep their own
-    /// (`hook_owner`). Agent Relay's slot is
-    /// every unmarked hook, so it takes back one a profile build released
-    /// before the marker wrote in its place (a legacy "Agent Relay Dev
-    /// Helper" hook, say) as a displaced copy of its own, at `refresh`; a
-    /// profile build never matches it, nor a hook naming another build's
-    /// socket.
-    fn is_ours(&self, command: &str) -> bool {
-        crate::relay::hook_owner::same_build(command, &self.command, |body| {
-            body.ends_with(SUBCOMMAND)
-        })
-    }
-
-    fn our_commands<'a>(&self, groups: &'a [Value]) -> Vec<&'a str> {
-        groups
-            .iter()
-            .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-            .filter_map(|hook| hook["command"].as_str())
-            .filter(|command| self.is_ours(command))
-            .collect()
-    }
-
-    /// Removes this build's hooks from `groups`, and any group that held
-    /// only them. Whether anything changed.
-    fn take_out(&self, groups: &mut Vec<Value>) -> bool {
-        let before = groups.clone();
-        for group in groups.iter_mut() {
-            if let Some(hooks) = group["hooks"].as_array_mut() {
-                hooks.retain(|hook| !hook["command"].as_str().is_some_and(|c| self.is_ours(c)));
-            }
-        }
-        groups.retain(|group| {
-            group["hooks"]
-                .as_array()
-                .is_none_or(|hooks| !hooks.is_empty())
-        });
-        *groups != before
-    }
-
-    fn entry(&self) -> Value {
-        json!({"hooks": [{"type": "command", "command": self.command, "timeout": 10}]})
-    }
-
-    fn file_has_hook(&self, path: &Path) -> bool {
-        self.read_object(path).is_ok_and(|object| {
-            object
-                .get("hooks")
-                .and_then(|hooks| hooks.get("SessionStart"))
-                .and_then(Value::as_array)
-                .is_some_and(|groups| !self.our_commands(groups).is_empty())
-        })
-    }
-
-    fn hook_enabled(&self) -> bool {
-        self.removal_targets()
-            .iter()
-            .any(|path| self.file_has_hook(path))
-    }
-
-    fn shared_has_hook(&self) -> bool {
-        self.install_targets()
-            .iter()
-            .any(|path| self.file_has_hook(path))
-    }
-
-    fn install_into(&self, path: &Path, object: &mut Map<String, Value>) -> Result<(), String> {
-        let hooks = object.entry("hooks").or_insert_with(|| json!({}));
-        let Some(hooks) = hooks.as_object_mut() else {
-            return Err(Self::fail(
-                path,
-                "has a hooks value that is not an object, so it was left unchanged",
-            ));
-        };
-        let start = hooks.entry("SessionStart").or_insert_with(|| json!([]));
-        let Some(groups) = start.as_array_mut() else {
-            return Err(Self::fail(
-                path,
-                "has a SessionStart value that is not a list, so it was left unchanged",
-            ));
-        };
-        let entry = self.entry();
-        let current = groups.contains(&entry) && self.our_commands(groups).len() == 1;
-        if !current {
-            self.take_out(groups);
-            groups.push(entry);
-        }
-        Ok(())
-    }
-
-    fn remove_from(&self, object: &mut Map<String, Value>) {
-        let Some(hooks) = object.get_mut("hooks").and_then(Value::as_object_mut) else {
-            return;
-        };
-        let Some(groups) = hooks.get_mut("SessionStart").and_then(Value::as_array_mut) else {
-            return;
-        };
-        if !self.take_out(groups) {
-            return;
-        }
-        if groups.is_empty() {
-            hooks.remove("SessionStart");
-        }
-        if hooks.is_empty() {
-            object.remove("hooks");
-        }
-    }
-
-    /// Validates the shared logins before writing any. The settings lock is
-    /// held for the whole edit, so a direct-delivery write cannot land
-    /// between the read and the write. If a later login cannot be
-    /// snapshotted or stored, the logins already written are restored.
-    /// Turning the hook on with nowhere shared to put it does not remove
-    /// leftovers. An unshared file that cannot be read is skipped, so it
-    /// cannot block the shared logins.
-    /// The logins an edit touches: every login holding the hook, plus, when
-    /// turning it on, every shared login (`install`).
-    fn edit_targets(
-        &self,
-        enable: bool,
-        install: &std::collections::HashSet<PathBuf>,
-    ) -> Result<Vec<PathBuf>, String> {
-        if enable && install.is_empty() {
-            return Err(if self.removal_targets().is_empty() {
-                "No Claude Code login was found, so the hook was not changed.".into()
-            } else {
-                "No shared Claude Code login was found, so the hook was not turned on.".into()
-            });
-        }
-        let mut targets = self.removal_targets();
-        if enable {
-            for path in install {
-                if !targets.contains(path) {
-                    targets.push(path.clone());
-                }
-            }
-        }
-        if targets.is_empty() {
-            return Err("No Claude Code login was found, so the hook was not changed.".into());
-        }
-        Ok(targets)
-    }
-
-    /// Each target's settings after the edit, for the files it changes, and
-    /// the rules Agent Relay will then have added to each.
-    fn plan_edit(
-        &self,
-        enable: bool,
-        install: &std::collections::HashSet<PathBuf>,
-        targets: Vec<PathBuf>,
-        added_before: &permissions::Added,
-    ) -> Result<(Vec<(PathBuf, Value)>, permissions::Added), String> {
-        let rules = self.rules();
-        let mut added = added_before.clone();
-        let mut planned = Vec::new();
-        for path in targets {
-            let shared = install.contains(&path);
-            let mut object = match self.read_object(&path) {
-                Ok(object) => object,
-                Err(_) if !shared => continue,
-                Err(error) => return Err(error),
-            };
-            let before = Value::Object(object.clone());
-            if enable && shared {
-                self.install_into(&path, &mut object)?;
-                if self.permissions.is_some() {
-                    let owned = permissions::add(&mut object, &rules, added_before.of(&path))
-                        .map_err(|why| Self::fail(&path, why))?;
-                    added.set(&path, owned);
-                }
-            } else {
-                self.remove_from(&mut object);
-                permissions::take_out(&mut object, added_before.of(&path));
-                added.set(&path, Vec::new());
-            }
-            let after = Value::Object(object);
-            if after != before {
-                planned.push((path, after));
-            }
-        }
-        Ok((planned, added))
-    }
-
-    fn edit(&self, enable: bool) -> Result<(), String> {
-        let _edit = claude_settings_edit_lock();
-        let install: std::collections::HashSet<PathBuf> =
-            self.install_targets().into_iter().collect();
-        let targets = self.edit_targets(enable, &install)?;
-        let added_before = self.added();
-        let (planned, added) = self.plan_edit(enable, &install, targets, &added_before)?;
-        // While the files are written, the record names every rule that may
-        // be in them, so none Agent Relay added is ever left unrecorded.
-        if added != added_before {
-            self.save_added(&added_before.union(&added))?;
-        }
-        // Copies of the person's files go only once every login is written:
-        // a later login that fails rolls the earlier ones back, and they
-        // still need their copy.
-        let mut spent = Vec::new();
-        let stored = store_planned(
-            &planned,
-            |path| self.snapshot(path),
-            |path, value| self.store(path, value, added_before.of(path), &mut spent),
-            |path, previous| self.restore(path, previous),
-        );
-        if stored.is_ok() {
-            for backup in spent {
-                let _ = std::fs::remove_file(backup);
-            }
-        }
-        if added != added_before {
-            let _ = self.save_added(if stored.is_ok() {
-                &added
-            } else {
-                &added_before
-            });
-        }
-        stored
-    }
-
-    /// Bytes of the resolved file before this edit changes it. `None` when
-    /// there was no file, which a failed edit then removes again.
-    fn snapshot(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
-        let path = resolve_symlinks(path);
-        match std::fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(Self::fail(&path, "cannot be read")),
-        }
-    }
-
-    fn restore(&self, path: &Path, previous: &Option<Vec<u8>>) -> Result<(), String> {
-        self.claude.check_write_target(path)?;
-        let path = resolve_symlinks(path);
-        match previous {
-            Some(bytes) => {
-                let existing = std::fs::read(&path).ok();
-                write_keeping_file(&path, existing.as_deref(), bytes, BACKUP_SUFFIX, 0o600)
-                    .map_err(|_| Self::fail(&path, "cannot be restored"))
-            }
-            None => match std::fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(_) => Err(Self::fail(&path, "cannot be restored")),
-            },
-        }
-    }
-
-    /// Writes `value`. Once the hook and its rules are out, the file goes
-    /// back to how the person had it: their own copy (`.relay-desktop-backup`) is put back byte for byte when the
-    /// file differs from it in nothing they set, and a file Agent Relay
-    /// created (no copy) is removed once it is an empty object. A file the
-    /// person changed since keeps their change, and the copy is kept. A
-    /// file reached through a link is never removed: that would leave the
-    /// link dangling. A copy no longer needed is added to `spent`, for the
-    /// edit to remove once every login is written.
-    fn store(
-        &self,
-        path: &Path,
-        value: &Value,
-        added: &[String],
-        spent: &mut Vec<PathBuf>,
-    ) -> Result<(), String> {
-        if self.holds_ours(value) {
-            return self.write(path, value);
-        }
-        let resolved = resolve_symlinks(path);
-        let mut backup = resolved.clone().into_os_string();
-        backup.push(BACKUP_SUFFIX);
-        let backup = PathBuf::from(backup);
-        let mut keep_file = false;
-        if let Ok(original) = std::fs::read(&backup) {
-            let normal = permissions::without_empty(value);
-            match serde_json::from_slice::<Value>(&original) {
-                Ok(saved)
-                    if !self.holds_ours(&saved) && permissions::without_empty(&saved) == normal =>
-                {
-                    write_keeping_file(&resolved, None, &original, BACKUP_SUFFIX, 0o600)
-                        .map_err(|_| Self::fail(&resolved, "cannot be restored"))?;
-                    spent.push(backup);
-                    return Ok(());
-                }
-                // An earlier build copied a file that already held the hook:
-                // the copy has nothing the file does not.
-                Ok(saved)
-                    if self.holds_ours(&saved)
-                        && permissions::without_empty(&self.without_ours(&saved, added))
-                            == normal =>
-                {
-                    spent.push(backup.clone());
-                }
-                _ => keep_file = true,
-            }
-        }
-        let linked = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-        if !keep_file && !linked && value.as_object().is_some_and(Map::is_empty) {
-            return match std::fs::remove_file(&resolved) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(_) => Err(Self::fail(&resolved, "cannot be removed")),
-            };
-        }
-        self.write(path, value)
     }
 
     /// This build's own On/Off choice for the hook.
@@ -796,13 +398,13 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
-    fn command(value: &Value) -> Vec<&str> {
+    fn command(value: &Value) -> Vec<String> {
         value["hooks"]["SessionStart"]
             .as_array()
             .into_iter()
             .flatten()
             .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-            .filter_map(|hook| hook["command"].as_str())
+            .filter_map(crate::relay::hook_owner::command_text)
             .collect()
     }
 
@@ -832,6 +434,123 @@ mod tests {
             },
         );
         table
+    }
+
+    const APP: &str = "/Applications/Claude.app/Contents/MacOS/Claude";
+    const APP_CLAUDE: &str = "/Users/me/Library/Application Support/Claude/claude-code/2.1.331/x/claude.app/Contents/MacOS/claude";
+
+    /// A chat in Claude's desktop app, as macOS runs it: the app (10)
+    /// starts `disclaimer` (20), which runs the app's own Claude Code (100)
+    /// as a `stream-json` pipe with no terminal; Claude runs the hook (200)
+    /// through a shell. `nested` adds a `claude -p` (300) the chat started
+    /// from its Bash tool (250), with its hook (400).
+    fn app_chat_processes(nested: bool) -> crate::relay::process::FakeProcesses {
+        use crate::relay::process::{FakeProcess, FakeProcesses};
+        let at = |parent: i32, executable: &str, arguments: &[&str]| FakeProcess {
+            parent,
+            uid: 501,
+            executable: Some(executable.into()),
+            arguments: arguments.iter().map(|arg| arg.to_string()).collect(),
+            ..FakeProcess::default()
+        };
+        let table = FakeProcesses::default();
+        table.insert(10, at(1, APP, &[APP]));
+        table.insert(
+            20,
+            at(
+                10,
+                "/Applications/Claude.app/Contents/Helpers/disclaimer",
+                &[],
+            ),
+        );
+        let chat = [
+            APP_CLAUDE,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+        ];
+        table.insert(100, at(20, APP_CLAUDE, &chat));
+        let hook = ["/bin/sh", "-c", "agent-relay claude-session-hook"];
+        table.insert(200, at(100, "/bin/sh", &hook));
+        if nested {
+            table.insert(250, at(100, "/bin/zsh", &["/bin/zsh", "-c", "claude -p x"]));
+            table.insert(300, at(250, APP_CLAUDE, &[APP_CLAUDE, "-p", "x"]));
+            table.insert(400, at(300, "/bin/sh", &hook));
+        }
+        table
+    }
+
+    fn app_session(
+        pid: i32,
+        entrypoint: &str,
+        kind: &str,
+    ) -> crate::relay::claude::TerminalSession {
+        crate::relay::claude::TerminalSession {
+            session_id: format!("7f2a4cab-5d9e-4e3a-9b8c-3c4d5e6f{pid:04}"),
+            pid,
+            socket_path: "/s".into(),
+            peer_protocol: 1,
+            proc_start: None,
+            cwd: Some("/Users/me/project".into()),
+            name: None,
+            status: None,
+            entrypoint: Some(entrypoint.into()),
+            kind: Some(kind.into()),
+            updated_at_ms: None,
+            registry: None,
+        }
+    }
+
+    fn sessions(
+        sessions: Vec<crate::relay::claude::TerminalSession>,
+    ) -> crate::relay::claude::Registry {
+        crate::relay::claude::Registry {
+            sessions,
+            unreadable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_claude_desktop_app_chat_is_asked_like_a_terminal_session() {
+        let table = app_chat_processes(false);
+        // Its command line alone reads as automation...
+        assert!(!has_person(&table, 200));
+        let claude = claude_ancestor(&table, 200).expect("the app's Claude Code");
+        assert_eq!(claude, 100);
+        // ...but its registry entry and the app above it make it a chat.
+        let chat = sessions(vec![app_session(100, "claude-desktop", "interactive")]);
+        assert!(is_hosted_chat(&table, claude, &chat, 501));
+        // Without its registry entry (or with another process's), it is
+        // not recognized: the hook stays quiet as before.
+        assert!(!is_hosted_chat(&table, claude, &sessions(Vec::new()), 501));
+        let other = sessions(vec![app_session(101, "claude-desktop", "interactive")]);
+        assert!(!is_hosted_chat(&table, claude, &other, 501));
+        // An entry that is not the app's interactive chat stays automation.
+        for (entrypoint, kind) in [("claude-desktop", "background"), ("sdk-cli", "interactive")] {
+            let entry = sessions(vec![app_session(100, entrypoint, kind)]);
+            assert!(
+                !is_hosted_chat(&table, claude, &entry, 501),
+                "{entrypoint} {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claude_run_a_desktop_app_chat_starts_stays_automation() {
+        let table = app_chat_processes(true);
+        assert_eq!(claude_ancestor(&table, 400), Some(300));
+        assert!(!has_person(&table, 400));
+        // The nested run inherits the chat's entrypoint, but the chat's own
+        // session sits between it and the app.
+        let both = sessions(vec![
+            app_session(100, "claude-desktop", "interactive"),
+            app_session(300, "claude-desktop", "interactive"),
+        ]);
+        assert!(!is_hosted_chat(&table, 300, &both, 501));
+        // The chat itself is still recognized.
+        assert!(is_hosted_chat(&table, 100, &both, 501));
     }
 
     #[test]
@@ -876,6 +595,26 @@ mod tests {
     }
 
     #[test]
+    fn npm_native_claude_is_found_by_its_executable() {
+        // `npm i -g @anthropic-ai/claude-code` runs the native binary from
+        // the package's `bin/claude.exe`, whatever its arguments say.
+        let table = processes(&["claude-code-session"], true);
+        let mut claude = table.process_record(100).unwrap();
+        claude.executable =
+            Some("/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe".into());
+        table.insert(100, claude.clone());
+        assert_eq!(claude_ancestor(&table, 200), Some(100));
+        assert!(has_person(&table, 200));
+        // A `claude.exe` elsewhere is not Claude Code outside Windows.
+        claude.executable = Some("/usr/local/bin/claude.exe".into());
+        table.insert(100, claude);
+        assert_eq!(
+            claude_ancestor(&table, 200),
+            if cfg!(windows) { Some(100) } else { None }
+        );
+    }
+
+    #[test]
     fn automatic_activation_tells_claude_it_joins_without_asking() {
         let body = br#"{"ok":true,"data":{"auto_activate":true,"allow_self_registration":true,"session":{"registered":false,"auto_activates":true}}}"#;
         assert_eq!(read_status(200, body), StatusRead::Joining);
@@ -886,6 +625,19 @@ mod tests {
             read_status(200, skipped),
             StatusRead::Registered { .. }
         ));
+        // Another build on this computer puts the chat on: its hook speaks,
+        // and this one is silent rather than promising a second identity.
+        let elsewhere = br#"{"ok":true,"data":{"auto_activate":true,"allow_self_registration":true,"session":{"registered":false,"auto_activates":false,"activated_elsewhere":true}}}"#;
+        assert_eq!(read_status(200, elsewhere), StatusRead::Elsewhere);
+        assert_eq!(
+            hook_output(
+                Some(StatusRead::Elsewhere),
+                Path::new("/run/user/1000/agent-relay/relay.sock"),
+                true,
+                None
+            ),
+            json!({})
+        );
         // Already on the relay: the identity reminder, whatever the setting.
         let on = br#"{"ok":true,"data":{"auto_activate":true,"session":{"registered":true,"name":"n","address":"n@m"}}}"#;
         assert!(matches!(read_status(200, on), StatusRead::OnRelay { .. }));
@@ -911,6 +663,31 @@ mod tests {
             hook_output(Some(StatusRead::Joining), socket, false, None),
             json!({})
         );
+    }
+
+    #[test]
+    fn joining_chats_get_conditional_owner_inbox_guidance() {
+        let socket = Path::new("/tmp/relay.sock");
+        for status in [
+            StatusRead::Joining,
+            open(false),
+            StatusRead::Registered {
+                on_relay: false,
+                self_registration: false,
+            },
+        ] {
+            let output = hook_output(Some(status), socket, true, None);
+            let context = output["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(context.contains("After this session joins Agent Relay"));
+            assert!(context.ends_with(hosted_mcp::OWNER_RULE_IF_AVAILABLE));
+            assert!(!context.contains(hosted_mcp::OWNER_RULE));
+            assert!(!output["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("ask_owner_question"));
+        }
     }
 
     #[test]
@@ -1030,7 +807,8 @@ mod tests {
                     name: "api".into(),
                     address: "api@mac-1".into(),
                     link_address: "api@mac-1".into(),
-                    mcp: access
+                    mcp: access,
+                    connect_joined: false,
                 }
             );
             // Nothing for the person to answer, so automated runs get it too.
@@ -1039,7 +817,15 @@ mod tests {
                 assert!(out.get("systemMessage").is_none());
                 assert_eq!(
                     out["hookSpecificOutput"]["additionalContext"],
-                    hosted_mcp::preamble("api", "api@mac-1", "api@mac-1", access, socket, None)
+                    hosted_mcp::preamble(
+                        "api",
+                        "api@mac-1",
+                        "api@mac-1",
+                        access,
+                        socket,
+                        None,
+                        false
+                    )
                 );
             }
         }
@@ -1171,6 +957,271 @@ mod tests {
         assert_eq!(std::fs::read(&primary).unwrap(), kept);
     }
 
+    /// Each PreToolUse hook as (matcher, one-line command, timeout), the
+    /// command read in either form (`hook_owner::command_text`).
+    fn question_commands(value: &Value) -> Vec<(String, String, u64)> {
+        value["hooks"]["PreToolUse"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|group| {
+                let matcher = group["matcher"].as_str().unwrap_or("").to_string();
+                group["hooks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |hook| {
+                        (
+                            matcher.clone(),
+                            crate::relay::hook_owner::command_text(hook).unwrap_or_default(),
+                            hook["timeout"].as_u64().unwrap_or(0),
+                        )
+                    })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mixed_windows_install_refreshes_both_old_hook_forms_to_one_shared_command() {
+        let root = tempfile::tempdir().unwrap();
+        login(root.path(), ".claude");
+        let hook_settings = |executable| {
+            ClaudeSessionHookSettings::new(
+                &ClaudeConfig {
+                    home: root.path().join(".claude"),
+                    executable: Some(root.path().join(executable)),
+                    app_sessions: None,
+                    dirs: ClaudeDirs::default(),
+                },
+                settings(root.path()).command,
+            )
+        };
+        let npm = hook_settings("npm/claude-2.1.138.exe");
+        let winget = hook_settings("winget/claude-2.1.332.exe");
+        let mut value = json!({"hooks": {}});
+        for event in Event::ALL {
+            let shell = npm.entry_in(event, false);
+            let mut exec = shell.clone();
+            exec["hooks"][0]["command"] = json!("/Apps/Agent Relay.app/probe");
+            exec["hooks"][0]["args"] = json!([event.subcommand()]);
+            value["hooks"][event.key()] = json!([shell, exec]);
+        }
+        let path = root.path().join(".claude/settings.json");
+        npm.install_into(&path, value.as_object_mut().unwrap(), true)
+            .unwrap();
+        let shared = value.clone();
+        winget
+            .install_into(&path, value.as_object_mut().unwrap(), true)
+            .unwrap();
+        assert_eq!(value, shared);
+        for event in Event::ALL {
+            let groups = shared["hooks"][event.key()].as_array().unwrap();
+            assert_eq!(groups.len(), 1);
+            let hook = &groups[0]["hooks"][0];
+            assert!(hook.get("args").is_none());
+            assert!(hook["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("powershell.exe "));
+            assert_eq!(
+                winget.our_commands(groups, event),
+                npm.our_commands(groups, event)
+            );
+            assert_eq!(winget.our_commands(groups, event).len(), 1);
+        }
+        winget.remove_from(value.as_object_mut().unwrap());
+        assert_eq!(value, json!({}));
+    }
+
+    #[test]
+    fn exec_form_hooks_preserve_other_programs_arguments_on_refresh_and_off() {
+        let root = tempfile::tempdir().unwrap();
+        let user_hook = json!({"hooks": [{
+            "type": "command",
+            "command": "python.exe",
+            "args": ["audit.py", "--label", "review claude-session-hook --dev"],
+        }]});
+        let mut settings = settings(root.path());
+        settings.command.push_str(" --dev");
+        let mut value = json!({"hooks": {"SessionStart": [user_hook.clone()]}});
+        let path = root.path().join("settings.json");
+        settings
+            .install_into(&path, value.as_object_mut().unwrap(), false)
+            .unwrap();
+        assert_eq!(
+            value["hooks"]["SessionStart"][1],
+            settings.entry_in(Event::Start, false)
+        );
+        settings
+            .install_into(&path, value.as_object_mut().unwrap(), true)
+            .unwrap();
+        assert_eq!(
+            value["hooks"]["SessionStart"],
+            json!([user_hook, settings.entry_in(Event::Start, true)])
+        );
+        settings.remove_from(value.as_object_mut().unwrap());
+        assert_eq!(value, json!({"hooks": {"SessionStart": [user_hook]}}));
+    }
+
+    // Review on question escalation (finding 4b): the Claude path needs a
+    // PreToolUse hook for AskUserQuestion, installed with the SessionStart
+    // hook, with the same build marker, and removed with it, leaving the
+    // person's own PreToolUse hooks alone.
+    #[test]
+    fn start_question_and_stop_hooks_coexist_and_preserve_the_persons_hooks() {
+        let root = tempfile::tempdir().unwrap();
+        login(root.path(), ".claude");
+        let primary = root.path().join(".claude/settings.json");
+        let own = json!({"hooks":[{"type":"command","command":"my-stop-hook"}]});
+        std::fs::write(
+            &primary,
+            serde_json::to_vec(&json!({"hooks":{"Stop":[own.clone()]}})).unwrap(),
+        )
+        .unwrap();
+        let settings = settings(root.path());
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+        let installed = read(&primary);
+        assert_eq!(installed["hooks"]["Stop"][0], own);
+        for event in Event::ALL {
+            assert_eq!(
+                settings
+                    .our_commands(installed["hooks"][event.key()].as_array().unwrap(), event)
+                    .len(),
+                1
+            );
+        }
+        assert_eq!(installed["hooks"]["Stop"][1]["hooks"][0]["timeout"], 5);
+        let before = std::fs::read(&primary).unwrap();
+        settings.refresh();
+        assert_eq!(std::fs::read(&primary).unwrap(), before);
+        assert_eq!(settings.set(SETTING, &json!(false)), Some(Ok(())));
+        let removed = read(&primary);
+        assert_eq!(removed["hooks"]["Stop"], json!([own]));
+        assert!(removed["hooks"]["PreToolUse"].is_null());
+    }
+
+    #[test]
+    fn the_question_hook_comes_and_goes_with_the_session_hook() {
+        let root = tempfile::tempdir().unwrap();
+        login(root.path(), ".claude");
+        let primary = root.path().join(".claude/settings.json");
+        let own = json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "lint"}]});
+        std::fs::write(
+            &primary,
+            serde_json::to_vec(&json!({"hooks": {"PreToolUse": [own.clone()]}})).unwrap(),
+        )
+        .unwrap();
+        let settings = settings(root.path());
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+        let installed = read(&primary);
+        assert_eq!(installed["hooks"]["PreToolUse"][0], own, "{installed}");
+        assert_eq!(
+            question_commands(&installed),
+            vec![
+                ("Bash".to_string(), "lint".to_string(), 0),
+                (
+                    "AskUserQuestion".to_string(),
+                    "'/Apps/Agent Relay.app/probe' claude-question-hook".to_string(),
+                    QUESTION_HOOK_TIMEOUT.as_secs()
+                )
+            ],
+            "{installed}"
+        );
+        assert!(
+            QUESTION_HOOK_TIMEOUT > crate::relay::question::ROUTE_LIMIT,
+            "Claude waits for the hook longer than the route takes"
+        );
+        let bytes = std::fs::read(&primary).unwrap();
+        assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+        assert_eq!(std::fs::read(&primary).unwrap(), bytes, "idempotent");
+
+        // A question hook taken out alone is put back at refresh.
+        let mut value = read(&primary);
+        value["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        std::fs::write(&primary, serde_json::to_vec(&value).unwrap()).unwrap();
+        settings.refresh();
+        assert_eq!(question_commands(&read(&primary)).len(), 2);
+
+        assert_eq!(settings.set(SETTING, &json!(false)), Some(Ok(())));
+        let removed = read(&primary);
+        assert_eq!(
+            removed,
+            json!({"hooks": {"PreToolUse": [own]}}),
+            "{removed}"
+        );
+    }
+
+    #[test]
+    fn each_build_has_its_own_question_hook() {
+        for (build, socket) in [
+            (Build::Development, ""),
+            (Build::Profile("acme".into()), "/run/acme/relay.sock"),
+        ] {
+            let hooks = ClaudeSessionHookSettings::new(
+                &ClaudeConfig {
+                    home: PathBuf::from("/nowhere/.claude"),
+                    executable: None,
+                    app_sessions: None,
+                    dirs: ClaudeDirs::default(),
+                },
+                ClaudeSessionHookSettings::command_for_build(
+                    Path::new("/p/probe"),
+                    &build,
+                    Path::new(socket),
+                ),
+            );
+            let expected = crate::relay::hook_owner::command(
+                "/p/probe",
+                QUESTION_SUBCOMMAND,
+                &build,
+                Path::new(socket),
+            );
+            assert_eq!(hooks.question_command(), expected);
+            let entry = json!({"command": expected});
+            assert!(hooks.owned_command(&entry, Event::Question).is_some());
+            assert!(hooks.owned_command(&entry, Event::Start).is_none());
+            let production = json!({"command": "/p/probe claude-question-hook"});
+            assert!(hooks.owned_command(&production, Event::Question).is_none());
+        }
+    }
+
+    #[test]
+    fn a_question_hook_answer_refuses_the_dialog_only_when_escalated() {
+        let sent = json!({"ok": true, "data": {"escalated": true, "ref": "q1",
+            "inbox": "triage", "reason": "Sent to @triage as q1."}});
+        let out = question_hook_output(200, sent.to_string().as_bytes());
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(
+            out["hookSpecificOutput"]["permissionDecisionReason"],
+            "Sent to @triage as q1."
+        );
+        for (status, body) in [
+            (
+                200,
+                json!({"ok": true, "data": {"escalated": false}}).to_string(),
+            ),
+            (
+                200,
+                json!({"ok": true, "data": {"escalated": false, "reason": "late"}}).to_string(),
+            ),
+            (
+                404,
+                json!({"ok": false, "data": {"escalated": true, "reason": "x"}}).to_string(),
+            ),
+            (200, "not json".into()),
+        ] {
+            assert_eq!(
+                question_hook_output(status, body.as_bytes()),
+                json!({}),
+                "{body}"
+            );
+        }
+    }
+
     #[test]
     fn an_older_copy_is_replaced_and_the_other_build_is_left() {
         let root = tempfile::tempdir().unwrap();
@@ -1198,9 +1249,10 @@ mod tests {
         assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
         let installed = read(&root.path().join(".claude/settings.json"));
         let commands = command(&installed);
-        assert!(commands.contains(&"echo theirs"), "{commands:?}");
-        assert!(commands.contains(&dev.as_str()), "{commands:?}");
-        assert!(!commands.contains(&earlier.as_str()), "{commands:?}");
+        let has = |wanted: &str| commands.iter().any(|command| command == wanted);
+        assert!(has("echo theirs"), "{commands:?}");
+        assert!(has(&dev), "{commands:?}");
+        assert!(!has(&earlier), "{commands:?}");
         assert_eq!(
             commands
                 .iter()

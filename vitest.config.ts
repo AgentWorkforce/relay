@@ -18,6 +18,7 @@ const workspacePackages = [
   'core-bridge',
   'events',
   'events-shim',
+  'spawn-placement',
   'gateway',
   'github-primitive',
   'hooks',
@@ -60,17 +61,16 @@ export default defineConfig({
     environment: 'node',
     setupFiles: [path.resolve(__dirname, './vitest.setup.ts')],
     include: [
-      '.agentworkforce/agents/**/*.test.ts',
       'tests/fixtures/**/*.test.ts',
       'packages/**/src/**/*.test.ts',
       'packages/**/src/**/*.test.tsx',
+      'packages/**/src/**/*.test.mts',
       'packages/**/tests/**/*.test.ts',
     ],
     exclude: [
       '**/node_modules/**',
       '**/dist/**',
       'packages/sdk-swift/.build/**',
-      'packages/sdk/**', // Uses Node.js test runner, not vitest
       ...(hasNodeSqlite ? [] : ['packages/chief-execution-bridge/**']),
     ],
     coverage: {
@@ -82,7 +82,9 @@ export default defineConfig({
         '**/*.test.tsx',
         '**/dist/**',
         'packages/sdk-swift/.build/**',
-        'packages/sdk/**', // SDK uses the Node.js test runner
+        // SDK tests now run in the root suite. Keep them out of coverage until
+        // the global thresholds are remeasured with those files included.
+        'packages/sdk/**',
         // Transitively loaded via barrel re-exports but not exercised by the
         // root test suite. Previously these resolved to dist/*.js and were
         // excluded via **/dist/**; the src alias migration started reporting

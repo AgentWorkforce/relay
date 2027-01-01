@@ -1,0 +1,10 @@
+{
+  "number": 2602,
+  "title": "test(relay-node): fix flaky native spawner input test",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-31T01:32:36Z",
+  "mergeCommit": "95851d36e04456bea576af8672ab1609beb22604",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": false
+}

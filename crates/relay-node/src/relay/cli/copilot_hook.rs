@@ -1,5 +1,6 @@
-use super::{session_hook_socket, socket_response};
+use super::socket_response;
 use crate::relay::copilot::{stop_wait, CopilotConfig};
+use crate::relay::outbound::Build;
 use anyhow::Result;
 use serde::{
     de::{DeserializeOwned, IgnoredAny},
@@ -17,35 +18,39 @@ pub fn copilot_hook(development: bool, event: &str) -> Result<()> {
         std::io::stdout().write_all(b"{}\n")?;
         return Ok(());
     };
+    let Some(target) = crate::relay::session_socket::provider_hook_target(development) else {
+        return Ok(());
+    };
+    let Some(socket) = target.socket.as_deref() else {
+        // Neither the build's pointer nor its default socket: it is not
+        // running. Say so once a chat, not on every tool call.
+        if let ("start", Build::Profile(id)) = (event, &target.build) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[Agent Relay] The Agent Relay app for this Copilot setup is not running, so this chat is not connected to Agent Relay. Open the app to connect this chat. (Build: {id})"
+            );
+        }
+        return Ok(());
+    };
     if value["relayEvent"] == "stop" && value["stopReason"] == "end_turn" {
-        let stamp = super::paths::home().ok().and_then(|home| {
-            let config = CopilotConfig::from_env(&|key| std::env::var(key).ok(), &home);
+        let stamp = (|| {
+            let config = CopilotConfig::from_env(&|key| target.env(key), &target.home);
             let sid = value["sessionId"].as_str()?;
             match value["timestamp"].as_u64() {
                 Some(timestamp) => stop_wait::started_snapshot(&config, sid, timestamp),
                 None => stop_wait::snapshot(&config, sid),
             }
-        });
+        })();
         if let Some(stamp) = stamp {
             value["relayJournal"] = stamp;
         }
     }
     let input = serde_json::to_vec(&value)?;
-    let Some(socket) = session_hook_socket(
-        None,
-        &if development {
-            crate::relay::outbound::Build::Development
-        } else {
-            crate::relay::outbound::Build::Production
-        },
-    ) else {
-        return Ok(());
-    };
     let wait = waits(&value);
     let until = std::time::Instant::now() + Duration::from_secs(if wait { 3540 } else { 0 });
     loop {
         let response = socket_response(
-            &socket,
+            socket,
             "POST",
             "/copilot/hook",
             &input,
@@ -102,7 +107,13 @@ struct Hook<A> {
     stop_reason: Option<String>,
     tool_name: Option<String>,
     tool_args: Option<A>,
+    tool_calls: Option<Vec<ToolCall<A>>>,
     timestamp: Option<u64>,
+}
+#[derive(Deserialize)]
+struct ToolCall<A> {
+    name: String,
+    args: A,
 }
 impl<A> Hook<A> {
     fn fields(&self) -> serde_json::Map<String, Value> {
@@ -137,28 +148,43 @@ fn read_hook<A: DeserializeOwned>(reader: impl Read) -> Option<Hook<A>> {
 fn input(reader: impl Read, event: &str) -> Option<Value> {
     let mut fields = if event == "before" {
         let hook = read_hook::<Value>(reader)?;
-        let raw_name = hook.tool_name.as_deref()?;
+        let (raw_name, raw_args) = match (
+            hook.tool_name.as_deref(),
+            hook.tool_args.as_ref(),
+            hook.tool_calls.as_deref(),
+        ) {
+            (Some(name), Some(args), None) => (name, args),
+            (None, None, Some([call])) => (call.name.as_str(), &call.args),
+            _ => return None,
+        };
+        // Copilot's own question tool goes to question escalation; its
+        // arguments may come as a JSON string.
+        let question = raw_name == crate::relay::copilot::QUESTION_TOOL;
         // New Copilot installations use an unambiguous managed server ID.
         // Forward legacy names too; Desktop decides which calls it can sign.
-        let name = raw_name
-            .strip_prefix("agentrelay-")
-            .or_else(|| raw_name.strip_prefix("agent-relay-"))?;
-        if name.is_empty() {
-            return None;
+        if !question {
+            let name = raw_name
+                .strip_prefix("agentrelay-")
+                .or_else(|| raw_name.strip_prefix("agent-relay-"))?;
+            if name.is_empty() {
+                return None;
+            }
         }
-        let args = hook.tool_args.as_ref().filter(|v| v.is_object())?;
+        let parsed = raw_args
+            .as_str()
+            .filter(|_| question)
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        let args = parsed
+            .as_ref()
+            .or(Some(raw_args))
+            .filter(|v| v.is_object())?;
         if serde_json::to_vec(args).ok()?.len() > 32 * 1024 {
             return None;
         }
         let mut fields = hook.fields();
         fields.insert(
             "toolName".into(),
-            json!(hook
-                .tool_name
-                .as_deref()?
-                .chars()
-                .take(256)
-                .collect::<String>()),
+            json!(raw_name.chars().take(256).collect::<String>()),
         );
         fields.insert("toolArgs".into(), args.clone());
         fields
@@ -195,6 +221,79 @@ mod tests {
             assert_eq!(value["relayEvent"], "before");
         }
     }
+    #[test]
+    fn before_forwards_current_desktop_single_tool_call_shape() {
+        let payload = json!({
+            "sessionId":"native-id",
+            "cwd":"/fixture",
+            "toolCalls":[{"id":"call-1","name":"agentrelay-list_relay_agents","args":{"status":"all"}}]
+        });
+        let value = input(serde_json::to_vec(&payload).unwrap().as_slice(), "before").unwrap();
+        assert_eq!(value["toolName"], "agentrelay-list_relay_agents");
+        assert_eq!(value["toolArgs"], json!({"status":"all"}));
+        assert_eq!(value["sessionId"], "native-id");
+        for bad in [
+            json!([]),
+            json!([{"name":"agentrelay-list_relay_agents","args":{}},
+                {"name":"agentrelay-send_relay_message","args":{}}]),
+            json!([{"name":"agentrelay-list_relay_agents","args":"{}"}]),
+        ] {
+            let mut invalid = payload.clone();
+            invalid["toolCalls"] = bad;
+            assert!(input(serde_json::to_vec(&invalid).unwrap().as_slice(), "before").is_none());
+        }
+        let mut mixed = payload;
+        mixed["toolName"] = json!("agentrelay-list_relay_agents");
+        mixed["toolArgs"] = json!({"status":"all"});
+        assert!(input(serde_json::to_vec(&mixed).unwrap().as_slice(), "before").is_none());
+    }
+    /// Copilot's `ask_user` is forwarded for question escalation, its
+    /// arguments as an object or a JSON string; anything else is not.
+    #[test]
+    fn before_forwards_ask_user_with_object_or_string_arguments() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../fixtures/questions/copilot-1.0.94-pre-tool-use-ask-user.json"
+        ))
+        .unwrap();
+        let payload = fixture["input"].clone();
+        let value = input(serde_json::to_vec(&payload).unwrap().as_slice(), "before").unwrap();
+        assert_eq!(value["toolName"], "ask_user");
+        assert_eq!(value["toolArgs"], payload["toolArgs"]);
+        let mut stringly = payload.clone();
+        stringly["toolArgs"] = json!(payload["toolArgs"].to_string());
+        let value = input(serde_json::to_vec(&stringly).unwrap().as_slice(), "before").unwrap();
+        assert_eq!(value["toolArgs"], payload["toolArgs"]);
+        for args in [json!("not json"), json!("[1,2]"), json!(3)] {
+            let mut bad = payload.clone();
+            bad["toolArgs"] = args.clone();
+            assert!(
+                input(serde_json::to_vec(&bad).unwrap().as_slice(), "before").is_none(),
+                "{args}"
+            );
+        }
+        // A string is only parsed for ask_user: a relay tool's must be an object.
+        let mut relay = payload.clone();
+        relay["toolName"] = json!("agentrelay-send_relay_message");
+        relay["toolArgs"] = json!("{}");
+        assert!(input(serde_json::to_vec(&relay).unwrap().as_slice(), "before").is_none());
+    }
+
+    /// The Copilot CLI 1.0.112's own `preToolUse` input for `ask_user` (its
+    /// `elicitation` form, captured live) is forwarded whole.
+    #[test]
+    fn before_forwards_the_cli_form_ask_user() {
+        for fixture in [
+            include_str!("../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user.json"),
+            include_str!("../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user-form.json"),
+        ] {
+            let payload = serde_json::from_str::<Value>(fixture).unwrap()["input"].clone();
+            let value = input(serde_json::to_vec(&payload).unwrap().as_slice(), "before").unwrap();
+            assert_eq!(value["toolName"], "ask_user");
+            assert_eq!(value["toolArgs"], payload["toolArgs"]);
+            assert_eq!(value["sessionId"], payload["sessionId"]);
+        }
+    }
+
     #[test]
     fn before_rejects_empty_and_unrelated_names_without_creating_a_call() {
         for name in [

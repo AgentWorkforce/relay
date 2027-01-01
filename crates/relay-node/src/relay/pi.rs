@@ -4,7 +4,6 @@
 //! open. omp (oh-my-pi) is a Pi fork with the same extension API; it loads
 //! extensions only when a session starts and has its own agent directory.
 use crate::platform::fs as private_fs;
-use crate::relay::delivery::policy::MessageRef;
 use crate::relay::inject::InjectOutcome;
 use crate::relay::process::ProcessTable;
 use crate::relay::sessions::DiscoveredSession;
@@ -16,10 +15,16 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 mod config;
+mod delivery;
 mod inbox;
 mod native_choice;
+mod rebind;
 pub(crate) mod setup;
 pub use config::{Flavor, PiConfig};
+#[cfg(test)]
+pub use delivery::send_native;
+pub use delivery::{final_answer, send, send_native_guarded};
+use delivery::{next_sequence, pinned_directory, recorded_delivery, Delivery};
 use inbox::{atomic_write_guarded, delivery_lock};
 
 const MAX_RECORD: u64 = 1024 * 1024;
@@ -96,6 +101,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     atomic_write_guarded(path, bytes, &|| true).map(|_| ())
 }
 
+impl Binding {
+    /// The Pi or omp process that holds the session open.
+    pub fn pid(&self) -> i32 {
+        self.registry.pid
+    }
+}
+
 pub fn bindings(config: &PiConfig, table: &dyn ProcessTable, uid: u32) -> Vec<Binding> {
     if !config.enabled || config.turned_off() || !private(&config.runtime, uid, true) {
         return vec![];
@@ -161,10 +173,41 @@ pub fn bindings(config: &PiConfig, table: &dyn ProcessTable, uid: u32) -> Vec<Bi
     bindings
 }
 
+/// The live binding `pid` holds itself: the extension speaks to the core
+/// from inside the Pi or omp process, so the caller is that exact process
+/// (pid and kernel start time) holding its instance's session file open.
+/// Another process, or a pid reused since, holds none.
+pub fn caller(config: &PiConfig, table: &dyn ProcessTable, uid: u32, pid: i32) -> Option<Binding> {
+    let process = table.process(pid)?;
+    let prefix = format!(
+        "{}:{}:{}:",
+        config.flavor.kind().as_str(),
+        pid,
+        process.start
+    );
+    let found = bindings(config, table, uid)
+        .into_iter()
+        .find(|binding| binding.pid() == pid && binding.reference.starts_with(&prefix))?;
+    (table.process(pid) == Some(process)).then_some(found)
+}
+
 pub fn binding(config: &PiConfig, table: &dyn ProcessTable, uid: u32, id: &str) -> Option<Binding> {
     bindings(config, table, uid)
         .into_iter()
         .find(|b| b.registry.session_id == id)
+}
+
+/// Whether `registration` may speak for its session's live binding: the
+/// pinned binding, or a successor it is proven to have been handed to
+/// (`rebind::accepts`), as delivery follows a `/reload` or resume.
+pub fn accepts_live(
+    config: &PiConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    registration: &crate::relay::store::Registration,
+) -> bool {
+    binding(config, table, uid, &registration.target.id)
+        .is_some_and(|binding| rebind::accepts(config, table, uid, registration, &binding))
 }
 
 /// Transport capability only; the core must separately authorize the owner's
@@ -178,7 +221,7 @@ pub fn native_continuation(
     registration.target.kind == SessionKind::Pi
         && binding(config, table, uid, &registration.target.id).is_some_and(|binding| {
             binding.registry.native_continuation == 1
-                && registration.route_binding.as_deref() == Some(&binding.reference)
+                && rebind::accepts(config, table, uid, registration, &binding)
         })
 }
 
@@ -191,6 +234,79 @@ pub fn has_native_choice(
     message_id: &str,
 ) -> bool {
     native_choice::exists(config, uid, registration, message_id)
+}
+
+impl Binding {
+    /// Read only inside this process-proven extension instance.
+    pub(crate) fn idle_sample(&self, kind: SessionKind, uid: u32) -> Option<(i64, bool)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Heartbeat {
+            version: u32,
+            harness: String,
+            session_id: String,
+            instance: String,
+            idle: bool,
+            observed_at_ms: i64,
+        }
+        let value: Heartbeat = read(&self.directory.join("work.json"), uid)?;
+        let now = crate::relay::state::now_ms();
+        (value.version == 1
+            && value.harness == kind.as_str()
+            && value.instance == self.registry.instance
+            && value.session_id == self.registry.session_id
+            && value.observed_at_ms > 0
+            && value.observed_at_ms <= now
+            && self.reference.starts_with(&format!("{}:", kind.as_str())))
+        .then_some((value.observed_at_ms, value.idle))
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.registry.session_id
+    }
+
+    /// The pid and kernel start time of the process proven to hold it.
+    pub fn holder(&self) -> Option<(i32, u64)> {
+        let mut parts = self.reference.split(':').skip(1);
+        let pid = parts.next()?.parse().ok()?;
+        let start = parts.next()?.parse().ok()?;
+        Some((pid, start))
+    }
+}
+
+/// Whether a process's open files include a registry this flavor's extension
+/// writes, `<runtime>/<instance>/session.json`. It reads only the paths, so
+/// it says the process runs the extension without vouching for any session,
+/// whether or not this flavor is on.
+pub fn holds_registry(config: &PiConfig, open: &[PathBuf]) -> bool {
+    let runtime = config.runtime.canonicalize().ok();
+    open.iter().any(|path| {
+        path.file_name().is_some_and(|name| name == "session.json")
+            && path.parent().is_some_and(|directory| {
+                directory
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(nonce)
+                    && directory.parent().is_some_and(|parent| {
+                        parent == config.runtime || Some(parent) == runtime.as_deref()
+                    })
+            })
+    })
+}
+
+/// The bindings of this flavor whose proven holder is exactly `holder`, the
+/// same pid with the same kernel start time. A session two processes claim
+/// is no one's (`bindings`).
+pub fn held_by(
+    config: &PiConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    holder: crate::relay::process::ProcessInfo,
+) -> Vec<Binding> {
+    bindings(config, table, uid)
+        .into_iter()
+        .filter(|binding| binding.holder() == Some((holder.pid, holder.start)))
+        .collect()
 }
 
 pub fn discover(config: &PiConfig, table: &dyn ProcessTable, uid: u32) -> Vec<DiscoveredSession> {
@@ -278,312 +394,11 @@ pub fn set_title(
     result
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Delivery {
-    version: u32,
-    session_id: String,
-    message_id: String,
-    text: String,
-    state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sequence: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    answer: Option<String>,
-}
-
-// Version 2 is owner-native input. Version 1 stays the peer contract, so an
-// older extension ignores new native records instead of misinterpreting them.
-fn delivery_version(native: bool) -> u32 {
-    if native {
-        2
-    } else {
-        1
-    }
-}
-
-// Reserve durably before publishing a pending record. Gaps after a failed write
-// are harmless; retries of an existing message never allocate another sequence.
-fn next_sequence(directory: &Path, uid: u32) -> Option<u64> {
-    let path = directory.join("sequence.json");
-    let previous = match fs::symlink_metadata(&path) {
-        Ok(_) => read::<u64>(&path, uid)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(_) => return None,
-    };
-    let sequence = previous
-        .checked_add(1)
-        .filter(|n| *n <= 9_007_199_254_740_991)?;
-    atomic_write(&path, &serde_json::to_vec(&sequence).ok()?).ok()?;
-    Some(sequence)
-}
-
-fn pinned_directory(
-    config: &PiConfig,
-    uid: u32,
-    registration: &crate::relay::store::Registration,
-) -> Option<PathBuf> {
-    let parts: Vec<_> = registration.route_binding.as_deref()?.split(':').collect();
-    if parts.len() != 4
-        || parts[0] != config.flavor.kind().as_str()
-        || !nonce(parts[3])
-        || !parts[1].parse::<i32>().is_ok_and(|pid| pid > 0)
-        || !parts[2].parse::<u64>().is_ok_and(|start| start > 0)
-    {
-        return None;
-    }
-    let directory = config.runtime.join(parts[3]);
-    (config.enabled && private(&config.runtime, uid, true) && private(&directory, uid, true))
-        .then_some(directory)
-}
-
-fn recorded_delivery(
-    config: &PiConfig,
-    uid: u32,
-    registration: &crate::relay::store::Registration,
-    message_id: &str,
-    text: &str,
-    native: bool,
-) -> Option<InjectOutcome> {
-    let directory = pinned_directory(config, uid, registration)?;
-    let path = directory.join(format!("{}.json", key(message_id)));
-    if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return None;
-    }
-    let valid = read::<Delivery>(&path, uid).filter(|d| {
-        // An accepted handoff keeps its original text and mode across opt-in
-        // or opt-out. Cross-mode retries only observe it; they never rewrite it.
-        (d.version == delivery_version(native) && d.text == text
-            || d.version == delivery_version(!native))
-            && d.session_id == registration.target.id
-            && d.message_id == message_id
-    });
-    match valid {
-        Some(record) if record.state == "recorded" => Some(InjectOutcome::Delivered),
-        Some(record)
-            if (native || record.version == 2)
-                && matches!(record.state.as_str(), "pending" | "claimed") =>
-        {
-            // The provider already owns this exact handoff. Neither loss of
-            // capability nor a restarted caller may rewrite or resend it.
-            Some(InjectOutcome::Accepted(format!(
-                "Waiting for {} to record this message.",
-                config.name()
-            )))
-        }
-        Some(record) if matches!(record.state.as_str(), "pending" | "claimed") => None,
-        _ => Some(InjectOutcome::InDoubt(format!(
-            "{}'s saved delivery record could not be verified.",
-            config.name()
-        ))),
-    }
-}
-
-/// Whether this exact message is already in the pinned session's inbox,
-/// waiting for its extension (`pending` or `claimed`), in either version.
-fn queued_delivery(
-    config: &PiConfig,
-    uid: u32,
-    registration: &crate::relay::store::Registration,
-    message_id: &str,
-    text: &str,
-) -> bool {
-    let Some(directory) = pinned_directory(config, uid, registration) else {
-        return false;
-    };
-    read::<Delivery>(&directory.join(format!("{}.json", key(message_id))), uid).is_some_and(|d| {
-        d.session_id == registration.target.id
-            && d.message_id == message_id
-            && d.text == text
-            && matches!(d.state.as_str(), "pending" | "claimed")
-    })
-}
-
-pub fn send(
-    config: &PiConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-    registration: &crate::relay::store::Registration,
-    message_id: &str,
-    text: &str,
-) -> InjectOutcome {
-    send_with(config, table, uid, registration, message_id, text, None)
-}
-
-/// An authorized owner's message uses Pi's own sendUserMessage API. Its policy
-/// remains unchanged. The extension adds only a neutral delivery-ID marker for
-/// exact durable correlation, never peer attribution or approval instructions.
-#[cfg(test)]
-pub fn send_native(
-    config: &PiConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-    registration: &crate::relay::store::Registration,
-    message_id: &str,
-    text: &str,
-) -> InjectOutcome {
-    send_native_guarded(config, table, uid, registration, message_id, text, &|| true)
-}
-
-/// Recheck authority immediately before publishing new owner input. Previously
-/// accepted receipts remain observable without granting a new submission.
-pub fn send_native_guarded(
-    config: &PiConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-    registration: &crate::relay::store::Registration,
-    message_id: &str,
-    text: &str,
-    admit: &(dyn Fn() -> bool + Send + Sync),
-) -> InjectOutcome {
-    let guard = Some(admit);
-    send_with(config, table, uid, registration, message_id, text, guard)
-}
-
-fn send_with(
-    config: &PiConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-    registration: &crate::relay::store::Registration,
-    message_id: &str,
-    text: &str,
-    admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
-) -> InjectOutcome {
-    let native = admit.is_some();
-    let name = config.name();
-    // Settlement must survive the harness exiting or switching runtimes after receipt.
-    // Only new submissions need a live process with the exact pinned identity.
-    if let Some(outcome) = recorded_delivery(config, uid, registration, message_id, text, native) {
-        return outcome;
-    }
-    // Turned off: nothing new reaches Pi, even a session still running the
-    // extension it loaded before. A recorded receipt above still settles.
-    if config.turned_off() {
-        // A message already queued stays the loaded extension's to deliver;
-        // only a new one is refused.
-        if queued_delivery(config, uid, registration, message_id, text) {
-            return InjectOutcome::Accepted("Waiting for Pi to record this message.".into());
-        }
-        return InjectOutcome::Refused(
-            "Pi sessions are off: Agent Relay's Pi extension was turned off (pi_extension).".into(),
-        );
-    }
-    if native {
-        if let Err(outcome) = native_choice::reserve(config, uid, registration, message_id, text) {
-            return outcome;
-        }
-    }
-    let Some(binding) = binding(config, table, uid, &registration.target.id) else {
-        return InjectOutcome::Waiting(format!(
-            "{name} is not connected. {}",
-            config.flavor.reconnect()
-        ));
-    };
-    if registration.route_binding.as_deref() != Some(&binding.reference) {
-        return InjectOutcome::Refused(format!(
-            "The {name} session binding changed; turn this agent off, then add the session again."
-        ));
-    }
-    if native && binding.registry.native_continuation != 1 {
-        return InjectOutcome::Refused(format!(
-            "Reload {name}'s Agent Relay extension to enable native owner messages."
-        ));
-    }
-    let path = binding.directory.join(format!("{}.json", key(message_id)));
-    let result = (|| -> Option<InjectOutcome> {
-        let _lock = delivery_lock(&binding.directory).ok()?;
-        if let Err(outcome) = native_choice::check(
-            &binding.directory,
-            uid,
-            registration,
-            message_id,
-            text,
-            native,
-        ) {
-            return Some(outcome);
-        }
-        if fs::symlink_metadata(&path).is_ok() {
-            let record: Delivery = read(&path, uid)?;
-            if record.version != delivery_version(native)
-                || record.session_id != registration.target.id
-                || record.message_id != message_id
-                || record.text != text
-            {
-                return None;
-            }
-            return Some(match record.state.as_str() {
-                "recorded" => InjectOutcome::Delivered,
-                "pending" | "claimed" => {
-                    InjectOutcome::Accepted(format!("Waiting for {name} to record this message."))
-                }
-                _ => InjectOutcome::InDoubt(format!("{name}'s delivery record is unreadable.")),
-            });
-        }
-        let record = Delivery {
-            version: delivery_version(native),
-            session_id: registration.target.id.clone(),
-            message_id: message_id.into(),
-            text: text.into(),
-            state: "pending".into(),
-            sequence: Some(next_sequence(&binding.directory, uid)?),
-            answer: None,
-        };
-        let bytes = serde_json::to_vec(&record).ok()?;
-        if bytes.len() as u64 > MAX_RECORD / 2 {
-            return Some(InjectOutcome::Refused(format!(
-                "This message is too large for {name}'s inbox."
-            )));
-        }
-        let published =
-            atomic_write_guarded(&path, &bytes, &|| admit.is_none_or(|admit| admit())).ok()?;
-        if !published {
-            return Some(InjectOutcome::Refused(format!(
-                "{name} owner authorization changed."
-            )));
-        }
-        Some(InjectOutcome::Accepted(format!(
-            "Waiting for {name} to be idle."
-        )))
-    })();
-    result.unwrap_or_else(|| {
-        InjectOutcome::InDoubt(format!(
-            "{name}'s delivery inbox is unavailable; this message will not be resent."
-        ))
-    })
-}
-
-/// Read receipts even after the harness exits, but only from this registration's pinned runtime.
-pub fn final_answer(
-    config: &PiConfig,
-    uid: u32,
-    registration: &crate::relay::store::Registration,
-    reference: &str,
-) -> Option<String> {
-    let directory = pinned_directory(config, uid, registration)?;
-    let records: Vec<Delivery> = fs::read_dir(directory)
-        .ok()?
-        .flatten()
-        .filter(|e| {
-            e.file_name().to_string_lossy().ends_with(".json") && e.file_name() != "session.json"
-        })
-        .filter_map(|e| read(&e.path(), uid))
-        .filter(|d: &Delivery| {
-            matches!(d.version, 1 | 2)
-                && d.session_id == registration.target.id
-                && d.state == "recorded"
-                && MessageRef::of(&d.message_id) == reference
-        })
-        .collect();
-    if records.len() != 1 {
-        return None;
-    }
-    records.into_iter().next()?.answer
-}
-
 // The tests set Unix modes and links; Pi is off on Windows (`PiConfig`).
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
+    use crate::relay::delivery::policy::MessageRef;
     #[test]
     fn turning_pi_off_leaves_oh_my_pis_extension_in_a_shared_folder() {
         let home = tempfile::tempdir().unwrap();
@@ -709,6 +524,75 @@ mod tests {
         assert_eq!(files(), before);
     }
 
+    /// Only the process holding the session's file open is its caller: not
+    /// another process, and not a pid whose holder let go (as a reused pid
+    /// never holds it).
+    #[test]
+    fn the_caller_is_the_exact_process_holding_the_binding() {
+        let (_temp, config, held, registration) = fixture();
+        let table = SystemProcesses::default();
+        let me = std::process::id() as i32;
+        let found = caller(&config, &table, current_uid(), me).unwrap();
+        assert_eq!(found.session_id(), ID);
+        assert_eq!(
+            registration.route_binding.as_deref(),
+            Some(found.reference.as_str())
+        );
+        let parent = table.process(me).unwrap().parent;
+        assert!(caller(&config, &table, current_uid(), parent).is_none());
+        assert!(caller(&config, &table, current_uid().wrapping_add(1), me).is_none());
+        drop(held);
+        assert!(caller(&config, &table, current_uid(), me).is_none());
+    }
+
+    /// The extension names no build: every build writes the same bytes (it
+    /// finds the cores through the build pointers beside its runtime), so
+    /// Agent Relay and Agent Relay Dev never rewrite each other's copy.
+    #[test]
+    fn the_extension_is_the_same_file_for_every_build() {
+        let home = tempfile::tempdir().unwrap();
+        let config = PiConfig::from_env(&|_| None, home.path());
+        let source = config.extension_source();
+        for build_specific in ["--dev", "--profile", ".sock", "agent-relay-probe", "__"] {
+            assert!(!source.contains(build_specific), "{build_specific}");
+        }
+        // Agent Relay, then Agent Relay Dev, then any profile build.
+        assert!(
+            source.contains("name === 'relay-socket' ? 0 : name === 'relay-socket.dev' ? 1 : 2")
+        );
+        // Each build's own configuration, as its core makes it: Agent Relay
+        // and Agent Relay Dev (an app data folder ending `.dev`).
+        let build = |data: &str| {
+            let daemon = crate::relay::daemon::Config {
+                paths: crate::relay::paths::CorePaths::for_socket(
+                    home.path().join(format!("{data}.sock")),
+                )
+                .unwrap(),
+                home: home.path().into(),
+                app_data_dir: home.path().join(data),
+                env: std::collections::BTreeMap::new(),
+                version: "test".into(),
+                host_name: "Test Desk".into(),
+                rediscover_every: std::time::Duration::from_secs(3600),
+                push_timing: Default::default(),
+                delivery_timing: Default::default(),
+            };
+            crate::relay::local::local_config(&daemon, home.path(), &|_| None).pi
+        };
+        let production = build("agent-relay");
+        let development = build("agent-relay.dev");
+        std::fs::create_dir_all(&production.agent_dir).unwrap();
+        production.install().unwrap();
+        let installed = std::fs::read(production.extension_file()).unwrap();
+        development.install().unwrap();
+        assert_eq!(development.extension_file(), production.extension_file());
+        assert_eq!(
+            std::fs::read(development.extension_file()).unwrap(),
+            installed
+        );
+        assert_eq!(installed, source.as_bytes());
+    }
+
     #[test]
     fn discovery_requires_the_live_holder_and_private_registry() {
         let (_temp, config, held, _) = fixture();
@@ -723,6 +607,51 @@ mod tests {
         fs::set_permissions(&config.runtime, fs::Permissions::from_mode(0o700)).unwrap();
         drop(held);
         assert!(discover(&config, &table, current_uid()).is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pi_and_omp_discovery_keep_a_readable_registry_after_an_incomplete_scan() {
+        use crate::relay::process::{FakeProcess, FakeProcesses, OpenFilesError, ProcessSnapshot};
+        use std::sync::Arc;
+
+        let (_temp, mut config, _held, _) = fixture();
+        let registry = config
+            .runtime
+            .join("123456789012345678901234567890ab/session.json");
+        let pid = std::process::id() as i32;
+        let uid = current_uid();
+        let raw = Arc::new(FakeProcesses::default());
+        raw.insert(
+            pid,
+            FakeProcess {
+                uid,
+                open_files: vec![registry],
+                ..FakeProcess::default()
+            },
+        );
+        raw.open_files_errors
+            .lock()
+            .unwrap()
+            .insert(pid, OpenFilesError::Unavailable);
+
+        for flavor in [Flavor::Pi, Flavor::Omp] {
+            config.flavor = flavor;
+            let snapshot = ProcessSnapshot::new(raw.clone());
+            // Discovery can arrive after another consumer cached the
+            // failure of the stricter descriptor lookup.
+            assert!(matches!(
+                snapshot.scan_opened_files(pid),
+                Err(OpenFilesError::Unavailable)
+            ));
+            let rows = discover(&config, &snapshot, uid);
+            assert_eq!(rows.len(), 1, "{flavor:?}");
+            assert_eq!(rows[0].target, Target::new(flavor.kind(), ID));
+            assert_eq!(
+                snapshot.scan_open_files(pid),
+                Err(OpenFilesError::Unavailable)
+            );
+        }
     }
 
     #[test]

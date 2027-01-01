@@ -6,6 +6,7 @@ use crate::relay::codex::{
     runner::{CodexRunner, ProxyStream, RunOutcome},
 };
 use crate::relay::process::{FakeProcess, FakeProcesses};
+use serde_json::Map;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
@@ -180,15 +181,16 @@ fn settings(f: &Fixture) -> anyhow::Result<CodexStopHookSettings> {
     // BEGIN_LIVE_RUNTIME_CONTEXT: the old setup had no live reconciliation stage.
     let table = f.table.clone();
     let runner = f.runner.clone();
-    settings.live_refresh = Box::new(move |home, command| {
+    settings.live_refresh = std::sync::Arc::new(move |home, command| {
         super::trust::live::refresh_with(home, command, table.as_ref(), runner.as_ref(), UID, None)
     });
     // END_LIVE_RUNTIME_CONTEXT
-    let entry = settings.entry();
+    let entry = settings.entry("Stop");
     std::fs::write(
         f.home.join("hooks.json"),
         serde_json::to_vec(&json!({"hooks":{
-            "Stop":[entry.clone()],"PostToolUse":[entry.clone()],"SessionStart":[entry]
+            "Stop":[entry.clone()],"PostToolUse":[entry.clone()],"SessionStart":[entry],
+            "PreToolUse":[settings.entry(super::QUESTION_EVENT)]
         }}))?,
     )?;
     Ok(settings)

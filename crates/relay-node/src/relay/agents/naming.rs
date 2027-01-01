@@ -26,6 +26,7 @@ pub(super) fn suggested_name_numbered(session: &DiscoveredSession, number: usize
             ("claude", "claude-code-session")
                 | ("cursor", "cursor-cli-session")
                 | ("copilot", "copilot-chat")
+                | ("aside", "aside-chat")
                 | ("openclaw", "openclaw-agent")
                 | ("hermes", "hermes")
                 | ("omp", "oh-my-pi-session")

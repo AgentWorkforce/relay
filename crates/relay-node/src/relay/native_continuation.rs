@@ -10,6 +10,7 @@ use crate::relay::spawn::drive::direct_from;
 use crate::relay::store::{Registration, SessionKind};
 
 mod capabilities;
+mod delivery;
 pub(crate) use capabilities::Capabilities;
 
 pub(crate) fn supported() -> bool {
@@ -27,6 +28,14 @@ pub(crate) fn eligible(registration: &Registration) -> bool {
             .is_none_or(|spawn| spawn.taken_over_at.is_some()))
 }
 
+pub(crate) fn active_managed_spawn(registration: &Registration) -> bool {
+    registration.target.kind == SessionKind::OpenCode
+        && registration
+            .spawn
+            .as_ref()
+            .is_some_and(|spawn| spawn.taken_over_at.is_none())
+}
+
 impl Core {
     pub(crate) fn native_continuation_account(&self) -> Option<CloudAccount> {
         self.plugins
@@ -41,7 +50,7 @@ impl Core {
 
     // Only called on a blocking thread: the provider directory can read
     // kernel/process evidence. A managed route belongs to its original owner.
-    fn native_managed_binding_current(&self, registration: &Registration) -> bool {
+    pub(super) fn native_managed_binding_current(&self, registration: &Registration) -> bool {
         if registration.target.kind != SessionKind::OpenCode {
             return true;
         }
@@ -95,6 +104,9 @@ impl Core {
         let Some(registration) = self.native_continuation_registration(registration) else {
             return false;
         };
+        if self.owner_route_absent(&registration).await {
+            return false;
+        }
         let injector = self.plugins.injector.clone();
         let Some(core) = self.arc() else {
             return false;
@@ -151,77 +163,6 @@ impl Core {
         direct_from(delivery, Some(&owner))
             && self.native_account_current(&account)
             && self.native_continuation_registration(registration).as_ref() == Some(&canonical)
-    }
-
-    pub(crate) async fn deliver_native_continuation(
-        &self,
-        registration: &Registration,
-        delivery: &Delivery,
-        text: String,
-    ) -> InjectOutcome {
-        let Some(account) = self.native_continuation_account() else {
-            return InjectOutcome::Refused("Sign in to continue this session from mobile.".into());
-        };
-        let Some(canonical) = self.native_continuation_registration(registration) else {
-            return InjectOutcome::Refused(
-                "Native mobile continuation was disabled or its session changed.".into(),
-            );
-        };
-        let Some((_, owner)) = self.verified_owner(&canonical).await else {
-            return InjectOutcome::Waiting("Waiting to verify the signed-in machine owner.".into());
-        };
-        if !direct_from(delivery, Some(&owner))
-            || !self.native_account_current(&account)
-            || self.native_continuation_registration(registration).as_ref() != Some(&canonical)
-        {
-            return InjectOutcome::Refused(
-                "The native message no longer belongs to the verified owner and session.".into(),
-            );
-        }
-        let injector = self.plugins.injector.clone();
-        let delivery = delivery.clone();
-        let Some(core) = self.arc() else {
-            return InjectOutcome::Refused("Native continuation is stopping.".into());
-        };
-        let engagement = (
-            account.clone(),
-            canonical.clone(),
-            owner,
-            delivery.message_id.clone(),
-        );
-        let outcome = tokio::task::spawn_blocking(move || {
-            if !core.native_account_current(&account)
-                || core.native_continuation_registration(&canonical).as_ref() != Some(&canonical)
-                || !core.native_managed_binding_current(&canonical)
-            {
-                return InjectOutcome::Refused(
-                    "Native continuation authority changed before submission.".into(),
-                );
-            }
-            // Adapter revalidates its pinned runtime and durable receipt. It
-            // must never fall back to a different route or peer submission.
-            injector.inject_native(
-                &canonical,
-                &DeliveryRoute::of(&delivery).native(true),
-                &text,
-                &|| {
-                    core.native_managed_binding_current(&canonical)
-                        && core.native_account_current(&account)
-                        && core.native_continuation_registration(&canonical).as_ref()
-                            == Some(&canonical)
-                },
-            )
-        })
-        .await
-        .unwrap_or_else(|_| {
-            InjectOutcome::InDoubt(
-                "Native delivery stopped unexpectedly; it will not be replayed.".into(),
-            )
-        });
-        if outcome == InjectOutcome::Delivered {
-            self.engage_codex_mobile(engagement.0, engagement.1, engagement.2, engagement.3);
-        }
-        outcome
     }
 
     /// A transient owner lookup must not silently downgrade an opted-in

@@ -3,17 +3,23 @@
 //! the connection drops its pending refs; a reply cannot approve a new one.
 //! Every request is answered by the verified machine owner (`spawn::drive`),
 //! or by the spawning agent when approvals from it are on
-//! (`spawn_requester_approvals`, with native input from it); no other agent
-//! can.
+//! (`spawn_requester_approvals`, with native input from it), and an
+//! approvable one by a listed workspace leader when approvals from leaders
+//! are on (`spawn_leader_approvals`); no other agent can.
+
+mod request;
 
 use super::{Client, ClientState};
 use crate::relay::codex::runner::ProxyStream;
+#[cfg(test)]
+use request::command_text;
+use request::{choices, describe, mcp_tool_approval, safe_answer};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-const REQUEST_TTL: Duration = Duration::from_secs(300);
+const REQUEST_TTL: Duration = Duration::from_secs(15 * 60);
 const POLL: Duration = Duration::from_secs(1);
 /// How often a driven turn asks whether it ended without this connection
 /// hearing `turn/completed`.
@@ -40,17 +46,32 @@ pub fn last_progress(thread: &str) -> Option<i64> {
     progress_times().get(&thread.to_ascii_lowercase()).copied()
 }
 
+/// Presentation only. Never expose the request, reference, or a capability to answer.
+pub(crate) fn work_requests(id: &str) -> crate::relay::session_status::Requests {
+    let mut requests = crate::relay::session_status::Requests::default();
+    let now = Instant::now();
+    for p in pending().values() {
+        if p.notice.thread.eq_ignore_ascii_case(id) && p.answer.is_none() && now < p.deadline {
+            requests.add(p.notice.approvable);
+        }
+    }
+    requests
+}
+
 pub fn awaiting_input(thread: &str) -> bool {
-    pending()
-        .values()
-        .any(|p| p.notice.thread.eq_ignore_ascii_case(thread))
+    let now = Instant::now();
+    pending().values().any(|pending| {
+        pending.notice.thread.eq_ignore_ascii_case(thread)
+            && pending.answer.is_none()
+            && now < pending.deadline
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
     pub reference: String,
     pub thread: String,
-    pub description: &'static str,
+    pub description: String,
     pub approvable: bool,
     /// Only fixed, non-sensitive choice labels are exposed over Relaycast.
     pub options: Vec<String>,
@@ -116,96 +137,10 @@ pub fn claim(thread: &str) -> Option<Claim> {
     claimed.then(|| Claim(key))
 }
 
-/// What the owner is told a request is. Never its command text or
-/// parameters, which may hold credentials.
-fn describe(method: &str) -> Option<&'static str> {
-    Some(match method {
-        "item/commandExecution/requestApproval" | "execCommandApproval" => {
-            "Codex requests permission to run a command. Command text is withheld because it may contain credentials."
-        }
-        "item/fileChange/requestApproval" | "applyPatchApproval" => {
-            "Codex requests permission to change files."
-        }
-        "item/permissions/requestApproval" => {
-            "Codex requests additional filesystem or network permissions."
-        }
-        "mcpServer/elicitation/request" => {
-            "An MCP server requests confirmation or input, possibly for third-party access."
-        }
-        "item/tool/requestUserInput" => {
-            "Codex requests a decision during a tool action, possibly involving computer use or third-party access."
-        }
-        _ => return None,
-    })
-}
-
-/// The answer for `approved`, or the refusal an expiry or a closed
-/// connection gives. Codex has no cancel for a tool question: it takes an
-/// error or empty answers alike as unanswered.
-fn safe_answer(method: &str, approved: bool, params: &Value) -> Value {
-    match method {
-        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-            json!({"decision": if approved { "accept" } else { "decline" }})
-        }
-        "execCommandApproval" | "applyPatchApproval" => {
-            json!({"decision": if approved { "approved" } else { "abort" }})
-        }
-        "item/permissions/requestApproval" if approved => {
-            json!({"permissions": params["permissions"], "scope": "turn"})
-        }
-        "item/permissions/requestApproval" => json!({"permissions": {}}),
-        "mcpServer/elicitation/request" => {
-            json!({"action": if approved { "accept" } else { "cancel" }, "content": {}})
-        }
-        "item/tool/requestUserInput" => json!({"answers": {}}),
-        _ => Value::Null,
-    }
-}
-
 fn reference() -> Option<String> {
     let mut bytes = [0u8; 8];
     getrandom::getrandom(&mut bytes).ok()?;
     Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-const SAFE_LABELS: [&str; 10] = [
-    "install", "cancel", "allow", "deny", "approve", "reject", "yes", "no", "continue", "stop",
-];
-
-fn choices(params: &Value) -> Vec<String> {
-    let Some([question]) = params["questions"].as_array().map(Vec::as_slice) else {
-        return Vec::new();
-    };
-    let options = question["options"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let safe = |option: &Value| {
-        option["isOther"] != true
-            && option["label"].as_str().is_some_and(|label| {
-                SAFE_LABELS
-                    .iter()
-                    .any(|known| label.eq_ignore_ascii_case(known))
-            })
-    };
-    if question["isSecret"] == true
-        || options.is_empty()
-        || options.len() > 10
-        || !options.iter().all(safe)
-    {
-        return Vec::new();
-    }
-    options
-        .iter()
-        .enumerate()
-        .map(|(index, option)| {
-            format!(
-                "{}: {}",
-                index + 1,
-                option["label"].as_str().unwrap_or_default()
-            )
-        })
-        .collect()
 }
 
 fn belongs_to_thread(params: &Value, thread: &str) -> bool {
@@ -225,7 +160,7 @@ fn register(thread: &str, connection: &str, request: Value) {
     let params = &request["params"];
     let (Some(id), Some(description), true, Some(reference)) = (
         id,
-        describe(method),
+        describe(method, params),
         belongs_to_thread(params, thread),
         reference(),
     ) else {
@@ -238,7 +173,8 @@ fn register(thread: &str, connection: &str, request: Value) {
         description,
         // MCP forms and device verification may require values or a proof
         // that must never be copied through Relay. They can be canceled.
-        approvable: !question && method != "mcpServer/elicitation/request",
+        approvable: !question
+            && (method != "mcpServer/elicitation/request" || mcp_tool_approval(params)),
         options: if question {
             choices(params)
         } else {
@@ -281,9 +217,64 @@ pub fn has_pending(thread: &str, reference: &str) -> bool {
     })
 }
 
+/// Whether `thread`'s open `reference` may be approved (not a choice,
+/// form, input or local verification); `None` when it is not open, as
+/// [`has_pending`].
+pub fn pending_approvable(thread: &str, reference: &str) -> Option<bool> {
+    pending()
+        .get(reference)
+        .filter(|entry| {
+            entry.notice.thread == thread
+                && entry.answer.is_none()
+                && Instant::now() < entry.deadline
+        })
+        .map(|entry| entry.notice.approvable)
+}
+
 pub fn mark_forwarded(reference: &str) {
     if let Some(entry) = pending().get_mut(reference) {
         entry.forwarded = true;
+    }
+}
+
+/// The params of the open `item/tool/requestUserInput` `reference`, for
+/// question escalation (`crate::relay::question`).
+pub fn user_input(reference: &str) -> Option<Value> {
+    pending()
+        .get(reference)
+        .filter(|entry| {
+            entry.method == "item/tool/requestUserInput"
+                && entry.answer.is_none()
+                && Instant::now() < entry.deadline
+        })
+        .map(|entry| entry.params.clone())
+}
+
+/// Marks `reference` escalated as a question: forwarded, and waiting `ttl`
+/// from now for its answer.
+pub fn escalate(reference: &str, ttl: Duration) {
+    if let Some(entry) = pending().get_mut(reference) {
+        entry.forwarded = true;
+        entry.deadline = Instant::now() + ttl;
+    }
+}
+
+/// Answers the escalated question `reference` of `thread` with `value`.
+/// The question inbox's id was checked by the caller; the first answer
+/// counts.
+pub fn answer_question(thread: &str, reference: &str, value: Value) -> ReplyResult {
+    let mut entries = pending();
+    match entries.get_mut(reference).filter(|entry| {
+        entry.notice.thread == thread
+            && entry.method == "item/tool/requestUserInput"
+            && entry.answer.is_none()
+            && Instant::now() < entry.deadline
+    }) {
+        Some(entry) => {
+            entry.answer = Some(value);
+            ReplyResult::Answered
+        }
+        None => ReplyResult::Unknown,
     }
 }
 
@@ -294,20 +285,22 @@ pub(crate) fn open_request(thread: &str, request: Value) -> Notice {
     unforwarded(thread).pop().expect("registered")
 }
 
+/// The answer recorded for `reference`, before the drive sends it.
 #[cfg(test)]
-pub(super) fn expire(reference: &str) {
+pub(crate) fn recorded_answer(reference: &str) -> Option<Value> {
+    pending()
+        .get(reference)
+        .and_then(|entry| entry.answer.clone())
+}
+
+#[cfg(test)]
+pub(crate) fn expire(reference: &str) {
     if let Some(entry) = pending().get_mut(reference) {
         entry.deadline = Instant::now();
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplyResult {
-    Answered,
-    Unauthorized,
-    Unknown,
-    InvalidChoice,
-}
+pub use crate::relay::harness::runtime::ReplyResult;
 
 /// Records `answer` for the open request `reference` of `thread` when the
 /// sender is the one allowed to answer (`owner_id`: the verified owner, or
@@ -393,7 +386,10 @@ fn turn_completed(notifications: Vec<Value>, thread: &str) -> bool {
 fn take_requests(client: &mut Client<'_>, thread: &str, connection: &str) {
     for request in std::mem::take(&mut client.requests) {
         let ours = belongs_to_thread(&request["params"], thread);
-        let known = request["method"].as_str().and_then(describe).is_some();
+        let known = request["method"]
+            .as_str()
+            .and_then(|method| describe(method, &request["params"]))
+            .is_some();
         if ours && !known {
             let _ = client.send(
                 &json!({"id": request["id"], "error": {
@@ -516,6 +512,72 @@ pub(super) fn start(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_command_request_shows_its_redacted_command_and_reason_and_keeps_its_params() {
+        let thread = "command-text-thread";
+        let secret = &format!("{}{}", "ghp", "_1234567890abcdefghijABCDEF");
+        register(
+            thread,
+            "command-text-connection",
+            json!({"id": 80, "method": "item/commandExecution/requestApproval",
+                "params": {"threadId": thread, "turnId": "t", "itemId": "i",
+                    "command": format!("GH_TOKEN={secret} gh pr list"),
+                    "cwd": "/tmp/project", "reason": "List PRs\nwith password=hunter2"}}),
+        );
+        register(
+            thread,
+            "command-text-connection",
+            json!({"id": 81, "method": "execCommandApproval",
+                "params": {"conversationId": thread, "callId": "c",
+                    "command": ["bash", "-lc", "curl -H 'Authorization: Bearer abc123' https://x"],
+                    "cwd": "/tmp/project"}}),
+        );
+        let mut notices = unforwarded(thread);
+        notices.sort_by_key(|notice| pending()[&notice.reference].id.as_i64());
+        let [v2, v1] = notices.as_slice() else {
+            panic!("two notices, got {notices:?}");
+        };
+        assert!(v2.approvable && v1.approvable);
+        assert_eq!(
+            v2.description,
+            "Codex requests permission to run a command.\n\
+             Description: List PRs with password=[REDACTED]\n\
+             ```\nGH_TOKEN=[REDACTED] gh pr list\n```\n\
+             One value that looked like a credential is shown as [REDACTED]."
+        );
+        assert!(!v2.description.contains("/tmp/project"));
+        assert!(
+            v1.description
+                .contains("```\nbash -lc 'curl -H '\\''Authorization: Bearer [REDACTED]"),
+            "{}",
+            v1.description
+        );
+        assert!(!v1.description.contains("abc123"));
+        // What is kept to answer with is Codex's own request, unredacted.
+        let entries = pending();
+        assert!(entries[&v2.reference].params["command"]
+            .as_str()
+            .unwrap()
+            .contains(secret));
+        drop(entries);
+        for notice in [v2, v1] {
+            pending().remove(&notice.reference);
+        }
+    }
+
+    #[test]
+    fn a_command_request_without_text_says_so() {
+        assert_eq!(
+            describe("item/commandExecution/requestApproval", &json!({})).unwrap(),
+            "Codex requests permission to run a command.\nNo command text was supplied."
+        );
+        assert_eq!(
+            command_text(&json!({"command": ["git", "commit", "-m", "two words"]})).unwrap(),
+            "git commit -m 'two words'"
+        );
+        assert_eq!(command_text(&json!({"command": [1, 2]})), None);
+    }
+
     // Security decision: every request is answered by the verified
     // owner only; the spawn's requester, or any other agent, cannot.
     #[test]
@@ -536,7 +598,17 @@ mod tests {
         let notices = unforwarded(thread);
         assert_eq!(notices.len(), 4);
         for notice in notices {
-            assert!(!notice.description.contains("cargo test"));
+            // Only a command request shows its command.
+            let method = pending()[&notice.reference].method.clone();
+            let command = matches!(
+                method.as_str(),
+                "item/commandExecution/requestApproval" | "execCommandApproval"
+            );
+            assert_eq!(
+                notice.description.contains("cargo test"),
+                command,
+                "{method}"
+            );
             for sender in [Some("requester"), Some("other"), None] {
                 assert_eq!(
                     answer(thread, &notice.reference, sender, Some("owner"), true),
@@ -626,8 +698,62 @@ mod tests {
         );
         assert_eq!(
             safe_answer("mcpServer/elicitation/request", false, &Value::Null)["action"],
-            "cancel"
+            "decline"
         );
+    }
+
+    #[test]
+    fn a_message_only_mcp_tool_approval_is_relay_approvable_and_described_without_values() {
+        let thread = "mcp-tool-approval";
+        register(
+            thread,
+            "mcp-tool-connection",
+            json!({"id": 74, "method": "mcpServer/elicitation/request", "params": {
+                "threadId": thread,
+                "serverName": "github",
+                "request": {
+                    "mode": "form",
+                    "message": "Allow GitHub to create an issue?",
+                    "requestedSchema": {"type": "object", "properties": {}},
+                    "_meta": {
+                        "codex_approval_kind": "mcp_tool_call",
+                        "tool_name": "create_issue",
+                        "tool_params": {"repo": "private/repo", "title": "secret title"},
+                        "tool_params_display": [
+                            {"name": "repo", "display_name": "Repository", "value": "private/repo"},
+                            {"name": "title", "display_name": "Title", "value": "secret title"}
+                        ]
+                    }
+                }
+            }}),
+        );
+        let notice = unforwarded(thread).pop().unwrap();
+        assert!(notice.approvable);
+        assert!(notice.description.contains("MCP server `github`"));
+        assert!(notice.description.contains("tool `create_issue`"));
+        assert!(notice.description.contains("Repository"));
+        assert!(notice.description.contains("Title"));
+        assert!(!notice.description.contains("private/repo"));
+        assert!(!notice.description.contains("secret title"));
+        assert_eq!(
+            answer(
+                thread,
+                &notice.reference,
+                Some("requester"),
+                Some("requester"),
+                true,
+            ),
+            ReplyResult::Answered
+        );
+        let entries = pending();
+        assert_eq!(
+            entries[&notice.reference].answer.as_ref().unwrap(),
+            &json!({
+                "action": "accept", "content": {}
+            })
+        );
+        drop(entries);
+        pending().remove(&notice.reference);
     }
 
     #[test]

@@ -12,15 +12,25 @@ It adds the inbox's MCP server to every supported agent CLI on the machine, or o
 `--claude`, `--codex`, `--copilot`, `--cursor`, `--droid`, `--amp`, `--opencode`, `--muse`, `--gemini`, `--grok`, `--devin` (or `--cli claude,codex`).
 Each tool gets it its own way (`claude`/`codex`/`copilot`/`droid`/`amp`/`gemini`/`grok`/`devin`/`muse mcp add` at user scope; Cursor's
 `~/.cursor/mcp.json`, opencode's config file), re-running replaces it, and Claude Code and Codex also get
-the `agent-relay-webhooks` skill. The inbox is saved to `~/.config/agent-relay/webhooks.json` (0600). Then tell the
+the `agent-relay-webhooks` skill. The inbox is saved to `~/.config/agent-relay/webhooks.json` (0600), per CLI. Then tell the
 agent "watch for webhooks". Each post wakes it:
+
+**One inbox wakes one session, not one per agent.** To wake Claude Code and Codex (or any two agents) independently,
+make one inbox per agent and run `setup` once per agent with its own MCP URL (`setup '<inbox A>' --claude`, then
+`setup '<inbox B>' --codex`). Each CLI keeps the inbox it was set up with. Setup refuses to add a second waking CLI to
+an inbox another CLI already uses, or to an inbox linked to another agent's session, unless you pass `--share-inbox`.
+When CLIs share an inbox, setup says which session gets the posts: a relay wake link (Codex and the other CLIs woken
+through the core) takes every post while it works, and otherwise the hook listeners do.
 
 - **Claude Code, with or without Agent Relay: nothing to do.** `setup --claude` also installs SessionStart and Stop
   hooks (`async`, `asyncRewake`) in `~/.claude/settings.json` that run `events-shim listen --hook`. It waits for the
   next post and exits 2 with it, which wakes the idle session with the post; each turn's Stop hook re-arms it. One
-  listener per session, and none for a closed session. The hooks run in every Claude Code session, but only a
-  session that used the `webhooks` MCP (its transcript shows a `watch_webhooks`, `link_relay_wake`,
-  `wait_for_webhook` or `get_webhook_events` call) listens. While the inbox has a working relay wake link
+  listener per session, and none for a closed session. The hooks run in every Claude Code session, but the inbox
+  wakes one: the most recently started session takes it over at its start (not a `claude -p` run or a compaction),
+  and the older session's listener stops before it takes another post. A session that calls a `webhooks` MCP tool
+  (`watch_webhooks`, `link_relay_wake`, `wait_for_webhook`, `get_webhook_events`, `ack_webhook_events` or
+  `release_webhook_events`) takes it over too, so telling an older session "watch for webhooks" moves the posts to
+  it. When the owning session closes, the next session to start or finish a turn takes over. While the inbox has a working relay wake link
   (`link_relay_wake`), no hook listener takes posts: the link delivers each one to the session that made it.
   `npx @agent-relay/events-shim uninstall --claude` removes the hooks.
 - **Codex, with or without Agent Relay Desktop: nothing to do.** `setup --codex` installs a SessionStart hook in
@@ -91,17 +101,52 @@ event arrives as a post naming the changed file (deduplicated per path and revis
 
 ## Tools
 
-| Tool                 | What it does                                                       |
-| -------------------- | ------------------------------------------------------------------ |
-| `watch_webhooks`     | Start here: webhook URLs, wake state, waiting posts and next steps |
-| `link_relay_wake`    | Link the session's relay webhook (checked with a test post first)  |
-| `unlink_relay_wake`  | Stop forwarding                                                    |
-| `get_webhook_events` | Unread posts (marks them read), or one post by id                  |
-| `wait_for_webhook`   | Block until a post arrives (≤ 50 s), then return it                |
+| Tool                     | What it does                                                                        |
+| ------------------------ | ----------------------------------------------------------------------------------- |
+| `watch_webhooks`         | Start here: webhook URLs, wake state and the agent a link wakes, waiting posts      |
+| `link_relay_wake`        | Link the session's relay webhook (checked first); pass `agent`, your relay name     |
+| `unlink_relay_wake`      | Stop forwarding                                                                     |
+| `get_webhook_events`     | Unread posts (marks them read), or one post by id                                   |
+| `wait_for_webhook`       | Block until a post arrives (≤ 50 s), then return it (marks it read, or leases it)   |
+| `ack_webhook_events`     | Mark posts a leased `wait_for_webhook` returned read (`ids` + `claim_token`)        |
+| `release_webhook_events` | Give posts a leased `wait_for_webhook` returned back unread (`ids` + `claim_token`) |
+
+### Leased waits
+
+`wait_for_webhook` marks the posts it returns read, unless it is called with `auto_ack: false` (the default when
+`ack_ids` is passed). Then the posts stay unread under a lease: the result carries a `claim_token` (and
+`claimed_at`), and for 2 minutes (`sendLeaseMs`) no other wait takes them. The caller then either
+
+- acknowledges them once handled: `ack_webhook_events` with their `ids` and `claim_token`, or the next
+  `wait_for_webhook` call's `ack_ids` and `ack_claim_token`;
+- or releases them: `release_webhook_events` with `ids` and `claim_token`, so the next wait takes them at once.
+
+Posts neither acknowledged nor released are offered again once the lease ends, so a listener that dies between
+claiming and handing a post over no longer loses it (delivery is at least once: a post whose acknowledgement was
+lost arrives again). Only the claimant can settle a lease: both tools need the `claim_token` of the current claim,
+a stale token (the lease ended and another wait took the posts) changes nothing, and they never touch unclaimed
+posts or posts a relay wake link is forwarding. The `claim_token` appears only in that `wait_for_webhook` result,
+never in the feed or `get_webhook_events`. A wait whose client leaves while it claims gives the posts back at once.
+While a relay wake link works, a leased wait takes nothing either.
+
+The CLI's listeners (`listen`, `--hook`, `--stop-hook`) wait with `auto_ack: false`: they acknowledge a batch once
+it is handed to the session (or printed), and release it when the session let go first. Against an inbox without
+leases (no `claim_token` in the result, see Hosting) they keep the older behaviour: the posts are already read,
+and a stop hook that let go keeps the post on disk for the next turn's hook.
+
+### Which session a link wakes
+
+Every session that has the inbox's MCP server reads the same wake state, so `watch_webhooks` names the Agent Relay
+agent a working link wakes (`linked_agent`, with `linked_at`) and tells the agent to compare it with its own name
+before saying the inbox is linked to it. `link_relay_wake` records its `agent` argument (events-shim's own links for
+Codex and the other CLIs woken through the core always pass it) and answers `replaced_agent` when it moves the link
+away from another session. A link made without a name is reported as `linked_agent: null`, and the agent is told to
+assume it wakes another session unless it made the link itself. Hosts keep the name in `WakeTarget.agent`. The page
+feed shows it as `agent.wake_agent`.
 
 ## Webhook URLs
 
-`<base>/h/<token>` accepts anyone holding the URL. `/github`, `/stripe`, `/linear` and `/bearer` suffixes
+`<base>/h/<token>` accepts anyone holding the URL. `/github`, `/stripe`, `/linear`, `/bearer` and `/mcp` suffixes
 check the sender against a secret set for that mode. Limits (`EVENTS_SHIM_LIMITS`): 60 posts/hour,
 500/day, 64 KB bodies, 50 posts in the feed, 7 days idle expiry. The 50-post limit covers unread posts
 too: if more than 50 arrive before the agent links or reads the inbox, the oldest are dropped for good.
@@ -131,6 +176,43 @@ Your data stays behind your MCP; the shim only carries the pointer. Limits:
   header says. Plain text from a signing vendor is delivered as is. `/bearer` has no such check.
 - Open URLs always wrap the body as untrusted data.
 
+## MCP Events
+
+The MCP URL also speaks the MCP Events extension (`io.modelcontextprotocol/events`, SEP-3415). It is advertised in
+`initialize`, so a client with Events support reads posts without the tools above:
+
+- **`events/list`** offers one type, `webhook.received`. Its optional arguments are `event_type` (exact, or a prefix
+  ending in `*`, such as `pull_request.*`) and `mode` (`open`, `github`, …).
+- **`events/poll`** takes a cursor (`null` means from now). It answers `events`, a cursor scoped to this inbox,
+  `truncated`, `hasMore` and `nextPollMs`. `truncated: true` means delivery starts later than your cursor: posts
+  after it already left the 50-post feed, the `maxAgeMs` floor skipped some, or the cursor was not issued by this
+  inbox. `maxAgeMs` bounds a cursor replay and is ignored with a `null` cursor.
+- **`events/stream`** answers with an SSE stream:
+  - It opens with `notifications/events/active` (whose cursor is the position before the replay), replays posts
+    after the cursor, then sends each new post as `notifications/events/event`, plus heartbeats (5–60 s).
+  - If posts leave the feed between reads it sends a fresh `active` with `truncated: true` and carries on. A
+    failed store read is a recoverable `notifications/events/error`.
+  - After `eventsStream.maxStreamMs` (5 minutes by default) it ends with a final result. Send `events/stream` again
+    with the last cursor.
+- **`events/subscribe`** answers `Unsupported`: this type is offered by poll and push only.
+
+Events reads move only the client's cursor. They do not mark posts read or claim them, so a session that uses
+Events should not also link a relay wake or run a listener on the same inbox, or it sees each post twice.
+
+### Receiving MCP Events webhooks
+
+The `mcp` URL (`/h/<token>/mcp`) receives an MCP server's Events webhook deliveries:
+
+1. `PUT /shims/current/secrets/mcp` with `{}`. The response has a generated `whsec_…` secret, shown once.
+2. Subscribe on the MCP server with `delivery: { mode: "webhook", url: <the mcp URL>, secret: <that secret> }`.
+3. The server's signed verification challenge is answered by the inbox.
+4. Each delivery is checked (Standard Webhooks `webhook-signature`, any one `v1,` entry, within 5 minutes),
+   deduplicated by `webhook-id`, and wakes the agent like any other post. Its event type is the Events `name`.
+
+`gap` and `terminated` envelopes arrive as `mcp.events.gap` and `mcp.events.terminated` posts that say what
+happened. Hosts can publish `/.well-known/mcp-webhook-receiver.json` by passing `mcpWebhookReceivers` (the path
+prefixes of their `/h/` URLs) and routing that path to the handler.
+
 ## Hosting
 
 Hosts implement `EventsShimStore` (see `MemoryEventsShimStore`) and mount one handler:
@@ -156,6 +238,13 @@ Create an inbox with `POST <mount>/shims`. It answers once with `mcp_url`, `webh
 - `PUT /shims/current/secrets/<github|stripe|linear|bearer>` with `{"secret": "…"}` sets the secret an
   authenticated URL checks (for `bearer`, send `{}` to have one generated and returned once; `null` removes it);
 - `POST /shims/current/rotate` replaces the webhook URL.
+
+Leases are optional for a host. `ackPending` and `releasePending` on `EventsShimStore` are optional methods; a
+store that implements both also stores `claimToken` when `claimPending` is called with `state: 'pending'`, and
+treats a `pending` post with a `deliveredAt` newer than `staleBefore` as leased (not claimable, not counted by
+`countPending`). Only then does the inbox lease `wait_for_webhook` claims and offer `ack_webhook_events` and
+`release_webhook_events`. A store without them never sees a `'pending'` claim: `wait_for_webhook` marks posts read
+as before, `auto_ack` and `ack_ids` are ignored, and the CLI listeners fall back as described above.
 
 Pass `deps.defer` (e.g. `ctx.waitUntil`) where background work must be kept alive after the response. A post is
 acknowledged before it is forwarded; if the relay fails temporarily, the post is retried in the background and

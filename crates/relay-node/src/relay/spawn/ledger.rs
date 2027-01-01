@@ -94,10 +94,19 @@ pub(super) struct LedgerState {
     /// One background filesystem refresh at a time. A stalled mount must not
     /// accumulate blocking tasks on every heartbeat.
     pub(super) refreshing_folders: bool,
+    /// Version-dependent effort support. Only the blocking pool may probe it.
+    pub(super) devin_effort: bool,
+    pub(super) probing_devin: bool,
     pub(super) reclaimed: VecDeque<Reclaimed>,
     /// Agents being taken over (`handover`), each with whether it is to
     /// be stopped at once, in the middle of a turn, and its answer.
     pub(super) taking_over: HashMap<String, super::handover::TakingOver>,
+    /// Spawned agents whose owner metadata is being published (`credit`).
+    pub(super) crediting: BTreeSet<String>,
+    /// Spawned agents left uncredited for good this run, by agent id: gone
+    /// from Relaycast, credited to someone else there, or with no key to
+    /// write with (`credit`). Asked again after a restart.
+    pub(super) uncredited: BTreeSet<String>,
 }
 
 impl LedgerState {
@@ -335,6 +344,9 @@ impl Core {
             process: record.process_evidence(now),
             work: record.work_evidence(now),
             unfinished: record.unfinished,
+            orchestrator: spawned_by(spawn),
+            task_id: spawn.task_id.clone(),
+            account: spawn.account.clone(),
         })
     }
 
@@ -430,4 +442,90 @@ fn inventory_entry(registration: &Registration) -> Option<(String, InventoryAgen
         session_ref: session_ref(&spawn.invocation_id),
     };
     Some((spawn.node_id.clone(), agent))
+}
+
+/// Who spawned the agent: its orchestrator when the node verified it, else
+/// the requester Relaycast vouched for (which also covers spawns from before
+/// orchestrators were kept), else an unchecked claim, marked unverified so
+/// it is never shown as a confirmed parent.
+fn spawned_by(spawn: &crate::relay::store::SpawnOrigin) -> Option<crate::relay::state::SpawnedBy> {
+    let named = spawn
+        .orchestrator
+        .as_ref()
+        .filter(|o| o.name.is_some() || o.agent_id.is_some());
+    let claim = |o: &crate::relay::store::SpawnOrchestrator, verified: bool| {
+        crate::relay::state::SpawnedBy {
+            name: o.name.clone(),
+            agent_id: o.agent_id.clone(),
+            verified,
+        }
+    };
+    if let Some(orchestrator) = named.filter(|o| o.verified) {
+        return Some(claim(orchestrator, true));
+    }
+    if let Some(requester) = &spawn.requester {
+        return Some(crate::relay::state::SpawnedBy {
+            name: Some(requester.name.clone()),
+            agent_id: Some(requester.agent_id.clone()),
+            verified: true,
+        });
+    }
+    named.map(|orchestrator| claim(orchestrator, false))
+}
+
+#[cfg(test)]
+mod spawned_by_tests {
+    use super::spawned_by;
+    use crate::relay::store::SpawnOrigin;
+    use serde_json::json;
+
+    fn origin(extra: serde_json::Value) -> SpawnOrigin {
+        let mut value = json!({"nodeID": "node-1", "nodeName": "desk", "invocationID": "inv_1", "harness": "codex"});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn the_recorded_orchestrator_names_who_spawned_it() {
+        let spawn = origin(json!({
+            "orchestrator": {"name": "kjgrok", "agentID": "agent_kj", "verified": true},
+            "requester": {"name": "launcher", "agentID": "agent_launch"},
+            "taskID": "task-1"
+        }));
+        let by = spawned_by(&spawn).unwrap();
+        assert_eq!(by.name.as_deref(), Some("kjgrok"));
+        assert_eq!(by.agent_id.as_deref(), Some("agent_kj"));
+        assert!(by.verified);
+    }
+
+    #[test]
+    fn an_older_spawn_falls_back_to_its_vouched_requester() {
+        let by = spawned_by(&origin(
+            json!({"requester": {"name": "grokbot", "agentID": "agent_grok"}}),
+        ))
+        .unwrap();
+        assert_eq!(by.name.as_deref(), Some("grokbot"));
+        assert!(by.verified);
+    }
+
+    #[test]
+    fn a_vouched_requester_wins_over_an_unchecked_claim() {
+        let by = spawned_by(&origin(json!({
+            "orchestrator": {"name": "stale-lead"},
+            "requester": {"name": "grokbot", "agentID": "agent_grok"}
+        })))
+        .unwrap();
+        assert_eq!(by.name.as_deref(), Some("grokbot"));
+        assert!(by.verified);
+    }
+
+    #[test]
+    fn an_unchecked_claim_stays_unverified_and_nobody_is_none() {
+        let claimed = spawned_by(&origin(json!({"orchestrator": {"name": "lead"}}))).unwrap();
+        assert!(!claimed.verified);
+        assert_eq!(spawned_by(&origin(json!({}))), None);
+    }
 }

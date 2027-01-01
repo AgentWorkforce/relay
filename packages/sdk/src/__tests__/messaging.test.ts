@@ -10,7 +10,7 @@ import {
   type RelayMessagingEvent,
 } from '../messaging/index.js';
 import { toRelayNode } from '../messaging/relaycast-translate.js';
-import { ActionRegistry, AgentRelay } from '../index.js';
+import { ActionRegistry, AgentRelay, toPublicMessagingEvent } from '../index.js';
 
 function createWorkspace() {
   return {
@@ -277,6 +277,124 @@ function createAgentClient() {
 }
 
 describe('RelaycastMessagingClient', () => {
+  it('surfaces sender notifications without treating recipient delivery as a sender receipt', () => {
+    const data = {
+      delivery_id: 'delivery_1',
+      message_id: 'message_1',
+      agent_id: 'recipient_1',
+      agent_name: 'Worker',
+      status: 'delivered',
+      at: '2026-11-30T05:00:00.000Z',
+      accepted: false,
+    };
+    const event = normalizeMessagingEvent({ type: 'delivery.delivered', data });
+    expect(toPublicMessagingEvent(event)).toEqual({
+      type: 'delivery.delivered',
+      status: 'delivered',
+      deliveryId: data.delivery_id,
+      messageId: data.message_id,
+      recipientId: data.agent_id,
+      recipientName: data.agent_name,
+      at: data.at,
+      accepted: false,
+    });
+    expect(
+      normalizeMessagingEvent({
+        type: 'delivery.delivered',
+        delivery_id: data.delivery_id,
+        message_id: data.message_id,
+      }).type
+    ).toBe('unknown');
+  });
+
+  it('reconciles sent delivery evidence using the sender agent client', async () => {
+    const evidence = {
+      messageId: 'msg_1',
+      deliveryId: 'delivery_1',
+      recipientAgentId: 'recipient_1',
+      evidenceId: 'event_1',
+      adapter: 'codex',
+      sessionId: 'session_1',
+      turnId: 'turn_1',
+      kind: 'native_accepted',
+      sourceAt: null,
+      sourceAuthority: null,
+      observedAt: '2026-11-30T05:00:00Z',
+      recordedAt: '2026-11-30T05:00:01Z',
+    };
+    const get = vi.fn().mockResolvedValue({
+      messageId: 'msg_1',
+      deliveries: [
+        {
+          id: 'delivery_1',
+          agentId: 'recipient_1',
+          state: 'replied',
+          replyMessageId: 'reply_1',
+          settlement: evidence,
+          explicitConsume: null,
+        },
+      ],
+    });
+    const messaging = new RelaycastMessagingClient({
+      relaycast: createWorkspace(),
+      agentClient: { client: { get } } as never,
+    });
+
+    const snapshot = await messaging.messages.sentDeliveries('msg_1');
+    expect(snapshot).toMatchObject({
+      message_id: 'msg_1',
+      deliveries: [
+        {
+          id: 'delivery_1',
+          agent_id: 'recipient_1',
+          state: 'replied',
+          reply_message_id: 'reply_1',
+          settlement: {
+            kind: 'native_accepted',
+            evidence_id: 'event_1',
+            session_id: 'session_1',
+            turn_id: 'turn_1',
+            recorded_at: evidence.recordedAt,
+          },
+          explicit_consume: null,
+        },
+      ],
+    });
+    expect(get).toHaveBeenCalledWith('/v1/messages/msg_1/deliveries');
+    await expect(messaging.messages.sentDeliveries('..')).rejects.toThrow('sent message ID');
+    expect(get).toHaveBeenCalledTimes(1);
+    const consume = {
+      ...evidence,
+      kind: 'explicit_consume',
+      evidenceId: 'event_2',
+      consumeTurnId: 'turn_2',
+      sourceAt: '2026-11-30T05:01:00Z',
+      sourceAuthority: 'runtime',
+      observedAt: '2026-11-30T05:01:01Z',
+      recordedAt: '2026-11-30T05:01:02Z',
+    };
+    get.mockResolvedValueOnce({
+      messageId: 'msg_1',
+      deliveries: [{ id: 'delivery_1', agentId: 'recipient_1', explicitConsume: consume }],
+    });
+    const consumed = await messaging.messages.sentDeliveries('msg_1');
+    expect(consumed.deliveries[0]?.explicit_consume).toEqual({
+      message_id: 'msg_1',
+      delivery_id: 'delivery_1',
+      recipient_agent_id: 'recipient_1',
+      evidence_id: 'event_2',
+      adapter: 'codex',
+      session_id: 'session_1',
+      turn_id: 'turn_1',
+      consume_turn_id: 'turn_2',
+      kind: 'explicit_consume',
+      source_at: '2026-11-30T05:01:00Z',
+      source_authority: 'runtime',
+      observed_at: '2026-11-30T05:01:01Z',
+      recorded_at: '2026-11-30T05:01:02Z',
+    });
+  });
+
   it('normalizes inherited replay ids and preserves an explicit message session reference', () => {
     expect(resolveReplaySessionRef('  session-current  ')).toBe('session-current');
     expect(resolveReplaySessionRef('x'.repeat(256))).toBeUndefined();
@@ -527,6 +645,55 @@ describe('RelaycastMessagingClient', () => {
       load: 0,
     });
     expect(offlineNode.activeAgents).toBeUndefined();
+  });
+
+  it('keeps DM classification on generic recipient readback from a backing channel', async () => {
+    const workspace = createWorkspace();
+    const client = new RelaycastMessagingClient({ relaycast: workspace });
+
+    const dm = {
+      id: 'dm-sent-1',
+      agent_id: 'agent-1',
+      agent_name: 'WorkerA',
+      text: 'private follow-up',
+      channel_id: 'dmch_private_123',
+      attachments: [],
+    };
+    vi.mocked(workspace.messages.get).mockResolvedValueOnce(dm);
+    const readback = await client.messages.get(dm.id);
+
+    expect(workspace.messages.get).toHaveBeenCalledWith(dm.id);
+    expect(readback).toMatchObject({
+      id: dm.id,
+      kind: 'dm',
+      text: dm.text,
+      from: { id: dm.agent_id, name: dm.agent_name },
+      channel: { id: dm.channel_id },
+    });
+    expect(readback.conversationId).toBeUndefined();
+
+    // A real channel ID must never be inferred to be a DM.
+    vi.mocked(workspace.messages.get).mockResolvedValueOnce({
+      ...dm,
+      id: 'message-channel-1',
+      channel_id: 'ch_general_123',
+    });
+    const channel = await client.messages.get('message-channel-1');
+    expect(channel).toMatchObject({
+      id: 'message-channel-1',
+      kind: 'channel',
+      channel: { id: 'ch_general_123' },
+    });
+  });
+
+  it('keeps explicit channel context and thread-reply precedence for DM backing IDs', async () => {
+    const { normalizeMessage } = await import('../messaging/index.js');
+    const wire = { id: 'm-2', channel_id: 'dmch_private_123', text: 'response' };
+
+    expect(normalizeMessage(wire, { kind: 'channel' }).kind).toBe('channel');
+    expect(normalizeMessage({ ...wire, parent_id: 'm-1' }).kind).toBe('thread_reply');
+    expect(normalizeMessage({ ...wire, conversation_id: 'dm-1' }).kind).toBe('dm');
+    expect(normalizeMessage({ id: 'no-context', text: 'unknown' }).kind).toBe('unknown');
   });
 
   it('delegates write operations through an agent client and normalizes responses', async () => {

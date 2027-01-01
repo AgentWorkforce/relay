@@ -1,0 +1,10 @@
+{
+  "number": 2577,
+  "title": "fix(relay-node): avoid misidentifying reused OpenCode server pids",
+  "author": "N-NeelPatel",
+  "mergedAt": "2026-12-31T16:01:47Z",
+  "mergeCommit": "5a02d96469ac55ab8ab9ebecc8f311aa07730202",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

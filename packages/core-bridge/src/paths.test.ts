@@ -116,6 +116,7 @@ describe('contract drift against crates/relay-node', () => {
       active_agents: 0,
       reserved_agents: 0,
       max_agents: 1,
+      accounts: [],
     };
     const invocation: SpawnControlInvocation = {
       id: 'i',

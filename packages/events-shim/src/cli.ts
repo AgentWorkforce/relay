@@ -38,6 +38,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { isNudge } from './wake.js';
+import { wakeAgentName } from './agent-name.js';
 import type { ShimEvent, VerificationMode } from './types.js';
 
 export const SKILL_NAME = 'agent-relay-webhooks';
@@ -101,7 +102,13 @@ export interface CliIo {
 }
 
 interface Config {
+  /** The inbox setup was last run with: \`listen\`, \`forward\` and any CLI without its own entry use it. */
   mcpUrl: string;
+  /**
+   * The inbox each agent CLI was set up with, by CLI id (\`claude\`, \`codex\`, …). One inbox wakes
+   * one session, so each agent can have its own: its hooks and links use its entry.
+   */
+  inboxes?: Record<string, string>;
   /** The Agent Relay workspace key the standalone core runs with, when no signed-in core is running. */
   workspaceKey?: string;
   /** When a temporary workspace expires (ISO), if it is one. */
@@ -115,9 +122,11 @@ interface Config {
 }
 
 const USAGE = `Usage:
-  npx @agent-relay/events-shim setup <mcp-url> [--claude] [--codex] [--copilot] [--cursor] [--droid] [--amp] [--opencode] [--muse] [--gemini] [--grok] [--devin]
+  npx @agent-relay/events-shim setup <mcp-url> [--claude] [--codex] [--copilot] [--cursor] [--droid] [--amp] [--opencode] [--muse] [--gemini] [--grok] [--devin] [--share-inbox]
                                                  Add the inbox's MCP server to those agent CLIs (default: every one
-                                                 installed here) and install the webhooks skill
+                                                 installed here) and install the webhooks skill. One inbox wakes one
+                                                 session: give each agent its own inbox (--share-inbox adds a CLI to
+                                                 an inbox another one already uses)
   npx @agent-relay/events-shim uninstall [--claude] [--codex] …
                                                  Remove the MCP server, wake hooks and skill again
   npx @agent-relay/events-shim listen            Wait for the next webhook post, print it and exit
@@ -139,10 +148,25 @@ export function configPath(io: CliIo): string {
   return join(base, 'agent-relay', 'webhooks.json');
 }
 
+/**
+ * One inbox's MCP URL in one form: \`…/mcp/\` and \`…/mcp\` reach the same inbox, so they must compare
+ * (and hash, for its locks and owner record) the same.
+ */
+function canonicalInbox(url: string): string {
+  return url.replace(/\/mcp\/$/, '/mcp');
+}
+
 function readConfig(io: CliIo): Config | null {
   try {
     const parsed = JSON.parse(readFileSync(configPath(io), 'utf8')) as Config;
-    return typeof parsed.mcpUrl === 'string' && parsed.mcpUrl ? parsed : null;
+    if (typeof parsed.mcpUrl !== 'string' || !parsed.mcpUrl) return null;
+    parsed.mcpUrl = canonicalInbox(parsed.mcpUrl);
+    if (parsed.inboxes && typeof parsed.inboxes === 'object') {
+      parsed.inboxes = Object.fromEntries(
+        Object.entries(parsed.inboxes).map(([id, url]) => [id, canonicalInbox(String(url))])
+      );
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -157,9 +181,25 @@ function writePrivate(path: string, contents: string): void {
   renameSync(temporary, path);
 }
 
-/** The inbox's MCP URL from `--mcp-url`, `AGENT_RELAY_WEBHOOKS_MCP_URL`, or the saved config. */
-function mcpUrlFor(io: CliIo, flags: Record<string, string>): string | null {
-  return flags['mcp-url'] || io.env.AGENT_RELAY_WEBHOOKS_MCP_URL || readConfig(io)?.mcpUrl || null;
+/** The inbox an agent CLI was set up with: its own entry, else the last one setup saved. */
+function inboxOf(config: Config, cli?: string): string {
+  return (cli && config.inboxes?.[cli]) || config.mcpUrl;
+}
+
+/** The agent CLI whose sessions the core lists as \`kind\` (\`codex\`, \`grok-open\`, …). */
+function cliOfKind(kind: string): string {
+  return AGENT_CLIS.find((cli) => cli.coreKind === kind)?.id ?? kind;
+}
+
+/**
+ * The inbox's MCP URL from \`--mcp-url\`, \`AGENT_RELAY_WEBHOOKS_MCP_URL\`, or the saved config (the
+ * inbox \`cli\` was set up with, when given).
+ */
+function mcpUrlFor(io: CliIo, flags: Record<string, string>, cli?: string): string | null {
+  const given = flags['mcp-url'] || io.env.AGENT_RELAY_WEBHOOKS_MCP_URL;
+  if (given) return canonicalInbox(given);
+  const config = readConfig(io);
+  return config ? inboxOf(config, cli) : null;
 }
 
 function checkMcpUrl(raw: string): string | null {
@@ -167,9 +207,31 @@ function checkMcpUrl(raw: string): string | null {
     const url = new URL(raw);
     if (url.protocol !== 'https:' && url.hostname !== 'localhost' && url.hostname !== '127.0.0.1')
       return null;
-    return /\/t\/esm_[A-Za-z0-9_-]{43}\/mcp\/?$/.test(url.pathname) ? url.toString() : null;
+    return /\/t\/esm_[A-Za-z0-9_-]{43}\/mcp\/?$/.test(url.pathname) ? canonicalInbox(url.toString()) : null;
   } catch {
     return null;
+  }
+}
+
+/** Whether the inbox leases \`wait_for_webhook\` claims (it lists \`release_webhook_events\`); false when unknown. */
+async function inboxLeases(io: CliIo, mcpUrl: string): Promise<boolean> {
+  try {
+    const response = await io.fetchImpl(mcpUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': '2025-06-18',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await response.text();
+    const data = text.split('\n').find((line) => line.startsWith('data:'));
+    const parsed = JSON.parse(data ? data.slice(5) : text) as { result?: { tools?: { name?: string }[] } };
+    return (parsed.result?.tools ?? []).some((tool) => tool.name === 'release_webhook_events');
+  } catch {
+    return false;
   }
 }
 
@@ -266,9 +328,18 @@ its posts or sends a bearer token, the matching \`verified_urls\` entry once its
 
 ## 2. Get woken
 
+One inbox wakes one session. \`watch_webhooks\` says \`wake: "linked"\` to every session that has this MCP server, so
+it also names the Agent Relay agent the link wakes (\`linked_agent\`): compare it with your own agent name before
+telling the person anything. If it is not you, posts go to that agent, not to this session: say so, and offer a
+separate inbox for this session (or, if the person wants, \`link_relay_wake\` from this session, which moves the
+link here). When you call \`link_relay_wake\`, pass \`agent\`: your own Agent Relay name.
+
 **Claude Code after \`setup --claude\`: nothing to do.** Setup installed SessionStart and Stop hooks (\`async\`,
-\`asyncRewake\`) that wait for the next post and wake this session with it, with or without Agent Relay. Do not poll,
-and do not start a listener yourself; tell the person you are watching and end your turn.
+\`asyncRewake\`) that wait for the next post and wake the session with it, with or without Agent Relay. They wake one
+Claude Code session: the most recently started one, or the one that last called a \`${MCP_SERVER_NAME}\` tool (calling
+\`watch_webhooks\` here makes it this one, from the end of this turn). While the inbox has a working relay wake link
+(\`linked_agent\` set), no Claude Code session gets posts from the hooks. Do not poll, and do not start a listener
+yourself; tell the person you are watching and end your turn.
 
 **Codex, Devin, Grok, opencode or Muse after \`setup\`: nothing to do.** Setup links the inbox to the newest
 open session of those tools through Agent Relay (Desktop's, or its own headless core when Desktop is not running),
@@ -1255,7 +1326,8 @@ function chosenClis(io: CliIo, flags: Record<string, string>): { clis: AgentCli[
 }
 
 const WAKE_TEXT: Record<AgentCli['wake'], string> = {
-  listener: 'each new session is woken by every post (wake hooks installed; no Agent Relay needed)',
+  listener:
+    'its most recently started session is woken by every post (wake hooks installed; no Agent Relay needed)',
   core: 'its newest open session is woken by every post (through Agent Relay: Desktop, or its own headless core)',
   'relay-only': 'woken by each post under Agent Relay; without it, reads posts when asked',
   'when-asked': 'reads posts when asked (no background wake in this client)',
@@ -1332,6 +1404,89 @@ async function workspaceFor(
   return { key, expiresAt };
 }
 
+/** The page that makes inboxes, for "make another one". */
+const INBOX_PAGE = 'https://agentrelay.com/mcp-events-shim';
+
+/** Whether a CLI's sessions can be woken by an inbox's posts (a wake hook, or a link through the core). */
+function wakes(cli: AgentCli): boolean {
+  return Boolean(cli.hooks || cli.coreKind);
+}
+
+/** Whether Claude Code's settings already run events-shim's wake hook (a setup before per-CLI inboxes). */
+function claudeHooked(io: CliIo): boolean {
+  return /@agent-relay\/events-shim@[^"]*listen --hook/.test(io.readText(claudeSettingsPath(io)) ?? '');
+}
+
+/** The files a turn-end CLI's wake hook is kept in (Droid: either of two). */
+const STOP_HOOK_FILES: Record<StopHookId, (io: CliIo) => string[]> = {
+  copilot: (io) => [copilotHooksPath(io)],
+  gemini: (io) => [geminiSettingsPath(io)],
+  droid: (io) => [join(factoryHome(io), 'hooks.json'), join(factoryHome(io), 'settings.json')],
+  cursor: (io) => [cursorHooksPath(io)],
+  amp: (io) => [ampPluginPath(io)],
+};
+
+/** Whether a turn-end CLI's wake hook is installed (a setup before per-CLI inboxes). */
+function stopHooked(io: CliIo, id: StopHookId): boolean {
+  return STOP_HOOK_FILES[id](io).some((path) =>
+    (io.readText(path) ?? '').includes(`listen --stop-hook ${id}`)
+  );
+}
+
+/**
+ * The inbox each agent CLI used before this setup. A config saved before per-CLI inboxes has one
+ * inbox for all: the CLIs it is known to have set up (those linked through the core, and those whose
+ * wake hook is installed) keep it.
+ */
+function previousInboxes(io: CliIo, previous: Config | null): Record<string, string> {
+  if (!previous) return {};
+  if (previous.inboxes) return { ...previous.inboxes };
+  const known = [
+    ...(previous.wakeKinds ?? []).map(cliOfKind),
+    ...(claudeHooked(io) ? ['claude'] : []),
+    ...(Object.keys(STOP_HOOK_FILES) as StopHookId[]).filter((id) => stopHooked(io, id)),
+  ];
+  return Object.fromEntries(known.map((id) => [id, previous.mcpUrl]));
+}
+
+/**
+ * How the inbox picks the one session it wakes when several agent CLIs share it, for setup to say.
+ */
+function oneSessionLines(sharing: AgentCli[], linkedAgent: string | null): string[] {
+  const linking = sharing.filter((cli) => cli.coreKind);
+  const listening = sharing.filter((cli) => !cli.coreKind);
+  const lines = [
+    sharing.length > 1
+      ? `One inbox wakes one session, not one per agent. ${sharing.map((cli) => cli.label).join(', ')} share this inbox, so:`
+      : 'One inbox wakes one session, not one per agent:',
+  ];
+  if (linking.length > 0) {
+    lines.push(
+      `  - Once a ${linking.map((cli) => cli.label).join(' or ')} session is open, the inbox is linked to the newest one (through Agent Relay) and it gets every post; a newer one takes the link over.${listening.length > 0 ? ` While that link works, ${listening.map((cli) => cli.label).join(', ')} sessions get none.` : ''}`
+    );
+  }
+  if (linkedAgent && linking.length === 0) {
+    lines.push(
+      `  - The inbox is linked to the Agent Relay agent "${linkedAgent}" now: it gets every post, and ${listening.map((cli) => cli.label).join(', ')} sessions get none until that link is removed (unlink_relay_wake).`
+    );
+  }
+  if (listening.some((cli) => cli.id === 'claude')) {
+    lines.push(
+      `  - ${linking.length > 0 || linkedAgent ? 'Otherwise, the' : 'The'} most recently started Claude Code session gets the posts; telling an older one "watch for webhooks" moves them to it.`
+    );
+  }
+  const stopHooks = listening.filter((cli) => cli.id !== 'claude');
+  if (stopHooks.length > 0) {
+    lines.push(
+      `  - ${stopHooks.map((cli) => cli.label).join(', ')}: each post goes to whichever waiting session takes it first.`
+    );
+  }
+  lines.push(
+    `To wake each agent on its own, give each its own inbox: make another at ${INBOX_PAGE} and run setup with its MCP URL for just that agent (e.g. --${sharing[sharing.length - 1]!.id}).`
+  );
+  return lines;
+}
+
 async function setup(io: CliIo, positional: string[], flags: Record<string, string>): Promise<number> {
   const raw = positional[0] ?? flags['mcp-url'];
   if (!raw) {
@@ -1356,19 +1511,43 @@ async function setup(io: CliIo, positional: string[], flags: Record<string, stri
   }
   // Learn the webhook URLs now so `forward` works without the agent.
   const watched = await callTool(io, mcpUrl, 'watch_webhooks');
-  // Codex is woken through an Agent Relay core: Desktop's, or a standalone one on its own workspace.
-  // Setting up another CLI keeps the workspace an earlier \`setup --codex\` made.
   const previous = readConfig(io);
+  const before = previousInboxes(io, previous);
+  // One inbox wakes one session. Adding a waking CLI to an inbox another agent already uses (set up
+  // here, or linked to a session elsewhere) would leave one of them never woken: refuse unless asked.
+  const linkedAgent = watched.wake === 'linked' ? (wakeAgentName(watched.linked_agent) ?? '') : null;
+  const ownAgents = new Set(Object.keys(previous?.ownWebhooks ?? {}));
+  const linkedElsewhere = linkedAgent !== null && !ownAgents.has(linkedAgent);
+  const adding = clis.filter((cli) => wakes(cli) && before[cli.id] !== mcpUrl);
+  const already = AGENT_CLIS.filter((cli) => wakes(cli) && !clis.includes(cli) && before[cli.id] === mcpUrl);
+  if (adding.length > 0 && (already.length > 0 || linkedElsewhere) && flags['share-inbox'] !== 'true') {
+    const holder =
+      already.length > 0
+        ? already.map((cli) => cli.label).join(', ')
+        : linkedAgent
+          ? `the Agent Relay agent "${linkedAgent}"`
+          : 'another Agent Relay session';
+    io.stderr(
+      [
+        `This inbox already wakes ${holder}${linkedAgent && already.length > 0 ? ` (linked to the Agent Relay agent "${linkedAgent}")` : ''}. One inbox wakes one session, not one per agent: set up here too, ${adding.map((cli) => cli.label).join(', ')} would share its posts${linkedAgent !== null ? ' and get none while that link works' : ''}.`,
+        `Give ${adding.map((cli) => cli.label).join(', ')} its own inbox: make another at ${INBOX_PAGE} and run setup with its MCP URL${adding.length === 1 ? ` --${adding[0]!.id}` : ''}.`,
+        `To share this inbox anyway (one session at a time gets the posts), run setup again with --share-inbox.`,
+      ].join('\n')
+    );
+    return 2;
+  }
+  // Codex is woken through an Agent Relay core: Desktop's, or a standalone one on its own workspace.
+  // Setting up another CLI (or another inbox) keeps the workspace an earlier \`setup --codex\` made.
   const throughCore = clis.filter((cli) => cli.coreKind);
+  const kept = previous?.workspaceKey
+    ? {
+        key: previous.workspaceKey,
+        ...(previous.workspaceExpiresAt ? { expiresAt: previous.workspaceExpiresAt } : {}),
+      }
+    : null;
   const workspace =
-    throughCore.length > 0
-      ? await workspaceFor(io, mcpUrl, previous)
-      : previous?.mcpUrl === mcpUrl && previous.workspaceKey
-        ? {
-            key: previous.workspaceKey,
-            ...(previous.workspaceExpiresAt ? { expiresAt: previous.workspaceExpiresAt } : {}),
-          }
-        : null;
+    (throughCore.length > 0 ? await workspaceFor(io, mcpUrl, previous) : null) ??
+    (kept && (!kept.expiresAt || Date.parse(kept.expiresAt) > Date.now()) ? kept : null);
   const config: Config = {
     mcpUrl,
     ...(workspace ? { workspaceKey: workspace.key } : {}),
@@ -1378,11 +1557,11 @@ async function setup(io: CliIo, positional: string[], flags: Record<string, stri
       const owned = readConfig(io)?.ownWebhooks;
       return owned ? { ownWebhooks: owned } : {};
     })(),
+    // Each CLI keeps the inbox it was set up with; the ones set up now take this one.
+    inboxes: { ...before, ...Object.fromEntries(clis.map((cli) => [cli.id, mcpUrl])) },
     ...(() => {
-      const kinds = new Set([
-        ...(previous?.mcpUrl === mcpUrl ? (previous.wakeKinds ?? []) : []),
-        ...throughCore.map((cli) => cli.coreKind!),
-      ]);
+      // Kinds set up with another inbox stay linked to theirs (serve links each inbox apart).
+      const kinds = new Set([...(previous?.wakeKinds ?? []), ...throughCore.map((cli) => cli.coreKind!)]);
       return kinds.size > 0 ? { wakeKinds: [...kinds].sort() } : {};
     })(),
     ...(typeof watched.webhook_url === 'string' ? { webhookUrl: watched.webhook_url } : {}),
@@ -1427,8 +1606,40 @@ async function setup(io: CliIo, positional: string[], flags: Record<string, stri
   const socket = desktopSocket(io);
   if (config.webhookUrl) io.stdout(`  Post to: ${config.webhookUrl}`);
   io.stdout('');
-  if (hooked.includes('claude')) {
-    io.stdout('Start a new Claude Code session. Each post wakes it by itself; there is nothing to tell it.');
+  // Every waking CLI on this inbox after this setup: one session of one of them gets each post.
+  const sharing = AGENT_CLIS.filter((cli) => wakes(cli) && config.inboxes?.[cli.id] === mcpUrl);
+  // A CLI the core links (Codex, …) on Claude's inbox takes every post once one of its sessions is open.
+  const coreSharing = sharing.filter((cli) => cli.coreKind);
+  // The link the inbox reports, whoever made it; a link to a Claude Code session still wakes Claude Code.
+  const linkedKind = linkedAgent
+    ? (coreAgents(io)?.find((entry) => entry.name === linkedAgent)?.target?.kind ?? null)
+    : null;
+  const linkedToOther = linkedAgent !== null && !(linkedKind ?? '').startsWith('claude');
+  const claudeOutranked = config.inboxes?.claude === mcpUrl && (coreSharing.length > 0 || linkedToOther);
+  // Linked to a Claude Code session already: that session gets the posts, not a newly started one.
+  const linkedToClaude = linkedAgent !== null && !linkedToOther;
+  if (hooked.includes('claude') && linkedToClaude && config.inboxes?.claude === mcpUrl) {
+    io.stdout(
+      `This inbox is linked through Agent Relay to the Claude Code session "${linkedAgent || 'another session'}": it gets every post, and a newly started Claude Code session does not. To move the posts to another session, have that session link the inbox to itself (link_relay_wake), or remove the link (unlink_relay_wake).`
+    );
+  }
+  if (hooked.includes('claude') && !claudeOutranked && !linkedToClaude) {
+    io.stdout(
+      'Start a new Claude Code session: each post wakes the most recently started Claude Code session by itself, with nothing to tell it. One session at a time: a newer session takes the posts over, and telling an older one "watch for webhooks" moves them back to it.'
+    );
+  }
+  if (claudeOutranked) {
+    const fix = `Give Claude Code its own inbox: make one at ${INBOX_PAGE}, then run \`npx @agent-relay/events-shim@latest setup <its MCP URL> --claude\`.`;
+    const labels = coreSharing.map((cli) => cli.label).join(' or ');
+    io.stdout(
+      linkedToOther
+        ? `WARNING: this inbox is linked through Agent Relay to "${linkedAgent || 'another session'}", which gets every post, so Claude Code sessions will not be woken. ${fix}`
+        : `WARNING: Claude Code shares this inbox with ${labels}. Once a ${labels} session is open, the inbox is linked to it through Agent Relay and it gets every post, so Claude Code sessions will not be woken. ${fix}`
+    );
+  }
+  if (sharing.length > 1 || (linkedElsewhere && sharing.length > 0)) {
+    for (const line of oneSessionLines(sharing, linkedElsewhere ? linkedAgent || 'another session' : null))
+      io.stdout(line);
   }
   const holding = clis.filter(
     (cli) => hooked.includes(cli.id) && cli.hooks?.listener.startsWith('--stop-hook') && !cli.heldBack?.(io)
@@ -1527,22 +1738,38 @@ async function uninstall(io: CliIo, flags: Record<string, string>): Promise<numb
   // CLIs woken through the core: stop linking them, and when none is left stop the watcher and our core.
   const removedKinds = new Set(clis.flatMap((cli) => (cli.coreKind ? [cli.coreKind] : [])));
   const config = readConfig(io);
+  if (config?.inboxes) {
+    // The removed CLIs' own inboxes are forgotten.
+    const inboxes = Object.fromEntries(
+      Object.entries(config.inboxes).filter(([id]) => !clis.some((cli) => cli.id === id))
+    );
+    const { inboxes: _all, ...rest } = config;
+    writePrivate(
+      configPath(io),
+      `${JSON.stringify(Object.keys(inboxes).length > 0 ? { ...rest, inboxes } : rest, null, 2)}\n`
+    );
+  }
   if (removedKinds.size > 0 && config) {
     const left = (config.wakeKinds ?? []).filter((kind) => !removedKinds.has(kind));
-    const { wakeKinds: _dropped, ...rest } = config;
+    const { wakeKinds: _dropped, ...rest } = readConfig(io) ?? config;
     writePrivate(
       configPath(io),
       `${JSON.stringify(left.length > 0 ? { ...rest, wakeKinds: left } : rest, null, 2)}\n`
     );
-    if (left.length === 0) {
-      // The inbox stops forwarding to the session it was linked to (Desktop's core keeps running).
+    // Each inbox only the removed CLIs were linked through stops forwarding to the session it
+    // was linked to (Desktop's core keeps running).
+    const stillLinked = new Set(left.map((kind) => inboxOf(config, cliOfKind(kind))));
+    for (const inbox of new Set([...removedKinds].map((kind) => inboxOf(config, cliOfKind(kind))))) {
+      if (stillLinked.has(inbox)) continue;
       try {
-        await callTool(io, config.mcpUrl, 'unlink_relay_wake');
+        await callTool(io, inbox, 'unlink_relay_wake');
       } catch {
         io.stdout(
           '  Could not unlink the inbox from its relay session; run unlink_relay_wake from an agent.'
         );
       }
+    }
+    if (left.length === 0) {
       if (!io.userService.remove()) failed += 1;
       const lock = join(dirname(configPath(io)), 'serve.pid');
       const pid = Number(io.readText(lock)?.trim());
@@ -1651,6 +1878,42 @@ function unlock(io: CliIo, lock: string): void {
   if (io.readText(lock)?.trim() === String(io.pid)) rmSync(lock, { force: true });
 }
 
+/** A \`wait_for_webhook\` batch the inbox holds on a lease for this listener. */
+interface Claim {
+  ids: string[];
+  token: string;
+}
+
+/**
+ * The lease on a \`wait_for_webhook\` batch, or null when the inbox has no
+ * leases (it returned no claim token and already marked the posts read).
+ */
+function claimOf(batch: Record<string, unknown>, events: PublicEvent[]): Claim | null {
+  const token =
+    typeof batch.claim_token === 'string'
+      ? batch.claim_token
+      : typeof batch.claimed_at === 'string'
+        ? batch.claimed_at
+        : '';
+  const ids = events.flatMap((event) => (typeof event.id === 'string' ? [event.id] : []));
+  return token && ids.length > 0 ? { ids, token } : null;
+}
+
+/**
+ * Acknowledges a handed-over batch, or releases one the listener let go. Best
+ * effort: if the inbox cannot be reached the lease ends by itself and the
+ * posts are offered again (so an unacknowledged batch may arrive twice).
+ */
+async function settleClaim(io: CliIo, mcpUrl: string, how: 'ack' | 'release', claim: Claim): Promise<void> {
+  await callTool(
+    io,
+    mcpUrl,
+    how === 'ack' ? 'ack_webhook_events' : 'release_webhook_events',
+    { ids: claim.ids, claim_token: claim.token },
+    AbortSignal.timeout(5_000)
+  ).catch(() => undefined);
+}
+
 /**
  * Waits for posts as this inbox's single listener and hands each batch to
  * \`deliver\`. At most one process per session (a session lock) and one
@@ -1663,17 +1926,29 @@ function unlock(io: CliIo, lock: string): void {
  * open (Copilot, Gemini CLI) only runs again once that session took another
  * turn, so the older one waits for a turn nobody reads.
  *
- * @returns The exit code: \`deliver\`'s when it ends the listener, else 0.
+ * \`deliver\` gets each batch and whether the inbox holds it on a lease
+ * (\`wait_for_webhook\` returned a claim token). It returns the exit code
+ * once it handed the batch over, or \`null\` to let a leased batch go (its
+ * session is gone): the listener then acknowledges or releases the claim.
+ * A batch without a lease is already read and must be kept.
+ *
+ * \`owns\` turning false (another session took the inbox over, see
+ * \`claudeOwner\`) ends the listener like a closed session: a wait in flight
+ * is cut off (the inbox gives a leased batch back at once) and it exits.
+ *
+ * @returns The exit code: \`deliver\`'s, or 0.
  */
 async function listenAsSessionOwner(
   io: CliIo,
   mcpUrl: string,
   sessionKey: string,
   alive: () => boolean,
-  deliver: (text: string) => Promise<number | null>,
+  deliver: (text: string, leased: boolean) => Promise<number | null>,
   takeOver = false,
   takeHeld?: () => string | null,
-  drain: () => boolean = () => false
+  drain: () => boolean = () => false,
+  owns: () => boolean = () => true,
+  standDown?: (agent: string | null) => Promise<number | null>
 ): Promise<number> {
   const dir = dirname(configPath(io));
   const digest = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 16);
@@ -1697,31 +1972,38 @@ async function listenAsSessionOwner(
   }
   try {
     let backoff = 1_000;
+    // Whether the inbox holds claims on a lease (it offers release_webhook_events); unknown reads as no.
+    let leased = false;
+    let leasesKnown = false;
     for (;;) {
       // While another session's listener owns the inbox, keep waiting to take over.
       while (!tryLock(io, inboxLock)) {
-        if (!alive()) return 0;
+        if (!alive() || !owns()) return 0;
         await io.sleep(3_000);
       }
       try {
-        while (alive() && io.readText(inboxLock)?.trim() === String(io.pid)) {
+        while (alive() && owns() && io.readText(inboxLock)?.trim() === String(io.pid)) {
           // A post an earlier owner claimed but could not hand over goes first.
           const kept = takeHeld?.();
-          if (kept) {
-            const exit = await deliver(kept);
-            if (exit !== null) return exit;
-            continue;
-          }
+          if (kept) return (await deliver(kept, false)) ?? 0;
           // A relay wake link delivers every post to the session that linked it. Claiming one here
-          // (wait_for_webhook marks it read) would take it from that session, so stand down.
-          if (await relayWakeLinked(io, mcpUrl)) return 0;
-          // The session may have closed while that was asked: start no wait for it.
-          if (!alive()) return 0;
+          // would take it from that session, so stand down.
+          const linked = await relayWakeLinked(io, mcpUrl);
+          if (linked) return (await standDown?.(linked.agent)) ?? 0;
+          if (!leasesKnown) {
+            leased = await inboxLeases(io, mcpUrl);
+            leasesKnown = true;
+          }
+          // The session may have closed (or been taken over) while those were asked: start no wait for it.
+          if (!alive() || !owns()) return 0;
           const controller = new AbortController();
           // While \`drain()\`, a wait in flight is not cut off: the inbox may already have handed it
-          // posts, which \`deliver\` then keeps for the next owner.
+          // posts, which \`deliver\` then lets go (leased) or keeps for the next owner.
+          // A takeover cuts the wait off only on an inbox with leases, which gives back a batch it
+          // claimed for a client that left. Without leases the inbox may already have marked a batch
+          // read, so the wait finishes and the check below keeps it for the next owner.
           const watch = setInterval(() => {
-            if (!alive() && !drain()) controller.abort();
+            if ((!alive() && !drain()) || (!owns() && leased)) controller.abort();
           }, 2_000);
           const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(65_000)]);
           try {
@@ -1729,22 +2011,30 @@ async function listenAsSessionOwner(
               io,
               mcpUrl,
               'wait_for_webhook',
-              { timeout_seconds: 50 },
+              { timeout_seconds: 50, auto_ack: false },
               signal
             ).finally(() => clearInterval(watch));
             backoff = 1_000;
             const events = Array.isArray(batch.events) ? (batch.events as PublicEvent[]) : [];
             if (events.length > 0) {
-              const exit = await deliver(
-                [
-                  `Webhook inbox (agent-relay-webhooks): ${events.length === 1 ? 'a post arrived' : `${events.length} posts arrived`}.`,
-                  '',
-                  events.map(describePost).join('\n\n---\n\n'),
-                  '',
-                  'Act on it as the person asked when they set up this webhook. You will be woken again by the next post.',
-                ].join('\n')
-              );
-              if (exit !== null) return exit;
+              const claim = claimOf(batch, events);
+              const text = [
+                `Webhook inbox (agent-relay-webhooks): ${events.length === 1 ? 'a post arrived' : `${events.length} posts arrived`}.`,
+                '',
+                events.map(describePost).join('\n\n---\n\n'),
+                '',
+                'Act on it as the person asked when they set up this webhook. You will be woken again by the next post.',
+              ].join('\n');
+              // Taken over while the wait was in flight: the posts are the new owner's. A leased batch
+              // goes back to the inbox at once; one already marked read is kept for the next owner.
+              if (!owns()) {
+                if (claim) await settleClaim(io, mcpUrl, 'release', claim);
+                else keepForNextOwner(io, mcpUrl, text);
+                return 0;
+              }
+              const exit = await deliver(text, claim !== null);
+              if (claim) await settleClaim(io, mcpUrl, exit === null ? 'release' : 'ack', claim);
+              return exit ?? 0;
             }
           } catch (error) {
             if (error instanceof CliError) return 0;
@@ -1752,7 +2042,7 @@ async function listenAsSessionOwner(
             backoff = Math.min(backoff * 2, 30_000);
           }
         }
-        if (!alive()) return 0;
+        if (!alive() || !owns()) return 0;
       } finally {
         unlock(io, inboxLock);
       }
@@ -1767,34 +2057,74 @@ async function listenAsSessionOwner(
  * succeeded and the link is not broken). Unknown (the inbox could not be asked) reads as not
  * linked: the listener keeps its old behaviour rather than going quiet.
  */
-async function relayWakeLinked(io: CliIo, mcpUrl: string): Promise<boolean> {
+async function relayWakeLinked(io: CliIo, mcpUrl: string): Promise<{ agent: string | null } | null> {
   try {
     const state = await callTool(io, mcpUrl, 'watch_webhooks', {}, AbortSignal.timeout(15_000));
-    return state.wake === 'linked';
+    if (state.wake !== 'linked') return null;
+    const agent = wakeAgentName(state.linked_agent) ?? null;
+    io.appendLog(
+      `${new Date().toISOString()} listen: standing down; the inbox's relay wake link delivers every post to ${agent ? `"${agent}"` : 'another session'}`
+    );
+    return { agent };
   } catch {
-    return false;
+    return null;
   }
 }
 
+/** The Agent Relay agents the local core lists (name and session target), or null without a core. */
+function coreAgents(io: CliIo): { name?: string; target?: { id?: string; kind?: string } }[] | null {
+  const result = bridge(io, 'agents.list');
+  if (!result) return null;
+  return (Array.isArray(result.agents) ? result.agents : []) as {
+    name?: string;
+    target?: { id?: string; kind?: string };
+  }[];
+}
+
+/**
+ * What a Claude Code session is told, once, when its inbox's posts go to another session through
+ * a relay wake link (for example a Codex session set up on the same inbox): without it the session
+ * just never wakes and nothing says why.
+ */
+export function standDownNotice(agent: string | null, certain = true): string {
+  const target = agent ? `the Agent Relay agent "${agent}"` : 'another Agent Relay session';
+  return [
+    certain
+      ? `Webhook posts to this inbox are not reaching this Claude Code session: the inbox is linked to ${target}, which gets every post.`
+      : `This inbox's posts go to ${target} through Agent Relay, not through this session's wake hook. If that agent is not this Claude Code session, posts are not reaching it.`,
+    `To wake Claude Code with its own posts, give it its own inbox: make one at ${INBOX_PAGE}, then run \`npx @agent-relay/events-shim@latest setup <its MCP URL> --claude\`.`,
+    'Tell the person this. (Shown once per session.)',
+  ].join('\n');
+}
+
 /** The hook's JSON input on stdin (Claude Code and Codex both send \`session_id\`). */
-async function hookInput(io: CliIo): Promise<{ session: string; transcript: string }> {
+interface HookInput {
+  session: string;
+  transcript: string;
+  /** \`hook_event_name\`: \`SessionStart\`, \`Stop\`, … */
+  event: string;
+  /** SessionStart's \`source\`: \`startup\`, \`resume\`, \`clear\` or \`compact\`. */
+  source: string;
+}
+
+async function hookInput(io: CliIo): Promise<HookInput> {
+  const text = (value: unknown) => (typeof value === 'string' ? value : '');
   try {
-    const input = JSON.parse((await io.readStdin()) || '{}') as {
-      session_id?: unknown;
-      transcript_path?: unknown;
-    };
+    const input = JSON.parse((await io.readStdin()) || '{}') as Record<string, unknown>;
     return {
-      session: typeof input.session_id === 'string' ? input.session_id : '',
-      transcript: typeof input.transcript_path === 'string' ? input.transcript_path : '',
+      session: text(input.session_id),
+      transcript: text(input.transcript_path),
+      event: text(input.hook_event_name),
+      source: text(input.source),
     };
   } catch {
-    return { session: '', transcript: '' };
+    return { session: '', transcript: '', event: '', source: '' };
   }
 }
 
 /** The webhooks MCP tools whose call opts a Claude Code session in (\`mcp__webhooks__watch_webhooks\`). */
 const WEBHOOKS_TOOL = new RegExp(
-  `^mcp__${MCP_SERVER_NAME}__(watch_webhooks|link_relay_wake|wait_for_webhook|get_webhook_events)$`
+  `^mcp__${MCP_SERVER_NAME}__(watch_webhooks|link_relay_wake|wait_for_webhook|get_webhook_events|ack_webhook_events|release_webhook_events)$`
 );
 
 /** The longest transcript line read for an opt-in; a tool call record is far shorter. */
@@ -1819,26 +2149,24 @@ function callsWebhooksTool(line: string): boolean {
 }
 
 /**
- * Whether this Claude Code session asked for webhook posts: its transcript shows an assistant
- * \`tool_use\` of one of the webhooks MCP tools (the skill starts with \`watch_webhooks\`).
- * \`setup --claude\` installs the wake hooks for every session on the machine, but all of them
- * share one inbox, so a session that never opted in would otherwise take posts meant for another.
- * The transcript is read in chunks, whole lines only, from where the last check stopped (kept in a
- * per-session file), so a long transcript is read once in all, not once per turn; the answer is
- * remembered once seen.
+ * Whether this Claude Code session called one of the webhooks MCP tools since the last check: its
+ * transcript shows an assistant \`tool_use\` of one (the skill starts with \`watch_webhooks\`). Such
+ * a call takes the inbox over for the session, the explicit way to move the posts to it (a newer
+ * session takes them by starting). The transcript is read in chunks, whole lines only, from where
+ * the last check stopped (kept in a per-session file), so a long transcript is read once in all,
+ * not once per turn.
  */
-function sessionOptedIn(io: CliIo, mcpUrl: string, session: string, transcript: string): boolean {
+function newWebhooksCall(io: CliIo, mcpUrl: string, session: string, transcript: string): boolean {
   if (!session || !transcript) return false;
   const digest = createHash('sha256').update(`${mcpUrl}\n${session}`).digest('hex').slice(0, 16);
-  const marker = join(dirname(configPath(io)), `optin-${digest}`);
-  if (io.exists(marker)) return true;
-  const progress = `${marker}.scanned`;
+  const progress = join(dirname(configPath(io)), `scanned-${digest}`);
   const saved = Number(io.readText(progress)?.trim());
   // \`offset\`: where the first line not yet checked starts; \`carry\`: that line so far, when it is
   // longer than one read.
   let offset = Number.isSafeInteger(saved) && saved > 0 ? saved : 0;
   let position = offset;
   let carry = '';
+  let called = false;
   for (;;) {
     const chunk = io.readFrom(transcript, position);
     if (!chunk || chunk.end <= position) break;
@@ -1856,18 +2184,62 @@ function sessionOptedIn(io: CliIo, mcpUrl: string, session: string, transcript: 
     // Everything up to the chunk's last newline is whole lines; only the bytes after it can end
     // inside a character, so this offset is exact.
     const head = chunk.text.slice(0, cut + 1);
-    if ((carry + head).split('\n').some(callsWebhooksTool)) {
-      writePrivate(marker, `${session}\n`);
-      rmSync(progress, { force: true });
-      return true;
-    }
+    if ((carry + head).split('\n').some(callsWebhooksTool)) called = true;
     offset = position + Buffer.byteLength(head, 'utf8');
     position = offset;
     carry = '';
   }
   // A line still being written is read again next time, from its start.
   if (offset > 0) writePrivate(progress, `${offset}\n`);
-  return false;
+  return called;
+}
+
+/** The Claude Code session whose wake hook takes this inbox's posts. */
+interface ClaudeOwner {
+  session: string;
+  /** Its \`claude\` process, to tell when the session closed. */
+  pid: number | null;
+}
+
+/**
+ * The per-inbox record of which Claude Code session takes its posts. \`setup --claude\` installs the
+ * wake hooks for every Claude Code session on the machine; all of them share one inbox, which wakes
+ * one session. The most recently started session takes the inbox over (its SessionStart hook
+ * writes itself here), and so does a session that calls a webhooks MCP tool; every other session's
+ * listener yields. A record whose session closed is vacant: the next hook to run takes it.
+ */
+function claudeOwnerPath(io: CliIo, mcpUrl: string): string {
+  const digest = createHash('sha256').update(mcpUrl).digest('hex').slice(0, 16);
+  return join(dirname(configPath(io)), `claude-owner-${digest}.json`);
+}
+
+function readClaudeOwner(io: CliIo, mcpUrl: string): ClaudeOwner | null {
+  try {
+    const parsed = JSON.parse(
+      io.readText(claudeOwnerPath(io, mcpUrl)) ?? 'null'
+    ) as Partial<ClaudeOwner> | null;
+    if (!parsed || typeof parsed.session !== 'string' || !parsed.session) return null;
+    return { session: parsed.session, pid: typeof parsed.pid === 'number' ? parsed.pid : null };
+  } catch {
+    return null;
+  }
+}
+
+/** Makes \`session\` the inbox's Claude Code owner (an atomic replace: the last writer wins). */
+function writeClaudeOwner(io: CliIo, mcpUrl: string, owner: ClaudeOwner): void {
+  const path = claudeOwnerPath(io, mcpUrl);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${io.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify({ ...owner, at: new Date().toISOString() })}\n`, {
+    mode: 0o600,
+  });
+  renameSync(temporary, path);
+}
+
+/** Whether a Claude Code process runs non-interactively (\`claude -p\`), so starting it takes nothing over. */
+function printMode(io: CliIo, pid: number | null): boolean {
+  if (pid === null) return false;
+  return /(^|\s)(-p|--print)(\s|=|$)/.test(io.processArgs(pid) ?? '');
 }
 
 /**
@@ -1875,25 +2247,60 @@ function sessionOptedIn(io: CliIo, mcpUrl: string, session: string, transcript: 
  * \`async\` and \`asyncRewake\`. It waits for the next post and exits 2 with
  * it on stderr, which Claude Code shows the agent, waking an idle session.
  * Each turn's Stop hook starts it again.
+ *
+ * Only the inbox's owner session listens (see \`claudeOwnerPath\`): a session
+ * takes the inbox over when it starts (not a \`claude -p\` run, and not a
+ * compaction), when it calls a webhooks MCP tool, or when the owner's session
+ * has closed. An older session's listener stops as soon as a newer one takes
+ * over, so posts never go to more than one session.
  */
 async function listenHook(io: CliIo, flags: Record<string, string>): Promise<number> {
-  const mcpUrl = mcpUrlFor(io, flags);
+  const mcpUrl = mcpUrlFor(io, flags, 'claude');
   if (!mcpUrl) return 0;
-  const { session, transcript } = await hookInput(io);
-  // Only a session that asked to watch the inbox listens on it.
-  if (!sessionOptedIn(io, mcpUrl, session, transcript)) return 0;
+  const { session, transcript, event, source } = await hookInput(io);
+  if (!session) return 0;
   const claude = io.ancestor('claude');
+  // A non-interactive run (\`claude -p\`) never takes the inbox by itself: only by calling a tool.
+  const interactive = !printMode(io, claude);
+  const started = event === 'SessionStart' && source !== 'compact' && interactive;
+  // Scanned on every run, so a call is noticed once, in the turn that made it.
+  const called = newWebhooksCall(io, mcpUrl, session, transcript);
+  const owner = readClaudeOwner(io, mcpUrl);
+  const vacant = interactive && (!owner || (owner.pid !== null && !io.pidAlive(owner.pid)));
+  if (started || called || vacant) {
+    writeClaudeOwner(io, mcpUrl, { session, pid: claude });
+  } else if (owner?.session !== session) {
+    return 0; // another, newer session takes this inbox's posts
+  }
+  const owns = () => readClaudeOwner(io, mcpUrl)?.session === session;
   return listenAsSessionOwner(
     io,
     mcpUrl,
-    session || String(claude ?? 'machine'),
+    session,
     () => claude === null || io.pidAlive(claude),
     async (text) => {
       io.stderr(text);
       return 2;
     },
     false,
-    () => takeHeldPost(io, mcpUrl)
+    () => takeHeldPost(io, mcpUrl),
+    () => false,
+    owns,
+    async (agent) => {
+      // A link this session made for itself delivers its posts here: nothing to say.
+      const agents = coreAgents(io);
+      const own = agents?.find((entry) => entry.target?.id === session)?.name ?? null;
+      if (agent && own === agent) return 0;
+      const digest = createHash('sha256')
+        .update(`${mcpUrl}\n${session}\n${agent ?? ''}`)
+        .digest('hex')
+        .slice(0, 16);
+      const told = join(dirname(configPath(io)), `told-${digest}`);
+      if (io.exists(told)) return 0;
+      writePrivate(told, `${new Date().toISOString()}\n`);
+      io.stderr(standDownNotice(agent, agents !== null && agent !== null));
+      return 2;
+    }
   );
 }
 
@@ -1906,18 +2313,28 @@ function heldPostPath(io: CliIo, mcpUrl: string): string {
   return join(dirname(configPath(io)), `held-${digest}.txt`);
 }
 
+/** Keeps a post already marked read for the inbox's next owner, after any kept before it. */
+function keepForNextOwner(io: CliIo, mcpUrl: string, text: string): void {
+  const held = heldPostPath(io, mcpUrl);
+  const before = io.readText(held);
+  writePrivate(held, before ? `${before}\n\n---\n\n${text}` : text);
+}
+
 /** Takes the kept post, if any: one owner gets it (an atomic rename). */
 function takeHeldPost(io: CliIo, mcpUrl: string): string | null {
-  const held = heldPostPath(io, mcpUrl);
-  const mine = `${held}.${io.pid}`;
-  try {
-    renameSync(held, mine);
-  } catch {
-    return null;
+  // A release before inbox URLs were canonical may have kept one under the \`…/mcp/\` form's name.
+  for (const held of [heldPostPath(io, mcpUrl), heldPostPath(io, `${mcpUrl}/`)]) {
+    const mine = `${held}.${io.pid}`;
+    try {
+      renameSync(held, mine);
+    } catch {
+      continue;
+    }
+    const kept = io.readText(mine);
+    rmSync(mine, { force: true });
+    return kept;
   }
-  const kept = io.readText(mine);
-  rmSync(mine, { force: true });
-  return kept;
+  return null;
 }
 
 /** The agent CLIs whose turn-end hook can hold a finished turn open and hand it the next post. */
@@ -2151,7 +2568,7 @@ function transcriptWatch(io: CliIo, path: string, released: RegExp, since: numbe
 async function listenStopHook(io: CliIo, flags: Record<string, string>): Promise<number> {
   const id = flags['stop-hook'] as StopHookId;
   const cli = STOP_HOOK_CLIS[id];
-  const mcpUrl = mcpUrlFor(io, flags);
+  const mcpUrl = mcpUrlFor(io, flags, id);
   let input: Record<string, unknown> = {};
   try {
     const parsed = JSON.parse((await io.readStdin()) || '{}') as unknown;
@@ -2213,10 +2630,15 @@ async function listenStopHook(io: CliIo, flags: Record<string, string>): Promise
         mcpUrl,
         sessionKey,
         alive,
-        async (text) => {
-          // Let go meanwhile: the CLI would drop the answer, so the next turn's hook takes it.
-          if (!alive()) writePrivate(held, text);
-          else answer(text);
+        async (text, leased) => {
+          if (alive()) {
+            answer(text);
+            return 0;
+          }
+          // Let go meanwhile: the CLI would drop the answer. A leased batch goes back to the inbox;
+          // one the inbox already marked read is kept, so the next turn's hook takes it.
+          if (leased) return null;
+          writePrivate(held, text);
           return 0;
         },
         true,
@@ -2402,7 +2824,7 @@ async function linkSession(io: CliIo, flags: Record<string, string>): Promise<nu
     log('the session never appeared on the relay');
     return 1;
   }
-  return (await linkAgent(io, config, name, log)) ? 0 : 1;
+  return (await linkAgent(io, inboxOf(config, cliOfKind(kind)), name, log)) ? 0 : 1;
 }
 
 /**
@@ -2414,7 +2836,7 @@ async function linkSession(io: CliIo, flags: Record<string, string>): Promise<nu
  */
 async function linkAgent(
   io: CliIo,
-  config: Config,
+  mcpUrl: string,
   name: string,
   log: (line: string) => void
 ): Promise<boolean> {
@@ -2443,7 +2865,8 @@ async function linkAgent(
     );
   }
   try {
-    await callTool(io, config.mcpUrl, 'link_relay_wake', { url: hook.url, secret: hook.secret });
+    // Named, so every session reading the inbox's wake state learns which one it wakes.
+    await callTool(io, mcpUrl, 'link_relay_wake', { url: hook.url, secret: hook.secret, agent: name });
   } catch (error) {
     log(`link_relay_wake failed: ${error instanceof Error ? error.message : 'error'}`);
     return false;
@@ -2480,8 +2903,8 @@ async function serve(io: CliIo, flags: Record<string, string>): Promise<number> 
   // The order sessions were first seen open in: the newest open one gets the posts.
   const opened = new Map<string, number>();
   let counter = 0;
-  let linked: string | null = null;
-  let inbox: string | null = null;
+  // The session each inbox is linked to (CLIs set up with different inboxes are linked apart).
+  const linked = new Map<string, string>();
   // A link that failed is tried again, but not on every pass.
   const retryAt = new Map<string, number>();
   try {
@@ -2489,12 +2912,13 @@ async function serve(io: CliIo, flags: Record<string, string>): Promise<number> 
       const config = readConfig(io);
       const kinds = new Set(config?.wakeKinds ?? []);
       if (!config || kinds.size === 0) return 0;
-      // Another inbox: link it afresh.
-      if (config.mcpUrl !== inbox) {
-        inbox = config.mcpUrl;
-        linked = null;
-        retryAt.clear();
+      const byInbox = new Map<string, Set<string>>();
+      for (const kind of kinds) {
+        const inbox = inboxOf(config, cliOfKind(kind));
+        byInbox.set(inbox, new Set([...(byInbox.get(inbox) ?? []), kind]));
       }
+      // An inbox no CLI uses any more is forgotten; a new one is linked afresh.
+      for (const inbox of [...linked.keys()]) if (!byInbox.has(inbox)) linked.delete(inbox);
       const log = (line: string) => io.appendLog(`${new Date().toISOString()} serve: ${line}`);
       const problem = await ensureCore(io, config);
       if (problem) {
@@ -2512,19 +2936,24 @@ async function serve(io: CliIo, flags: Record<string, string>): Promise<number> 
         for (const session of [...live].sort((a, b) => (a.updated_at_ms ?? 0) - (b.updated_at_ms ?? 0))) {
           if (!opened.has(session.target!.id!)) opened.set(session.target!.id!, (counter += 1));
         }
-        const pick = live.reduce<CoreSession | null>(
-          (best, session) =>
-            !best || opened.get(session.target!.id!)! > opened.get(best.target!.id!)! ? session : best,
-          null
-        );
-        const id = pick?.target?.id ?? null;
-        if (!id) linked = null;
-        else if (id !== linked && (retryAt.get(id) ?? 0) <= Date.now()) {
-          if (await linkAgent(io, config, pick!.registration!.name!, log)) {
-            linked = id;
-            retryAt.delete(id);
-          } else {
-            retryAt.set(id, Date.now() + 60_000);
+        for (const [inbox, inboxKinds] of byInbox) {
+          const pick = live
+            .filter((session) => inboxKinds.has(session.target!.kind!))
+            .reduce<CoreSession | null>(
+              (best, session) =>
+                !best || opened.get(session.target!.id!)! > opened.get(best.target!.id!)! ? session : best,
+              null
+            );
+          const id = pick?.target?.id ?? null;
+          const retryKey = `${inbox}\n${id}`;
+          if (!id) linked.delete(inbox);
+          else if (id !== linked.get(inbox) && (retryAt.get(retryKey) ?? 0) <= Date.now()) {
+            if (await linkAgent(io, inbox, pick!.registration!.name!, log)) {
+              linked.set(inbox, id);
+              retryAt.delete(retryKey);
+            } else {
+              retryAt.set(retryKey, Date.now() + 60_000);
+            }
           }
         }
       }
@@ -2582,7 +3011,13 @@ async function listen(io: CliIo, flags: Record<string, string>): Promise<number>
     // Each request is bounded too: a stalled connection is dropped and retried.
     const signal = AbortSignal.timeout(Math.min(wait * 1000 + 15_000, remaining + 15_000));
     try {
-      const batch = await callTool(io, mcpUrl, 'wait_for_webhook', { timeout_seconds: wait }, signal);
+      const batch = await callTool(
+        io,
+        mcpUrl,
+        'wait_for_webhook',
+        { timeout_seconds: wait, auto_ack: false },
+        signal
+      );
       backoff = 1_000;
       const events = Array.isArray(batch.events) ? (batch.events as PublicEvent[]) : [];
       if (events.length > 0) {
@@ -2591,6 +3026,8 @@ async function listen(io: CliIo, flags: Record<string, string>): Promise<number>
         io.stdout(
           '(Act on it, then start the listener again in the background: npx -y @agent-relay/events-shim@latest listen)'
         );
+        const claim = claimOf(batch, events);
+        if (claim) await settleClaim(io, mcpUrl, 'ack', claim);
         return 0;
       }
     } catch (error) {

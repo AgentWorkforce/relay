@@ -1,0 +1,10 @@
+{
+  "number": 2614,
+  "title": "fix(deps): upgrade to flows 3.1 and ai-hist 0.67, and drop every npm override",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-31T14:39:15Z",
+  "mergeCommit": "1043c0ae28e9240629ca00b9dfe145f968610a4e",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

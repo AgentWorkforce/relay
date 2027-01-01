@@ -1,0 +1,10 @@
+{
+  "number": 2622,
+  "title": "feat(relay-node): name a webhook and its event in a relayed message's header",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-31T17:58:28Z",
+  "mergeCommit": "63c76c5e16475622c9a6525ceb5a99423b9292d9",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

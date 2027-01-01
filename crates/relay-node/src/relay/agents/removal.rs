@@ -21,11 +21,22 @@ enum RemovalMode {
     /// The explicit End Agent action: stop the owned spawn, then remove all
     /// relay resources that belonged to it.
     EndSpawned,
+    /// Automatic end of a Grok leader sampled idle. `mark` is the turn that
+    /// sample was measured from. A newer turn, or one still running, keeps it.
+    /// An explicit End Agent uses [`RemovalMode::EndSpawned`] and still stops
+    /// a leader that is working.
+    IdleGrok { mark: Option<u64> },
 }
 
 impl RemovalMode {
     fn removes_integrations(self) -> bool {
         self != RemovalMode::User
+    }
+
+    /// A person or an agent took the session off the relay: its thread is
+    /// retired. Archived and spawned sessions leave for their own reasons.
+    fn retires_thread(self) -> bool {
+        matches!(self, RemovalMode::User | RemovalMode::UploadExcluded)
     }
 }
 
@@ -51,8 +62,47 @@ impl Core {
     /// or take over; removal's delivery locks keep a new turn from starting
     /// between the last check and the stop.
     pub async fn end_spawned_agent(&self, name: &str) -> Result<(), RpcError> {
+        self.end_spawned_agent_if_id(name, None).await
+    }
+
+    /// The approved bridge path pins the target identity while the action
+    /// lock is held, so a renamed or replaced registration cannot spend an
+    /// approval for another agent.
+    pub async fn end_spawned_agent_if_id(
+        &self,
+        name: &str,
+        expected_id: Option<&str>,
+    ) -> Result<(), RpcError> {
         let _agent = self.lock_spawn_action(name).await;
+        if let Some(expected_id) = expected_id {
+            let current = self.registration_named(name)?;
+            if current.agent_id != expected_id {
+                return Err(RpcError::new(
+                    ErrorKind::Refused,
+                    "The approved agent changed before it could be ended.",
+                ));
+            }
+        }
         self.unregister_with_integrations(name, RemovalMode::EndSpawned)
+            .await
+    }
+
+    /// Ends the spawned Grok leader `name` only while it is still `agent_id`
+    /// and still the idle stretch `mark` named. The action lock covers the
+    /// identity check. The delivery locks inside removal cover the turn
+    /// check, so a message injected after the idle sample is left running.
+    pub async fn end_idle_grok_leader(
+        &self,
+        name: &str,
+        agent_id: &str,
+        mark: Option<u64>,
+    ) -> Result<(), RpcError> {
+        let _agent = self.lock_spawn_action(name).await;
+        match self.registration_named(name) {
+            Ok(current) if current.agent_id == agent_id => {}
+            _ => return Ok(()),
+        }
+        self.unregister_with_integrations(name, RemovalMode::IdleGrok { mark })
             .await
     }
 
@@ -101,11 +151,20 @@ impl Core {
         } else if !launched_at_gate {
             self.remove_with_key(&registration, name).await?;
         }
+        // An explicit unregister retires a Codex thread, so automatic
+        // activation does not put it straight back (`retired_threads`).
+        let retires = mode.retires_thread() && registration.archived_at.is_none();
+        let now = crate::relay::state::now_ms();
         // A launched agent of a gate-only install has no workspace key: its
         // relaygate registration is ended with its own token once the
         // registration is dropped (`release_launch_gate`, below).
         self.store
-            .update(|store| store.remove(name))
+            .update(|store| {
+                store.remove(name);
+                if retires {
+                    store.retire_codex_thread(&registration.target, now);
+                }
+            })
             .map_err(|error| {
                 RpcError::new(
                     ErrorKind::StoreFailed,
@@ -278,6 +337,62 @@ impl Core {
     /// Anything else (a store that could not be saved, an outage, a key
     /// nothing proves either way) keeps the agent and its record, so the
     /// next pass retries.
+    async fn remove_one_integration(
+        &self,
+        name: &str,
+        provider: &str,
+        resource: &str,
+        key_settled: &mut bool,
+        workspace_unreachable: &mut bool,
+    ) -> Result<(), RpcError> {
+        loop {
+            // Boxed, so removal (reached from the outbound router and
+            // the archive sweep) does not carry the cleanup's state.
+            let Err(error) =
+                Box::pin(self.unsubscribe_integration_held(name, provider, resource, true)).await
+            else {
+                return Ok(());
+            };
+            if self
+                .settle_unauthorized_cleanup(name, key_settled, workspace_unreachable, &error)
+                .await
+            {
+                continue;
+            }
+            if error.data.kind == ErrorKind::Unauthorized && *workspace_unreachable {
+                self.integration_left_behind(name, provider, resource, &error);
+                return Ok(());
+            }
+            if !integration_cleanup_refused(error.data.kind) {
+                return Err(cleanup_kept(error, name, provider));
+            }
+            self.integration_left_behind(name, provider, resource, &error);
+            return Ok(());
+        }
+    }
+
+    async fn settle_unauthorized_cleanup(
+        &self,
+        name: &str,
+        key_settled: &mut bool,
+        workspace_unreachable: &mut bool,
+        error: &RpcError,
+    ) -> bool {
+        if error.data.kind != ErrorKind::Unauthorized || *key_settled {
+            return false;
+        }
+        *key_settled = true;
+        match self.settle_rejected_key(name).await {
+            // The saved copies now hold the current key.
+            KeyProof::Current(_) => true,
+            KeyProof::Unreachable => {
+                *workspace_unreachable = true;
+                false
+            }
+            KeyProof::Unknown => false,
+        }
+    }
+
     async fn remove_integrations(
         &self,
         registration: &Registration,
@@ -299,36 +414,14 @@ impl Core {
         let mut key_settled = false;
         let mut workspace_unreachable = false;
         for (provider, resource) in entries {
-            loop {
-                // Boxed, so removal (reached from the outbound router and
-                // the archive sweep) does not carry the cleanup's state.
-                let Err(error) =
-                    Box::pin(self.unsubscribe_integration_held(name, &provider, &resource, true))
-                        .await
-                else {
-                    break;
-                };
-                if error.data.kind == ErrorKind::Unauthorized {
-                    if !key_settled {
-                        key_settled = true;
-                        match self.settle_rejected_key(name).await {
-                            // The saved copies now hold the current key.
-                            KeyProof::Current(_) => continue,
-                            KeyProof::Unreachable => workspace_unreachable = true,
-                            KeyProof::Unknown => {}
-                        }
-                    }
-                    if workspace_unreachable {
-                        self.integration_left_behind(name, &provider, &resource, &error);
-                        break;
-                    }
-                }
-                if !integration_cleanup_refused(error.data.kind) {
-                    return Err(cleanup_kept(error, name, &provider));
-                }
-                self.integration_left_behind(name, &provider, &resource, &error);
-                break;
-            }
+            self.remove_one_integration(
+                name,
+                &provider,
+                &resource,
+                &mut key_settled,
+                &mut workspace_unreachable,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -380,7 +473,7 @@ impl Core {
                 "Unsubscribe or clean up integrations before removing this agent.",
             ));
         }
-        if mode == RemovalMode::EndSpawned {
+        if mode.ends_owned_spawn() {
             let Some(spawn) = registration.spawn.as_ref() else {
                 return Err(RpcError::new(
                     ErrorKind::Refused,
@@ -394,8 +487,25 @@ impl Core {
                 ));
             }
         }
+        if let RemovalMode::IdleGrok { mark } = mode {
+            if !self.idle_grok_unchanged(registration, mark) {
+                return Ok(false);
+            }
+            // The count in reconcile is already stale: this waited for the
+            // delivery locks. A message Relaycast accepted in that gap is
+            // not a turn yet, and those locks do not stop it arriving.
+            if self
+                .waiting_deliveries(registration)
+                .await
+                .ok()
+                .filter(|pending| *pending == 0)
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
         self.keep_spawn_receipt(registration)?;
-        if mode == RemovalMode::EndSpawned {
+        if mode.ends_owned_spawn() {
             self.end_spawned(registration).await.map_err(|reason| {
                 RpcError::new(
                     ErrorKind::Internal,
@@ -404,6 +514,29 @@ impl Core {
             })?;
         }
         Ok(true)
+    }
+
+    /// Whether `registration` is still the quiet Grok stretch `mark` named.
+    /// No session record means the idle sample had no turn to compare, so it
+    /// stands. A record or log that cannot be read keeps the leader.
+    fn idle_grok_unchanged(&self, registration: &Registration, mark: Option<u64>) -> bool {
+        use crate::relay::harness::grok::IdleSample;
+        match crate::relay::harness::grok::idle_sample(
+            &self.config.app_data_dir.join("spawned-agents/grok"),
+            &registration.target.id,
+        ) {
+            IdleSample::Absent => mark.is_none(),
+            IdleSample::Unreadable => false,
+            IdleSample::Seen(turn) => {
+                crate::relay::spawn::lifecycle::grok_idle_still(mark, turn.work, turn.mark)
+            }
+        }
+    }
+}
+
+impl RemovalMode {
+    fn ends_owned_spawn(self) -> bool {
+        matches!(self, Self::EndSpawned | Self::IdleGrok { .. })
     }
 }
 

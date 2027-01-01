@@ -1,0 +1,45 @@
+{
+  "id": "traj_g2mrm1hruje0",
+  "version": 1,
+  "task": {
+    "title": "Verify and fix Orca Codex terminal discovery and idle messaging",
+    "source": {
+      "system": "github",
+      "id": "2439",
+      "url": "https://github.com/AgentWorkforce/relay/pull/2439"
+    }
+  },
+  "status": "completed",
+  "startedAt": "2026-12-14T21:34:21.419Z",
+  "completedAt": "2026-12-14T21:51:40.425Z",
+  "agents": [
+    {
+      "name": "codex-relay-desktop-do-support",
+      "role": "lead",
+      "joinedAt": "2026-12-14T21:34:21.454Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_1abbnj788q4z",
+      "title": "Initial work",
+      "agentName": "codex-relay-desktop-do-support",
+      "startedAt": "2026-12-14T21:34:21.454Z",
+      "endedAt": "2026-12-14T21:51:40.425Z",
+      "events": []
+    }
+  ],
+  "retrospective": {
+    "summary": "Keep live Codex terminals visible beyond the recent chat list and use their verified queue executable if Relay lacks one.",
+    "approach": "Reproduced discovery and queue failures with Orca-style launches. Kept existing host and configured CLI preferences, required a trusted live terminal with a matching thread, Codex home and SQLite home for the fallback, and checked idle delivery and local history sync in temporary homes.",
+    "confidence": 0.92
+  },
+  "commits": [],
+  "filesChanged": [],
+  "projectId": "AgentWorkforce/relay",
+  "tags": [],
+  "_trace": {
+    "startRef": "def6d62789ffe9c32a6e487ffaa8b0bda41d8515",
+    "endRef": "def6d62789ffe9c32a6e487ffaa8b0bda41d8515"
+  }
+}

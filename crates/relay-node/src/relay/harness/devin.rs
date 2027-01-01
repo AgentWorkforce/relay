@@ -12,6 +12,7 @@ pub mod host {
     use std::path::Path;
 
     pub fn run(
+        _options: &crate::relay::spawn::wire::ModelOptions,
         _executable: &Path,
         _directory: &Path,
         _runtime: &Path,
@@ -24,30 +25,35 @@ pub mod host {
         ))
     }
 }
+mod launch;
 pub mod mcp;
+mod record;
+
+pub(crate) use record::deliver_with_legacy_dev;
+#[cfg(unix)]
+use record::write_record;
+pub use record::{deliver, legacy_dev_runtime, runtime, Record};
+use record::{deliver_guarded, exchange, observe_receipt, read_record, verified};
 
 use super::{
     Builtin, Descriptor, FullAccess, HarnessAdapter, HarnessContext, HarnessId, Installed,
     SpawnFacet,
 };
 use crate::relay::devin::{is_session_id, DevinConfig};
-use crate::relay::existing_session::platform::{self, MetadataExt, OpenOptionsExt};
+use crate::relay::existing_session::platform::{self, MetadataExt};
 use crate::relay::inject::InjectOutcome;
 use crate::relay::outbound::Build;
 use crate::relay::process::ProcessTable;
 use crate::relay::spawn::intents::Intent;
 use crate::relay::spawn::launch::{
-    scope_unit, start_scoped_or_plain, stop_process, Launch, LaunchError, Launched, SpawnedProcess,
-    Started, TaskHandoff,
+    stop_process, Launch, LaunchError, Launched, SpawnedProcess, Started,
 };
 use crate::relay::spawn::lifecycle::Observation;
 use crate::relay::spawn::observe::Watched;
 use crate::relay::state::{ProcessLiveness, WorkState};
 use crate::relay::store::{SessionKind, Target};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -72,154 +78,11 @@ fn adapter(cx: &HarnessContext) -> Arc<dyn HarnessAdapter> {
 const MARKER: &str = "AGENT_RELAY_DEVIN_SPAWN";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Record {
-    pub launch_id: String,
-    pub session_id: String,
-    pub host: SpawnedProcess,
-    pub child: SpawnedProcess,
-    pub socket: PathBuf,
-    pub executable: PathBuf,
-}
-
-pub fn runtime(config: &DevinConfig) -> PathBuf {
-    config.data_dir.join("relay").join(if config.development {
-        "spawned-dev"
-    } else {
-        "spawned"
-    })
-}
-
-fn private(path: &Path, directory: bool) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| {
-        m.uid() == crate::relay::peer::current_uid()
-            && m.mode() & 0o077 == 0
-            && if directory { m.is_dir() } else { m.is_file() }
-    })
-}
-
-pub(super) fn read_record(path: &Path) -> Option<Record> {
-    if !private(path.parent()?, true) || !private(path, false) {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    serde_json::from_reader(file.take(16_385)).ok()
-}
-
-#[cfg_attr(windows, allow(dead_code))] // Only the Unix ACP host writes one.
-pub(super) fn write_record(path: &Path, record: &Record) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    serde_json::to_writer(&mut file, record)?;
-    file.sync_all()?;
-    std::fs::rename(tmp, path)
-}
-
-fn verified(record: &Record, table: &dyn ProcessTable) -> bool {
-    let uid = crate::relay::peer::current_uid();
-    record.host.is(table.process(record.host.pid))
-        && record.child.is(table.process(record.child.pid))
-        && table.process(record.host.pid).is_some_and(|p| p.uid == uid)
-        && table
-            .process(record.child.pid)
-            .is_some_and(|p| p.uid == uid && p.parent == record.host.pid)
-        && table.environment_var(record.host.pid, MARKER).as_deref() == Some(&record.launch_id)
-        && table.environment_var(record.child.pid, MARKER).as_deref() == Some(&record.launch_id)
-        && std::fs::canonicalize(&record.executable).is_ok_and(|expected| {
-            table
-                .executable(record.child.pid)
-                .and_then(|p| std::fs::canonicalize(p).ok())
-                == Some(expected)
-        })
-        && !table.zombie(record.host.pid)
-        && !table.zombie(record.child.pid)
-}
-
-/// One request to the host's control socket, admitted only from the host
-/// the kernel reports at the other end.
-#[cfg(unix)]
-pub(super) fn exchange(record: &Record, table: &dyn ProcessTable, request: Value) -> Option<Value> {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::fs::FileTypeExt;
-    use std::os::unix::net::UnixStream;
-    if !verified(record, table) {
-        return None;
-    }
-    let metadata = std::fs::symlink_metadata(&record.socket).ok()?;
-    if !metadata.file_type().is_socket()
-        || metadata.uid() != crate::relay::peer::current_uid()
-        || metadata.mode() & 0o077 != 0
-    {
-        return None;
-    }
-    let mut stream = UnixStream::connect(&record.socket).ok()?;
-    let peer = crate::relay::peer::peer_credentials(&stream).ok()?;
-    if peer.uid != crate::relay::peer::current_uid() || peer.pid != Some(record.host.pid) {
-        return None;
-    }
-    stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(3)))
-        .ok()?;
-    writeln!(stream, "{request}").ok()?;
-    let mut response = String::new();
-    BufReader::new(stream)
-        .take(32_769)
-        .read_line(&mut response)
-        .ok()?;
-    serde_json::from_str(&response).ok()
-}
-
-/// No host runs on Windows, where Devin is not available: nothing answers.
-#[cfg(windows)]
-pub(super) fn exchange(
-    _record: &Record,
-    _table: &dyn ProcessTable,
-    _request: Value,
-) -> Option<Value> {
-    None
-}
-
-pub fn deliver(
-    config: &DevinConfig,
-    table: &dyn ProcessTable,
-    session: &str,
-    id: &str,
-    text: &str,
-) -> Option<InjectOutcome> {
-    if !is_session_id(session) {
-        return None;
-    }
-    let path = runtime(config).join(format!("{session}.json"));
-    if !path.exists() {
-        return None;
-    }
-    let Some(record) = read_record(&path).filter(|r| r.session_id == session) else {
-        return Some(InjectOutcome::Refused(
-            "Devin spawn ownership could not be verified".into(),
-        ));
-    };
-    Some(
-        match exchange(&record, table, json!({"op":"prompt", "id":id, "text":text}))
-            .and_then(|v| v["status"].as_str().map(str::to_string))
-            .as_deref()
-        {
-            Some("delivered") => InjectOutcome::Delivered,
-            Some("accepted") => InjectOutcome::Accepted("Devin ACP host queued this turn".into()),
-            Some("refused") => InjectOutcome::Refused("Devin ACP refused the turn".into()),
-            Some("in_doubt") | None => InjectOutcome::InDoubt(
-                "Devin ACP handoff could not be confirmed; it will not be repeated".into(),
-            ),
-            _ => InjectOutcome::Waiting("Devin ACP host is not ready".into()),
-        },
-    )
-}
+type Terminate = Arc<dyn Fn(&dyn ProcessTable, SpawnedProcess) + Send + Sync>;
 
 pub struct DevinAdapter {
+    version: super::opencode::VersionCache,
+    terminate: Terminate,
     executable: Option<PathBuf>,
     config: DevinConfig,
     table: Arc<dyn ProcessTable>,
@@ -263,18 +126,21 @@ impl DevinAdapter {
         }
         if root.is(self.table.process(root.pid)) {
             for process in owned {
-                stop_process(self.table.as_ref(), process.pid, Some(process.start));
+                (self.terminate)(self.table.as_ref(), SpawnedProcess::of(process));
             }
         }
     }
     pub fn new(cx: &HarnessContext) -> Self {
         let executable = executable(cx);
         let build = Build::of(&cx.app_data_dir);
-        let development = build.is_development();
         Self {
+            version: Default::default(),
+            terminate: Arc::new(|table, process| {
+                stop_process(table, process.pid, Some(process.start))
+            }),
             build,
             executable,
-            config: DevinConfig::from_env(&|k| cx.var(k), &cx.home).development(development),
+            config: DevinConfig::from_env(&|k| cx.var(k), &cx.home),
             table: cx.table.clone(),
             helper: std::env::current_exe().ok(),
             environment: cx
@@ -286,9 +152,44 @@ impl DevinAdapter {
             ready_timeout: TIMEOUT,
         }
     }
+    fn host_arguments(&self, executable: &Path, dir: &Path, launch: &Launch) -> Vec<String> {
+        let mut arguments = vec![
+            "devin-spawn-host".into(),
+            "--executable".into(),
+            executable.display().to_string(),
+            "--directory".into(),
+            launch.directory.display().to_string(),
+            "--runtime".into(),
+            dir.display().to_string(),
+            "--launch-id".into(),
+            launch.session_id.clone(),
+        ];
+        arguments.extend(launch.model_options.flags("--reasoning-effort"));
+        if launch.full_access {
+            arguments.push("--full-access".into());
+        }
+        match &self.build {
+            Build::Production => {}
+            Build::Development => arguments.push("--dev".into()),
+            Build::Profile(id) => {
+                // One word, so an id starting with `-` is never read
+                // as an option.
+                arguments.push(format!("--profile={id}"));
+            }
+        }
+        arguments
+    }
+    fn read_runtime_record(&self, file_name: &str) -> Option<Record> {
+        read_record(&runtime(&self.config).join(file_name)).or_else(|| {
+            self.build
+                .is_development()
+                .then(|| read_record(&legacy_dev_runtime(&self.config).join(file_name)))
+                .flatten()
+        })
+    }
     fn record(&self, target: &Target) -> Option<Record> {
         self.owns(target)
-            .then(|| read_record(&runtime(&self.config).join(format!("{}.json", target.id))))
+            .then(|| self.read_runtime_record(&format!("{}.json", target.id)))
             .flatten()
             .filter(|r| r.session_id == target.id)
     }
@@ -347,7 +248,33 @@ impl HarnessAdapter for DevinAdapter {
     }
 }
 
+// ACP session configuration controls first shipped in Devin 3000.11.1.
+// Cache the normalized version by executable stamp, including a bounded
+// backoff for failed probes. Unknown versions retain model-only support.
+fn supports_acp_effort(version: &str) -> bool {
+    super::opencode::parse_version(version).is_some_and(|value| value >= (3000, 11, 1))
+}
+
 impl SpawnFacet for DevinAdapter {
+    fn supports_effort(&self) -> bool {
+        self.executable
+            .as_deref()
+            .filter(|path| path.is_absolute())
+            .and_then(|path| {
+                self.version.get(path, &|path| {
+                    let output = super::opencode::system_version(path)?;
+                    output
+                        .trim()
+                        .strip_prefix("devin ")
+                        .unwrap_or(output.trim())
+                        .split_whitespace()
+                        .next()
+                        .map(str::to_owned)
+                })
+            })
+            .is_some_and(|v| supports_acp_effort(&v))
+    }
+
     fn owns(&self, target: &Target) -> bool {
         target.kind == SessionKind::Devin && is_session_id(&target.id)
     }
@@ -357,133 +284,75 @@ impl SpawnFacet for DevinAdapter {
         self.owns(target)
     }
 
+    fn observe_native_receipt(&self, target: &Target, message_id: &str) -> Option<InjectOutcome> {
+        if !self.owns(target) {
+            return None;
+        }
+        let record = self.record(target)?;
+        observe_receipt(&record, &*self.table, message_id)
+    }
+
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &crate::relay::spawn::launch::Message<'_>,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        if !self.owns(target) || !message.native {
+            return None;
+        }
+        Some(
+            deliver_guarded(
+                &self.config,
+                &*self.table,
+                &target.id,
+                message.message_id,
+                message.text,
+                self.build.is_development(),
+                Some(admit),
+            )
+            .unwrap_or_else(|| {
+                InjectOutcome::Waiting("The verified Devin ACP host is unavailable.".into())
+            }),
+        )
+    }
+    fn deliver(
+        &self,
+        target: &Target,
+        message: &crate::relay::spawn::launch::Message<'_>,
+    ) -> Option<InjectOutcome> {
+        if !self.owns(target) || !message.native {
+            return None;
+        }
+        Some(
+            deliver_with_legacy_dev(
+                &self.config,
+                &*self.table,
+                &target.id,
+                message.message_id,
+                message.text,
+                self.build.is_development(),
+            )
+            .unwrap_or_else(|| {
+                InjectOutcome::Waiting("The verified Devin ACP host is unavailable.".into())
+            }),
+        )
+    }
+
     fn launch(&self, launch: &Launch, started: Started) -> Result<Launched, LaunchError> {
         // Refused with the sentence alone: there is no launch to diagnose.
         if let Some(reason) = platform::unsupported(DESCRIPTOR.label) {
             return Err(LaunchError::Unavailable(reason));
         }
-        let result = (|| {
-            let executable = self
-                .executable
-                .as_ref()
-                .ok_or_else(|| LaunchError::Unavailable("Devin CLI is not installed".into()))?;
-            let helper = self.helper.as_ref().ok_or_else(|| {
-                LaunchError::Unavailable("Agent Relay helper is unavailable".into())
-            })?;
-            let dir = runtime(&self.config);
-            crate::relay::paths::socket_directory(&dir)
-                .map_err(|_| LaunchError::Failed("Devin spawn folder is not private".into()))?;
-            let mut arguments = vec![
-                "devin-spawn-host".into(),
-                "--executable".into(),
-                executable.display().to_string(),
-                "--directory".into(),
-                launch.directory.display().to_string(),
-                "--runtime".into(),
-                dir.display().to_string(),
-                "--launch-id".into(),
-                launch.session_id.clone(),
-            ];
-            if launch.full_access {
-                arguments.push("--full-access".into());
-            }
-            if let Build::Profile(id) = &self.build {
-                // One word, so an id starting with `-` is never read
-                // as an option.
-                arguments.push(format!("--profile={id}"));
-            }
-            let mut environment = self.environment.clone();
-            environment.insert(MARKER.into(), launch.session_id.clone());
-            let log = dir.join(format!("{}.host.log", launch.session_id));
-            let start = |scope: Option<(&Path, &str)>| {
-                let args = arguments
-                    .iter()
-                    .map(std::ffi::OsString::from)
-                    .collect::<Vec<_>>();
-                crate::relay::detach::start(
-                    scope,
-                    helper,
-                    &args,
-                    &log,
-                    &launch.directory,
-                    &environment,
-                )
-            };
-            let pid = match &self.systemd_run {
-                Some(systemd) => {
-                    start_scoped_or_plain(systemd, &scope_unit(&launch.session_id), start)
-                }
-                None => start(None),
-            }
-            .map_err(LaunchError::Failed)?;
-            let placeholder = Target::new(SessionKind::Devin, launch.session_id.clone());
-            let process = self.table.process(pid).map(SpawnedProcess::of);
-            started(&placeholder, process);
-            let deadline = Instant::now() + self.ready_timeout;
-            let ready = dir.join(format!("{}.ready.json", launch.session_id));
-            loop {
-                if let Some(record) = read_record(&ready).filter(|r| {
-                    r.launch_id == launch.session_id && verified(r, self.table.as_ref())
-                }) {
-                    let target = Target::new(SessionKind::Devin, record.session_id.clone());
-                    started(&target, Some(record.host));
-                    match exchange(
-                        &record,
-                        self.table.as_ref(),
-                        json!({"op":"prompt","id":launch.message_id,"text":launch.text}),
-                    )
-                    .and_then(|v| v["status"].as_str().map(str::to_string))
-                    .as_deref()
-                    {
-                        Some("accepted" | "delivered") => {
-                            return Ok(Launched {
-                                target,
-                                process: Some(record.host),
-                                task: TaskHandoff::Unconfirmed("acp-input"),
-                            });
-                        }
-                        _ => {
-                            self.stop(&target, Some(&record.host));
-                            return Err(LaunchError::Failed(
-                                "Devin did not accept its initial task".into(),
-                            ));
-                        }
-                    }
-                }
-                if self.table.process_gone(pid) || Instant::now() >= deadline {
-                    if let Some(process) = process {
-                        self.stop_pending(process, &launch.session_id);
-                    }
-                    return Err(LaunchError::Failed("Devin ACP session did not start; check `devin auth status` and sign in with `devin auth login`".into()));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        })();
-        result.map_err(|error: LaunchError| {
-            let args = vec![
-                "--permission-mode".into(),
-                if launch.full_access {
-                    "dangerous"
-                } else {
-                    "accept-edits"
-                }
-                .into(),
-                "acp".into(),
-            ];
-            let log = runtime(&self.config).join(format!("{}.devin.log", launch.session_id));
-            error.diagnose(
-                self.executable.as_deref().unwrap_or(Path::new("devin")),
-                &args,
-                &log,
-            )
-        })
+        self.launch_inner(launch, started)
+            .map_err(|error| self.diagnose_launch_error(launch, error))
     }
     fn find(&self, intent: &Intent) -> Option<(Target, Option<SpawnedProcess>)> {
-        let ready = runtime(&self.config).join(format!("{}.ready.json", intent.session_id));
+        let ready = format!("{}.ready.json", intent.session_id);
         let deadline = Instant::now() + TIMEOUT;
         // The host may still be completing a launch the core interrupted.
         let record = loop {
-            if let Some(record) = read_record(&ready) {
+            if let Some(record) = self.read_runtime_record(&ready) {
                 break record;
             }
             let running = intent.process.is_some_and(|p| {
@@ -525,16 +394,8 @@ impl SpawnFacet for DevinAdapter {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
-            stop_process(
-                self.table.as_ref(),
-                record.child.pid,
-                Some(record.child.start),
-            );
-            stop_process(
-                self.table.as_ref(),
-                record.host.pid,
-                Some(record.host.start),
-            );
+            (self.terminate)(self.table.as_ref(), record.child);
+            (self.terminate)(self.table.as_ref(), record.host);
         }
     }
     fn observe(&self, agents: &[Watched]) -> Vec<Observation> {

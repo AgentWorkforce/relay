@@ -212,6 +212,19 @@ describe('targeted Flows v2 PR verification', () => {
     }
   });
 
+  it('runs init parity for a change to what the core writes into a tool', () => {
+    // relay init --tools checks each tool's files, which the core writes.
+    for (const file of [
+      'crates/relay-node/src/relay/devin.rs',
+      'crates/relay-node/src/relay/claude/session_hook.rs',
+      'crates/relay-node/src/relay/local/plugins.rs',
+      'packages/cli/src/cli/commands/init.ts',
+    ]) {
+      const ids = prPlan([file]).scenarios.map(({ id }: { id: string }) => id);
+      expect(ids, file).toContain('init-parity');
+    }
+  });
+
   it('builds the core from source only for a change to the core', () => {
     expect(setupIds(prPlan(['crates/relay-node/src/relay/delivery.rs']))).toContain('build-core-from-source');
     expect(setupIds(prPlan(['packages/cli/src/cli/commands/init.ts']))).not.toContain(

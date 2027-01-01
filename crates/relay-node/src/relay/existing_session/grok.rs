@@ -6,7 +6,18 @@
 //! immediately before `session/prompt`; a failed or uncertain prompt is never
 //! resent.
 
+mod client;
+mod events;
 mod proof;
+mod rpc;
+pub use client::SystemAcpTransport;
+#[cfg(all(test, unix))]
+use client::{ensure_budget, validate_loaded_response};
+pub(crate) use client::{inspect_session, leader_identity, LeaderClient};
+pub(crate) use events::loaded_session_id;
+use events::Event;
+#[cfg(all(test, unix))]
+use events::{decode_event, PromptEvidence};
 use proof::leader_proves;
 pub(crate) use proof::verify_title_binding;
 
@@ -16,17 +27,15 @@ use super::platform::{FileTypeExt, MetadataExt};
 use super::{Adapter, Binding, Failure, Outcome, Provider, Request, Transport};
 use crate::relay::peer::current_uid;
 use crate::relay::process::{ProcessTable, SystemProcesses};
-use serde_json::{json, Value};
+#[cfg(all(test, unix))]
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
+#[cfg(all(test, unix))]
+use std::time::Instant;
 
 pub trait Authority: Send + Sync {
     fn verify(&self, binding: &Binding) -> bool;
@@ -53,7 +62,7 @@ impl Default for SystemAuthority {
 }
 
 impl SystemAuthority {
-    pub fn new(processes: Arc<dyn ProcessTable>) -> Self {
+    pub(crate) fn new(processes: Arc<dyn ProcessTable>) -> Self {
         Self { processes }
     }
 }
@@ -80,7 +89,7 @@ pub struct ExistingLeaderAuthority {
 }
 
 impl ExistingLeaderAuthority {
-    pub fn new(processes: Arc<dyn ProcessTable>) -> Self {
+    pub(crate) fn new(processes: Arc<dyn ProcessTable>) -> Self {
         Self { processes }
     }
 }
@@ -107,7 +116,18 @@ impl Authority for ExistingLeaderAuthority {
 
 /// Whether argv is a `grok agent leader` process's.
 pub(crate) fn is_leader(arguments: &[String]) -> bool {
-    arguments.windows(2).any(|pair| pair == ["agent", "leader"])
+    arguments.iter().enumerate().any(|(index, arg)| {
+        if arg != "agent" {
+            return false;
+        }
+        let mut rest = &arguments[index + 1..];
+        for flag in ["--model", "--reasoning-effort"] {
+            if rest.len() >= 2 && rest[0] == flag && !rest[1].starts_with('-') {
+                rest = &rest[2..];
+            }
+        }
+        rest.first().is_some_and(|word| word == "leader")
+    })
 }
 
 /// The socket of a `grok agent leader` process: the one its argv names, or
@@ -248,59 +268,9 @@ fn socket_peer_matches(binding: &Binding) -> bool {
     let Ok(peer) = UnixStream::connect(&binding.socket_path) else {
         return false;
     };
-    let fd = peer.as_raw_fd();
-    #[cfg(target_os = "linux")]
-    {
-        let mut credentials = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        let status = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                &mut credentials as *mut _ as *mut libc::c_void,
-                &mut length,
-            )
-        };
-        status == 0
-            && length as usize == std::mem::size_of::<libc::ucred>()
-            && credentials.uid == binding.owner_uid
-            && credentials.pid == binding.leader_pid
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut uid = 0;
-        let mut gid = 0;
-        let status = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
-        // The pid that holds the listening end. Several leaders of one Grok
-        // home can share a socket path, as an old leader keeps running after
-        // a new one replaced its socket file; only this pid answers on it.
-        let mut pid: libc::pid_t = 0;
-        let mut length = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-        let pid_status = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_LOCAL,
-                libc::LOCAL_PEERPID,
-                &mut pid as *mut _ as *mut libc::c_void,
-                &mut length,
-            )
-        };
-        status == 0
-            && uid == binding.owner_uid
-            && pid_status == 0
-            && length as usize == std::mem::size_of::<libc::pid_t>()
-            && pid == binding.leader_pid
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (fd, binding);
-        false
-    }
+    crate::relay::peer::peer_credentials(&peer).is_ok_and(|credentials| {
+        credentials.uid == binding.owner_uid && credentials.pid == Some(binding.leader_pid)
+    })
 }
 
 /// Grok's leader listens on a Unix socket, which Windows has none of: no
@@ -312,6 +282,15 @@ fn socket_peer_matches(_binding: &Binding) -> bool {
 
 pub trait AcpTransport: Send + Sync {
     fn prompt(&self, binding: &Binding, text: &str, timeout: Duration) -> Outcome;
+    fn prompt_checked(
+        &self,
+        _binding: &Binding,
+        _text: &str,
+        _timeout: Duration,
+        _admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Outcome {
+        Outcome::Refused(Failure::UnsupportedRoute)
+    }
 }
 
 pub struct GrokAdapter {
@@ -346,625 +325,34 @@ impl Adapter for GrokAdapter {
     }
 
     fn inject(&self, request: &Request<'_>, _command_id: &str) -> Outcome {
-        if request.binding.provider != Provider::Grok
-            || request.binding.transport != Transport::Acp
-            || request.binding.workspace_id != self.workspace_id
-            || request.binding.owner_id != self.owner_id
-            || request.binding.owner_uid != self.owner_uid
-            || !self.authority.verify(request.binding)
-        {
+        if !self.binding_is_current(request.binding) {
             return Outcome::Refused(Failure::IdentityMismatch);
         }
         self.transport
             .prompt(request.binding, request.text, request.timeout)
     }
-}
-
-/// The real ACP stdio client. It inherits no credential environment and never
-/// surfaces provider frames or stderr. In particular,
-/// `_x.ai/mcp/servers_updated` is discarded before diagnostics can observe it.
-pub struct SystemAcpTransport {
-    authority: Arc<dyn Authority>,
-}
-
-impl SystemAcpTransport {
-    pub fn new(authority: Arc<dyn Authority>) -> Self {
-        Self { authority }
-    }
-}
-
-/// Read the provider-minted model/version and prove that the requested
-/// resident session can be loaded through the exact probe-owned leader. No
-/// prompt is sent, so this is safe for picker registration and restart checks.
-pub fn inspect_session(
-    binding: &Binding,
-    authority: Arc<dyn Authority>,
-    timeout: Duration,
-) -> Result<(String, String), Failure> {
-    if !authority.verify(binding) {
-        return Err(Failure::IdentityMismatch);
-    }
-    let mut client = LeaderClient::start(&binding.executable, &binding.socket_path, &binding.cwd)
-        .ok_or(Failure::EndpointUnavailable)?;
-    let deadline = Instant::now() + timeout;
-    let initialized = match client.initialize(deadline) {
-        Some(Ok(initialized)) => initialized,
-        Some(Err(())) => return Err(Failure::EndpointUnavailable),
-        None => return Err(Failure::TimedOut),
-    };
-    let (model, version) = leader_identity(&initialized).ok_or(Failure::IdentityMismatch)?;
-    ensure_budget(deadline).map_err(|_| Failure::TimedOut)?;
-    let loaded = client.load(&binding.session_id, &binding.cwd, deadline);
-    validate_loaded_response(loaded, &binding.session_id).map_err(|outcome| match outcome {
-        Outcome::Refused(failure)
-        | Outcome::Retry(failure)
-        | Outcome::Waiting(failure)
-        | Outcome::InDoubt(failure) => failure,
-        Outcome::Delivered { .. } => Failure::ProviderRefused,
-    })?;
-    if !authority.verify(binding) {
-        return Err(Failure::IdentityMismatch);
-    }
-    Ok((model, version))
-}
-
-/// The model and version an `initialize` answer of protocol version 1
-/// reports; `None` for any other answer.
-pub(crate) fn leader_identity(initialized: &Value) -> Option<(String, String)> {
-    if initialized.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
-        return None;
-    }
-    let model = text_at(
-        initialized,
-        &[
-            &["_meta", "modelState", "currentModelId"],
-            &["modelState", "currentModelId"],
-        ],
-    )
-    .filter(|value| super::printable(value, 256))?;
-    let version = text_at(initialized, &[&["_meta", "agentVersion"]])
-        .filter(|value| super::printable(value, 256))?;
-    Some((model, version))
-}
-
-/// An ACP stdio client of one Grok leader: `grok agent --always-approve
-/// --leader --leader-socket <socket> stdio`. It inherits no credential
-/// environment, never surfaces stderr, and is killed when dropped.
-pub(crate) struct LeaderClient {
-    stdin: ChildStdin,
-    receiver: mpsc::Receiver<Event>,
-    _child: ChildGuard,
-}
-
-impl LeaderClient {
-    pub(crate) fn start(executable: &Path, socket: &Path, cwd: &Path) -> Option<LeaderClient> {
-        let mut command = Command::new(executable);
-        command
-            .args(["agent", "--always-approve", "--leader", "--leader-socket"])
-            .arg(socket)
-            .arg("stdio")
-            .current_dir(cwd)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        for key in ["HOME", "PATH"] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        let mut child = ChildGuard(command.spawn().ok()?);
-        let (Some(stdin), Some(stdout)) = (child.0.stdin.take(), child.0.stdout.take()) else {
-            return None;
-        };
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if sender.send(decode_event(&line)).is_err() {
-                    break;
-                }
-            }
-        });
-        Some(LeaderClient {
-            stdin,
-            receiver,
-            _child: child,
-        })
-    }
-
-    /// One request's answer: `Some(Err)` when it was an error or could not
-    /// be sent, `None` when none came by `deadline`.
-    pub(crate) fn request(
-        &mut self,
-        method: &str,
-        params: Value,
-        deadline: Instant,
-    ) -> Option<Result<Value, ()>> {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        let Some(id) = request_id() else {
-            return Some(Err(()));
-        };
-        if !write_request(&mut self.stdin, &id, method, params) {
-            return Some(Err(()));
-        }
-        response(&self.receiver, deadline, &id)
-    }
-
-    pub(crate) fn initialize(&mut self, deadline: Instant) -> Option<Result<Value, ()>> {
-        let client = json!({"name":"agent-relay-desktop","version":env!("CARGO_PKG_VERSION")});
-        let params = json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": client});
-        self.request("initialize", params, deadline)
-    }
-
-    fn load(&mut self, session: &str, cwd: &Path, deadline: Instant) -> Option<Result<Value, ()>> {
-        let params = json!({"sessionId": session, "cwd": cwd, "mcpServers": []});
-        self.request("session/load", params, deadline)
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Event {
-    Ignored,
-    Response {
-        id: String,
-        result: Option<Value>,
-        error: bool,
-    },
-    Consumed {
-        prompt_id: String,
-    },
-    Completed {
-        prompt_id: String,
-        stop_reason: String,
-        model_id: Option<String>,
-    },
-    /// `_x.ai/queue/changed`: the prompts the leader holds for `session_id`,
-    /// queued or running, as (server prompt id, text).
-    Queued {
-        session_id: Option<String>,
-        prompts: Vec<(String, String)>,
-    },
-    /// `user_message_chunk`: `session_id` recorded a prompt with this text.
-    Echoed {
-        session_id: Option<String>,
-        text: String,
-    },
-    Other,
-}
-
-pub(crate) fn text_at(value: &Value, paths: &[&[&str]]) -> Option<String> {
-    paths.iter().find_map(|path| {
-        let mut value = value;
-        for component in *path {
-            value = value.get(*component)?;
-        }
-        value.as_str().map(str::to_owned)
-    })
-}
-
-fn u64_at(value: &Value, paths: &[&[&str]]) -> Option<u64> {
-    paths.iter().find_map(|path| {
-        let mut value = value;
-        for component in *path {
-            value = value.get(*component)?;
-        }
-        value.as_u64()
-    })
-}
-
-pub(crate) fn loaded_session_id(value: &Value) -> Option<String> {
-    text_at(value, &[&["sessionId"], &["_meta", "sessionId"]])
-}
-
-fn validate_loaded_response(
-    response: Option<Result<Value, ()>>,
-    expected_session_id: &str,
-) -> Result<(), Outcome> {
-    match response {
-        None => Err(Outcome::Retry(Failure::TimedOut)),
-        Some(Err(())) => Err(Outcome::Retry(Failure::EndpointUnavailable)),
-        Some(Ok(loaded)) if loaded_session_id(&loaded).as_deref() == Some(expected_session_id) => {
-            Ok(())
-        }
-        Some(Ok(_)) => Err(Outcome::Refused(Failure::IdentityMismatch)),
-    }
-}
-
-fn ensure_budget(deadline: Instant) -> Result<(), Outcome> {
-    (Instant::now() < deadline)
-        .then_some(())
-        .ok_or(Outcome::Retry(Failure::TimedOut))
-}
-
-fn decode_event(line: &str) -> Event {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return Event::Other;
-    };
-    let method = value.get("method").and_then(Value::as_str);
-    if method == Some("_x.ai/mcp/servers_updated") {
-        return Event::Ignored;
-    }
-    if let Some(id) = value.get("id").and_then(Value::as_str) {
-        return Event::Response {
-            id: id.to_owned(),
-            result: value.get("result").cloned(),
-            error: value.get("error").is_some(),
-        };
-    }
-    let update_kind = text_at(
-        &value,
-        &[
-            &["params", "update", "sessionUpdate"],
-            &["params", "update", "type"],
-        ],
-    );
-    if method == Some("session/update") && update_kind.as_deref() == Some("user_message_chunk") {
-        return text_at(&value, &[&["params", "update", "content", "text"]]).map_or(
-            Event::Other,
-            |text| Event::Echoed {
-                session_id: text_at(&value, &[&["params", "sessionId"]]),
-                text,
-            },
-        );
-    }
-    if method == Some("session/update") && update_kind.as_deref() == Some("agent_message_chunk") {
-        return text_at(
-            &value,
-            &[
-                &["params", "promptId"],
-                &["params", "_meta", "promptId"],
-                &["params", "update", "promptId"],
-                &["params", "update", "_meta", "promptId"],
-            ],
-        )
-        .map_or(Event::Other, |prompt_id| Event::Consumed { prompt_id });
-    }
-    if method == Some("_x.ai/queue/changed") {
-        let params = value.get("params").cloned().unwrap_or(Value::Null);
-        let mut prompts = Vec::new();
-        if let (Some(id), Some(text)) = (
-            text_at(&params, &[&["runningPromptId"]]),
-            text_at(&params, &[&["runningText"]]),
-        ) {
-            prompts.push((id, text));
-        }
-        for entry in params["entries"].as_array().into_iter().flatten() {
-            if let (Some(id), Some(text)) =
-                (text_at(entry, &[&["id"]]), text_at(entry, &[&["text"]]))
-            {
-                prompts.push((id, text));
-            }
-        }
-        return Event::Queued {
-            session_id: text_at(&params, &[&["sessionId"]]),
-            prompts,
-        };
-    }
-    if method == Some("_x.ai/session/prompt_complete") {
-        let prompt_id = text_at(
-            &value,
-            &[&["params", "promptId"], &["params", "_meta", "promptId"]],
-        );
-        let stop_reason = text_at(
-            &value,
-            &[
-                &["params", "stopReason"],
-                &["params", "result", "stopReason"],
-            ],
-        );
-        if let (Some(prompt_id), Some(stop_reason)) = (prompt_id, stop_reason) {
-            return Event::Completed {
-                prompt_id,
-                stop_reason,
-                model_id: text_at(
-                    &value,
-                    &[
-                        &["params", "modelId"],
-                        &["params", "result", "modelId"],
-                        &["params", "_meta", "modelId"],
-                    ],
-                ),
-            };
-        }
-    }
-    Event::Other
-}
-
-fn request_id() -> Option<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes).ok()?;
-    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-fn write_request(stdin: &mut impl Write, id: &str, method: &str, params: Value) -> bool {
-    let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-    serde_json::to_writer(&mut *stdin, &request).is_ok()
-        && stdin.write_all(b"\n").is_ok()
-        && stdin.flush().is_ok()
-}
-
-fn recv_event(receiver: &mpsc::Receiver<Event>, deadline: Instant) -> Option<Event> {
-    loop {
-        let left = deadline.checked_duration_since(Instant::now())?;
-        match receiver.recv_timeout(left).ok()? {
-            Event::Ignored | Event::Other => continue,
-            event => return Some(event),
-        }
-    }
-}
-
-fn response(
-    receiver: &mpsc::Receiver<Event>,
-    deadline: Instant,
-    expected: &str,
-) -> Option<Result<Value, ()>> {
-    loop {
-        match recv_event(receiver, deadline)? {
-            Event::Response { id, result, error } if id == expected => {
-                return Some(if error { Err(()) } else { result.ok_or(()) });
-            }
-            _ => continue,
-        }
-    }
-}
-
-const MAX_PROMPT_EVIDENCE: usize = 64;
-
-#[derive(Default)]
-struct PromptEvidence {
-    server_prompt_id: Option<String>,
-    consumed: HashSet<String>,
-    completed: HashMap<String, Vec<(String, Option<String>)>>,
-    /// The server prompt id under which the leader holds exactly our text,
-    /// from its queue notifications: the message is in the session even
-    /// when the turn outlives the receipt window.
-    accepted: Option<String>,
-    /// The session recorded our exact text as a user message.
-    echoed: bool,
-    /// Prompt ids the leader held before our `session/prompt` was written:
-    /// an earlier prompt with the same text is never our receipt.
-    known_before_send: HashSet<String>,
-}
-
-impl PromptEvidence {
-    /// Notes the leader queuing or running our exact prompt text in our
-    /// session, and that session recording it. A leader holds several
-    /// sessions, so a notification for another session, or one naming no
-    /// session, is never our receipt.
-    fn note_accepted(&mut self, event: &Event, text: &str, session: &str) {
-        match event {
-            Event::Queued {
-                session_id,
-                prompts,
-            } if session_id.as_deref() == Some(session) => {
-                if let Some((id, _)) = prompts
-                    .iter()
-                    .find(|(id, queued)| queued == text && !self.known_before_send.contains(id))
-                {
-                    if self
-                        .accepted
-                        .as_deref()
-                        .is_none_or(|existing| existing == id)
-                    {
-                        self.accepted = Some(id.clone());
-                    }
-                }
-            }
-            Event::Echoed {
-                session_id,
-                text: echoed,
-            } if session_id.as_deref() == Some(session) && echoed == text => self.echoed = true,
-            _ => {}
-        }
-    }
-
-    /// The receipt once the session has recorded our prompt under a known
-    /// server prompt id: it is in the conversation, and the turn runs on
-    /// whether or not this client stays.
-    fn recorded(&self) -> Option<String> {
-        self.echoed.then(|| self.accepted.clone()).flatten()
-    }
-
-    fn record(
-        &mut self,
-        event: Event,
-        rpc_id: &str,
-        expected_model: &str,
-    ) -> Result<Option<String>, Failure> {
-        match event {
-            Event::Consumed { prompt_id } => {
-                if self.consumed.len() >= MAX_PROMPT_EVIDENCE && !self.consumed.contains(&prompt_id)
-                {
-                    return Err(Failure::ProviderRefused);
-                }
-                self.consumed.insert(prompt_id);
-            }
-            Event::Completed {
-                prompt_id,
-                stop_reason,
-                model_id,
-            } => {
-                if self.completed.values().map(Vec::len).sum::<usize>() >= MAX_PROMPT_EVIDENCE {
-                    return Err(Failure::ProviderRefused);
-                }
-                self.completed
-                    .entry(prompt_id)
-                    .or_default()
-                    .push((stop_reason, model_id));
-            }
-            Event::Response { id, result, error } if id == rpc_id => {
-                let Some(result) = result.filter(|_| !error) else {
-                    return Err(Failure::ProviderRefused);
-                };
-                let prompt_id = text_at(
-                    &result,
-                    &[
-                        &["promptId"],
-                        &["_meta", "promptId"],
-                        &["result", "promptId"],
-                        &["result", "_meta", "promptId"],
-                    ],
-                )
-                .filter(|value| super::printable(value, 256))
-                .ok_or(Failure::ProviderRefused)?;
-                let model = text_at(
-                    &result,
-                    &[&["modelId"], &["_meta", "modelId"], &["usage", "modelId"]],
-                );
-                let stop = text_at(&result, &[&["stopReason"], &["_meta", "stopReason"]]);
-                let output_tokens = u64_at(
-                    &result,
-                    &[
-                        &["outputTokens"],
-                        &["_meta", "outputTokens"],
-                        &["usage", "outputTokens"],
-                    ],
-                );
-                if stop.as_deref() != Some("end_turn")
-                    || model.as_deref() != Some(expected_model)
-                    || output_tokens.is_none()
-                    || self
-                        .server_prompt_id
-                        .as_deref()
-                        .is_some_and(|existing| existing != prompt_id)
-                {
-                    return Err(Failure::ProviderRefused);
-                }
-                self.server_prompt_id = Some(prompt_id);
-            }
-            _ => {}
-        }
-
-        let Some(prompt_id) = self.server_prompt_id.as_deref() else {
-            return Ok(None);
-        };
-        if !self.consumed.contains(prompt_id) {
-            return Ok(None);
-        }
-        let Some(completions) = self.completed.get(prompt_id) else {
-            return Ok(None);
-        };
-        if completions.iter().any(|(stop, model)| {
-            stop != "end_turn"
-                || model
-                    .as_deref()
-                    .is_some_and(|model| model != expected_model)
-        }) {
-            return Err(Failure::ProviderRefused);
-        }
-        Ok(completions
-            .iter()
-            .any(|(stop, _)| stop == "end_turn")
-            .then(|| prompt_id.to_owned()))
-    }
-}
-
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-impl AcpTransport for SystemAcpTransport {
-    fn prompt(&self, binding: &Binding, text: &str, timeout: Duration) -> Outcome {
-        if !self.authority.verify(binding) {
-            return Outcome::Refused(Failure::IdentityMismatch);
-        }
-        let Some(mut client) =
-            LeaderClient::start(&binding.executable, &binding.socket_path, &binding.cwd)
-        else {
-            return Outcome::Retry(Failure::EndpointUnavailable);
-        };
-        let deadline = Instant::now() + timeout;
-        let Some(Ok(initialized)) = client.initialize(deadline) else {
-            return Outcome::Retry(Failure::EndpointUnavailable);
-        };
-        let pinned = (binding.model_id.clone(), binding.agent_version.clone());
-        if leader_identity(&initialized) != Some(pinned) {
-            return Outcome::Refused(Failure::IdentityMismatch);
-        }
-        let loaded = client.load(&binding.session_id, &binding.cwd, deadline);
-        if let Err(outcome) = validate_loaded_response(loaded, &binding.session_id) {
-            return outcome;
-        }
-        if !self.authority.verify(binding) {
-            return Outcome::Refused(Failure::IdentityMismatch);
-        }
-        client.prompt(&binding.session_id, &binding.model_id, text, deadline)
-    }
-}
-
-impl LeaderClient {
-    /// Sends `text` to `session` as one `session/prompt` and waits, until
-    /// `deadline`, for the leader's receipt for it. Never sent twice.
-    pub(crate) fn prompt(
-        &mut self,
-        session: &str,
-        model: &str,
-        text: &str,
-        deadline: Instant,
+    fn inject_checked(
+        &self,
+        request: &Request<'_>,
+        _command_id: &str,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Outcome {
-        // Prompts the leader already holds for this session cannot be ours.
-        let mut known_before_send = HashSet::new();
-        while let Ok(event) = self.receiver.try_recv() {
-            if let Event::Queued { prompts, .. } = &event {
-                known_before_send.extend(prompts.iter().map(|(id, _)| id.clone()));
-            }
+        if !self.binding_is_current(request.binding) {
+            return Outcome::Refused(Failure::IdentityMismatch);
         }
-        if let Err(outcome) = ensure_budget(deadline) {
-            return outcome;
-        }
-        let Some(prompt_rpc_id) = request_id() else {
-            return Outcome::Retry(Failure::EndpointUnavailable);
-        };
-        let params = json!({"sessionId": session, "prompt": [{"type":"text","text":text}]});
-        if !write_request(&mut self.stdin, &prompt_rpc_id, "session/prompt", params) {
-            return Outcome::InDoubt(Failure::PriorAttemptUncertain);
-        }
-        let mut evidence = PromptEvidence {
-            known_before_send,
-            ..PromptEvidence::default()
-        };
-        while Instant::now() < deadline {
-            let Some(event) = recv_event(&self.receiver, deadline) else {
-                break;
-            };
-            evidence.note_accepted(&event, text, session);
-            // The session has our prompt under the leader's own id: that is
-            // the receipt. A session can answer on the relay-send socket
-            // within seconds, and the reply is allowed only once this
-            // delivery is settled, so the turn is not waited for.
-            if let Some(prompt_id) = evidence.recorded() {
-                return Outcome::Delivered {
-                    receipt_id: format!("grok-acp:{prompt_id}"),
-                };
-            }
-            let receipt = match evidence.record(event, &prompt_rpc_id, model) {
-                Ok(receipt) => receipt,
-                Err(failure) => return Outcome::InDoubt(failure),
-            };
-            if let Some(server_prompt_id) = receipt {
-                return Outcome::Delivered {
-                    receipt_id: format!("grok-acp:{server_prompt_id}"),
-                };
-            }
-        }
-        // The turn outlived the window, as a working Grok turn does. The
-        // leader's queue named our exact text under a prompt id, so the
-        // message is in the session and the turn runs on without us: that
-        // is delivery, not doubt. Only a prompt the queue never showed stays
-        // in doubt.
-        match evidence.accepted {
-            Some(prompt_id) => Outcome::Delivered {
-                receipt_id: format!("grok-acp:{prompt_id}"),
-            },
-            None => Outcome::InDoubt(Failure::TimedOut),
-        }
+        self.transport
+            .prompt_checked(request.binding, request.text, request.timeout, admit)
+    }
+}
+
+impl GrokAdapter {
+    fn binding_is_current(&self, binding: &Binding) -> bool {
+        binding.provider == Provider::Grok
+            && binding.transport == Transport::Acp
+            && binding.workspace_id == self.workspace_id
+            && binding.owner_id == self.owner_id
+            && binding.owner_uid == self.owner_uid
+            && self.authority.verify(binding)
     }
 }
 
@@ -1554,6 +942,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
                         }
                     })),
                     error: false,
+                    code: None,
                 },
                 "rpc-missing-tokens",
                 "grok-4.7",
@@ -1607,6 +996,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
                         }
                     })),
                     error: false,
+                    code: None,
                 },
                 "rpc-request-2",
                 "grok-4.7",

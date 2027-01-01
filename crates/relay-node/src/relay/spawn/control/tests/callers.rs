@@ -789,6 +789,34 @@ async fn an_owns_only_caller_cannot_release_an_agent_another_requester_started()
     assert!(served.join().unwrap()[0].contains("test-agent-secret"));
 }
 
+// A workspace leader is never an agent's owner: it cannot release one
+// another requester started. `spawn.release` never consults the leaders
+// list, so this holds by construction; the list is set only to pin it down.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_leader_cannot_release_another_requesters_agent_as_release_never_reads_the_leaders(
+) {
+    use crate::relay::contract::agents::{WorkspaceLeader, WorkspaceLeaders};
+    let relaycast = Relaycast::new();
+    let stub = Stub::new(service(true));
+    let (_home, core) = core_with(Some(stub.clone()), &relaycast.base);
+    seed(&core, &relaycast.base, Some("agent_other"));
+    core.leaders.set(
+        &core.workspace().unwrap(),
+        WorkspaceLeaders {
+            leaders: vec![WorkspaceLeader {
+                name: "flows-test".into(),
+                agent_id: "agent_service".into(),
+            }],
+            patterns: vec![],
+        },
+    );
+    let error = bound(&core, "spawn.release", release_params(true))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), Some(RefusalReason::NotOwner));
+    assert!(relaycast.untouched());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owns_only_caller_revalidates_a_missing_requester_before_release() {
     let relaycast = Relaycast::new();
@@ -835,6 +863,24 @@ fn an_owns_only_caller_releases_its_crashed_worker() {
     );
     assert_eq!(
         release_target_ownership(&store, &workspace, &exact, "agent_other"),
+        Some(ReleaseOwnership::Other)
+    );
+    // Invoked through a launcher for a desktop requester: either owns it.
+    let mut launched = store.clone();
+    let spawn = launched.registrations[0].spawn.as_mut().unwrap();
+    spawn.launcher = spawn.requester.take();
+    spawn.requester = Some(crate::relay::store::SpawnRequester {
+        name: "person-chat".into(),
+        agent_id: "agent_chat".into(),
+    });
+    for owner in ["agent_service", "agent_chat"] {
+        assert_eq!(
+            release_target_ownership(&launched, &workspace, &exact, owner),
+            Some(ReleaseOwnership::Owned)
+        );
+    }
+    assert_eq!(
+        release_target_ownership(&launched, &workspace, &exact, "agent_other"),
         Some(ReleaseOwnership::Other)
     );
     for wrong in [

@@ -5,6 +5,9 @@
 //! roster, settings and links. No broker, PTY runtime or agent harness is
 //! ever started.
 
+// The settings round trip names every setting in one `json!`.
+#![recursion_limit = "256"]
+
 mod support {
     pub mod bridge;
     pub mod fake_relaycast;
@@ -36,6 +39,7 @@ use support::bridge::{
 use support::fake_relaycast::{Behaviour, FakeRelaycast, WORKSPACE_KEY};
 
 const CODEX: &str = "01a0c221-6806-7210-af25-97e104b15049";
+const ANTIGRAVITY: &str = "7f500f31-2383-4fd5-bdcc-8d3e9971190a";
 const CLAUDE: &str = "727cce8d-8074-4ea3-94a0-dea144bf8747";
 const PERSON: &str = "ada-lovelace";
 
@@ -130,6 +134,8 @@ struct Harness {
     sessions: Arc<FakeSessions>,
     injector: Arc<FakeInjector>,
     cloud: Option<Arc<FakeCloud>>,
+    /// How often the account heard of changed agents; needs `usage`.
+    agents_changed: Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
@@ -146,7 +152,27 @@ impl Harness {
 
     /// Signed in to a fake Cloud that knows the fake Relaycast's person.
     async fn signed_in() -> Harness {
-        Harness::start_with(|fake| Some(signed_in(fake)), |_, _| {}).await
+        let h = Harness::start_with(|fake| Some(signed_in(fake)), |_, _| {}).await;
+        h.bind_account_workspace();
+        h
+    }
+
+    fn bind_account_workspace(&self) {
+        let workspace_id = self
+            .cloud
+            .as_ref()
+            .unwrap()
+            .account
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .workspace_id
+            .clone();
+        self.core
+            .store
+            .update(|store| store.cloud.as_mut().unwrap().account_workspace_id = Some(workspace_id))
+            .unwrap();
     }
 
     async fn start_with(
@@ -276,9 +302,11 @@ impl Harness {
         if let Some(cloud) = &cloud {
             plugins.cloud = cloud.clone() as Arc<dyn CloudAccess>;
         }
+        let agents_changed = Arc::default();
         if let Some(usage) = usage {
             let mut account = agent_relay_node::relay::test_account::TestAccount::new();
             account.usage = usage;
+            account.agents_changed = Arc::clone(&agents_changed);
             plugins.account = Some(account.into_plugin());
         }
         let (core, signals) = Core::with_plugins(config, plugins);
@@ -292,6 +320,7 @@ impl Harness {
             sessions,
             injector,
             cloud,
+            agents_changed,
             task,
         }
     }
@@ -493,6 +522,64 @@ async fn a_refusal_after_a_stopped_core_legacy_save_fails_and_never_acks_or_inje
         .fake
         .calls("POST", &format!("/v1/deliveries/{delivery_id}/ack"))
         .is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn two_legacy_refusals_settle_even_after_the_first_creates_a_modern_journal() {
+    let mut delivery_ids = Vec::new();
+    let h = Harness::start_with_fake(
+        |_| None,
+        |home, fake| {
+            let agent = fake.seed_agent("codex-api", "agent", json!({}));
+            let mut store: agent_relay_node::relay::store::Store = serde_json::from_value(json!({
+                "registrations": [{"name":"codex-api", "agentID":agent.id,
+                    "target":{"kind":"codex", "id":CODEX}, "title":"codex-api",
+                    "baseURL":fake.base_url, "registeredAt":1790853200.0,
+                    "workspaceKey":WORKSPACE_KEY, "machinePrefix":"test-desk"}],
+                "tokens":{"codex-api":agent.token}
+            }))
+            .unwrap();
+            for text in ["first legacy refusal", "second legacy refusal"] {
+                let id = fake.queue("codex-api", "dm", None, "bob", text).0;
+                store.record_refused(&id);
+                delivery_ids.push(id);
+            }
+            let mut legacy = serde_json::to_value(store).unwrap();
+            for field in [
+                "refusedDeliveryIDs",
+                "pendingRefusalSettlements",
+                "inDoubtDeliveryIDs",
+            ] {
+                legacy.as_object_mut().unwrap().remove(field);
+            }
+            let data = home.join("app-data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("injectable-agents.json"), legacy.to_string()).unwrap();
+        },
+    )
+    .await;
+    eventually("both legacy refusals settle", || {
+        delivery_ids
+            .iter()
+            .all(|id| delivered(&h.fake, id).as_deref() == Some("failed"))
+    })
+    .await;
+    assert!(h.injector.injected().is_empty());
+    for id in delivery_ids {
+        assert_eq!(h.fake.delivery_state(&id).unwrap().retryable, Some(false));
+        assert_eq!(
+            h.fake
+                .calls("POST", &format!("/v1/deliveries/{id}/fail"))
+                .len(),
+            1,
+            "each legacy refusal settles exactly once"
+        );
+        assert!(h
+            .fake
+            .calls("POST", &format!("/v1/deliveries/{id}/ack"))
+            .is_empty());
+    }
     h.stop().await;
 }
 
@@ -1210,6 +1297,93 @@ async fn an_expired_claude_approval_is_removed_after_a_successful_queue_read() {
     h.stop().await;
 }
 
+/// A queue read lists only the oldest page of deliveries, so one held beyond
+/// a full page is still queued though no read lists it: its approval request
+/// stays, and once approved it is delivered once the queue reaches it.
+#[tokio::test]
+async fn a_claude_approval_beyond_a_full_queue_page_is_kept() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "claude-terminal", CLAUDE, Some("claude-api"))
+        .await;
+    h.core.set_claude_session_delivery(CLAUDE, false).unwrap();
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let page = agent_relay_node::relay::client::QUEUE_PAGE as usize;
+    let texts: Vec<String> = (0..page).map(|n| format!("earlier {n}")).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let earlier = h.fake.send_dms("alice", "claude-api", &texts);
+    h.core.request_drain("claude-api");
+    eventually("a full page held for approval", || {
+        h.core.claude_delivery_status().held.len() == page
+    })
+    .await;
+
+    // The newest is pushed; no queue read lists it while the page is full.
+    // Reads fail until it is held, so none can end its request first.
+    h.fake
+        .set_api_error("GET /v1/deliveries", Some((503, "unavailable")));
+    let (newest, message) = h.fake.send_dm("alice", "claude-api", "approve me");
+    let pushed = h.fake.delivery_state(&newest).unwrap().item["message"].clone();
+    h.core.wake(
+        "claude-api".into(),
+        Some(
+            json!({"type": "deliver", "delivery_id": newest, "msg_id": message,
+            "payload": {"type": "dm.received", "data": {"message": pushed}}}),
+        ),
+    );
+    eventually("pushed delivery held", || {
+        h.core
+            .claude_delivery_status()
+            .held
+            .iter()
+            .any(|held| held.id == newest)
+    })
+    .await;
+    h.fake.set_api_error("GET /v1/deliveries", None);
+    // Two reads in turn: the first has finished by the time the second is
+    // made, since one agent's reads never overlap.
+    for _ in 0..2 {
+        let reads = h.fake.calls("GET", "/v1/deliveries").len();
+        h.core.request_drain("claude-api");
+        eventually("a full queue page read", || {
+            h.fake.calls("GET", "/v1/deliveries").len() > reads
+        })
+        .await;
+    }
+    let held = h.core.claude_delivery_status().held;
+    assert!(
+        held.iter().any(|held| held.id == newest),
+        "a full queue page removed the approval request it did not list"
+    );
+    assert_eq!(held.len(), page + 1);
+    assert!(h.injector.injected().is_empty());
+
+    assert!(h.core.approve_claude_delivery(&newest).unwrap());
+    for (delivery, _) in &earlier {
+        assert!(h.fake.expire_delivery(delivery));
+    }
+    h.core.request_drain("claude-api");
+    eventually("approved delivery acknowledged", || {
+        delivered(&h.fake, &newest).as_deref() == Some("acked")
+    })
+    .await;
+    // The short read shows the earlier ones left the queue.
+    eventually("expired approval requests removed", || {
+        h.core.claude_delivery_status().held.is_empty()
+    })
+    .await;
+    let reads = h.fake.calls("GET", "/v1/deliveries").len();
+    h.core.request_drain("claude-api");
+    eventually("another queue read", || {
+        h.fake.calls("GET", "/v1/deliveries").len() > reads
+    })
+    .await;
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 1);
+    assert_eq!(injected[0].message_id, message);
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn an_addressless_thread_push_waits_for_the_queues_canonical_sender() {
     let h = Harness::start(|_| {}).await;
@@ -1267,7 +1441,7 @@ async fn a_registration_credential_does_not_replace_the_desktop_consent_scope() 
     // scope while this older registration drains its queue.
     let store = h.home.join("app-data/injectable-agents.json");
     let mut switched: Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
-    switched["cloud"]["key"] = json!("rk_live_another000");
+    switched["cloud"]["key"] = json!("rk_live_another_key");
     std::fs::write(&store, switched.to_string()).unwrap();
     client.ok("workspace.refresh", json!({})).await;
     h.core.set_claude_delivery_restricted(true).unwrap();
@@ -1353,12 +1527,21 @@ async fn a_failed_delivery_record_keeps_its_approval_decision() {
             .any(|injected| injected.message_id == message)
     })
     .await;
+    // The injection is visible before its outcome is journalled, so wait for
+    // the journal entry rather than reading the file once.
+    let policy_path = h.home.join("app-data/claude-delivery-policy.json");
+    let read_policy = || -> Value {
+        std::fs::read(&policy_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(Value::Null)
+    };
+    eventually("delivery outcome is journalled", || {
+        !read_policy()["consumed"][&delivery].is_null()
+    })
+    .await;
     assert_eq!(delivered(&h.fake, &delivery).as_deref(), Some("queued"));
-    let policy: Value = serde_json::from_slice(
-        &std::fs::read(h.home.join("app-data/claude-delivery-policy.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(policy["consumed"][&delivery]["kind"], "delivered");
+    assert_eq!(read_policy()["consumed"][&delivery]["kind"], "delivered");
     h.stop().await;
 }
 
@@ -1620,6 +1803,219 @@ async fn a_message_handed_over_after_waiting_is_not_counted() {
         "only the waiting one counts: {:?}",
         client.events
     );
+    h.stop().await;
+}
+
+/// Timing for the ordering tests: a `Waiting` message is tried again after
+/// 500 ms, while the queue is read every 100 ms, so reads come while it waits.
+fn ordering_timing() -> DeliveryTiming {
+    DeliveryTiming {
+        safety_poll: Duration::from_millis(100),
+        fast_poll: Duration::from_millis(100),
+        heartbeat: Duration::from_secs(30),
+        retry_unit: Duration::from_millis(100),
+        replies: Duration::from_millis(50),
+        ..DeliveryTiming::default()
+    }
+}
+
+/// The message ids the injector was asked to take, in order.
+fn attempts(h: &Harness) -> Vec<String> {
+    h.injector
+        .injected()
+        .into_iter()
+        .map(|i| i.message_id)
+        .collect()
+}
+
+// #2288: a direct message sent after one that is waiting (the session was
+// busy) used to take the session's next turn while the first sat on its
+// retry timer, and land first. It waits behind the first instead.
+#[tokio::test]
+async fn a_message_sent_after_a_waiting_one_does_not_go_in_first() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector
+        .then(InjectOutcome::Waiting("Waiting — session busy".into()));
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("both acked", || {
+        delivered(&h.fake, &first).as_deref() == Some("acked")
+            && delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(attempts(&h), [m1.clone(), m1, m2]);
+    h.stop().await;
+}
+
+// The hold ends with the earlier message: refused, it no longer keeps the
+// later one out.
+#[tokio::test]
+async fn a_refused_earlier_message_releases_the_later_one() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector
+        .then(InjectOutcome::Waiting("Waiting — session busy".into()));
+    h.injector
+        .then(InjectOutcome::Refused("no such session".into()));
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("the later one acked", || {
+        delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(attempts(&h), [m1.clone(), m1, m2]);
+    assert_ne!(delivered(&h.fake, &first).as_deref(), Some("acked"));
+    h.stop().await;
+}
+
+// And expired from the queue, it no longer keeps the later one out either,
+// so one message the session never takes cannot block it for good.
+#[tokio::test]
+async fn an_expired_earlier_message_releases_the_later_one() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    for _ in 0..3 {
+        h.injector
+            .then(InjectOutcome::Waiting("Waiting — session busy".into()));
+    }
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("the first waits again", || attempts(&h).len() == 2).await;
+    assert!(!attempts(&h).contains(&m2), "held behind the first");
+    assert!(h.fake.expire_delivery(&first));
+    eventually("the later one acked", || {
+        delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    let tried = attempts(&h);
+    let last_first = tried.iter().rposition(|id| *id == m1).unwrap();
+    let first_second = tried.iter().position(|id| *id == m2).unwrap();
+    assert!(last_first < first_second, "{tried:?}");
+    h.stop().await;
+}
+
+// #2288 (B): a queue read that was asked for goes before a message pushed
+// meanwhile, so a message only the read has (its push was missed) is not
+// overtaken by a later pushed one, and the pushed copy is not handled again.
+#[tokio::test]
+async fn a_requested_queue_read_goes_before_a_later_push() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    // Keep the agent's delivery line busy with a first message.
+    h.injector.hold.store(true, Ordering::SeqCst);
+    let (_, m0) = h.fake.send_dm("alice", "codex-api", "busy");
+    eventually("the line is busy", || {
+        h.injector.holding.load(Ordering::SeqCst)
+    })
+    .await;
+    // Meanwhile: one message only a queue read finds, then a later one that
+    // is also pushed.
+    let (_, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    h.core.request_drain("codex-api");
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    h.core.wake(
+        "codex-api".into(),
+        Some(json!({"type": "deliver", "delivery_id": second, "msg_id": m2,
+            "payload": {"type": "dm.received", "data": {"message": {"id": m2, "agent_name": "alice", "text": "the follow-up"}}}})),
+    );
+    h.injector.hold.store(false, Ordering::SeqCst);
+    eventually("the follow-up acked", || {
+        delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    // Settle any duplicate before reading the attempts.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(attempts(&h), [m0, m1, m2]);
+    h.stop().await;
+}
+
+// #2290 review: a message the provider holds behind another one it already
+// has (Codex's hidden history) holds nothing back in the delivery core, so
+// the later message can finish the handoff the provider began instead of
+// both waiting on each other.
+#[tokio::test]
+async fn a_message_the_provider_holds_back_does_not_hold_later_ones() {
+    use agent_relay_node::relay::codex::router::BEHIND_HIDDEN;
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector
+        .then(InjectOutcome::Waiting(BEHIND_HIDDEN.into()));
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("both acked", || {
+        delivered(&h.fake, &first).as_deref() == Some("acked")
+            && delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(attempts(&h), [m1.clone(), m2, m1]);
+    h.stop().await;
+}
+
+// #2290 review: after a full page, a pushed message does not go before the
+// messages queued after the page and before it: the next read hands them
+// over in order.
+#[tokio::test]
+async fn a_push_does_not_overtake_messages_beyond_a_full_page() {
+    // No periodic read comes along to cover for it: only the reads asked for.
+    let timing = DeliveryTiming {
+        safety_poll: Duration::from_secs(60),
+        fast_poll: Duration::from_secs(60),
+        ..ordering_timing()
+    };
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, timing).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector.hold.store(true, Ordering::SeqCst);
+    let (_, m0) = h.fake.send_dm("alice", "codex-api", "busy");
+    h.core.request_drain("codex-api");
+    eventually("the line is busy", || {
+        h.injector.holding.load(Ordering::SeqCst)
+    })
+    .await;
+    // One more than a page, read only from the queue, then a pushed one.
+    let page = agent_relay_node::relay::client::QUEUE_PAGE as usize;
+    let texts: Vec<String> = (0..=page).map(|n| format!("backlog {n}")).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let backlog = h.fake.send_dms("alice", "codex-api", &texts);
+    h.core.request_drain("codex-api");
+    let (last, m_last) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    h.core.wake(
+        "codex-api".into(),
+        Some(json!({"type": "deliver", "delivery_id": last, "msg_id": m_last,
+            "payload": {"type": "dm.received", "data": {"message": {"id": m_last, "agent_name": "alice", "text": "the follow-up"}}}})),
+    );
+    h.injector.hold.store(false, Ordering::SeqCst);
+    eventually("the follow-up acked", || {
+        delivered(&h.fake, &last).as_deref() == Some("acked")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut expected = vec![m0];
+    expected.extend(backlog.into_iter().map(|(_, message)| message));
+    expected.push(m_last);
+    assert_eq!(attempts(&h), expected);
     h.stop().await;
 }
 
@@ -2360,6 +2756,203 @@ async fn a_replaced_name_is_released_after_a_day_and_retried_until_gone() {
     h.stop().await;
 }
 
+/// Renames a session A -> B -> C -> D, each time by its current name, as a
+/// session renaming itself does.
+async fn rename_through_three_hops(client: &mut Client) {
+    for (from, to) in [("hop-a", "hop-b"), ("hop-b", "hop-c"), ("hop-c", "hop-d")] {
+        let renamed = client
+            .ok("agents.rename", json!({"name": from, "new_name": to}))
+            .await;
+        assert_eq!(renamed["name"], to);
+    }
+}
+
+/// Every name that reaches the session forwards a DM from `alice` into it.
+async fn each_forwards(h: &Harness, names: &[&str], round: &str) {
+    for name in names {
+        let text = format!("{round} to {name}");
+        let (delivery, _) = h.fake.send_dm("alice", name, &text);
+        eventually(&format!("@{name} forwards ({round})"), || {
+            delivered(&h.fake, &delivery).as_deref() == Some("acked")
+        })
+        .await;
+        assert!(
+            h.injector.injected().iter().any(|i| i.text.contains(&text)),
+            "@{name} did not reach the session ({round})"
+        );
+    }
+}
+
+// Multi-hop guarantee: after A -> B -> C -> D, every alias Relaycast holds
+// names the root registration (`alias_of == "hop-a"`), never the hop it
+// replaced, both at registration and in its published marker.
+#[tokio::test]
+async fn every_alias_of_a_multi_hop_rename_names_the_root_registration() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+    rename_through_three_hops(&mut client).await;
+
+    for alias in ["hop-b", "hop-c", "hop-d"] {
+        let registered: Vec<_> = h
+            .fake
+            .calls("POST", "/v1/agents")
+            .into_iter()
+            .filter(|r| r.body["name"] == alias)
+            .collect();
+        assert_eq!(registered.len(), 1, "@{alias} registered once");
+        assert_eq!(
+            registered[0].body["metadata"]["alias_of"], "hop-a",
+            "@{alias} registered as an alias of the root"
+        );
+        assert_eq!(
+            h.fake.agent(alias).unwrap().metadata["alias_of"],
+            "hop-a",
+            "@{alias} names the root"
+        );
+    }
+    // The root is no one's alias.
+    assert!(h
+        .fake
+        .agent("hop-a")
+        .unwrap()
+        .metadata
+        .get("alias_of")
+        .is_none());
+    let store = h.store();
+    assert_eq!(store["registrations"][0]["name"], "hop-a");
+    assert_eq!(store["registrations"][0]["alias"]["name"], "hop-d");
+    h.stop().await;
+}
+
+// The same guarantee for a gate agent, whose aliases enrol at relaygate and
+// publish `alias_of` with their own tokens.
+#[tokio::test]
+async fn every_alias_of_a_multi_hop_gate_rename_names_the_root_registration() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+    rename_through_three_hops(&mut client).await;
+
+    for alias in ["hop-b", "hop-c", "hop-d"] {
+        eventually(&format!("@{alias} publishes its root"), || {
+            h.fake
+                .agent(alias)
+                .is_some_and(|agent| agent.metadata.get("alias_of").is_some())
+        })
+        .await;
+        assert_eq!(
+            h.fake.agent(alias).unwrap().metadata["alias_of"],
+            "hop-a",
+            "@{alias} names the root"
+        );
+    }
+    assert!(h
+        .fake
+        .agent("hop-a")
+        .unwrap()
+        .metadata
+        .get("alias_of")
+        .is_none());
+    h.stop().await;
+}
+
+// Multi-hop guarantee: the root name resolves and forwards across every hop
+// and after the replaced aliases' `RETIRED_FORWARDING` has passed. Expiry
+// releases only the replaced aliases (B, C); the root and the current alias
+// are released when the agent leaves the relay.
+#[tokio::test]
+async fn the_root_name_forwards_across_every_hop_until_the_agent_leaves() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+
+    // Not yet released: after each hop the root and every name so far
+    // forward into the session.
+    let mut names = vec!["hop-a"];
+    for (from, to) in [("hop-a", "hop-b"), ("hop-b", "hop-c"), ("hop-c", "hop-d")] {
+        client
+            .ok("agents.rename", json!({"name": from, "new_name": to}))
+            .await;
+        names.push(to);
+        each_forwards(&h, &names, &format!("after @{to}")).await;
+        assert_eq!(
+            h.fake.agent("hop-a").unwrap().metadata["renamed_to"],
+            to,
+            "the root points at the current name"
+        );
+    }
+    let store = h.store();
+    let retired: Vec<&str> = store["registrations"][0]["retiredAliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["alias"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(retired.len(), 2);
+    assert!(retired.contains(&"hop-b") && retired.contains(&"hop-c"));
+
+    // Expiry: the replaced aliases are released after their day; the root
+    // and the current alias are not.
+    a_day_passes(&h, &mut client).await;
+    eventually("replaced aliases released", || {
+        h.fake.agent("hop-b").is_none() && h.fake.agent("hop-c").is_none()
+    })
+    .await;
+    eventually("no longer retired", || {
+        h.store()["registrations"][0]
+            .get("retiredAliases")
+            .is_none()
+    })
+    .await;
+    assert!(h.fake.agent("hop-a").is_some(), "the root outlives expiry");
+    let store = h.store();
+    assert_eq!(store["registrations"][0]["name"], "hop-a");
+    assert_eq!(store["registrations"][0]["alias"]["name"], "hop-d");
+    each_forwards(&h, &["hop-a", "hop-d"], "after expiry").await;
+    let resolved = client
+        .ok(
+            "agents.rename",
+            json!({"name": "hop-a", "new_name": "hop-d"}),
+        )
+        .await;
+    assert_eq!(resolved["name"], "hop-d", "the root still resolves");
+
+    // Leave: the root and the current alias are released together.
+    client
+        .ok("agents.unregister", json!({"name": "hop-a"}))
+        .await;
+    for name in ["hop-a", "hop-b", "hop-c", "hop-d"] {
+        assert!(h.fake.agent(name).is_none(), "@{name} released on leave");
+    }
+    assert!(h.store()["registrations"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    h.stop().await;
+}
+
+// Leaving before any replaced alias expires releases the root and every
+// alias, replaced or current, at once.
+#[tokio::test]
+async fn leaving_mid_forwarding_releases_the_root_and_every_hop() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+    rename_through_three_hops(&mut client).await;
+    for name in ["hop-a", "hop-b", "hop-c", "hop-d"] {
+        assert!(h.fake.agent(name).is_some(), "@{name} still forwarding");
+    }
+    client
+        .ok("agents.unregister", json!({"name": "hop-a"}))
+        .await;
+    for name in ["hop-a", "hop-b", "hop-c", "hop-d"] {
+        assert!(h.fake.agent(name).is_none(), "@{name} released on leave");
+    }
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn a_pending_cleanup_never_removes_a_name_registered_meanwhile() {
     let h = Harness::start(|_| {}).await;
@@ -2608,11 +3201,20 @@ async fn a_session_that_can_reply_itself_is_told_how_and_gets_no_automatic_answe
     let text = &h.injector.injected()[0].text;
     assert!(
         text.contains(&format!(
-            "\n[reply: curl relay] to=- address={} reply_to={message}\n{}\n\nhi",
+            "\n[reply: curl relay] to=- address={} reply_to={message}\n{}\n",
             alice.address,
             agent_relay_node::relay::hosted_mcp::ROUTE_LINE
         )),
         "{text}"
+    );
+    assert!(
+        text.contains("\n\nhi\n[end of Agent Relay message"),
+        "{text}"
+    );
+    let (header, _) = text.split_once("\n\n").unwrap();
+    assert_eq!(
+        header.contains("shell set to /bin/bash and login set to false"),
+        cfg!(target_os = "macos")
     );
     let store = h.store();
     assert_eq!(store["replyRoutes"][0]["messageID"], message);
@@ -2670,11 +3272,16 @@ async fn a_host_note_follows_the_reply_hint_before_the_message() {
     let text = &h.injector.injected()[0].text;
     assert!(
         text.contains(&format!(
-            "reply_to={message}\n{}\n[conductor: quote it]\n\nhi",
+            "reply_to={message}\n{}\n",
             agent_relay_node::relay::hosted_mcp::ROUTE_LINE
         )),
         "{text}"
     );
+    let route = text
+        .find(agent_relay_node::relay::hosted_mcp::ROUTE_LINE)
+        .unwrap();
+    let note = text.find("[conductor: quote it]\n\nhi").unwrap();
+    assert!(route < note, "{text}");
     // Without a reply hint the note still precedes the message.
     *h.injector.hint.lock().unwrap() = None;
     let (delivery, _) = h.fake.send_dm("alice", "codex-api", "again");
@@ -2935,11 +3542,14 @@ async fn settings_round_trip_and_refuse_unknown_keys() {
         settings,
         json!({
             "allow_self_registration": true, "auto_activate": false, "show_relay_messages": false,
-            "auto_join_general": false, "mobile_claude_handoff": false, "mobile_claude_handoff_supported": cfg!(unix), "mobile_native_continuation": false, "mobile_native_continuation_supported": cfg!(unix), "teammate_native_input": true, "pi_auto_activate": false, "opencode_auto_activate": false, "agent_changes": [],
+            "auto_join_general": false, "auto_join_repositories": [], "mobile_claude_handoff": false, "mobile_claude_handoff_supported": cfg!(unix), "mobile_native_continuation": false, "mobile_native_continuation_supported": cfg!(unix), "teammate_native_input": true, "pi_auto_activate": false, "opencode_auto_activate": false, "session_send_tokens": false, "aside_open_to_deliver": false, "agent_changes": [],
             "connect_detected_tools": true, "detected_tools": [],
-            "accept_spawns": true, "spawn_max_agents": 0,
+            "question_escalation": "on", "question_escalation_inbox": "",
+            "question_escalation_status": agent_relay_node::relay::question::coverage::status_text(),
+            "question_escalation_coverage": agent_relay_node::relay::question::coverage::value(),
+            "accept_spawns": true, "spawn_max_agents": 0, "spawn_node_name": "",
             "spawn_full_access_codex": true, "spawn_full_access_claude": true,
-            "spawn_allow_teammates": false, "spawn_native_input": true, "spawn_requester_approvals": false,
+            "spawn_allow_teammates": false, "spawn_native_input": true, "spawn_requester_approvals": true, "spawn_leader_approvals": false, "spawn_share_usage": true, "delegated_approvals_from": "code_owners", "spawn_delegate_approvals": true,
             "spawn_billing_codex": "unspecified", "spawn_billing_claude": "unspecified",
             "spawn_repositories": [],
             "spawn_harnesses": {
@@ -2950,6 +3560,7 @@ async fn settings_round_trip_and_refuse_unknown_keys() {
                 "muse": {"full_access": false, "billing": "unspecified"},
                 "devin": {"full_access": false, "billing": "unspecified"},
                 "droid": {"billing": "unspecified"},
+                "agy": {"full_access": true, "billing": "unspecified"},
             },
         })
     );
@@ -3092,6 +3703,58 @@ async fn auto_activation_puts_new_live_sessions_on_the_relay() {
         2
     );
     assert_eq!(store["autoActivationEvents"].as_array().unwrap().len(), 2);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn auto_activation_waits_for_the_cloud_owner_without_spending_admission() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.as_ref().unwrap();
+    let workspace_id = cloud
+        .account
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .workspace_id
+        .clone();
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().account_workspace_id = None)
+        .unwrap();
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = None;
+    let mut client = h.client().await;
+    client
+        .ok("settings.set", json!({"auto_activate": true}))
+        .await;
+    eventually("owner pending in activation journal", || {
+        h.store()["autoActivationFailures"]
+            .as_object()
+            .is_some_and(|failures| !failures.is_empty())
+    })
+    .await;
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    assert!(h.store()["autoActivationEvents"].is_null());
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("bound-user".into());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    assert!(h.store()["autoActivationEvents"].is_null());
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().account_workspace_id = Some(workspace_id))
+        .unwrap();
+    // The signed-in fixture seeded a human agent before either chat joined.
+    eventually("both chats registered after owner attaches", || {
+        h.fake.calls("POST", "/v1/agents").len() == 2
+    })
+    .await;
+    eventually("admission spent on registrations only", || {
+        h.store()["autoActivationEvents"]
+            .as_array()
+            .is_some_and(|events| events.len() == 2)
+    })
+    .await;
     h.stop().await;
 }
 
@@ -3591,6 +4254,157 @@ async fn messages_go_out_as_you_and_history_reads_in_threads() {
     h.stop().await;
 }
 
+/// The relay-send socket's Claude Code setting, which `/send` never reads.
+struct NoDirect;
+
+impl agent_relay_node::relay::setup::DirectDelivery for NoDirect {
+    fn delivers_directly(&self) -> bool {
+        false
+    }
+    fn managed_value(&self) -> Option<String> {
+        None
+    }
+    fn user_choice(&self) -> Option<String> {
+        None
+    }
+    fn set_direct_delivery(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+// A process inside a registered agent session may not write as you over the
+// bridge; it sends as its own agent through the relay-send socket instead.
+// A process outside every session, or inside one that is not on the relay,
+// sends as you as before.
+#[tokio::test]
+async fn a_registered_session_sends_as_itself_never_as_you_over_the_bridge() {
+    use agent_relay_node::relay::outbound::{Outbound, Request};
+    use agent_relay_node::relay::usage::{UsageOperation, UsageOutcome};
+    let usage = Arc::new(UsageRecorder::default());
+    let h = Harness::start_with_usage(
+        |fake| Some(signed_in(fake)),
+        |_, _| {},
+        DeliveryTiming::default(),
+        Some(usage.clone()),
+    )
+    .await;
+    h.bind_account_workspace();
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let person = h.fake.agent(PERSON).unwrap();
+    let person_bearer = format!("Bearer {}", person.token);
+    // This test process is the bridge's peer.
+    let me = std::process::id() as i32;
+
+    // Outside every session: as you.
+    client
+        .ok(
+            "messages.send",
+            json!({"to": "reviewer", "text": "outside"}),
+        )
+        .await;
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(dm.body["text"], "outside");
+    assert_eq!(dm.authorization.as_deref(), Some(person_bearer.as_str()));
+
+    // Inside a session that is not on the relay: as you, as before.
+    h.sessions.call_from(
+        me,
+        session(
+            SessionKind::ClaudeTerminal,
+            CLAUDE,
+            "/Users/me/Projects/api",
+        ),
+    );
+    client
+        .ok(
+            "messages.send",
+            json!({"to": "reviewer", "text": "unregistered"}),
+        )
+        .await;
+    assert_eq!(
+        h.fake.calls("POST", "/v1/dm").pop().unwrap().body["text"],
+        "unregistered"
+    );
+
+    // Inside the registered Codex session: both person sends are refused.
+    h.sessions.call_from(
+        me,
+        session(
+            SessionKind::Codex,
+            CODEX,
+            "/Users/me/Projects/Relay Desktop",
+        ),
+    );
+    let dms = h.fake.calls("POST", "/v1/dm").len();
+    let (kind, message) = client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "as the person"}),
+        )
+        .await;
+    assert_eq!(kind, "refused");
+    assert!(message.contains("agent-relay-probe send"), "{message}");
+    assert!(!message.contains(CODEX), "{message}");
+    let (kind, message) = client
+        .error("agents.test_message", json!({"name": "codex-api"}))
+        .await;
+    assert_eq!(kind, "refused");
+    assert!(message.contains("agent-relay-probe send"), "{message}");
+    assert_eq!(
+        h.fake.calls("POST", "/v1/dm").len(),
+        dms,
+        "nothing went out"
+    );
+    for operation in [UsageOperation::MessageSend, UsageOperation::MessageTest] {
+        eventually("the refusal's usage", || {
+            usage
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.operation == operation && e.outcome == UsageOutcome::Failed)
+        })
+        .await;
+    }
+
+    // The session still sends, as its own agent, through `/send`.
+    let outbound = Outbound::new(h.core.clone(), Arc::new(NoDirect));
+    let sent = outbound
+        .handle(
+            me,
+            agent_relay_node::relay::peer::current_uid(),
+            &Request {
+                method: "POST".into(),
+                path: "/send".into(),
+                query: vec![("to".into(), "reviewer".into())],
+                headers: Default::default(),
+                body: b"as itself".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(sent["message_id"].as_str().is_some(), "{sent}");
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(dm.body["text"], "as itself");
+    let agent = h.fake.agent("codex-api").unwrap();
+    assert_eq!(
+        dm.authorization.as_deref(),
+        Some(format!("Bearer {}", agent.token).as_str())
+    );
+
+    // Once the process is outside every session again, it sends as you.
+    h.sessions.1.lock().unwrap().remove(&me);
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "back"}))
+        .await;
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(dm.body["text"], "back");
+    assert_eq!(dm.authorization.as_deref(), Some(person_bearer.as_str()));
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn an_exact_address_history_needs_immutable_proof() {
     let h = Harness::signed_in().await;
@@ -3874,6 +4688,215 @@ async fn agents_name_their_owner_and_keep_it_when_another_person_attaches() {
 }
 
 #[tokio::test]
+async fn desktop_registration_waits_for_the_bound_workspace_owner() {
+    for (kind, id, name) in [
+        ("codex", CODEX, "codex-api"),
+        ("antigravity", ANTIGRAVITY, "antigravity-api"),
+        ("claude-terminal", CLAUDE, "claude-api"),
+    ] {
+        let h = Harness::signed_in().await;
+        if kind == "antigravity" {
+            h.sessions.0.lock().unwrap().push(session(
+                SessionKind::Antigravity,
+                ANTIGRAVITY,
+                "/Users/me/Projects/Relay Desktop",
+            ));
+        }
+        let cloud = h.cloud.as_ref().unwrap();
+        let mut account = cloud.account.lock().unwrap().clone().unwrap();
+        h.core
+            .store
+            .update(|store| {
+                store.cloud.as_mut().unwrap().account_workspace_id =
+                    Some(account.workspace_id.clone());
+            })
+            .unwrap();
+        let mut client = h.client().await;
+        let params = json!({"target": {"kind": kind, "id": id}, "name": name});
+
+        h.core
+            .store
+            .update(|store| store.cloud.as_mut().unwrap().account_workspace_id = None)
+            .unwrap();
+        let (kind, _) = client.error("agents.register", params.clone()).await;
+        assert_eq!(
+            kind, "not_signed_in",
+            "a Cloud owner needs a workspace binding"
+        );
+        h.core
+            .store
+            .update(|store| {
+                store.cloud.as_mut().unwrap().account_workspace_id =
+                    Some(account.workspace_id.clone())
+            })
+            .unwrap();
+        cloud.account.lock().unwrap().as_mut().unwrap().user_id = None;
+        let (kind, _) = client.error("agents.register", params.clone()).await;
+        assert_eq!(kind, "not_signed_in");
+
+        cloud.account.lock().unwrap().as_mut().unwrap().workspace_id =
+            "other-cloud-workspace".into();
+        cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-user".into());
+        let (kind, _) = client.error("agents.register", params.clone()).await;
+        assert_eq!(kind, "not_signed_in");
+        assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+        assert!(h.store()["registrations"].as_array().unwrap().is_empty());
+
+        account.user_id = Some("bound-user".into());
+        *cloud.account.lock().unwrap() = Some(account.clone());
+        let registered = client.ok("agents.register", params.clone()).await;
+        let agent = h.fake.agent(name).unwrap();
+        assert_eq!(agent.metadata["cloud_user_id"], "bound-user");
+        assert_eq!(agent.metadata["cloud_workspace_id"], account.workspace_id);
+        assert_eq!(
+            agent.metadata["owner_hash"],
+            agent_relay_node::relay::people::identity_hash("bound-user")
+        );
+        assert_eq!(h.store()["agentOwners"][&agent.id]["user_id"], "bound-user");
+
+        // A reconnect of the already-bound session keeps its registration even
+        // if the account has not loaded yet, so the session's history survives.
+        *cloud.account.lock().unwrap() = None;
+        h.core
+            .store
+            .update(|store| store.cloud.as_mut().unwrap().account_workspace_id = None)
+            .unwrap();
+        let resumed = client.ok("agents.register", params).await;
+        assert_eq!(resumed["already_registered"], true);
+        assert_eq!(resumed["address"], registered["address"]);
+        assert_eq!(h.fake.agent(name).unwrap().id, agent.id);
+        assert_eq!(h.fake.calls("POST", "/v1/agents").len(), 1);
+        h.stop().await;
+    }
+}
+
+/// The same saved Cloud workspace, bound to an account, means two things: a
+/// build with an account waits for its owner, while the standalone daemon
+/// has no account that could ever supply one and registers with the key.
+#[tokio::test]
+async fn a_saved_cloud_workspace_waits_for_an_owner_only_where_one_can_attach() {
+    let bind = |h: &Harness| {
+        h.core
+            .store
+            .update(|store| {
+                store.cloud.as_mut().unwrap().account_workspace_id = Some("cloud-workspace".into());
+            })
+            .unwrap();
+    };
+    let params = json!({"target": {"kind": "codex", "id": CODEX}, "name": "codex-api"});
+
+    let account_aware = Harness::signed_in().await;
+    bind(&account_aware);
+    *account_aware
+        .cloud
+        .as_ref()
+        .unwrap()
+        .account
+        .lock()
+        .unwrap() = None;
+    let mut client = account_aware.client().await;
+    let (kind, _) = client.error("agents.register", params.clone()).await;
+    assert_eq!(kind, "not_signed_in");
+    assert!(account_aware.fake.calls("POST", "/v1/agents").is_empty());
+    account_aware.stop().await;
+
+    let standalone = Harness::start(|_| {}).await;
+    bind(&standalone);
+    let mut client = standalone.client().await;
+    client.ok("agents.register", params).await;
+    let agent = standalone.fake.agent("codex-api").unwrap();
+    for field in ["owner_hash", "cloud_user_id", "cloud_workspace_id"] {
+        assert!(agent.metadata.get(field).is_none(), "{field}");
+    }
+    assert!(standalone.store()["agentOwners"].get(&agent.id).is_none());
+    standalone.stop().await;
+}
+
+#[tokio::test]
+async fn a_workspace_key_alias_inherits_only_the_registrations_bound_owner() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.as_ref().unwrap();
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let original = h.fake.agent("codex-api").unwrap();
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-user".into());
+    client
+        .ok(
+            "agents.rename",
+            json!({"name": "codex-api", "new_name": "codex-review"}),
+        )
+        .await;
+    let alias = h.fake.agent("codex-review").unwrap();
+    for field in ["owner_hash", "cloud_user_id", "cloud_workspace_id"] {
+        assert_eq!(alias.metadata[field], original.metadata[field]);
+    }
+    assert_eq!(h.fake.agent("codex-api").unwrap().id, original.id);
+
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_legacy_workspace_key_alias_stays_without_an_owner() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "claude-terminal", CLAUDE, Some("legacy-agent"))
+        .await;
+    client
+        .ok(
+            "agents.rename",
+            json!({"name": "legacy-agent", "new_name": "legacy-review"}),
+        )
+        .await;
+    let alias = h.fake.agent("legacy-review").unwrap();
+    for field in ["owner_hash", "cloud_user_id", "cloud_workspace_id"] {
+        assert!(alias.metadata.get(field).is_none());
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_workspace_key_alias_keeps_an_owner_whose_cloud_workspace_is_unknown() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.as_ref().unwrap();
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let original = h.fake.agent("codex-api").unwrap();
+    h.core
+        .store
+        .update(|store| {
+            store
+                .agent_owners
+                .get_mut(&original.id)
+                .unwrap()
+                .workspace_id = None;
+        })
+        .unwrap();
+    assert_eq!(original.metadata["cloud_user_id"], "user-1");
+    assert_eq!(h.store()["agentOwners"][&original.id]["user_id"], "user-1");
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-user".into());
+    client
+        .ok(
+            "agents.rename",
+            json!({"name": "codex-api", "new_name": "codex-review"}),
+        )
+        .await;
+    let alias = h.fake.agent("codex-review").unwrap();
+    for field in ["owner_hash", "cloud_user_id"] {
+        assert_eq!(
+            alias.metadata.get(field),
+            original.metadata.get(field),
+            "{field}"
+        );
+    }
+    assert_eq!(alias.metadata["cloud_workspace_id"], Value::Null);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_stored_registration_is_never_credited_after_the_fact() {
     let h = Harness::start_with(
         |fake| Some(signed_in(fake)),
@@ -4104,6 +5127,7 @@ async fn integration_events_retry_while_another_agents_setup_holds_the_lock() {
         },
     )
     .await;
+    h.bind_account_workspace();
     h.sessions
         .0
         .lock()
@@ -5437,6 +6461,7 @@ async fn usage_records_new_and_existing_agents_and_sent_messages() {
         Some(usage.clone()),
     )
     .await;
+    h.bind_account_workspace();
     let mut client = h.client().await;
     h.register(&mut client, "codex", CODEX, Some("usage-agent"))
         .await;
@@ -5619,6 +6644,8 @@ async fn ending_a_spawned_agent_confirms_the_harness_before_removing_it() {
 #[path = "cases/pi_channel.rs"]
 mod pi_channel;
 
+#[path = "cases/codex_owner_recovery.rs"]
+mod codex_owner_recovery;
 #[path = "cases/spawner_native_input.rs"]
 mod spawner_native_input;
 
@@ -5676,7 +6703,8 @@ fn gate_cloud(signed_in: bool) -> Arc<FakeCloud> {
 fn gate_only_store(home: &Path, fake: &FakeRelaycast, rest: Value) {
     let mut store = rest;
     store["cloud"] = json!({"key": "", "baseURL": fake.base_url,
-        "relaygateURL": fake.base_url, "workspaceID": "rw_fake"});
+        "relaygateURL": fake.base_url, "workspaceID": "rw_fake",
+        "accountWorkspaceID": "50587328-441d-4acb-b8f3-dbe1b3c5de99"});
     std::fs::create_dir_all(home.join("app-data")).unwrap();
     std::fs::write(
         home.join("app-data/injectable-agents.json"),
@@ -5698,8 +6726,67 @@ fn gate_registers(fake: &FakeRelaycast) -> Vec<support::fake_relaycast::Recorded
 }
 
 #[tokio::test]
-async fn a_gate_only_install_registers_its_agents_through_the_gate() {
+async fn pending_codex_owner_does_not_spend_admission_but_gate_rejections_do() {
     let h = gate_harness(true).await;
+    h.sessions
+        .0
+        .lock()
+        .unwrap()
+        .retain(|session| session.target.kind == SessionKind::Codex);
+    let cloud = h.cloud.as_ref().unwrap();
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = None;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    client
+        .ok("settings.set", json!({"auto_activate": true}))
+        .await;
+    eventually("pending owner reported", || {
+        h.store()["autoActivationFailures"]
+            .as_object()
+            .is_some_and(|failures| !failures.is_empty())
+    })
+    .await;
+    assert!(gate_registers(&h.fake).is_empty());
+    assert!(h.store()["autoActivationEvents"].is_null());
+
+    h.fake.set_api_error(
+        "POST /v1/register",
+        Some((401, "relaygate_unauthenticated")),
+    );
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("user-1".into());
+    eventually("five gate enrolment attempts", || {
+        gate_registers(&h.fake).len() == 5
+    })
+    .await;
+    assert_eq!(
+        h.store()["autoActivationEvents"].as_array().unwrap().len(),
+        5
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gate_registers(&h.fake).len(), 5, "admission limit holds");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_gate_install_uses_its_bound_owner_and_ignores_a_leftover_workspace_key() {
+    let h = gate_harness(true).await;
+    let cloud = h.cloud.as_ref().unwrap();
+    let workspace_id = cloud
+        .account
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .workspace_id
+        .clone();
+    h.core
+        .store
+        .update(|store| {
+            let binding = store.cloud.as_mut().unwrap();
+            binding.key = agent_relay_node::relay::workspace::Secret::new(WORKSPACE_KEY);
+            binding.account_workspace_id = Some(workspace_id.clone());
+        })
+        .unwrap();
     let mut client = h.client().await;
     client.ok("status.get", json!({})).await;
 
@@ -5719,6 +6806,8 @@ async fn a_gate_only_install_registers_its_agents_through_the_gate() {
 
     let agent = h.fake.agent("codex-api").unwrap();
     assert!(agent.token.starts_with("rg_"));
+    assert_eq!(agent.metadata["cloud_workspace_id"], workspace_id);
+    assert_eq!(agent.metadata["cloud_user_id"], "user-1");
     let store = h.store();
     let saved = &store["registrations"][0];
     assert_eq!(saved["agentID"], agent.id);
@@ -5791,6 +6880,7 @@ async fn a_gate_only_install_registers_its_agents_through_the_gate() {
 #[tokio::test]
 async fn a_key_mode_install_never_calls_the_gate() {
     let h = Harness::start_with_fake(|_| Some(gate_cloud(true)), |_, _| {}).await;
+    h.bind_account_workspace();
     let mut client = h.client().await;
     client.ok("status.get", json!({})).await;
     let verified = client.ok("workspace.verify", json!({})).await;
@@ -6091,6 +7181,153 @@ async fn a_gate_agent_publishes_its_session_metadata_with_its_own_token() {
         .all(|r| r.authorization.as_deref() == Some(format!("Bearer {}", agent.token).as_str())));
     // Never with a workspace key, which a gate-only install does not have.
     assert!(h.fake.calls("PATCH", "/v1/agents/codex-api").is_empty());
+    h.stop().await;
+}
+
+/// The person may change while relaygate enrols the agent. What is published
+/// names whoever it was registered for, as the store does.
+#[tokio::test]
+async fn a_gate_registration_publishes_the_owner_it_was_enrolled_for() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.fake
+        .set_api_error("PATCH /v1/agent", Some((500, "internal_error")));
+    let release = h.fake.hold("POST /v1/register");
+    let registering = tokio::spawn(async move {
+        client
+            .ok(
+                "agents.register",
+                json!({"target": {"kind": "codex", "id": CODEX}, "name": "codex-api"}),
+            )
+            .await
+    });
+    eventually("enrolment in flight", || {
+        h.fake.held("POST /v1/register") == 1
+    })
+    .await;
+    let cloud = h.cloud.as_ref().unwrap();
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-user".into());
+    release.send(true).unwrap();
+    registering.await.unwrap();
+
+    let agent = h.fake.agent("codex-api").unwrap();
+    assert_eq!(h.store()["agentOwners"][&agent.id]["user_id"], "user-1");
+    // The first publication failed: its retry and a later presence update
+    // name the same owner, not the person signed in by then.
+    let pending = || {
+        h.store()["pendingNameMarkers"]
+            .as_array()
+            .is_some_and(|names| !names.is_empty())
+    };
+    assert!(pending());
+    h.fake.set_api_error("PATCH /v1/agent", None);
+    eventually("metadata published again", || !pending()).await;
+    let published = h.fake.calls("PATCH", "/v1/agent").len();
+    h.sessions.0.lock().unwrap()[0].live = false;
+    h.core.poll_once().await;
+    eventually("presence published", || {
+        h.fake.calls("PATCH", "/v1/agent").len() > published
+    })
+    .await;
+    for patch in h.fake.calls("PATCH", "/v1/agent") {
+        assert_eq!(patch.body["metadata"]["cloud_user_id"], "user-1");
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_gate_registration_refuses_a_different_authenticated_owner() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.fake.set_gate_user_id("other-user");
+    let (kind, _) = client
+        .error(
+            "agents.register",
+            json!({"target": {"kind": "codex", "id": CODEX}, "name": "codex-api"}),
+        )
+        .await;
+    assert_eq!(kind, "not_signed_in");
+    assert_eq!(gate_registers(&h.fake).len(), 1);
+    assert_eq!(h.fake.calls("DELETE", "/v1/agent").len(), 1);
+    assert!(h.fake.calls("PATCH", "/v1/agent").is_empty());
+    assert!(h.fake.agent("codex-api").is_none());
+    assert!(h.store()["registrations"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_fresh_gate_alias_requires_the_parent_registrations_owner() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let params = json!({"name": "codex-api", "new_name": "codex-renamed"});
+    let cloud = h.cloud.as_ref().unwrap();
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-user".into());
+    let (kind, _) = client.error("agents.rename", params.clone()).await;
+    assert_eq!(kind, "not_signed_in");
+    assert_eq!(gate_registers(&h.fake).len(), 1);
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("user-1".into());
+    h.fake.set_gate_user_id("other-user");
+    let (kind, _) = client.error("agents.rename", params).await;
+    assert_eq!(kind, "not_signed_in");
+    assert_eq!(gate_registers(&h.fake).len(), 2);
+    assert_eq!(h.fake.calls("DELETE", "/v1/agent").len(), 1);
+    assert!(h.fake.agent("codex-renamed").is_none());
+    assert!(h.store()["registrations"][0]["alias"].is_null());
+    assert!(h.fake.agent("codex-api").is_some());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_gate_publication_does_not_retry_with_a_successor_agents_token() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    let release = h.fake.hold("PATCH /v1/agent");
+    let registering = tokio::spawn(async move {
+        client
+            .ok(
+                "agents.register",
+                json!({"target": {"kind": "codex", "id": CODEX}, "name": "codex-api"}),
+            )
+            .await
+    });
+    eventually("first gate publication in flight", || {
+        h.fake.held("PATCH /v1/agent") == 1
+    })
+    .await;
+
+    // Another writer replaced the registration while the old PATCH was in
+    // flight. The name, target and gate are the same, but the agent is new.
+    h.core
+        .store
+        .update(|store| {
+            let mut successor = store.registration_named("codex-api").unwrap().clone();
+            successor.agent_id = "successor-agent".into();
+            store.update(successor);
+            store.tokens.insert(
+                "codex-api".into(),
+                agent_relay_node::relay::workspace::Secret::new("rg_successor"),
+            );
+        })
+        .unwrap();
+    h.fake
+        .set_api_error("PATCH /v1/agent", Some((401, "relaygate_unauthenticated")));
+    release.send(true).unwrap();
+    registering.await.unwrap();
+
+    let patches = h.fake.calls("PATCH", "/v1/agent");
+    assert!(!patches.is_empty());
+    assert!(patches
+        .iter()
+        .all(|patch| { patch.authorization.as_deref() != Some("Bearer rg_successor") }));
     h.stop().await;
 }
 
@@ -6426,7 +7663,7 @@ async fn a_gate_only_refusal_after_a_workspace_switch_is_neither_kept_nor_used()
                     let store = home.join("app-data/injectable-agents.json");
                     let mut switched: Value =
                         serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
-                    switched["cloud"]["key"] = json!("rk_live_another000");
+                    switched["cloud"]["key"] = json!("rk_live_another_key");
                     std::fs::write(&store, switched.to_string()).unwrap();
                 }),
             );
@@ -6451,7 +7688,7 @@ async fn a_gate_only_refusal_after_a_workspace_switch_is_neither_kept_nor_used()
         &std::fs::read(h.home.join("app-data/injectable-agents.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(store["cloud"]["key"], "rk_live_another000");
+    assert_eq!(store["cloud"]["key"], "rk_live_another_key");
     assert!(store["cloud"].get("relaygateURL").is_none());
     h.stop().await;
 }
@@ -7354,5 +8591,156 @@ async fn the_gate_backoff_holds_across_the_first_device_token_read() {
     let held = h.fake.calls("GET", "/v1/deliveries").len();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(h.fake.calls("GET", "/v1/deliveries").len(), held);
+    h.stop().await;
+}
+
+const OMP_A: &str = "c3d4e5f6-0000-4000-8000-0000000000c1";
+const OMP_B: &str = "c3d4e5f6-0000-4000-8000-0000000000c2";
+
+/// Two registered Oh My Pi sessions, as the app adds them: each listed with
+/// a live extension binding.
+async fn two_omp_sessions(h: &Harness, client: &mut Client) {
+    for (id, name) in [(OMP_A, "omp-a"), (OMP_B, "omp-b")] {
+        let target = Target::new(SessionKind::Omp, id);
+        h.sessions
+            .0
+            .lock()
+            .unwrap()
+            .push(session(SessionKind::Omp, id, "/work/invented"));
+        h.sessions.bind_route(
+            target,
+            &format!("omp:{}:1:0123456789abcdef0123456789abcdef", 4800),
+        );
+        h.register(client, "omp", id, Some(name)).await;
+    }
+}
+
+/// omp-a's message to omp-b, delivered, and omp-b's turn finished with an
+/// answer. The reply route a forwarded answer would use.
+async fn omp_b_answers(h: &Harness) -> String {
+    let (delivery, message) = h.fake.send_dm("omp-a", "omp-b", "an invented question");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    let reference = agent_relay_node::relay::delivery::policy::MessageRef::of(&message);
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(reference, "an invented answer".into());
+    format!("/v1/messages/{message}/replies")
+}
+
+#[tokio::test]
+async fn two_registered_omp_sessions_do_not_answer_each_other_automatically() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    two_omp_sessions(&h, &mut client).await;
+    let replies = omp_b_answers(&h).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(h.fake.calls("POST", &replies).is_empty(), "no answer back");
+    assert!(h.fake.calls("POST", "/v1/dm").len() <= 1, "no exchange");
+    // Other kinds keep their default.
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, message) = h.fake.send_dm("alice", "codex-api", "an invented question");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    h.injector.answers.lock().unwrap().insert(
+        agent_relay_node::relay::delivery::policy::MessageRef::of(&message),
+        "an invented answer".into(),
+    );
+    let codex = format!("/v1/messages/{message}/replies");
+    eventually("answered", || !h.fake.calls("POST", &codex).is_empty()).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_omp_session_with_automatic_answers_turned_on_still_answers() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    two_omp_sessions(&h, &mut client).await;
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": true}),
+        )
+        .await;
+    let replies = omp_b_answers(&h).await;
+    eventually("answered", || !h.fake.calls("POST", &replies).is_empty()).await;
+    assert_eq!(
+        h.fake.calls("POST", &replies)[0].body["text"],
+        "an invented answer"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_omp_answer_queued_under_the_old_default_is_not_sent() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    two_omp_sessions(&h, &mut client).await;
+    // Queued while answers were on, as every one was before this default,
+    // then left at the default.
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": true}),
+        )
+        .await;
+    let (delivery, message) = h.fake.send_dm("omp-a", "omp-b", "an invented question");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    eventually("queued", || {
+        h.store()["replies"]
+            .as_array()
+            .is_some_and(|replies| !replies.is_empty())
+    })
+    .await;
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": null}),
+        )
+        .await;
+    // Dropped by the setting change itself, before any reply pass: the
+    // queued answer is claimed at once.
+    let replies = h.store()["replies"].clone();
+    let queued = replies
+        .as_array()
+        .and_then(|replies| replies.iter().find(|r| r["messageID"] == message.as_str()));
+    assert_eq!(
+        queued.map(|reply| reply["claimed"].clone()),
+        Some(json!(true)),
+        "{replies}"
+    );
+    h.injector.answers.lock().unwrap().insert(
+        agent_relay_node::relay::delivery::policy::MessageRef::of(&message),
+        "an invented answer".into(),
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{message}/replies"))
+        .is_empty());
+    // Back at the default, the queued answer was dropped: turning answers
+    // on again does not send it.
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": true}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{message}/replies"))
+        .is_empty());
     h.stop().await;
 }

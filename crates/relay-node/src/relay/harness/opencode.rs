@@ -21,7 +21,8 @@
 //! unfinished.
 //!
 //! Nobody answers a spawned agent's prompts, so its session's permission
-//! rules never ask (`permission_rules`). OpenCode loads the person's own
+//! rules never ask (`permission_rules`); its questions go to the question
+//! inbox instead, or get no answer and the agent goes on. OpenCode loads the person's own
 //! configuration, MCP servers included, as Codex and Claude do.
 
 mod detect;
@@ -29,12 +30,12 @@ mod server;
 mod startup;
 
 pub use detect::{
-    find_executable, parse_version, supported, system_version, VersionCache, VersionProbe,
+    api, find_executable, parse_version, supported, system_version, VersionCache, VersionProbe,
     OPENCODE_NO_VERSION, SYSTEM_OPENCODE,
 };
 pub use server::{
-    created_session, pending, pending_path, session_status, OpenCodeServer, ServerStart,
-    SystemServer, RULES_REFUSED, SPAWN_AUTHORITY,
+    created_session, first_response, pending, pending_path, session_status, OpenCodeServer,
+    ServerStart, SystemServer, RULES_REFUSED, SPAWN_AUTHORITY,
 };
 
 use super::{
@@ -44,7 +45,7 @@ use super::{
 use crate::relay::existing_session::platform;
 use crate::relay::managed_sessions::{ManagedBinding, ManagedSessions};
 use crate::relay::opencode::{open_database, OpenCodeConfig};
-use crate::relay::opencode_existing::{Binding, Outcome, SystemHttp};
+use crate::relay::opencode_existing::{Api, Binding, Outcome, SystemHttp};
 use crate::relay::process::ProcessTable;
 use crate::relay::spawn::intents::Intent;
 use crate::relay::spawn::launch::{
@@ -68,7 +69,7 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     id: ID,
     label: "OpenCode",
     full_access: Some(FullAccess {
-        detail: "Spawned OpenCode runs with every permission set to allow. Off lets it read and edit files in its folder and refuses everything else, shell commands included.",
+        detail: "Spawned OpenCode runs with every permission set to allow. Off allows file work in its folder and questions in the owner's Agent Relay inbox.",
         default: true,
     }),
     billing: true,
@@ -99,9 +100,13 @@ const CONFINED: [&str; 7] = [
 /// A spawned session's permission rules (`POST /session`'s `permission`).
 /// OpenCode applies the last rule that matches and a session's rules after
 /// the person's configuration, so these decide. None asks: with full access
-/// everything is allowed; without, what `CONFINED` names is and the rest is
-/// refused, environment files included as OpenCode's own defaults guard
-/// them. Its question tool waits for the person, so it is never offered.
+/// everything is allowed; without, what `CONFINED` names and the two bounded
+/// Agent Relay inbox tools are, and the rest is refused, environment files
+/// included as OpenCode's own defaults guard them. Its question tool is
+/// allowed: Agent Relay reads each question from the server and hands it to
+/// the question inbox, whose answer is the tool's result, and answers one it
+/// cannot hand over with no answer, so a question never waits on a dialog
+/// nobody watches (`question::poll_opencode_questions`).
 pub fn permission_rules(full_access: bool) -> Value {
     let rule = |permission: &str, pattern: &str, action: &str| json!({"permission": permission, "pattern": pattern, "action": action});
     let mut rules = if full_access {
@@ -117,11 +122,48 @@ pub fn permission_rules(full_access: bool) -> Value {
             rule("read", "*.env", "deny"),
             rule("read", "*.env.*", "deny"),
             rule("read", "*.env.example", "allow"),
+            rule("ask_owner_question", "*", "allow"),
+            rule("get_owner_question", "*", "allow"),
         ]);
         rules
     };
-    rules.push(rule("question", "*", "deny"));
+    rules.push(rule("question", "*", "allow"));
     Value::Array(rules)
+}
+
+/// Why an OpenCode 2 agent cannot be spawned without full access. Its
+/// owner tools and question forms work (Agent Relay's plugin loads, and
+/// `opencode_existing::v2` answers the forms), but no permission rules can
+/// keep a confined agent's edits from running as code: OpenCode 2 loads
+/// plugins from project and global configs at any level above the folder,
+/// from `.opencode/plugins/` and from what those import, after substituting
+/// `{env:}` and `{file:}`, and reloads them in its server when they change.
+pub const OPENCODE2_CONFINED: &str = "OpenCode 2 agents can be spawned with full access only: OpenCode 2 runs project and global plugins, and the code they import, inside its server and reloads them when they change, so an agent allowed to edit its folder could run code outside its permission rules. Turn on full access for this agent, or install OpenCode 1 to spawn it confined.";
+
+/// Why an OpenCode 2 agent cannot be spawned with a reasoning effort alone.
+pub const OPENCODE2_EFFORT_WITHOUT_MODEL: &str = "OpenCode 2 sets a reasoning effort only together with its model: name the model too (provider/model), or leave the effort out.";
+
+/// An OpenCode 2 spawn's session model (`ServerStart::model`), or why it
+/// cannot be spawned: OpenCode 2 cannot keep a confined agent inside its
+/// rules (`OPENCODE2_CONFINED`), nor set a reasoning effort without a model.
+fn v2_session_model(launch: &Launch) -> Result<Option<Value>, LaunchError> {
+    if !launch.full_access {
+        return Err(LaunchError::Unavailable(OPENCODE2_CONFINED.into()));
+    }
+    let options = &launch.model_options;
+    let Some((provider, model)) = options.model.as_deref().and_then(|id| id.split_once('/')) else {
+        return match options.reasoning_effort {
+            Some(_) => Err(LaunchError::Unavailable(
+                OPENCODE2_EFFORT_WITHOUT_MODEL.into(),
+            )),
+            None => Ok(None),
+        };
+    };
+    let mut chosen = json!({"providerID": provider, "modelID": model});
+    if let Some(variant) = &options.reasoning_effort {
+        chosen["variant"] = json!(variant);
+    }
+    Ok(Some(chosen))
 }
 
 /// What OpenCode's session status means for an agent.
@@ -201,6 +243,7 @@ impl OpenCodeAdapter {
                 logs: cx.spawn_logs(),
                 journal: managed.journal("opencode"),
                 opencode: opencode.clone(),
+                owner_socket: cx.opencode_owner_socket.clone(),
             }),
             managed,
             table: cx.table.clone(),
@@ -224,6 +267,15 @@ impl OpenCodeAdapter {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
+    }
+
+    /// The server the installed OpenCode runs (`detect::api`).
+    fn api(&self) -> Api {
+        let version = self
+            .executable
+            .as_ref()
+            .and_then(|executable| self.versions.get(executable, self.version.as_ref()));
+        api(version.as_deref())
     }
 
     /// The executable, when OpenCode can be spawned.
@@ -313,10 +365,15 @@ impl SpawnFacet for OpenCodeAdapter {
 
     fn launch(&self, launch: &Launch, started: Started) -> Result<Launched, LaunchError> {
         let executable = self.usable()?;
+        let api = self.api();
+        let model = match api {
+            Api::V1 => None,
+            Api::V2 => v2_session_model(launch)?,
+        };
         let directory = std::fs::canonicalize(&launch.directory).map_err(|error| {
             LaunchError::Failed(format!("{}: {error}", launch.directory.display()))
         })?;
-        let binding = self
+        let mut binding = self
             .server
             .start(&ServerStart {
                 executable,
@@ -324,8 +381,11 @@ impl SpawnFacet for OpenCodeAdapter {
                 spawn_id: launch.session_id.clone(),
                 title: format!("@{}", launch.name),
                 rules: permission_rules(launch.full_access),
+                api,
+                model,
             })
             .map_err(|error| LaunchError::Failed(format!("OpenCode could not start: {error}")))?;
+        binding.model_options = launch.model_options.clone();
         let target = Target::new(SessionKind::OpenCode, binding.session_id.clone());
         let process = SpawnedProcess {
             pid: binding.server_pid,
@@ -436,6 +496,9 @@ mod windows_tests {
             uid: 0,
             environment: None,
             systemd_run: None,
+            antigravity: None,
+            opencode_owner_socket: None,
+            codex: None,
         };
         let adapter = OpenCodeAdapter::new(&cx);
         let sentence = "OpenCode is not available on Windows.".to_string();

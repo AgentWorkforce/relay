@@ -1,35 +1,68 @@
 //! Relay transport for a spawned Codex thread's pending app-server requests,
 //! and the machine owner's native turns.
 //!
-//! Only the verified machine owner (the signed-in person's own Relaycast
-//! identity, matched by its immutable agent id) is trusted: their direct
-//! messages start plain user turns, and every command, patch, permission and
-//! elicitation request goes to them. The spawn's requester and every other
-//! agent get `[via Agent Relay]` turns; only the requester's carry the owner
-//! line (`spawn::from_requester`), or are native turns when its native input
-//! is on (`session_text`). With **Approvals from the spawning agent** also on
-//! (`settings::requester_approvals`), the requester, and no other agent, is
-//! sent the same requests and may answer them by direct message too; the
-//! first answer counts, and each is written to the diagnostics log.
+//! The verified machine owner's direct messages can start native user turns.
+//! Choices, forms, input and local verification are sent to the owner. For
+//! non-interactive agent spawns, permission prompts go to the agent that
+//! spawned the session only, never also to the machine owner, while the
+//! owner's approval settings allow it (`Core::send_approval`). The owner is
+//! sent them only after turning approvals from the spawning agent off, or
+//! when the spawning agent is unknown or gone and the prompt would otherwise
+//! expire unanswered. Unsent prompts stay pending until they can be sent or
+//! expire. The first valid
+//! answer is recorded in the diagnostics log. With
+//! **Approvals from workspace leaders** on (`settings::leader_approvals`,
+//! off unless the machine owner turns it on), each listed workspace leader
+//! is sent the requests it may approve or deny and may approve or deny them
+//! as the machine owner could, whatever the spawn's approval profile
+//! (`Approver::Leader`, `relay::leaders`); choices, forms, input and local
+//! verification stay with the owner. With **Approvals from the owner's
+//! delegates** on (`spawn_delegate_approvals`, on unless turned off), a
+//! delegate of the machine owner whose reply carries an owner approval that
+//! Agent Relay Cloud attests as a `prompt_approval` of exactly that request
+//! may approve or deny it too (`Approver::Delegate`, `delegate`).
 
+use super::wire::ApprovalProfile;
 use crate::relay::client;
-use crate::relay::codex::app_server::drive::{self, Notice, ReplyResult};
+use crate::relay::codex::app_server::drive::{Notice, ReplyResult};
+use crate::relay::contract::agents::WorkspaceLeader;
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::{Delivery, MessageRef};
 use crate::relay::harness::codex;
 use crate::relay::links::Endpoint;
 use crate::relay::sdk_gaps;
 use crate::relay::state::SpawnClaimState;
-use crate::relay::store::{Registration, SpawnRequester};
+use crate::relay::store::{Registration, SpawnRequester, Target};
 use crate::relay::workspace::Secret;
 use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 pub(crate) mod claude;
+mod delegate;
+mod native_input;
+mod pairs;
+mod replies;
+mod requester;
+mod routing;
+pub(crate) use crate::relay::harness::runtime::ReplyDecision;
+pub(crate) use delegate::DelegateApprover;
 
-fn watching() -> MutexGuard<'static, HashSet<String>> {
-    static WATCHING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// The known requester of a session still assigned to an agent profile.
+fn permission_requester(registration: &Registration) -> Option<&SpawnRequester> {
+    let spawn = registration.spawn.as_ref()?;
+    if spawn.taken_over_at.is_some() || spawn.approval_profile == Some(ApprovalProfile::Interactive)
+    {
+        return None;
+    }
+    spawn
+        .requester
+        .as_ref()
+        .filter(|requester| !requester.agent_id.is_empty())
+}
+
+fn watching() -> MutexGuard<'static, HashSet<Target>> {
+    static WATCHING: OnceLock<Mutex<HashSet<Target>>> = OnceLock::new();
     WATCHING
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
@@ -54,7 +87,7 @@ fn driven_codex(registration: &Registration) -> bool {
 
 /// The prefix Relaycast gives a 1:1 DM conversation's channel id
 /// (`dmch_<pair key>`). Group DMs and ordinary channels get other ids.
-const ONE_TO_ONE_DM_CHANNEL: &str = "dmch_";
+pub(crate) const ONE_TO_ONE_DM_CHANNEL: &str = "dmch_";
 
 /// A 1:1 direct message whose immutable Relaycast sender id is `id`. A
 /// name is never enough: it can be taken again.
@@ -77,11 +110,25 @@ pub(crate) fn direct_from(delivery: &Delivery, id: Option<&str>) -> bool {
     id.is_some() && delivery.sender_id.as_deref() == id && direct
 }
 
-pub(crate) enum ReplyDecision {
-    Approve,
-    Deny,
-    Choose(usize),
+/// What Relaycast says of the 1:1 conversation between a session and a peer
+/// (`Core::pair_conversation`). Relaycast lets a participant add a third
+/// agent to a 1:1 conversation (`POST /v1/dm/{id}/participants`), keeping
+/// its type and `dmch_` channel, so neither proves a message private.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PairConversation {
+    /// It exists, with exactly the session and the peer as participants.
+    Private,
+    /// None is listed: none exists yet, or the session left it (Relaycast
+    /// no longer lists it to the session). Never safe for a notice.
+    Absent,
+    /// One has (or had) another participant.
+    Shared,
+    /// Relaycast could not be asked.
+    Unknown,
 }
+
+/// How long the conversation lookup may take.
+const PAIR_LOOKUP_WAIT: Duration = Duration::from_secs(3);
 
 pub(crate) fn parse_reply(text: &str) -> Option<(ReplyDecision, &str)> {
     let mut words = text.split_ascii_whitespace();
@@ -122,6 +169,15 @@ pub(crate) enum Approver {
     Owner(String),
     /// The agent that spawned the session, allowed to answer.
     Requester(SpawnRequester),
+    /// A workspace leader, by agent id, approving or denying an approvable
+    /// request as the machine owner could; never a choice, form, input or
+    /// local verification. Never recorded as the owner.
+    Leader(WorkspaceLeader),
+    /// A delegate of the machine owner, approving or denying one approvable
+    /// request named by an attested `prompt_approval` (`delegate`), Codex
+    /// extra-permission requests included; never a choice, form, input or
+    /// local verification. Never recorded as the owner.
+    Delegate(DelegateApprover),
 }
 
 impl Approver {
@@ -130,6 +186,8 @@ impl Approver {
         match self {
             Approver::Owner(id) => id,
             Approver::Requester(requester) => &requester.agent_id,
+            Approver::Leader(leader) => &leader.agent_id,
+            Approver::Delegate(delegate) => &delegate.agent_id,
         }
     }
 
@@ -141,6 +199,11 @@ impl Approver {
                 "the spawning agent @{} ({})",
                 requester.name, requester.agent_id
             ),
+            Approver::Leader(leader) => format!(
+                "the workspace leader @{} ({})",
+                leader.name, leader.agent_id
+            ),
+            Approver::Delegate(delegate) => delegate.describe(),
         }
     }
 }
@@ -156,26 +219,144 @@ pub(crate) fn who_may_answer(requester: Option<&str>) -> String {
     }
 }
 
+/// Which workspace leaders an approval DM says may answer it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Leaders {
+    /// None: the setting is off, or the request may not be approved.
+    Not,
+    /// Any listed leader.
+    Listed,
+    /// Only a listed leader that is one of the organization's admins: the
+    /// organization holds every other sender's messages.
+    Admins,
+    /// The copy for one of the machine owner's delegates (`delegate`): its
+    /// closing says how a delegate answers, not who else may.
+    Delegate,
+}
+
+/// The closing line of an approval DM that a workspace leader may answer
+/// too (`leaders`); without, [`who_may_answer`]. It never names the
+/// leaders: one fixed sentence, so the text never waits for the list or
+/// changes with it.
+pub(crate) fn who_may_answer_with(requester: Option<&str>, leaders: Leaders) -> String {
+    let leader = match leaders {
+        Leaders::Not => return who_may_answer(requester),
+        Leaders::Delegate => {
+            return "As a delegate of the machine owner you may answer too, as the next line \
+                    says; the first answer counts."
+                .into()
+        }
+        Leaders::Listed => "a workspace leader",
+        Leaders::Admins => "a workspace leader that is one of the organization's admins",
+    };
+    match requester {
+        None => {
+            format!("The signed-in machine owner or {leader} may answer; the first answer counts.")
+        }
+        Some(name) => format!(
+            "The signed-in machine owner, @{name} (the agent that spawned this session) \
+             or {leader} may answer; the first answer counts."
+        ),
+    }
+}
+
 /// The approval DM for `notice` of `agent`, naming `requester` when the
 /// spawning agent may answer it too.
+#[cfg(test)]
 pub(crate) fn approval_text(agent: &str, notice: &Notice, requester: Option<&str>) -> String {
+    approval_text_with(agent, notice, requester, Leaders::Not)
+}
+
+/// [`approval_text`], saying which workspace leaders may answer too
+/// (`leaders`).
+pub(crate) fn approval_text_with(
+    agent: &str,
+    notice: &Notice,
+    requester: Option<&str>,
+    leaders: Leaders,
+) -> String {
     let reference = &notice.reference;
     let response = if notice.approvable {
-        format!("Reply `approve {reference}` or `deny {reference}` within five minutes.")
+        format!("Reply `approve {reference}` or `deny {reference}` within 15 minutes.")
     } else if notice.options.is_empty() {
-        format!("Reply `deny {reference}` within five minutes. This question cannot be answered through a Relay DM.")
+        format!("Reply `deny {reference}` within 15 minutes. This question cannot be approved through a Relay DM because it requires input or local verification.")
     } else {
         format!(
-            "Options: {}. Reply `choose {reference} <number>` or `deny {reference}` within five minutes.",
+            "Options: {}. Reply `choose {reference} <number>` or `deny {reference}` within 15 minutes.",
             notice.options.join(", ")
         )
     };
     format!(
-        "[Codex approval {reference} for @{agent}]\n{}\n{response} {}",
+        "[Codex approval {reference} for @{agent}]\nStatus: `waiting_for_approval`. Unanswered requests expire as an explicit denial after 15 minutes.\n{}\n{response} {}",
         notice.description,
-        who_may_answer(requester)
+        who_may_answer_with(requester, leaders)
     )
 }
+
+/// Sends `text`, the approval DM about `reference`, to `name` (agent id
+/// `id`), under the request's key for that recipient.
+async fn send_approval_dm(
+    base_url: &str,
+    token: &Secret,
+    reference: &str,
+    text: &str,
+    name: &str,
+    id: &str,
+) -> relaycast::Result<client::Sent> {
+    send_approval_dm_keyed(base_url, token, "spawn-approval", reference, text, name, id).await
+}
+
+/// [`send_approval_dm`] under a key of its own kind (`kind`): a delegate's
+/// copy differs from a leader's, so an agent that is both gets both.
+async fn send_approval_dm_keyed(
+    base_url: &str,
+    token: &Secret,
+    kind: &str,
+    reference: &str,
+    text: &str,
+    name: &str,
+    id: &str,
+) -> relaycast::Result<client::Sent> {
+    let key = format!("{kind}-{reference}-{}", MessageRef::of(id));
+    client::send_dm(
+        base_url,
+        token,
+        &Endpoint::Name(name.into()),
+        text,
+        Some(key),
+    )
+    .await
+}
+
+/// The longest wait for the platform's owner-bot verdict that decides an
+/// owner delegate's line (`Core::owner_delegate_sent`); the owner-input
+/// verdict itself waits at most `report_back::REQUESTER_WAIT` of it.
+const OWNER_DELEGATE_WAIT: Duration = Duration::from_secs(5);
+
+/// How many times at most a leader's copy of an approval DM is sent: once,
+/// and again only after a failed send, never once per watcher tick.
+pub(crate) const LEADER_SENDS: u32 = 3;
+
+/// The wait before a leader's failed copy is sent again.
+#[cfg(not(test))]
+const LEADER_RESEND_AFTER: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const LEADER_RESEND_AFTER: Duration = Duration::from_millis(50);
+
+/// How long a request's fixed approval DM is kept: longer than any request
+/// stays open (Codex's 15 minutes, Claude's five).
+const PLAN_KEPT: Duration = Duration::from_secs(20 * 60);
+
+/// How often a spawned agent with no known spawning agent has it looked up
+/// again (`Core::with_recovered_requester`) while its prompts wait.
+pub(crate) const REQUESTER_LOOKUP_EVERY: Duration =
+    Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
+
+/// How long lookups of a spawning agent may keep failing before its prompts
+/// go to the machine owner instead: well inside the shortest time a prompt
+/// stays open (Claude's five minutes).
+pub(crate) const REQUESTER_LOOKUP_GRACE: Duration =
+    Duration::from_millis(if cfg!(test) { 5_000 } else { 120_000 });
 
 /// The diagnostics line recording who answered `reference` of `agent`.
 pub(crate) fn audit_line(
@@ -189,306 +370,4 @@ pub(crate) fn audit_line(
         "relay: {harness} approval {reference} for @{agent}: {result:?}, answered by {}",
         approver.describe()
     )
-}
-
-impl Core {
-    /// Idempotent across a spawn and later deliveries. A restarted core
-    /// starts the watcher on its first subsequent delivery.
-    pub(crate) fn watch_spawned_codex(&self, registration: &Registration) {
-        let Some(core) = self.arc().filter(|_| driven_codex(registration)) else {
-            return;
-        };
-        let thread = registration.target.id.clone();
-        if !watching().insert(thread.clone()) {
-            return;
-        }
-        let (agent_id, agent_name) = (registration.agent_id.clone(), registration.name.clone());
-        tokio::spawn(async move {
-            while !core.stopping() {
-                let Some((registration, token)) = core
-                    .agent_credential(&agent_name)
-                    .filter(|(current, _)| current.agent_id == agent_id && driven_codex(current))
-                else {
-                    break;
-                };
-                for notice in drive::unforwarded(&thread) {
-                    core.forward_to_owner(&registration, &token, &notice).await;
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            watching().remove(&thread);
-        });
-    }
-
-    /// Sends `notice` to the verified owner and, when it may answer, the
-    /// spawning agent. With neither it is never forwarded, and the request
-    /// expires to a refusal.
-    async fn forward_to_owner(&self, registration: &Registration, token: &Secret, notice: &Notice) {
-        let requester = self.approving_requester(registration);
-        let text = approval_text(
-            &registration.name,
-            notice,
-            requester.as_ref().map(|r| r.name.as_str()),
-        );
-        if self
-            .send_approval(registration, token, &notice.reference, &text, requester)
-            .await
-        {
-            drive::mark_forwarded(&notice.reference);
-        }
-    }
-
-    /// Sends an approval DM about `reference` to the verified owner and to
-    /// `requester`. True once someone may answer it and everyone it is for
-    /// has it; until then it is sent again, under the same keys.
-    pub(crate) async fn send_approval(
-        &self,
-        registration: &Registration,
-        token: &Secret,
-        reference: &str,
-        text: &str,
-        requester: Option<SpawnRequester>,
-    ) -> bool {
-        let owner = self.verified_owner(registration).await;
-        // A name can be taken again: the requester's copy goes to its saved
-        // name only while Relaycast still gives it the requester's id.
-        let (requester, mut sent) = match requester {
-            None => (None, true),
-            Some(requester) => match self.holds_name(registration, &requester).await {
-                Some(true) => (Some(requester), true),
-                Some(false) => (None, true),
-                None => (None, false),
-            },
-        };
-        let recipients: Vec<(String, String)> = owner
-            .into_iter()
-            .chain(requester.map(|r| (r.name, r.agent_id)))
-            .collect();
-        sent &= !recipients.is_empty();
-        for (name, id) in recipients {
-            let key = format!("spawn-approval-{reference}-{}", MessageRef::of(&id));
-            sent &= client::send_dm(
-                &registration.base_url,
-                token,
-                &Endpoint::Name(name),
-                text,
-                Some(key),
-            )
-            .await
-            .is_ok();
-        }
-        sent
-    }
-
-    /// Whether Relaycast still gives `requester`'s saved name its immutable
-    /// id in `registration`'s workspace; `None` when it could not be asked,
-    /// so the notice is sent again later.
-    async fn holds_name(
-        &self,
-        registration: &Registration,
-        requester: &SpawnRequester,
-    ) -> Option<bool> {
-        let workspace = self.workspace()?;
-        if workspace.base_url != registration.base_url
-            || registration.workspace_key.as_ref() != Some(&workspace.key)
-        {
-            return Some(false);
-        }
-        let http = sdk_gaps::workspace_http(&workspace).ok()?;
-        let agent = sdk_gaps::get_agent(&http, &requester.name).await.ok()?;
-        Some(agent.is_some_and(|agent| agent["id"].as_str() == Some(requester.agent_id.as_str())))
-    }
-
-    /// The agent that spawned `registration`, when it may answer the
-    /// session's requests: native input and approvals from the spawning
-    /// agent are both on, the session is not taken over, and its requester's
-    /// immutable id is known. Teammates and other agents never may.
-    pub(crate) fn approving_requester(
-        &self,
-        registration: &Registration,
-    ) -> Option<SpawnRequester> {
-        // Only a build with an account offers this; a public core never does.
-        if self.plugins.account.is_none() {
-            return None;
-        }
-        let development = self.development();
-        if !self
-            .store
-            .read(|store| super::settings::requester_approvals(store, development))
-        {
-            return None;
-        }
-        registration
-            .spawn
-            .as_ref()
-            .filter(|spawn| spawn.taken_over_at.is_none())
-            .and_then(|spawn| spawn.requester.clone())
-            .filter(|requester| !requester.agent_id.is_empty())
-    }
-
-    /// Who may answer `reference` with `delivery`: the verified owner's
-    /// direct message, or the spawning agent's when it may answer and the
-    /// reference is one of the session's open requests. A requester's reply
-    /// to anything else (an answered, expired or ended request) is an
-    /// ordinary message, so a session that ended still says so.
-    async fn approver(
-        &self,
-        registration: &Registration,
-        delivery: &Delivery,
-        reference: &str,
-    ) -> Option<Approver> {
-        if let Some(owner_id) = self.owner_sent(registration, delivery).await {
-            return Some(Approver::Owner(owner_id));
-        }
-        let requester = self.approving_requester(registration)?;
-        let thread = &registration.target.id;
-        let open = if driven_codex(registration) {
-            drive::has_pending(thread, reference)
-        } else {
-            // An ended Claude's message is settled as ended, never answered.
-            self.driven_claude(registration)
-                && crate::relay::harness::claude::requests::has_pending(thread, reference)
-                && !self.claude_ended(registration).await
-        };
-        (open && direct_from(delivery, Some(&requester.agent_id)))
-            .then_some(Approver::Requester(requester))
-    }
-
-    /// The signed-in person's relay identity, when this computer's node is
-    /// claimed by them, `registration` is in their workspace, and Relaycast
-    /// still gives the name their immutable id: (name, agent id).
-    pub(crate) async fn verified_owner(
-        &self,
-        registration: &Registration,
-    ) -> Option<(String, String)> {
-        let workspace = self.workspace()?;
-        if !claimed_by_signed_in(self)
-            || workspace.base_url != registration.base_url
-            || registration.workspace_key.as_ref() != Some(&workspace.key)
-        {
-            return None;
-        }
-        let owner = self.person_identity(false).await.ok()?;
-        let http = sdk_gaps::workspace_http(&workspace).ok()?;
-        let holds = sdk_gaps::get_agent(&http, &owner.name)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|agent| agent["id"].as_str() == Some(owner.agent_id.as_str()));
-        (owner.base_url == registration.base_url && holds).then_some((owner.name, owner.agent_id))
-    }
-
-    /// The verified owner's id, when `delivery` is their direct message to a
-    /// spawned Codex or Claude the desktop drives.
-    async fn owner_sent(&self, registration: &Registration, delivery: &Delivery) -> Option<String> {
-        let driven = driven_codex(registration) || self.driven_claude(registration);
-        if !driven || !direct_from(delivery, delivery.sender_id.as_deref()) {
-            return None;
-        }
-        let (_, owner_id) = self.verified_owner(registration).await?;
-        direct_from(delivery, Some(&owner_id)).then_some(owner_id)
-    }
-
-    /// Whether `delivery` is the verified owner's direct message (from the
-    /// desktop or a phone) to an agent spawned here, not taken over, whose
-    /// harness takes native input. Codex and Claude take it as a plain user
-    /// turn (`owner_native_turn`); every other such harness takes it as
-    /// native input that keeps the reply context, so the agent can still
-    /// answer the owner.
-    pub(crate) async fn owner_to_spawned(
-        &self,
-        registration: &Registration,
-        delivery: &Delivery,
-    ) -> bool {
-        let spawned = registration
-            .spawn
-            .as_ref()
-            .is_some_and(|spawn| spawn.taken_over_at.is_none());
-        if !spawned
-            || !direct_from(delivery, delivery.sender_id.as_deref())
-            || !self.plugins.spawner.native_input(&registration.target)
-        {
-            return false;
-        }
-        self.verified_owner(registration)
-            .await
-            .is_some_and(|(_, owner_id)| direct_from(delivery, Some(&owner_id)))
-    }
-
-    /// Whether `delivery` is the owner's message, which starts a plain user
-    /// turn rather than a peer-framed one.
-    pub(crate) async fn owner_native_turn(
-        &self,
-        registration: &Registration,
-        delivery: &Delivery,
-    ) -> bool {
-        self.owner_sent(registration, delivery).await.is_some()
-            || self.mobile_owner_turn(registration, delivery).await
-            || self
-                .native_continuation_owner_turn(registration, delivery)
-                .await
-    }
-
-    /// Answers a pending request when `delivery` is the owner's (or an
-    /// allowed spawning agent's, `approver`) `approve`/`deny`/`choose` reply
-    /// to it; the first answer counts. The delivery record is saved
-    /// before Codex is answered: a reply Relaycast sends again is skipped,
-    /// and one whose record cannot be saved never acts (its request expires
-    /// to a refusal). Anyone else's such text is an ordinary message.
-    pub(crate) async fn owner_reply(
-        &self,
-        registration: &Registration,
-        delivery: &Delivery,
-    ) -> OwnerReply {
-        if let Some(reply) = self.codex_mobile_reply(registration, delivery).await {
-            return reply;
-        }
-        if let Some(reply) = self.mobile_permission_reply(registration, delivery).await {
-            return reply;
-        }
-        let text = delivery.text.as_deref().unwrap_or_default();
-        let Some((decision, reference)) = parse_reply(text) else {
-            return OwnerReply::NotOne;
-        };
-        let Some(approver) = self.approver(registration, delivery, reference).await else {
-            return OwnerReply::NotOne;
-        };
-        if self
-            .store
-            .remember(|store| store.record_injected(&delivery.id))
-            .is_err()
-        {
-            return OwnerReply::Unsaved;
-        }
-        let (thread, sender) = (&registration.target.id, delivery.sender_id.as_deref());
-        let allowed = Some(approver.id());
-        let (harness, result) = if !driven_codex(registration) {
-            (
-                "Claude",
-                claude::answer(thread, (decision, reference), sender, approver.id()),
-            )
-        } else {
-            let result = match decision {
-                ReplyDecision::Choose(choice) => {
-                    drive::answer_choice(thread, reference, sender, allowed, choice)
-                }
-                decision => drive::answer(
-                    thread,
-                    reference,
-                    sender,
-                    allowed,
-                    matches!(decision, ReplyDecision::Approve),
-                ),
-            };
-            ("Codex", result)
-        };
-        crate::relay::diagnostics::write(format_args!(
-            "{}",
-            audit_line(harness, &registration.name, reference, &approver, result)
-        ));
-        OwnerReply::Settled(format!(
-            "{harness} approval reply from {}: {result:?}",
-            approver.describe()
-        ))
-    }
 }

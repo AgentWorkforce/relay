@@ -40,35 +40,33 @@ mod activation;
 mod cadence;
 mod channel;
 pub mod channel_text;
+mod claude_consent;
 pub mod final_answer;
+mod handle;
 mod inbox_watch;
 mod integration_routing;
+mod native_settlement;
+mod outcome;
 mod person_alert;
 pub mod policy;
+mod queue;
+mod recheck;
+mod replies;
+mod reply_routes;
+mod scheduler;
 pub(crate) mod session_text;
 mod stuck;
 mod timing;
 pub use timing::DeliveryTiming;
 
 use crate::relay::backoff::WorkspaceScope;
-use crate::relay::claude_delivery_policy::{Decision as ClaudeConsent, PriorOutcome};
-use crate::relay::client;
-use crate::relay::contract::claude_delivery::ClaudeDeliveryStatus;
 use crate::relay::daemon::Core;
-use crate::relay::files;
 use crate::relay::inject::InjectOutcome;
-use crate::relay::links::Endpoint;
-use crate::relay::protocol::RpcError;
-use crate::relay::push::{PushState, PushTarget};
-use crate::relay::state::{now_ms, Level, Listing};
-use crate::relay::store::{Destination, Registration, Reply, Store};
-use crate::relay::store::{SessionKind, Target};
+use crate::relay::state::Level;
+use crate::relay::store::{Registration, Store};
 use crate::relay::workspace::Secret;
-use cadence::{claim_due, heartbeat_interval, is_due, queue_poll_interval};
-use futures_util::{future::BoxFuture, stream, StreamExt};
-use policy::{Attachment, Delivery};
+use policy::Delivery;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,13 +75,6 @@ use std::time::{Duration, Instant};
 const ACTIVITY_KEPT: usize = 50;
 const HEARTBEAT_SPACING: Duration = Duration::from_millis(100);
 const HEARTBEAT_WORKSPACES: usize = 4;
-
-fn claude_policy_error(error: String) -> RpcError {
-    RpcError::new(
-        crate::relay::protocol::ErrorKind::StoreFailed,
-        format!("Could not save Claude Code delivery choices. {error}"),
-    )
-}
 
 fn queue_read_matches_credential(
     registration: &Registration,
@@ -156,85 +147,226 @@ struct Retry {
     after: Instant,
     /// Failed attempts in a row, for the backoff.
     failures: u32,
+    /// Where a direct message falls in send order (`SendOrder::of`); `None`
+    /// for anything else, which never holds a direct message back.
+    send_order: Option<SendOrder>,
+    /// Its last pass left it out of the session (`Waiting` or `Retry`):
+    /// later direct messages to the same agent wait behind it
+    /// (`behind_earlier_message`). Any other end of a pass clears it.
+    holds_later: bool,
+    /// Handed over (`Accepted`, `WaitingForTurn`, or a history the session
+    /// already holds): the provider orders it from here, so it is never held
+    /// behind an earlier message.
+    handed_over: bool,
 }
 
-type TerminalIntegration = (String, String, String);
-
-/// Records that a provider resource ended. This is part of settling the
-/// terminal event, not a consequence of successful session injection: an
-/// in-doubt or permanently refused injection must still retire the binding.
-fn mark_terminal(
-    store: &mut Store,
-    registration: &Registration,
-    terminal: Option<&TerminalIntegration>,
-) {
-    let Some((entry_id, _, _)) = terminal else {
-        return;
-    };
-    if let Some(mut current) = store
-        .registrations
-        .iter()
-        .find(|current| current.agent_id == registration.agent_id)
-        .cloned()
-    {
-        if let Some(entry) = current
-            .integrations
-            .iter_mut()
-            .flatten()
-            .find(|entry| &entry.id == entry_id)
-        {
-            entry.terminal = Some(true);
-            store.update(current);
+impl Retry {
+    fn new(agent: &str, after: Instant, failures: u32, delivery: &Delivery) -> Retry {
+        Retry {
+            agent: agent.to_string(),
+            after,
+            failures,
+            send_order: SendOrder::of(delivery),
+            holds_later: false,
+            handed_over: false,
         }
     }
 }
 
-fn clean_terminal(
-    core: &Arc<Core>,
-    registration: &Registration,
-    terminal: Option<TerminalIntegration>,
-) {
-    if let Some((_, provider, resource)) = terminal {
-        let core = core.clone();
-        let name = registration.name.clone();
-        tokio::spawn(async move {
-            if let Err(error) = core
-                .unsubscribe_integration(&name, &provider, &resource)
-                .await
-            {
-                core.hub.activity(
-                    Level::Warning,
-                    format!(
-                        "Will retry cleanup of @{name}'s closed {provider} subscription: {}",
-                        error.message
-                    ),
-                );
+/// A delivery a session's own queue (the mobile Claude handoff) acknowledged
+/// and that has not settled yet.
+struct Acknowledged {
+    at: Instant,
+    /// The prompt queue read the acknowledgment asked for is still owed: a
+    /// pass in flight when it landed saves its retry after it and would push
+    /// that read back out.
+    read_owed: bool,
+}
+
+/// How long an acknowledgment is remembered for a delivery that never
+/// settles here (its agent left, or it expired from the queue).
+const ACKNOWLEDGED_FOR: Duration = Duration::from_secs(3600);
+
+impl DeliveryState {
+    /// Saves `retry` as `id`'s. A delivery its session's own queue already
+    /// acknowledged stays handed over and holds no later message back,
+    /// whatever the pass saving it read before the acknowledgment (#2296
+    /// review); the first save after the acknowledgment is also made due.
+    /// Returns whether that queue read is owed now.
+    fn save_retry(&mut self, id: &str, mut retry: Retry) -> bool {
+        let mut read_now = false;
+        if let Some(ack) = self.acknowledged.get_mut(id) {
+            retry.handed_over = true;
+            retry.holds_later = false;
+            if std::mem::take(&mut ack.read_owed) {
+                retry.after = Instant::now();
+                read_now = true;
             }
-        });
+        }
+        self.retries.insert(id.to_string(), retry);
+        read_now
+    }
+
+    /// Records that `id`'s session took it from its own queue, and makes a
+    /// pending retry the session's and due now. Returns the agent to read
+    /// again, when `id` has a retry.
+    fn acknowledge(&mut self, id: &str) -> Option<String> {
+        self.acknowledged
+            .retain(|_, ack| ack.at.elapsed() < ACKNOWLEDGED_FOR);
+        self.acknowledged.insert(
+            id.to_string(),
+            Acknowledged {
+                at: Instant::now(),
+                read_owed: true,
+            },
+        );
+        let retry = self.retries.get_mut(id)?;
+        retry.after = Instant::now();
+        retry.handed_over = true;
+        retry.holds_later = false;
+        Some(retry.agent.clone())
+    }
+}
+
+impl Core {
+    /// A peer inbox handoff that the provider already accepted must stay on
+    /// that route when a retry checks for its final turn. Native input is
+    /// selected separately and durably before it can be handed over.
+    pub(crate) fn peer_handoff_selected(&self, delivery: &Delivery) -> bool {
+        self.delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retries
+            .get(&delivery.id)
+            .is_some_and(|retry| retry.handed_over)
+    }
+}
+
+/// What a direct message waits behind.
+pub(crate) const BEHIND_EARLIER: &str =
+    "Waiting — behind an earlier message to this session that has not gone in yet";
+
+/// Where a direct message falls in the order direct messages to one agent
+/// were sent: its send time, then, for two sent in the same millisecond, its
+/// Relaycast message id, a snowflake that grows in send order. Channel posts
+/// and a message whose send time is unknown have none: they are never held
+/// and hold nothing back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SendOrder {
+    sent_at_ms: i64,
+    /// The message id as a number; `None` when it is not one.
+    snowflake: Option<u128>,
+}
+
+impl SendOrder {
+    fn of(delivery: &Delivery) -> Option<SendOrder> {
+        if delivery.reason.as_deref() != Some("dm") {
+            return None;
+        }
+        let id = &delivery.message_id;
+        Some(SendOrder {
+            sent_at_ms: delivery.created_at_ms?,
+            snowflake: (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| id.parse().ok())
+                .flatten(),
+        })
+    }
+
+    /// Whether this was certainly sent before `later`. Two sent in the same
+    /// millisecond are ordered only by their snowflakes; otherwise neither is
+    /// before the other, so neither ever waits for the other.
+    fn before(&self, later: &SendOrder) -> bool {
+        match self.sent_at_ms.cmp(&later.sent_at_ms) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => matches!(
+                (self.snowflake, later.snowflake),
+                (Some(earlier), Some(later)) if earlier < later
+            ),
+        }
+    }
+}
+
+/// How a `Waiting` reason bears on the messages behind it: whether the
+/// session already holds this message (its history took it, its turn has not
+/// started), or the provider is holding it behind another message it holds.
+/// Either way the provider orders it, and the delivery core holds nothing
+/// back behind it: a later message the session already holds must be free
+/// to finish the handoff it began (#2290 review).
+fn provider_orders(reason: &str) -> Option<bool> {
+    use crate::relay::codex::router::{BEHIND_HIDDEN, BEHIND_QUEUE, HIDDEN_TURN_PENDING};
+    match reason {
+        HIDDEN_TURN_PENDING => Some(true),
+        BEHIND_HIDDEN | BEHIND_QUEUE => Some(false),
+        _ => None,
     }
 }
 
 #[derive(Default)]
 struct Line {
-    pushed: VecDeque<Delivery>,
+    /// Pushed deliveries, each with how many queue reads had started when
+    /// it was pushed.
+    pushed: VecDeque<(Delivery, u64)>,
     drain: bool,
     running: bool,
+    /// Queue reads started.
+    reads: u64,
+    /// The number (in `reads`) of the last read that finished.
+    read_done: u64,
+}
+
+impl Line {
+    /// The next work: a pushed delivery once a read that started after it
+    /// was pushed has finished (that read handed over anything queued before
+    /// it, oldest first), else a requested read, else what was pushed. So a
+    /// requested read goes before a push, but at most one does (#2290
+    /// review): reads requested over and over cannot hold pushed work back.
+    fn next(&mut self) -> Option<Work> {
+        let read_since = |pushed_at: u64| self.read_done > pushed_at;
+        if self.pushed.front().is_some_and(|(_, at)| read_since(*at)) || !self.drain {
+            return self
+                .pushed
+                .pop_front()
+                .map(|(delivery, _)| Work::Pushed(Box::new(delivery)));
+        }
+        self.drain = false;
+        self.reads += 1;
+        Some(Work::Drain(self.reads))
+    }
+}
+
+/// Lock attempt observed by retry-ordering regressions.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryCheckpoint {
+    AcceptanceAgent,
+    AcceptanceWorkspace,
+    RefusalAgent,
+    RefusalWorkspace,
 }
 
 /// The delivery runtime's memory. Nothing here needs to survive a
 /// restart: what must is in the store.
 #[derive(Default)]
 pub struct DeliveryState {
+    pub(crate) devin_offers: crate::relay::devin::pending::Offers,
     pub(crate) codex_mobile: crate::relay::codex_mobile::Manager,
     pub(crate) native_continuation_capabilities: crate::relay::native_continuation::Capabilities,
     lines: HashMap<String, Line>,
     /// Deliveries tried and not yet settled, by delivery id. Dropped once
     /// a delivery settles, leaves its queue, or its agent is removed.
     retries: HashMap<String, Retry>,
+    /// Deliveries a session's own queue acknowledged that have not settled,
+    /// by delivery id (`DeliveryState::acknowledge`). Dropped once the
+    /// delivery settles, or after `ACKNOWLEDGED_FOR`.
+    acknowledged: HashMap<String, Acknowledged>,
     /// One delayed integration retry per name and immutable agent identity.
     integration_retries: HashMap<String, String>,
     /// Deliveries waiting to go into their session (`stuck`).
     waiting: HashMap<String, stuck::Waited>,
+    /// When the platform verdict behind a delivery's owner delegate line
+    /// expires, by delivery id (`Core::owner_delegate_current`).
+    pub(crate) owner_delegate_expiry: HashMap<String, i64>,
     /// The last queue read's problem, per agent.
     pub(crate) queue_errors: BTreeMap<String, String>,
     activity: VecDeque<DeliveryActivity>,
@@ -257,6 +389,17 @@ pub struct DeliveryState {
     channel_pins: Option<channel::pins::ChannelPins>,
     /// Channel names by id, as the agents' channel lists gave them.
     channel_names: HashMap<String, String>,
+    /// Run once, in a test, after a channel batch is prepared and before
+    /// its pin is saved: where an organization hold can begin.
+    #[cfg(test)]
+    before_pin: Option<Box<dyn FnOnce() + Send>>,
+    /// Run once, in a test, between a channel batch's final hold check and
+    /// its pin save, while both hold the delivery lock.
+    #[cfg(test)]
+    between_check_and_pin: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    pub(crate) retry_checkpoint:
+        Option<(String, RetryCheckpoint, std::sync::Arc<tokio::sync::Notify>)>,
     /// Terminal Claude Code sessions holding relay messages not yet seen
     /// read, by agent name (`inbox_watch`).
     inbox: inbox_watch::Inboxes,
@@ -266,9 +409,19 @@ pub struct DeliveryState {
     held: VecDeque<(String, String)>,
 }
 
+/// What one queue read returned (`Core::drain`).
+struct QueueRead {
+    /// Every delivery id it returned.
+    ids: HashSet<String>,
+    /// It was a full page (the oldest `QUEUE_PAGE`), so more may be queued
+    /// after it.
+    full: bool,
+}
+
 enum Work {
     Pushed(Box<Delivery>),
-    Drain,
+    /// A queue read, by its number in `Line::reads`.
+    Drain(u64),
 }
 
 pub(crate) fn preview(delivery: &Delivery) -> String {
@@ -286,221 +439,117 @@ pub(crate) fn preview(delivery: &Delivery) -> String {
     text.chars().take(140).collect()
 }
 
-impl Core {
-    fn credit_queue_read_if_current(
-        &self,
-        registration: &Registration,
-        token: &Secret,
-        pending: bool,
-        started: Instant,
-        finished: Instant,
-    ) {
-        // Hold the store lock through the credit so a removal or replacement
-        // cannot land between checking the credential and advancing presence.
-        self.store.read(|store| {
-            let current = store.credential_named(&registration.name);
-            if queue_read_matches_credential(
-                registration,
-                token,
-                current.as_ref().map(|(active, key)| (active, key)),
-            ) {
-                self.delivery.lock().unwrap().queue_read_succeeded(
-                    &registration.name,
-                    pending,
-                    started,
-                    finished,
-                );
-            }
-        });
+#[cfg(test)]
+mod send_order_tests {
+    use super::*;
+
+    fn dm(message_id: &str, sent_at_ms: Option<i64>) -> Delivery {
+        Delivery {
+            id: format!("del_{message_id}"),
+            message_id: message_id.into(),
+            reason: Some("dm".into()),
+            created_at_ms: sent_at_ms,
+            ..Delivery::default()
+        }
     }
-    fn scope_claude_delivery(&self) -> Result<(), String> {
-        let Some(workspace) = self.workspace() else {
-            // Discovery can briefly have no answer while registrations still
-            // drain. Keep the last durable scope instead of treating absence
-            // as a workspace change and erasing its safety state.
-            return Ok(());
+
+    fn order(message_id: &str, sent_at_ms: i64) -> SendOrder {
+        SendOrder::of(&dm(message_id, Some(sent_at_ms))).unwrap()
+    }
+
+    #[test]
+    fn direct_messages_are_ordered_by_send_time() {
+        let earlier = order("252128629858648064", 1_000);
+        let later = order("252128629858648000", 1_001);
+        assert!(earlier.before(&later));
+        assert!(!later.before(&earlier));
+    }
+
+    // #2290 review: two sent in the same millisecond keep their send order
+    // through their snowflakes, and neither waits for the other otherwise.
+    #[test]
+    fn a_tie_is_broken_by_the_snowflake_and_never_blocks_both_ways() {
+        let first = order("252128629858648064", 1_000);
+        let second = order("252128629858648065", 1_000);
+        assert!(first.before(&second));
+        assert!(!second.before(&first));
+        assert!(!first.before(&first));
+        let (a, b) = (order("m_1", 1_000), order("m_2", 1_000));
+        assert!(!a.before(&b) && !b.before(&a));
+        // A snowflake longer than another is the larger number.
+        assert!(order("99", 1_000).before(&order("100", 1_000)));
+    }
+
+    #[test]
+    fn only_a_direct_message_with_a_send_time_has_a_place() {
+        assert_eq!(SendOrder::of(&dm("1", None)), None);
+        let post = Delivery {
+            reason: Some("message".into()),
+            ..dm("1", Some(1_000))
         };
-        let scope =
-            WorkspaceScope::credential(&workspace.base_url, &workspace.key, "Claude delivery")
-                .key()
-                .to_string();
-        self.claude_delivery.use_workspace(&scope).map(drop)
+        assert_eq!(SendOrder::of(&post), None);
     }
 
-    pub fn claude_delivery_status(&self) -> ClaudeDeliveryStatus {
-        let _ = self.scope_claude_delivery();
-        let registrations = self.store.read(|store| store.registrations.clone());
-        self.claude_delivery.status(&registrations)
-    }
-
-    pub fn set_claude_delivery_restricted(&self, restricted: bool) -> Result<(), RpcError> {
-        self.scope_claude_delivery().map_err(claude_policy_error)?;
-        self.claude_delivery
-            .set_restricted(restricted)
-            .map_err(claude_policy_error)?;
-        self.request_claude_drains();
-        Ok(())
-    }
-
-    pub fn set_claude_session_delivery(
-        &self,
-        session_id: &str,
-        direct: bool,
-    ) -> Result<(), RpcError> {
-        self.scope_claude_delivery().map_err(claude_policy_error)?;
-        let known = self.store.read(|store| {
-            store.registrations.iter().any(|registration| {
-                registration.target.kind == SessionKind::ClaudeTerminal
-                    && registration.target.id == session_id
-            })
-        });
-        if !known {
-            return Err(RpcError::invalid_params(
-                "Choose a local Claude Code session.",
-            ));
-        }
-        self.claude_delivery
-            .set_session(session_id, direct)
-            .map_err(claude_policy_error)?;
-        self.request_claude_drains();
-        Ok(())
-    }
-
-    pub fn set_claude_sender_delivery(
-        &self,
-        sender: &str,
-        name: &str,
-        allowed: bool,
-    ) -> Result<(), RpcError> {
-        self.scope_claude_delivery().map_err(claude_policy_error)?;
-        if sender.trim().is_empty() || sender.len() > 512 || name.len() > 256 {
-            return Err(RpcError::invalid_params("Choose a valid workspace member."));
-        }
-        self.claude_delivery
-            .set_sender(sender, name, allowed)
-            .map_err(claude_policy_error)?;
-        self.request_claude_drains();
-        Ok(())
-    }
-
-    fn request_claude_drains(&self) {
-        for name in self.store.read(|store| {
-            store
-                .registrations
-                .iter()
-                .filter(|registration| registration.target.kind == SessionKind::ClaudeTerminal)
-                .map(|registration| registration.name.clone())
-                .collect::<Vec<_>>()
-        }) {
-            self.request_drain(&name);
+    fn next(line: &mut Line) -> &'static str {
+        match line.next() {
+            Some(Work::Pushed(_)) => "pushed",
+            Some(Work::Drain(_)) => "read",
+            None => "none",
         }
     }
 
-    fn hold_claude_delivery(&self, registration: &Registration, delivery: &Delivery) {
-        match self.claude_delivery.hold(registration, delivery) {
-            Ok(true) => self.record(
-                registration,
-                delivery,
-                DeliveryOutcome::Waiting,
-                Some("Waiting for your approval in Agent Relay.".into()),
-            ),
-            Ok(false) => {}
-            Err(error) => self.record(
-                registration,
-                delivery,
-                DeliveryOutcome::Failed,
-                Some(format!("Could not save the approval request — {error}")),
-            ),
-        }
+    // #2290 review: a requested read goes before a push, but only one; a
+    // push with no read requested goes at once, as before.
+    #[test]
+    fn at_most_one_requested_read_goes_before_a_push() {
+        let mut line = Line::default();
+        line.pushed.push_back((dm("1", Some(1)), line.reads));
+        assert_eq!(next(&mut line), "pushed");
+        assert_eq!(next(&mut line), "none");
+
+        line.pushed.push_back((dm("2", Some(2)), line.reads));
+        line.drain = true;
+        assert_eq!(next(&mut line), "read");
+        // Asked for again while that read ran: the push still goes first
+        // once it finished.
+        line.drain = true;
+        line.read_done = line.reads;
+        assert_eq!(next(&mut line), "pushed");
+        assert_eq!(next(&mut line), "read");
+
+        // Pushed while a read was running: that read may have started
+        // before older messages were queued, so a requested one goes first.
+        line.drain = true;
+        assert_eq!(next(&mut line), "read");
+        line.pushed.push_back((dm("3", Some(3)), line.reads));
+        line.read_done = line.reads;
+        line.drain = true;
+        assert_eq!(next(&mut line), "read");
+        line.read_done = line.reads;
+        line.drain = true;
+        assert_eq!(next(&mut line), "pushed");
     }
 
-    pub fn approve_claude_delivery(&self, id: &str) -> Result<bool, RpcError> {
-        self.scope_claude_delivery().map_err(claude_policy_error)?;
-        let agent = self
-            .claude_delivery
-            .approve(id)
-            .map_err(claude_policy_error)?;
-        if let Some(agent) = &agent {
-            self.request_drain(agent);
-        }
-        Ok(agent.is_some())
-    }
-
-    pub fn dismiss_claude_delivery(&self, id: &str) -> Result<bool, RpcError> {
-        self.scope_claude_delivery().map_err(claude_policy_error)?;
-        let agent = self
-            .claude_delivery
-            .dismiss(id)
-            .map_err(claude_policy_error)?;
-        if let Some(agent) = &agent {
-            self.request_drain(agent);
-        }
-        Ok(agent.is_some())
-    }
-
-    /// `delivery` with each attachment saved where the session can open it,
-    /// read with the credential the delivery was read with; the delivery
-    /// itself when it carries none. Bounded; never fails.
-    pub(crate) async fn with_saved_attachments(
-        &self,
-        delivery: &Delivery,
-        base_url: &str,
-        token: &Secret,
-    ) -> Option<Delivery> {
-        if delivery.attachments.is_empty() {
-            return None;
-        }
-        let mut saved = delivery.clone();
-        let source = files::RelaycastFiles::new(base_url, token);
-        files::save_delivery_attachments(
-            &source,
-            &self.config.app_data_dir.join(files::ATTACHMENTS_DIR),
-            &mut saved,
-            files::DOWNLOAD_TIMEOUT,
-        )
-        .await;
-        Some(saved)
-    }
-
-    /// Gives every attachment that could not be saved the socket command
-    /// that fetches it later, when this session can use the socket.
-    pub(crate) async fn add_fetch_hints(&self, target: &Target, attachments: &mut [Attachment]) {
-        let missing: Vec<String> = attachments
-            .iter()
-            .filter(|a| !matches!(a.local, Some(Ok(_))))
-            .map(|a| a.file_id.clone())
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        let injector = self.plugins.injector.clone();
-        let target = target.clone();
-        let hints = tokio::task::spawn_blocking(move || {
-            missing
-                .into_iter()
-                .map(|id| {
-                    let hint = injector.fetch_hint(&target, &id);
-                    (id, hint)
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_default();
-        for (id, hint) in hints {
-            if let Some(attachment) = attachments.iter_mut().find(|a| a.file_id == id) {
-                attachment.fetch_hint = hint;
-            }
-        }
+    #[test]
+    fn waits_the_provider_orders_hold_nothing_back() {
+        use crate::relay::codex::router::{BEHIND_HIDDEN, BEHIND_QUEUE, BUSY, HIDDEN_TURN_PENDING};
+        assert_eq!(provider_orders(HIDDEN_TURN_PENDING), Some(true));
+        assert_eq!(provider_orders(BEHIND_HIDDEN), Some(false));
+        assert_eq!(provider_orders(BEHIND_QUEUE), Some(false));
+        assert_eq!(provider_orders(BUSY), None);
     }
 }
 
 #[cfg(test)]
 mod interval_tests {
+    use super::cadence::{claim_due, queue_poll_interval};
     use super::*;
 
     use crate::relay::daemon::Config;
     use crate::relay::paths::CorePaths;
+    use crate::relay::push::PushState;
     use crate::relay::push::PushTiming;
+    use crate::relay::store::{SessionKind, Target};
 
     #[test]
     fn queue_poll_cadence_is_per_registration_push_state() {
@@ -792,1329 +841,39 @@ mod interval_tests {
     }
 }
 
-/// Records the reply paths a delivery opened, owned by the registration its
-/// session has now: a renamed agent's remaining deliveries are answered as
-/// the new name. Read in the same store change as the write, so a rename
-/// cannot slip between them.
-fn record_reply(
-    store: &mut crate::relay::store::Store,
-    delivery: &Delivery,
-    registration: &Registration,
-    manual: bool,
-    prefix: &str,
-) {
-    let owner = store.reply_owner(registration).clone();
-    store.record_reply_opportunity(delivery, &owner, manual, prefix);
-}
-
+#[cfg(test)]
 impl Core {
-    /// A push channel's wake: `frame` is a pushed delivery, `None` asks for
-    /// a queue read.
-    pub fn wake(&self, agent: String, frame: Option<Value>) {
-        if self.is_person(&agent) {
-            self.person_woke();
-            // A marked DM to you may also raise a notification; the DM
-            // itself is read with its conversation as before.
-            if let Some(frame) = frame.as_ref() {
-                self.alert_person(frame);
-            }
-            return;
-        }
-        match frame.as_ref().and_then(Delivery::from_push_frame) {
-            Some(delivery) => self.enqueue(&agent, Some(delivery)),
-            None => self.enqueue(&agent, None),
-        }
-    }
-
-    /// Reads one agent's queue soon. A request made while the agent's work
-    /// is running is folded into that run.
-    pub fn request_drain(&self, name: &str) {
-        self.enqueue(name, None);
-    }
-
-    fn enqueue(&self, name: &str, delivery: Option<Delivery>) {
-        let start = {
-            let mut state = self.delivery.lock().unwrap();
-            let line = state.lines.entry(name.into()).or_default();
-            match delivery {
-                Some(delivery) => line.pushed.push_back(delivery),
-                None => line.drain = true,
-            }
-            !std::mem::replace(&mut line.running, true)
-        };
-        if start {
-            if let Some(core) = self.arc() {
-                let name = name.to_string();
-                tokio::spawn(async move { core.pump(name).await });
-            }
-        }
-    }
-
-    /// Forgets the runtime's memory of a removed agent.
-    pub(crate) fn forget_agent(&self, name: &str) {
-        let approval_error = match self.claude_delivery.remove_agent(name) {
-            Ok(true) => {
-                self.hub.invalidated(Listing::Activity);
+    pub(crate) fn reached_retry_checkpoint(&self, id: &str, stage: RetryCheckpoint) {
+        let notify = {
+            let mut state = self
+                .delivery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state
+                .retry_checkpoint
+                .as_ref()
+                .is_some_and(|(target, expected, _)| target == id && *expected == stage)
+            {
+                state.retry_checkpoint.take().map(|(_, _, notify)| notify)
+            } else {
                 None
             }
-            Ok(false) => None,
-            Err(error) => Some(format!(
-                "Could not remove @{name}'s Claude approval requests — {error}"
-            )),
         };
-        let queue_error = {
-            let mut state = self.delivery.lock().unwrap();
-            state.queue_errors.remove(name);
-            state.integration_retries.remove(name);
-            state.retries.retain(|_, retry| retry.agent != name);
-            state.waiting.retain(|_, waited| waited.agent != name);
-            state.inbox.remove(name);
-            state.queue_errors.values().next().cloned()
-        };
-        let error = approval_error.or(queue_error);
-        self.hub
-            .update(|status| status.agents.delivery_error = error);
-    }
-
-    async fn pump(self: Arc<Core>, name: String) {
-        loop {
-            let work = {
-                let mut state = self.delivery.lock().unwrap();
-                // After shutdown nothing new starts; what is left stays in
-                // Relaycast's queue for the next start.
-                if self.stopping() {
-                    state.lines.remove(&name);
-                    return;
-                }
-                let Some(line) = state.lines.get_mut(&name) else {
-                    return;
-                };
-                if let Some(delivery) = line.pushed.pop_front() {
-                    Work::Pushed(Box::new(delivery))
-                } else if std::mem::take(&mut line.drain) {
-                    Work::Drain
-                } else {
-                    state.lines.remove(&name);
-                    return;
-                }
-            };
-            match work {
-                Work::Pushed(delivery) => {
-                    if let Some((registration, _)) = self.agent_credential(&name) {
-                        self.handle(&delivery, &registration, true).await;
-                    }
-                }
-                Work::Drain => self.drain(&name).await,
-            }
+        if let Some(notify) = notify {
+            notify.notify_one();
         }
     }
 
-    /// The registration and token an agent acts with: deliveries to it are
-    /// handled, and the relay-send socket sends as it, with these. Includes
-    /// an agent's alias, and an alias being renamed away from.
-    pub fn agent_credential(&self, name: &str) -> Option<(Registration, Secret)> {
-        let current = self.store.read(|store| store.credential_named(name));
-        current.or_else(|| self.retiring.lock().unwrap().get(name).cloned())
-    }
-
-    /// Ignore acknowledgements queued by a socket for a retired credential.
-    pub(crate) fn record_push_presence(&self, target: &PushTarget, sent_at: Instant) {
-        if self
-            .agent_credential(&target.agent)
-            .is_some_and(|(registration, token)| {
-                registration.base_url == target.base_url && token == target.token
-            })
-        {
-            self.delivery
-                .lock()
-                .unwrap()
-                .presence_confirmed(&target.agent, sent_at);
-        }
-    }
-
-    /// Before a session sends through the relay-send socket as `agent`:
-    /// claims the automatic final answer that send replaces (the exact turn
-    /// for `reply_to`, else the latest from `endpoint`), on disk, so the
-    /// answer loop never sends a second one. When the claim cannot be saved
-    /// nothing may be sent.
-    pub fn claim_socket_reply(
-        &self,
-        agent: &str,
-        endpoint: &Endpoint,
-        reply_to: Option<&str>,
-    ) -> Result<(), RpcError> {
-        let Some((registration, _)) = self.agent_credential(agent) else {
-            return Ok(());
-        };
-        // Read in the same change as the claim: during a rename the old
-        // name still sends, but its answers are already the new agent's.
-        self.store
-            .update(|store| {
-                let owner = store.reply_owner(&registration).agent_id.clone();
-                store.claim_socket_reply(&owner, endpoint, reply_to)
-            })
-            .map(drop)
-            .map_err(|error| {
-                RpcError::new(
-                    crate::relay::protocol::ErrorKind::StoreFailed,
-                    format!("Could not save reply state, so nothing was sent. {error}"),
-                )
-            })
-    }
-
-    /// The messages a session was shown a reply command for: the parents
-    /// its socket send may answer beneath.
-    pub fn reply_parents(&self, agent: &str) -> HashSet<String> {
-        match self.agent_credential(agent) {
-            Some((registration, _)) => self
-                .store
-                .read(|s| s.reply_routes_for(&s.reply_owner(&registration).agent_id)),
-            None => Default::default(),
-        }
-    }
-
-    /// Whether the session sent `delivery` itself, as its name or its alias.
-    fn sent_by_itself(&self, delivery: &Delivery, registration: &Registration) -> bool {
-        let Some(sender) = delivery.sender.as_deref() else {
-            return false;
-        };
-        sender == registration.name
-            || self
-                .store
-                .read(|s| s.reply_owner(registration).answers_to(sender))
-    }
-
-    /// Whether `registration` is still the agent under its name: not
-    /// removed, nor replaced, since it was read.
-    fn current(&self, registration: &Registration) -> bool {
-        self.agent_credential(&registration.name)
-            .is_some_and(|(active, _)| active.agent_id == registration.agent_id)
-    }
-
-    async fn drain(self: &Arc<Core>, name: &str) {
-        let Some((registration, token)) = self.agent_credential(name) else {
-            return;
-        };
-        // An absent registration's queue is never read, not even by a retry
-        // scheduled before its session ended: a read with its token would
-        // show the agent active again. Its messages wait on Relaycast.
-        if registration.missing_since.is_some() {
-            return;
-        }
-        let workspace = self.relaycast_registration_scope(&registration, &token);
-        if !self.relaycast_poll_allowed(&workspace) {
-            // A periodic request may have been queued just before another
-            // call established the workspace pause. Do not let that gated
-            // no-op consume this agent's safety-net interval.
-            self.delivery.lock().unwrap().last_queue_poll.remove(name);
-            return;
-        }
-        let held_before_read = self.claude_delivery.held_ids_for_agent(name);
-        let started = Instant::now();
-        let result = client::deliveries(&registration.base_url, &token).await;
-        self.observe_relaycast_result(&workspace, &result);
-        match result {
-            Ok(deliveries) => {
-                self.credit_queue_read_if_current(
-                    &registration,
-                    &token,
-                    deliveries.iter().any(|d| d.is_pending()),
-                    started,
-                    Instant::now(),
-                );
-                self.set_queue_error(name, None);
-                // What left the queue (settled, expired) is not tried again.
-                let queued: HashSet<&str> = deliveries.iter().map(|d| d.id.as_str()).collect();
-                match self
-                    .claude_delivery
-                    .reconcile_queue(&held_before_read, &queued)
-                {
-                    Ok(true) => self.hub.invalidated(Listing::Activity),
-                    Ok(false) => {}
-                    Err(error) => self.set_queue_error(
-                        name,
-                        Some(format!(
-                            "@{name}: Could not clean up expired approval requests — {error}"
-                        )),
-                    ),
-                }
-                self.keep_queued(
-                    name,
-                    &queued,
-                    deliveries.len() < client::QUEUE_PAGE as usize,
-                );
-                self.handle_pending(&deliveries, &registration).await;
-            }
-            // A gate agent's token expired or was revoked: it registers
-            // again, once, and its queue is read with the new token.
-            Err(error)
-                if registration.gate.is_some()
-                    && crate::relay::sdk_gaps::is_gate_unauthenticated(&error)
-                    && self.current(&registration) =>
-            {
-                match self.renew_gate_registration(name, Some(&token)).await {
-                    crate::relay::agents::Renewal::Renewed => self.request_drain(name),
-                    crate::relay::agents::Renewal::Stopped
-                    | crate::relay::agents::Renewal::NotRenewed => {
-                        let message = self
-                            .gate_error(name)
-                            .unwrap_or_else(|| RpcError::from_relaycast(&error).message);
-                        self.set_queue_error(name, Some(format!("@{name}: {message}")));
-                    }
-                }
-            }
-            // An agent removed while its queue was read reports nothing.
-            Err(error) if self.current(&registration) => {
-                let mapped = RpcError::from_relaycast(&error);
-                self.set_queue_error(name, Some(format!("@{name}: {}", mapped.message)));
-            }
-            Err(_) => {}
-        }
-    }
-
-    fn set_queue_error(&self, name: &str, error: Option<String>) {
-        let first = {
-            let mut state = self.delivery.lock().unwrap();
-            match error {
-                Some(error) => state.queue_errors.insert(name.into(), error),
-                None => state.queue_errors.remove(name),
-            };
-            state.queue_errors.values().next().cloned()
-        };
-        self.hub
-            .update(|status| status.agents.delivery_error = first);
-    }
-
-    /// One delivery, under its agent's lock: never handled twice at once,
-    /// and never injected once the agent was removed or replaced since
-    /// `read` was read.
-    async fn handle(self: &Arc<Core>, delivery: &Delivery, read: &Registration, from_push: bool) {
-        let lock = self.agent_locks.get(&read.name);
-        let _delivering = lock.lock().await;
-        if self.stopping() {
-            return;
-        }
-        // The registration as it is now, not as the queue read began: a
-        // webhook or integration channel added meanwhile already routes.
-        let Some((registration, token)) = self
-            .agent_credential(&read.name)
-            .filter(|(active, _)| active.agent_id == read.agent_id)
-        else {
-            return;
-        };
-        // A pushed delivery for a session that has since ended waits too.
-        if registration.missing_since.is_some() {
-            return;
-        }
-        let (registration, token) = (&registration, &token);
-        let waiting = self
-            .delivery
-            .lock()
-            .unwrap()
-            .retries
-            .get(&delivery.id)
-            .is_some_and(|retry| retry.after > Instant::now());
-        if waiting {
-            return;
-        }
-        let base = &registration.base_url;
-        let workspace = self.relaycast_registration_scope(registration, token);
-        // Consent belongs to the active desktop workspace, not to whichever
-        // registration credential happened to read this delivery.
-        let _ = self.scope_claude_delivery();
-        let (handled, in_doubt, refused) = self.store.read(|s| {
-            (
-                s.was_handled(&delivery.id),
-                s.was_in_doubt(&delivery.id),
-                s.was_refused(&delivery.id),
-            )
-        });
-        if handled {
-            // Put into the session on an earlier pass whose settlement was
-            // lost: make the record durable, then settle again. An ack would
-            // record an in-doubt delivery as arrived, so it is failed again.
-            if self.store.flush().is_ok() {
-                let _ = if refused {
-                    self.settle_refused_delivery(registration, token, &delivery.id)
-                        .await
-                } else if in_doubt {
-                    self.relaycast_fail(
-                        &workspace,
-                        base,
-                        token,
-                        &delivery.id,
-                        "in doubt, not resent",
-                        false,
-                    )
-                    .await
-                } else {
-                    self.relaycast_ack(&workspace, base, token, &delivery.id)
-                        .await
-                };
-                self.claude_delivery.finish(&delivery.id);
-            }
-            return;
-        }
-        if self.sent_by_itself(delivery, registration) {
-            let _ = self
-                .relaycast_ack(&workspace, base, token, &delivery.id)
-                .await;
-            return;
-        }
-        let Some(current) = self
-            .admit_delivery(registration, delivery, &workspace, token)
-            .await
-        else {
-            return;
-        };
-        let registration = &current;
-        // The owner's reply to a live app-server request is a protocol
-        // answer, not a new user turn (`spawn::drive`).
-        if self
-            .took_owner_reply(registration, delivery, (&workspace, base, token))
-            .await
-        {
-            return;
-        }
-        match self.claude_delivery.decide(registration, delivery) {
-            ClaudeConsent::Deliver => {}
-            ClaudeConsent::Hold => {
-                self.hold_claude_delivery(registration, delivery);
-                return;
-            }
-            ClaudeConsent::Dismiss => {
-                if self
-                    .relaycast_ack(&workspace, base, token, &delivery.id)
-                    .await
-                {
-                    self.claude_delivery.finish(&delivery.id);
-                }
-                self.record(
-                    registration,
-                    delivery,
-                    DeliveryOutcome::Skipped,
-                    Some("Dismissed by the local user.".into()),
-                );
-                return;
-            }
-            ClaudeConsent::ReadQueue => {
-                if from_push {
-                    self.request_drain(&registration.name);
-                } else {
-                    // The full queue record is also missing an authenticated
-                    // address. Keep it visible for a one-time choice, but do
-                    // not offer a persistent sender exception.
-                    self.hold_claude_delivery(registration, delivery);
-                }
-                return;
-            }
-            ClaudeConsent::Handled(outcome) => {
-                let recorded = match &outcome {
-                    PriorOutcome::Delivered => self.store.remember(|store| {
-                        store.record_injected(&delivery.id);
-                    }),
-                    PriorOutcome::InDoubt => self.store.remember(|store| {
-                        store.record_in_doubt(&delivery.id);
-                    }),
-                    PriorOutcome::Refused(reason) => self.store.remember(|store| {
-                        store.queue_refusal_with_reason(
-                            &delivery.id,
-                            &registration.agent_id,
-                            Some(reason),
-                        );
-                    }),
-                };
-                if recorded.is_ok() {
-                    match outcome {
-                        PriorOutcome::Delivered => {
-                            let _ = self
-                                .relaycast_ack(&workspace, base, token, &delivery.id)
-                                .await;
-                        }
-                        PriorOutcome::InDoubt => {
-                            let _ = self
-                                .relaycast_fail(
-                                    &workspace,
-                                    base,
-                                    token,
-                                    &delivery.id,
-                                    "in doubt, not resent",
-                                    false,
-                                )
-                                .await;
-                        }
-                        PriorOutcome::Refused(_) => {
-                            self.settle_refused_delivery(registration, token, &delivery.id)
-                                .await;
-                        }
-                    }
-                    self.claude_delivery.finish(&delivery.id);
-                }
-                return;
-            }
-        }
-        let from =
-            |channel: Option<&str>| channel.is_some() && delivery.channel_id.as_deref() == channel;
-        let via_webhook = from(registration.webhook.as_ref().map(|w| w.channel_id.as_str()));
-        let via_integration = from(registration.integration_channel_id.as_deref());
-        let mut saved = self.with_saved_attachments(delivery, base, token).await;
-        if let Some(saved) = saved.as_mut() {
-            self.add_fetch_hints(&registration.target, &mut saved.attachments)
-                .await;
-        }
-        let (text, hint, source) = self
-            .session_text(
-                registration,
-                (delivery, saved.as_ref()),
-                via_webhook,
-                via_integration,
-            )
-            .await;
-        let terminal = via_integration
-            .then(|| {
-                delivery.text.as_deref().and_then(|text| {
-                    crate::relay::integrations::terminal_integration(
-                        registration,
-                        text,
-                        delivery.relayfile_path.as_deref(),
-                    )
-                })
-            })
-            .flatten();
-        // The command is already in `text`. Record the parent before the
-        // session can run it. A Muse courier can sit inside this call for
-        // the whole receipt window after the prompt is visible.
-        let manual = hint.is_some();
-        if manual {
-            self.authorize_dm_reply(registration, delivery);
-        }
-        let outcome = self
-            .deliver_session_text(registration, delivery, text, source)
-            .await;
-        let prefix = self.machine_prefix.clone();
-        match outcome {
-            InjectOutcome::Delivered => {
-                self.settled(&delivery.id);
-                if registration.target.kind == SessionKind::ClaudeTerminal {
-                    let _ = self.claude_delivery.consume(
-                        &delivery.id,
-                        &registration.name,
-                        PriorOutcome::Delivered,
-                    );
-                    // Delivered stays delivered; this only watches whether
-                    // the session reads it.
-                    self.watch_inbox(registration, &delivery.message_id);
-                }
-                let recorded = self.store.remember(|store| {
-                    store.record_injected(&delivery.id);
-                    record_reply(store, delivery, registration, manual, &prefix);
-                    mark_terminal(store, registration, terminal.as_ref());
-                });
-                // Acknowledged only once the record that prevents a second
-                // injection is on disk; otherwise the next pass retries the
-                // save and the acknowledgement, never the injection.
-                if recorded.is_ok() {
-                    let _ = self
-                        .relaycast_ack(&workspace, base, token, &delivery.id)
-                        .await;
-                    clean_terminal(self, registration, terminal);
-                    self.claude_delivery.finish(&delivery.id);
-                }
-                self.record_handed_over(registration, delivery).await;
-            }
-            InjectOutcome::InDoubt(reason) => {
-                self.settled(&delivery.id);
-                // The prompt, and its reply command, may already be in the
-                // session: keep the reply paths as for a confirmed injection.
-                // Reported only once the in-doubt record is on disk; until
-                // then the next pass saves it and reports it.
-                if registration.target.kind == SessionKind::ClaudeTerminal {
-                    let _ = self.claude_delivery.consume(
-                        &delivery.id,
-                        &registration.name,
-                        PriorOutcome::InDoubt,
-                    );
-                }
-                let recorded = self.store.remember(|store| {
-                    store.record_in_doubt(&delivery.id);
-                    record_reply(store, delivery, registration, manual, &prefix);
-                    mark_terminal(store, registration, terminal.as_ref());
-                });
-                if recorded.is_ok() {
-                    let _ = self
-                        .relaycast_fail(
-                            &workspace,
-                            base,
-                            token,
-                            &delivery.id,
-                            &format!("in doubt, not resent: {reason}"),
-                            false,
-                        )
-                        .await;
-                    clean_terminal(self, registration, terminal);
-                    self.claude_delivery.finish(&delivery.id);
-                }
-                self.record(
-                    registration,
-                    delivery,
-                    DeliveryOutcome::InDoubt,
-                    Some(format!("May have arrived; not resent — {reason}")),
-                );
-            }
-            InjectOutcome::Retry(reason) => {
-                // Nothing reached the session, so the command was not shown.
-                self.revoke_reply_parent(registration, &delivery.message_id);
-                // It stays in Relaycast's queue:
-                // tried again shortly (a briefly locked queue or a restarting
-                // session usually clears in seconds), and it expires there if
-                // the session never comes back.
-                let units = {
-                    let mut state = self.delivery.lock().unwrap();
-                    let failures = state
-                        .retries
-                        .get(&delivery.id)
-                        .map_or(0, |retry| retry.failures)
-                        + 1;
-                    let units = 30f64.min(3.0 * 2f64.powi(failures as i32 - 1));
-                    let delay = self.config.delivery_timing.retry_unit.mul_f64(units);
-                    state.retries.insert(
-                        delivery.id.clone(),
-                        Retry {
-                            agent: registration.name.clone(),
-                            after: Instant::now() + delay,
-                            failures,
-                        },
-                    );
-                    units
-                };
-                self.drain_later(registration, units + 0.2);
-                self.record(
-                    registration,
-                    delivery,
-                    DeliveryOutcome::Failed,
-                    Some(reason),
-                );
-            }
-            InjectOutcome::Refused(reason) => {
-                self.revoke_reply_parent(registration, &delivery.message_id);
-                self.settled(&delivery.id);
-                // A terminal event is not disposable even when its text cannot
-                // enter the session. Save the retirement marker before making
-                // Relaycast's non-retryable settlement durable.
-                if registration.target.kind == SessionKind::ClaudeTerminal {
-                    let _ = self.claude_delivery.consume(
-                        &delivery.id,
-                        &registration.name,
-                        PriorOutcome::Refused(reason.clone()),
-                    );
-                }
-                let recorded = self
-                    .store
-                    .remember(|store| {
-                        store.queue_refusal_with_reason(
-                            &delivery.id,
-                            &registration.agent_id,
-                            Some(&reason),
-                        );
-                        mark_terminal(store, registration, terminal.as_ref());
-                    })
-                    .is_ok();
-                // Hide an archived session immediately, but keep its
-                // registration until the independent settlement journal drains.
-                if registration.target.kind == SessionKind::ClaudeCloud
-                    && crate::relay::claude::is_archived_refusal(&reason)
-                {
-                    // Through an alias, the session is archived under its name.
-                    let name = self
-                        .store
-                        .read(|s| s.reply_owner(registration).name.clone());
-                    self.mark_sessions_archived(std::slice::from_ref(&name));
-                }
-                if recorded {
-                    self.settle_refused_delivery(registration, token, &delivery.id)
-                        .await;
-                    clean_terminal(self, registration, terminal);
-                    self.claude_delivery.finish(&delivery.id);
-                }
-                self.record(
-                    registration,
-                    delivery,
-                    DeliveryOutcome::Failed,
-                    Some(format!("Refused; not retried — {reason}")),
-                );
-            }
-            InjectOutcome::Waiting(ref reason)
-            | InjectOutcome::Accepted(ref reason)
-            | InjectOutcome::WaitingForTurn(ref reason) => {
-                // Waiting never handed the prompt over. Accepted and
-                // waiting-for-turn did: the command becomes visible before
-                // this delivery is confirmed, so the parent stays allowed.
-                if matches!(outcome, InjectOutcome::Waiting(_)) {
-                    self.revoke_reply_parent(registration, &delivery.message_id);
-                }
-                self.note_waiting(registration, delivery, &outcome);
-                {
-                    let mut state = self.delivery.lock().unwrap();
-                    let delay = self.config.delivery_timing.retry_unit.mul_f64(5.0);
-                    state.retries.insert(
-                        delivery.id.clone(),
-                        Retry {
-                            agent: registration.name.clone(),
-                            after: Instant::now() + delay,
-                            failures: 0,
-                        },
-                    );
-                }
-                self.drain_later(registration, 5.2);
-                self.record_settled(
-                    registration,
-                    delivery,
-                    DeliveryOutcome::Waiting,
-                    Some(reason.clone()),
-                    DeliverySettlement::of(&outcome),
-                );
-            }
-        }
-    }
-
-    /// Reads the agent's queue again after `units` retry units, if it is
-    /// still on the relay then.
-    fn drain_later(self: &Arc<Core>, registration: &Registration, units: f64) {
-        let core = self.clone();
-        let registration = registration.clone();
-        let delay = self.config.delivery_timing.retry_unit.mul_f64(units);
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            if core.current(&registration) {
-                core.request_drain(&registration.name);
-            }
-        });
-    }
-
-    fn record(
-        &self,
-        registration: &Registration,
+    pub(crate) async fn handle_native_fixture(
+        self: &Arc<Self>,
         delivery: &Delivery,
-        outcome: DeliveryOutcome,
-        detail: Option<String>,
-    ) {
-        self.record_settled(registration, delivery, outcome, detail, None);
-    }
-
-    fn record_settled(
-        &self,
         registration: &Registration,
-        delivery: &Delivery,
-        outcome: DeliveryOutcome,
-        detail: Option<String>,
-        settlement: Option<DeliverySettlement>,
     ) {
-        self.record_activity(DeliveryActivity {
-            at_ms: now_ms(),
-            agent: registration.name.clone(),
-            sender: delivery.sender.clone(),
-            preview: preview(delivery),
-            outcome,
-            detail,
-            settlement,
-        });
+        self.handle(delivery, registration, true).await;
+        self.retry_native_settlements().await;
     }
 
-    pub(crate) fn record_activity(&self, entry: DeliveryActivity) {
-        {
-            let mut state = self.delivery.lock().unwrap();
-            state.activity.push_front(entry);
-            state.activity.truncate(ACTIVITY_KEPT);
-        }
-        self.hub.invalidated(Listing::Activity);
-    }
-
-    /// Recent delivery outcomes, newest first.
-    pub fn activity_list(&self, limit: Option<usize>) -> Vec<DeliveryActivity> {
-        let state = self.delivery.lock().unwrap();
-        state
-            .activity
-            .iter()
-            .take(limit.unwrap_or(ACTIVITY_KEPT))
-            .cloned()
-            .collect()
-    }
-
-    /// The safety net under push, until shutdown. A pass in progress
-    /// finishes first.
-    pub async fn delivery_loop(self: Arc<Core>) {
-        let mut stopping = self.shutdown_requested();
-        while !*stopping.borrow() {
-            // Include the work in this pass in the poll interval. A slow
-            // heartbeat cohort must not add another full sleep afterwards.
-            let started = tokio::time::Instant::now();
-            self.poll_once().await;
-            // Re-evaluate after the pass: a newly joined Connect or a push
-            // disconnect must select the fast cadence immediately.
-            tokio::select! {
-                _ = tokio::time::sleep_until(self.poll_deadline(started.into_std(), Instant::now()).into()) => {}
-                _ = stopping.changed() => {}
-            }
-        }
-    }
-
-    /// Waits until every agent's line of work has stopped.
-    pub(crate) async fn deliveries_stopped(&self) {
-        while !self.delivery.lock().unwrap().lines.is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    fn poll_interval(&self) -> Duration {
-        if !self.connect.lock().unwrap().sessions.is_empty() {
-            return self.config.delivery_timing.fast_poll;
-        }
-        // Only a present registration has a push channel; an absent one's
-        // missing channel must not keep the fast poll going.
-        let names: Vec<String> = self.store.read(|s| {
-            s.registrations
-                .iter()
-                .filter(|r| r.missing_since.is_none())
-                .map(|r| r.name.clone())
-                .collect()
-        });
-        let status = self.status();
-        let live = names
-            .iter()
-            .all(|name| status.push.get(name) == Some(&PushState::Live));
-        let timing = self.config.delivery_timing;
-        if !names.is_empty() && live {
-            // Queue safety reads can be sparse while REST presence still
-            // needs its own deadline (node heartbeats do not refresh it).
-            timing.safety_poll.min(timing.heartbeat)
-        } else {
-            timing.fast_poll
-        }
-    }
-
-    async fn settle_refused_delivery(
-        &self,
-        registration: &Registration,
-        token: &Secret,
-        id: &str,
-    ) -> bool {
-        let workspace = self.relaycast_registration_scope(registration, token);
-        let reason = self.store.read(|s| {
-            s.pending_refusal_settlements
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .find(|p| p.delivery_id == id)
-                .and_then(|p| p.reason.as_deref())
-                .map(|reason| format!("refused by the session: {reason}"))
-                .unwrap_or_else(|| "refused by the session, not resent".into())
-        });
-        if self
-            .relaycast_fail(
-                &workspace,
-                &registration.base_url,
-                token,
-                id,
-                &reason,
-                false,
-            )
-            .await
-        {
-            let _ = self.store.update(|s| s.settle_refusal(id));
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Retry terminal refusals even for absent/archived registrations. Never
-    /// read their queue or make them present merely to settle a refusal.
-    async fn retry_refused_settlements(&self) {
-        let pending = self
-            .store
-            .read(|s| s.pending_refusal_settlements.clone().unwrap_or_default());
-        for pending in pending {
-            if self.stopping() {
-                break;
-            }
-            let registration = self
-                .store
-                .read(|s| s.credential_for_agent_id(&pending.agent_id))
-                .or_else(|| {
-                    self.retiring
-                        .lock()
-                        .unwrap()
-                        .values()
-                        .find(|(r, _)| r.agent_id == pending.agent_id)
-                        .cloned()
-                });
-            let Some((registration, token)) = registration else {
-                // Explicit removal/rename may discard the final credential
-                // after a late refusal. Retire unresolvable work, keep history.
-                let _ = self
-                    .store
-                    .update(|s| s.settle_refusal(&pending.delivery_id));
-                continue;
-            };
-            let lock = self.agent_locks.get(&registration.name);
-            let _delivering = lock.lock().await;
-            if self.store.read(|s| {
-                s.pending_refusal_settlements
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|p| p == &pending)
-            }) && self.store.flush().is_ok()
-            {
-                self.settle_refused_delivery(&registration, &token, &pending.delivery_id)
-                    .await;
-            }
-        }
-    }
-
-    /// One pass: auto-activation when its inputs changed, failed removals,
-    /// the presence heartbeat, and every agent queue whose own safety-net
-    /// interval is due.
-    pub async fn poll_once(self: &Arc<Core>) {
-        self.reconcile_sessions_if_due().await;
-        self.retry_pending_cleanups().await;
-        self.retry_gate_cleanups().await;
-        self.renew_due_gate_registrations();
-        let clean_integrations = {
-            let mut state = self.delivery.lock().unwrap();
-            let due = state
-                .last_integration_cleanup
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
-            if due {
-                state.last_integration_cleanup = Some(Instant::now());
-            }
-            due
-        };
-        if clean_integrations {
-            let core = self.clone();
-            tokio::spawn(async move { core.retry_unfinished_integrations().await });
-        }
-        let present = self.present_registrations();
-        let names: HashSet<&str> = present
-            .iter()
-            .map(|(registration, _, _)| registration.name.as_str())
-            .collect();
-        self.delivery
-            .lock()
-            .unwrap()
-            .last_heartbeat
-            .retain(|name, _| names.contains(name.as_str()));
-        self.poll_registration_queues(&present);
-        let mut heartbeats: BoxFuture<'_, ()> =
-            Box::pin(self.poll_registration_heartbeats(present.clone()));
-        let mut refusals: BoxFuture<'_, ()> = Box::pin(self.retry_refused_settlements());
-        let mut refusals_finished = false;
-        let cadence = self.config.delivery_timing.fast_poll;
-        let mut polls = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
-        polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // A large or slow heartbeat cohort must not stretch delivery polls
-        // from their own cadence to the cohort's total duration.
-        let mut heartbeat_finished = false;
-        let mut connect_polling = true;
-        let mut connect_poll: BoxFuture<'_, ()> = Box::pin(self.poll_connects());
-        loop {
-            tokio::select! {
-                _ = &mut heartbeats, if !heartbeat_finished => {
-                    heartbeat_finished = true;
-                    if !connect_polling && refusals_finished {
-                        break;
-                    }
-                },
-                _ = &mut connect_poll, if connect_polling => {
-                    connect_polling = false;
-                    if heartbeat_finished && refusals_finished {
-                        break;
-                    }
-                },
-                _ = &mut refusals, if !refusals_finished => {
-                    refusals_finished = true;
-                    if heartbeat_finished && !connect_polling { break; }
-                },
-                _ = polls.tick() => {
-                    let present = self.present_registrations();
-                    self.poll_registration_queues(&present);
-                    // A held Connect read can outlive a full heartbeat
-                    // interval. Keep due presence and refusal work moving,
-                    // refreshing registrations after archives/removals.
-                    if heartbeat_finished {
-                        heartbeats = Box::pin(self.poll_registration_heartbeats(present));
-                        heartbeat_finished = false;
-                    }
-                    if refusals_finished {
-                        refusals = Box::pin(self.retry_refused_settlements());
-                        refusals_finished = false;
-                    }
-                    // Keep one Connect pass in flight without suspending
-                    // heartbeats or agent queues on a slow inbox. Retain
-                    // its per-Connect lock, and finish any settlement pass
-                    // before leaving rather than canceling it midway.
-                    if !connect_polling && !(heartbeat_finished && refusals_finished) {
-                        connect_poll = Box::pin(self.poll_connects());
-                        connect_polling = true;
-                    }
-                },
-            }
-        }
-    }
-
-    fn present_registrations(&self) -> Vec<(Registration, Secret, WorkspaceScope)> {
-        // A registration whose session has ended keeps its name and queued
-        // messages, but is neither heartbeated nor read until it runs again.
-        // An alias is heartbeated and read as an agent of its own.
-        let present: Vec<(Registration, Secret)> = self.store.read(|s| {
-            s.credentials()
-                .into_iter()
-                .filter(|(registration, _)| registration.missing_since.is_none())
-                .collect()
-        });
-        present
-            .into_iter()
-            .map(|(registration, token)| {
-                let workspace = self.relaycast_registration_scope(&registration, &token);
-                (registration, token, workspace)
-            })
-            .collect()
-    }
-
-    async fn poll_registration_heartbeats(
-        &self,
-        present: Vec<(Registration, Secret, WorkspaceScope)>,
-    ) {
-        // One heartbeat at a time per workspace leaves admission capacity
-        // for other writers. Observe each response before admitting the next
-        // agent, and pace the cohort instead of sending a startup burst.
-        // Independent workspaces can progress while another is slow; queue
-        // reads above are already running and do not wait for this cohort.
-        let status = self.status();
-        let mut workspaces: BTreeMap<String, Vec<_>> = BTreeMap::new();
-        let now = self.store.read(Store::current_names);
-        for agent in present.into_iter().filter(|a| now.contains(&a.0.name)) {
-            workspaces
-                .entry(agent.2.key().to_owned())
-                .or_default()
-                .push(agent);
-        }
-        let status = &status;
-        stream::iter(workspaces.into_values().map(|agents| async move {
-            let lock = self
-                .agent_locks
-                .get(&format!("heartbeats:{}", agents[0].2.key()));
-            let _heartbeating = lock.lock().await;
-            let mut attempted = false;
-            for (registration, token, workspace) in agents {
-                let interval = heartbeat_interval(
-                    &registration.base_url,
-                    status.push.get(&registration.name),
-                    self.config.delivery_timing,
-                );
-                if !is_due(
-                    &self.delivery.lock().unwrap().last_heartbeat,
-                    &registration.name,
-                    interval,
-                    Instant::now(),
-                ) {
-                    continue;
-                }
-                if attempted {
-                    tokio::time::sleep(HEARTBEAT_SPACING).await;
-                }
-                let allowed = self.relaycast_write_allowed(&workspace);
-                if !claim_due(
-                    &mut self.delivery.lock().unwrap().last_heartbeat,
-                    &registration.name,
-                    interval,
-                    allowed,
-                    Instant::now(),
-                ) {
-                    // Every remaining agent in this group shares the same
-                    // gate. Leave them due instead of waiting between skips.
-                    if !allowed {
-                        break;
-                    }
-                    continue;
-                }
-                attempted = true;
-                let result = client::heartbeat(&registration.base_url, &token).await;
-                self.observe_relaycast_write_result(&workspace, &result);
-            }
-        }))
-        .buffer_unordered(HEARTBEAT_WORKSPACES)
-        .collect::<Vec<_>>()
-        .await;
-    }
-
-    fn poll_registration_queues(&self, present: &[(Registration, Secret, WorkspaceScope)]) {
-        // An absent registration's queue is not read: a read with its token
-        // would show the agent active on every device, and its messages
-        // wait on Relaycast for the session to run again.
-        let names: HashSet<&str> = present
-            .iter()
-            .map(|(registration, _, _)| registration.name.as_str())
-            .collect();
-        let status = self.status();
-        let due: Vec<String> = {
-            let now = Instant::now();
-            let timing = self.config.delivery_timing;
-            let mut state = self.delivery.lock().unwrap();
-            state
-                .last_queue_poll
-                .retain(|name, _| names.contains(name.as_str()));
-            state
-                .empty_queue_reads
-                .retain(|name, _| names.contains(name.as_str()));
-            present
-                .iter()
-                .filter_map(|(registration, _, _workspace)| {
-                    let interval = queue_poll_interval(
-                        status.push.get(&registration.name),
-                        timing,
-                        state
-                            .empty_queue_reads
-                            .get(&registration.name)
-                            .copied()
-                            .unwrap_or(0),
-                    );
-                    // `drain` owns the gate permit immediately before its
-                    // HTTP call. If it loses the workspace's single-flight
-                    // race, it removes this timestamp so the poll stays due.
-                    claim_due(
-                        &mut state.last_queue_poll,
-                        &registration.name,
-                        interval,
-                        true,
-                        now,
-                    )
-                    .then(|| registration.name.clone())
-                })
-                .collect()
-        };
-        for name in due {
-            self.request_drain(&name);
-        }
-    }
-
-    /// Sends automatic final answers until shutdown. A pass in progress
-    /// finishes first: an answer claimed on disk is always sent.
-    pub async fn reply_loop(self: Arc<Core>) {
-        let mut stopping = self.shutdown_requested();
-        while !*stopping.borrow() {
-            self.check_replies().await;
-            self.check_inboxes().await;
-            tokio::select! {
-                _ = tokio::time::sleep(self.config.delivery_timing.replies) => {}
-                _ = stopping.changed() => {}
-            }
-        }
-    }
-
-    /// One pass over unsent automatic answers.
-    pub async fn check_replies(self: &Arc<Core>) {
-        let pending: Vec<Reply> = self.store.read(|s| {
-            s.replies
-                .iter()
-                .flatten()
-                .filter(|r| r.claimed != Some(true))
-                .cloned()
-                .collect()
-        });
-        for reply in pending {
-            self.check_reply(&reply).await;
-        }
-        let _ = self.store.update(|store| store.prune_replies());
-    }
-
-    async fn check_reply(self: &Arc<Core>, reply: &Reply) {
-        let owner = self.store.read(|s| {
-            let name = &s
-                .registrations
-                .iter()
-                .find(|r| r.agent_id == reply.agent_id)?
-                .name;
-            // A launched agent's view carries its relaygate registration.
-            let (registration, token) = s.credential_named(name)?;
-            // One name per session: the answer goes out under its current name.
-            let token = registration.sender_token(token);
-            Some((registration, token))
-        });
-        let Some((registration, token)) = owner else {
-            return;
-        };
-        if reply.targets_integration(&registration) {
-            // Would be written back to the provider as a comment nobody
-            // asked for.
-            let _ = self.store.update(|store| {
-                if let Some(list) = store.replies.as_mut() {
-                    list.retain(|r| {
-                        !(r.agent_id == reply.agent_id && r.message_id == reply.message_id)
-                    });
-                }
-            });
-            return;
-        }
-        let changing = || {
-            self.target_locks
-                .get(&registration.target.key())
-                .try_lock()
-                .is_err()
-        };
-        if registration.reply_with_final_answer == Some(false) || changing() {
-            return;
-        }
-        let injector = self.plugins.injector.clone();
-        let registered = registration.clone();
-        let reference = reply.message_ref();
-        let answer = tokio::task::spawn_blocking(move || {
-            injector.final_answer_registered(&registered, &reference)
-        })
-        .await
-        .ok()
-        .flatten();
-        let Some(answer) = answer else {
-            return;
-        };
-        if changing() || !self.requester_still_named(reply, &registration).await {
-            return;
-        }
-        // A gate agent's token is read again under its renewal lock, held
-        // through the send: a renewal revokes the token it replaces, and
-        // a send with that one would be recorded as in doubt and never
-        // retried. A workspace-key agent's token never changes this way.
-        // A renamed one sends as its alias, which renews under its own name.
-        let sender = registration.display_name();
-        let _renewals = match &registration.gate {
-            Some(_) => Some(self.gate_locks.get(sender).lock_owned().await),
-            None => None,
-        };
-        let token = match &registration.gate {
-            // Read again after the lock wait, and only while `sender` is
-            // still the session's current name: a rename meanwhile leaves
-            // the answer unclaimed, for a later pass to send under the new
-            // name.
-            Some(_) => {
-                let current = self.store.read(|s| {
-                    let owner = s
-                        .registrations
-                        .iter()
-                        .find(|r| r.agent_id == reply.agent_id)?;
-                    if owner.display_name() != sender {
-                        return None;
-                    }
-                    let (holder, token) = s.credential_named(sender)?;
-                    (holder.target == owner.target).then_some(token)
-                });
-                let Some(current) = current else {
-                    return;
-                };
-                current
-            }
-            None => token,
-        };
-        // Claimed on disk before anything is sent: a socket send racing this
-        // read, or an uncertain network result, must never produce a second
-        // answer.
-        let claimed = self.store.update(|store| {
-            let replying = store
-                .registrations
-                .iter()
-                .any(|r| r.agent_id == reply.agent_id && r.reply_with_final_answer != Some(false));
-            let entry = store
-                .replies
-                .iter_mut()
-                .flatten()
-                .find(|r| r.agent_id == reply.agent_id && r.message_id == reply.message_id);
-            match entry {
-                Some(entry) if replying && entry.claimed != Some(true) => {
-                    entry.claimed = Some(true);
-                    true
-                }
-                _ => false,
-            }
-        });
-        match claimed {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(_) => {
-                self.hub.activity(
-                    Level::Error,
-                    format!(
-                        "Could not save a reply claim for @{}; no reply sent.",
-                        registration.name
-                    ),
-                );
-                return;
-            }
-        }
-        let key = format!("desktop-reply-{}-{}", reply.agent_id, reply.message_id);
-        let base = &registration.base_url;
-        let sent = match &reply.destination {
-            Destination::Thread(parent) => {
-                client::reply(base, &token, &parent.value, &answer, Some(key)).await
-            }
-            Destination::Dm(name) => {
-                client::send_dm(
-                    base,
-                    &token,
-                    &Endpoint::Name(name.value.clone()),
-                    &answer,
-                    Some(key),
-                )
-                .await
-            }
-            Destination::Address(address) => {
-                client::send_dm(
-                    base,
-                    &token,
-                    &Endpoint::Address(address.value.clone()),
-                    &answer,
-                    Some(key),
-                )
-                .await
-            }
-        };
-        // The gate refused a gate agent's token (it expired, and its renewal
-        // has not landed): the answer was not accepted, so its claim is
-        // released and a later pass sends it with the renewed token.
-        if registration.gate.is_some() {
-            if let Err(error) = &sent {
-                if crate::relay::sdk_gaps::is_gate_unauthenticated(error) {
-                    // Kept in memory if the save fails, so a later pass
-                    // still sends it; a later save makes it durable.
-                    let _ = self.store.remember(|store| {
-                        if let Some(entry) = store.replies.iter_mut().flatten().find(|r| {
-                            r.agent_id == reply.agent_id && r.message_id == reply.message_id
-                        }) {
-                            entry.claimed = None;
-                        }
-                    });
-                    return;
-                }
-            }
-        }
-        let (outcome, detail, preview) = match sent {
-            Ok(_) => (
-                DeliveryOutcome::Answered,
-                Some("Final answer sent".to_string()),
-                answer.chars().take(140).collect(),
-            ),
-            Err(_) => (
-                DeliveryOutcome::InDoubt,
-                Some("Reply may have arrived; not resent.".to_string()),
-                format!("Reply ref {}", reply.message_ref()),
-            ),
-        };
-        self.record_activity(DeliveryActivity {
-            at_ms: now_ms(),
-            agent: registration.name.clone(),
-            sender: None,
-            preview,
-            outcome,
-            detail,
-            settlement: None,
-        });
+    pub(crate) async fn drain_native_fixture(self: &Arc<Self>, registration: &Registration) {
+        self.drain(&registration.name).await;
     }
 }

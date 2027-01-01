@@ -13,9 +13,10 @@ use crate::relay::contract::agents::{
 use crate::relay::contract::claude_delivery::ClaudeDeliveryChanged;
 use crate::relay::contract::directory::People;
 use crate::relay::contract::{answer, method, Done};
-use crate::relay::daemon::Core;
+use crate::relay::daemon::{CallContext, Core};
 use crate::relay::links::{self, Endpoint};
 use crate::relay::people::RosterQuery;
+use crate::relay::person_guard::admit_person_send;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::usage::{action, UsageEvent, UsageOperation as Op};
 use serde_json::{Map, Value};
@@ -61,9 +62,14 @@ async fn unsubscribe(
         .await
 }
 
-/// Answers `method`, or `None` when this module has no such method.
-pub async fn call(core: &Arc<Core>, method: &str, raw: Value) -> Option<Result<Value, RpcError>> {
-    Some(match method {
+async fn call_agents(
+    core: &Arc<Core>,
+    context: &CallContext,
+    method: &str,
+    raw: Value,
+    approved_end_id: Option<&str>,
+) -> Result<Result<Value, RpcError>, Value> {
+    Ok(match method {
         method::AgentsList::NAME => {
             answer::<method::AgentsList, _>(raw, |_| async { Ok(core.agents_list()) }).await
         }
@@ -76,7 +82,7 @@ pub async fn call(core: &Arc<Core>, method: &str, raw: Value) -> Option<Result<V
         method::AgentsUnregister::NAME | method::AgentsEnd::NAME => {
             let end_spawned = method == method::AgentsEnd::NAME;
             answer::<method::AgentsUnregister, _>(raw, |request| async move {
-                usage::remove(core, &request.name, end_spawned).await
+                usage::remove(core, &request.name, end_spawned, approved_end_id).await
             })
             .await
         }
@@ -89,6 +95,7 @@ pub async fn call(core: &Arc<Core>, method: &str, raw: Value) -> Option<Result<V
         method::AgentsTestMessage::NAME => {
             answer::<method::AgentsTestMessage, _>(raw, |request| async move {
                 action(core, UsageEvent::started(Op::MessageTest), async {
+                    admit_person_send(core, context).await?;
                     core.test_message(&request.name, request.text.as_deref())
                         .await
                         .map(|message_id| TestMessageSent { message_id })
@@ -141,29 +148,16 @@ pub async fn call(core: &Arc<Core>, method: &str, raw: Value) -> Option<Result<V
             answer::<method::AgentsIntegrationsCleanUp, _>(raw, |r| unsubscribe(core, r, true))
                 .await
         }
-        method::SettingsGet::NAME => {
-            answer::<method::SettingsGet, _>(raw, |_| async { settings_values(core.settings()) })
-                .await
-        }
-        method::SettingsSet::NAME => {
-            answer::<method::SettingsSet, _>(raw, |changes| async move {
-                let _writing = crate::relay::settings_registry::writing();
-                let changes = match serde_json::to_value(changes) {
-                    Ok(Value::Object(changes)) => changes,
-                    _ => Map::new(),
-                };
-                settings_values(app_set_settings(core, &changes)?)
-            })
-            .await
-        }
-        method::ActivityList::NAME => {
-            answer::<method::ActivityList, _>(raw, |request| async move {
-                Ok(ActivityLog {
-                    activity: core.activity_list(request.limit),
-                })
-            })
-            .await
-        }
+        _ => return Err(raw),
+    })
+}
+
+async fn call_claude_delivery(
+    core: &Arc<Core>,
+    method: &str,
+    raw: Value,
+) -> Result<Result<Value, RpcError>, Value> {
+    Ok(match method {
         method::ClaudeDeliveryStatus::NAME => {
             answer::<method::ClaudeDeliveryStatus, _>(raw, |_| async {
                 Ok(core.claude_delivery_status())
@@ -207,6 +201,17 @@ pub async fn call(core: &Arc<Core>, method: &str, raw: Value) -> Option<Result<V
             })
             .await
         }
+        _ => return Err(raw),
+    })
+}
+
+async fn call_messaging(
+    core: &Arc<Core>,
+    context: &CallContext,
+    method: &str,
+    raw: Value,
+) -> Result<Result<Value, RpcError>, Value> {
+    Ok(match method {
         method::RosterList::NAME => {
             answer::<method::RosterList, _>(raw, |request| async move {
                 core.roster_list(&RosterQuery {
@@ -231,13 +236,53 @@ pub async fn call(core: &Arc<Core>, method: &str, raw: Value) -> Option<Result<V
         method::MessagesHistory::NAME => {
             answer::<method::MessagesHistory, _>(raw, |request| async move {
                 let peer = endpoint(&request.endpoint)?;
-                core.history(&peer, request.before.as_deref()).await
+                core.history_for(request.expect.as_ref(), &peer, request.before.as_deref())
+                    .await
             })
             .await
         }
         method::MessagesSend::NAME => {
             answer::<method::MessagesSend, _>(raw, |request| async move {
-                usage::send(core, request).await
+                usage::send(core, context, request).await
+            })
+            .await
+        }
+        method::MessagesInbox::NAME => {
+            answer::<method::MessagesInbox, _>(raw, |_| core.inbox()).await
+        }
+        method::MessagesMarkRead::NAME => {
+            answer::<method::MessagesMarkRead, _>(raw, |request| async move {
+                core.mark_read_for(request.expect.as_ref(), &request.message_id)
+                    .await
+            })
+            .await
+        }
+        _ => return Err(raw),
+    })
+}
+
+async fn call_misc(core: &Arc<Core>, method: &str, raw: Value) -> Option<Result<Value, RpcError>> {
+    Some(match method {
+        method::SettingsGet::NAME => {
+            answer::<method::SettingsGet, _>(raw, |_| async { settings_values(core.settings()) })
+                .await
+        }
+        method::SettingsSet::NAME => {
+            answer::<method::SettingsSet, _>(raw, |changes| async move {
+                let _writing = crate::relay::settings_registry::writing();
+                let changes = match serde_json::to_value(changes) {
+                    Ok(Value::Object(changes)) => changes,
+                    _ => Map::new(),
+                };
+                settings_values(app_set_settings(core, &changes)?)
+            })
+            .await
+        }
+        method::ActivityList::NAME => {
+            answer::<method::ActivityList, _>(raw, |request| async move {
+                Ok(ActivityLog {
+                    activity: core.activity_list(request.limit),
+                })
             })
             .await
         }
@@ -256,4 +301,28 @@ pub async fn call(core: &Arc<Core>, method: &str, raw: Value) -> Option<Result<V
         }
         _ => return None,
     })
+}
+
+/// Answers `method` for the client `context` describes, or `None` when this
+/// module has no such method.
+pub async fn call(
+    core: &Arc<Core>,
+    context: &CallContext,
+    method: &str,
+    raw: Value,
+    approved_end_id: Option<&str>,
+) -> Option<Result<Value, RpcError>> {
+    let raw = match call_agents(core, context, method, raw, approved_end_id).await {
+        Ok(answer) => return Some(answer),
+        Err(raw) => raw,
+    };
+    let raw = match call_claude_delivery(core, method, raw).await {
+        Ok(answer) => return Some(answer),
+        Err(raw) => raw,
+    };
+    let raw = match call_messaging(core, context, method, raw).await {
+        Ok(answer) => return Some(answer),
+        Err(raw) => raw,
+    };
+    call_misc(core, method, raw).await
 }

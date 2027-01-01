@@ -7,7 +7,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createDefaultAssignmentRunner, type CloudWorkerDependencies } from './cloud-worker.js';
-import { prepareWorkerAuthoredRuntime } from '../lib/cloud-worker-authored-runtime.js';
+import {
+  hasLinkedSurface,
+  prepareWorkerAuthoredRuntime,
+  restoreWorkerSurface,
+} from '../lib/cloud-worker-authored-runtime.js';
 
 const DIRECTORIES: string[] = [];
 const SDK_ENTRY = fileURLToPath(import.meta.resolve('@relayflows/sdk/relay-cli'));
@@ -15,6 +19,7 @@ const SDK_DIST = path.dirname(SDK_ENTRY);
 const SURFACE_ROOT = path.dirname(
   path.dirname(createRequire(pathToFileURL(SDK_ENTRY)).resolve('@relayflows/surface/runtime'))
 );
+const SDK_VERSION = JSON.parse(fs.readFileSync(path.join(SURFACE_ROOT, 'package.json'), 'utf8')).version;
 const LOADER_URL = pathToFileURL(path.join(SDK_DIST, 'authored-flow-loader.js')).href;
 
 function fixture() {
@@ -123,7 +128,7 @@ describe('isolated worker authored runtime', () => {
       expect(JSON.parse(fs.readFileSync(path.join(f.runDir, 'body-completed.json'), 'utf8'))).toEqual({
         name: 'isolated-worker',
         reason: 'success',
-        version: '2.0.66',
+        version: SDK_VERSION,
       });
       if (supplied) {
         expect(fs.lstatSync(target).isSymbolicLink()).toBe(false);
@@ -171,5 +176,80 @@ describe('isolated worker authored runtime', () => {
     );
     await expect(prepareWorkerAuthoredRuntime(f.workflow)).rejects.toThrow('not a link');
     expect(fs.readdirSync(outside)).toEqual([]);
+  });
+
+  it('reports the Surface version it links, so a paused run can ask for it again', async () => {
+    const f = fixture();
+    expect(await prepareWorkerAuthoredRuntime(f.workflow)).toBe(SDK_VERSION);
+    // A retry that finds the link already there reports it too.
+    expect(await prepareWorkerAuthoredRuntime(f.workflow)).toBe(SDK_VERSION);
+  });
+
+  it('recreates the recorded Surface when an earlier restore lost the link', async () => {
+    const f = fixture();
+    const older = path.join(f.home, 'older-surface');
+    fs.mkdirSync(older);
+    fs.writeFileSync(path.join(older, 'package.json'), '{"name":"@relayflows/surface","version":"2.0.66"}');
+    await restoreWorkerSurface(f.workflow, '2.0.66', async () => older);
+    const link = path.join(f.runDir, 'node_modules', '@relayflows', 'surface');
+    expect(fs.realpathSync(link)).toBe(fs.realpathSync(older));
+  });
+
+  it('keeps the current link when the older Surface cannot be installed', async () => {
+    const f = fixture();
+    await prepareWorkerAuthoredRuntime(f.workflow);
+    await expect(
+      restoreWorkerSurface(f.workflow, '2.0.66', async () => {
+        throw new Error('offline');
+      })
+    ).rejects.toThrow('offline');
+    expect(await prepareWorkerAuthoredRuntime(f.workflow)).toBe(SDK_VERSION);
+  });
+
+  it('repairs a link whose CLI installation is gone', async () => {
+    const f = fixture();
+    const removed = path.join(f.home, 'removed-surface');
+    const older = path.join(f.home, 'older-surface');
+    for (const directory of [removed, older]) {
+      fs.mkdirSync(directory);
+      fs.writeFileSync(
+        path.join(directory, 'package.json'),
+        '{"name":"@relayflows/surface","version":"2.0.66"}'
+      );
+    }
+    await restoreWorkerSurface(f.workflow, '2.0.66', async () => removed);
+    fs.rmSync(removed, { recursive: true });
+    expect(await hasLinkedSurface(f.workflow)).toBe(true);
+    await restoreWorkerSurface(f.workflow, '2.0.66', async () => older);
+    const link = path.join(f.runDir, 'node_modules', '@relayflows', 'surface');
+    expect(fs.realpathSync(link)).toBe(fs.realpathSync(older));
+  });
+
+  it('points a paused run back at the Surface it started on', async () => {
+    const f = fixture();
+    await prepareWorkerAuthoredRuntime(f.workflow);
+    const older = path.join(f.home, 'older-surface');
+    fs.mkdirSync(older);
+    fs.writeFileSync(path.join(older, 'package.json'), '{"name":"@relayflows/surface","version":"2.0.66"}');
+    const provision = vi.fn(async () => older);
+    const link = path.join(f.runDir, 'node_modules', '@relayflows', 'surface');
+
+    await restoreWorkerSurface(f.workflow, SDK_VERSION, provision);
+    expect(provision).not.toHaveBeenCalled();
+    expect(fs.realpathSync(link)).toBe(fs.realpathSync(SURFACE_ROOT));
+
+    await restoreWorkerSurface(f.workflow, '2.0.66', provision);
+    expect(provision).toHaveBeenCalledExactlyOnceWith('2.0.66');
+    expect(fs.realpathSync(link)).toBe(fs.realpathSync(older));
+  });
+
+  it('never replaces a Surface the assignment supplied', async () => {
+    const f = fixture();
+    const target = path.join(f.runDir, 'node_modules', '@relayflows', 'surface');
+    fs.mkdirSync(target, { recursive: true });
+    const provision = vi.fn(async () => SURFACE_ROOT);
+    await restoreWorkerSurface(f.workflow, '2.0.66', provision);
+    expect(provision).not.toHaveBeenCalled();
+    expect(fs.lstatSync(target).isSymbolicLink()).toBe(false);
   });
 });

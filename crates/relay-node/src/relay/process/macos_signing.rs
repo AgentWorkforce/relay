@@ -23,9 +23,10 @@ fn identity(path: &Path) -> Option<Identity> {
 }
 
 /// Code-signature validation is slow; its result is kept while the path
-/// names the same unchanged file.
+/// names the same unchanged file, and a whole bundle's while every file in
+/// it is unchanged.
 #[derive(Default)]
-pub struct SignatureCache(super::signature_cache::Cache<Identity>);
+pub struct SignatureCache(super::signature_cache::Cache<Identity>, BundleCache);
 
 impl SignatureCache {
     pub(super) fn trusted(&self, path: &Path) -> bool {
@@ -49,6 +50,48 @@ impl SignatureCache {
     /// signed by Cursor's developer.
     pub(super) fn trusted_cursor(&self, path: &Path) -> bool {
         installed_app_file(path) && self.0.trusted(path, identity, verify_cursor_signature)
+    }
+
+    /// Google's `agy` CLI: validly signed by Google (team `EQHXZ8M8AV`) as
+    /// its `cli` code, owned by root or this user and writable by no one
+    /// else. Google's installer puts it in `~/.local/bin` (or the folder
+    /// `--dir` names), never an app folder, so the signature alone vouches
+    /// for its origin; the identifier keeps Google's other signed programs
+    /// out. Keep this cache apart from the desktop's: one caches by path.
+    pub(super) fn trusted_antigravity_cli(&self, path: &Path) -> bool {
+        let uid = crate::relay::peer::current_uid();
+        std::fs::metadata(path)
+            .is_ok_and(|m| m.is_file() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0)
+            && self
+                .0
+                .trusted(path, identity, |p| verify_signature(p, GOOGLE_CLI))
+    }
+
+    /// Aside's daemon: validly signed by Aside's developer as that daemon,
+    /// owned by root or this user and writable by no one else. Aside unpacks
+    /// it under `~/Library/Application Support`, never an app folder; the
+    /// caller checks that path (`relay::aside`).
+    pub(super) fn trusted_aside(&self, path: &Path) -> bool {
+        let uid = crate::relay::peer::current_uid();
+        std::fs::metadata(path)
+            .is_ok_and(|m| m.is_file() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0)
+            && self
+                .0
+                .trusted(path, identity, |p| verify_signature(p, ASIDE_DAEMON))
+    }
+
+    /// Google Antigravity: an installed app file validly signed by Google
+    /// (team `EQHXZ8M8AV`).
+    pub(super) fn trusted_antigravity(&self, path: &Path) -> bool {
+        installed_app_file(path)
+            && self
+                .0
+                .trusted(path, identity, |p| verify_signature(p, GOOGLE))
+    }
+
+    /// The whole Antigravity app at `bundle`, its sealed resources included.
+    pub(super) fn trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        self.1.trusted(bundle, trusted_antigravity_bundle)
     }
 }
 
@@ -112,6 +155,34 @@ fn core_foundation_url(path: &Path) -> Option<core_foundation::url::CFURL> {
 
 const MICROSOFT: &str = "anchor apple generic and certificate leaf[subject.OU] = \"UBF8T346G9\"";
 const GITHUB: &str = "anchor apple generic and certificate leaf[subject.OU] = \"VEKTX9H2N7\"";
+const GOOGLE: &str = "anchor apple generic and certificate leaf[subject.OU] = \"EQHXZ8M8AV\"";
+/// The `agy` CLI's designated requirement, less Apple's Developer ID
+/// certificate-extension clauses that `anchor apple generic` with the team
+/// already implies.
+const GOOGLE_CLI: &str =
+    "anchor apple generic and identifier \"cli\" and certificate leaf[subject.OU] = \"EQHXZ8M8AV\"";
+
+const ASIDE_DAEMON: &str =
+    "anchor apple generic and identifier \"at.studio.AsideBrowser.daemon\" and certificate leaf[subject.OU] = \"8CPD4K4TBB\"";
+
+/// Bind the daemon's validation to the live process.
+pub(super) fn trusted_aside_process(pid: i32) -> bool {
+    trusted_process(pid, ASIDE_DAEMON)
+}
+
+pub(super) fn trusted_antigravity_process(pid: i32) -> bool {
+    trusted_process(pid, GOOGLE)
+}
+
+/// Bind the CLI's validation to the live process, not a signed file that
+/// replaced its path.
+pub(super) fn trusted_antigravity_cli_process(pid: i32) -> bool {
+    trusted_process(pid, GOOGLE_CLI)
+}
+
+fn trusted_antigravity_bundle(bundle: &Path) -> bool {
+    trusted_bundle(bundle, GOOGLE, "com.google.antigravity")
+}
 
 pub(super) fn trusted_copilot_process(pid: i32) -> bool {
     trusted_process(pid, GITHUB)
@@ -158,6 +229,7 @@ fn trusted_process(pid: i32, requirement: &str) -> bool {
 
 /// Check sealed application resources as well as the runtime executable. This
 /// intentionally bypasses the executable cache: resources have separate inodes.
+/// `BundleCache` keeps a verdict by every one of those inodes instead.
 pub(super) fn trusted_vscode_bundle(bundle: &Path) -> bool {
     trusted_bundle(bundle, MICROSOFT, "com.microsoft.VSCode")
 }
@@ -183,6 +255,77 @@ fn trusted_bundle(bundle: &Path, signer: &str, identifier: &str) -> bool {
         &requirement,
     )
     .is_ok()
+}
+
+/// Every file of one bundle as the filesystem has it now: a digest of each
+/// entry's path, kind, inode, size and change times. Adding, removing,
+/// replacing or rewriting anything in the bundle changes it; only reading the
+/// bundle does not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Seal([u8; 32]);
+
+/// More entries than any app bundle holds. A folder past it has no seal, and
+/// its signature is verified every time.
+const SEAL_ENTRIES: usize = 200_000;
+
+/// The seal of `bundle`, or none when any of it cannot be read. Links are
+/// recorded, never followed, so the walk stays inside the bundle.
+fn seal(bundle: &Path) -> Option<Seal> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut record = |name: &[u8], m: &std::fs::Metadata| {
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name);
+        for field in [m.dev(), m.ino(), u64::from(m.mode()), m.size()] {
+            digest.update(field.to_le_bytes());
+        }
+        for field in [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()] {
+            digest.update(field.to_le_bytes());
+        }
+    };
+    let root = std::fs::metadata(bundle).ok()?;
+    if !root.is_dir() {
+        return None;
+    }
+    record(b"", &root);
+    let mut entries = 0;
+    let mut folders = vec![bundle.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let mut found = std::fs::read_dir(&folder)
+            .ok()?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        // The order a folder lists its entries in is not part of its state.
+        found.sort();
+        entries += found.len();
+        if entries > SEAL_ENTRIES {
+            return None;
+        }
+        for path in found {
+            use std::os::unix::ffi::OsStrExt;
+            let m = std::fs::symlink_metadata(&path).ok()?;
+            record(path.strip_prefix(bundle).ok()?.as_os_str().as_bytes(), &m);
+            if m.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    Some(Seal(digest.finalize().into()))
+}
+
+/// Verifying a whole bundle hashes every file in it: about 0.3 seconds for an
+/// app of a few hundred megabytes. Its verdict is kept while the bundle's
+/// files stay as they were (`Seal`), and for no longer than a single file's.
+#[derive(Default)]
+struct BundleCache(super::signature_cache::Cache<Seal>);
+
+impl BundleCache {
+    fn trusted(&self, bundle: &Path, verify: impl Fn(&Path) -> bool) -> bool {
+        self.0.trusted(bundle, seal, &verify)
+            // A bundle that cannot be sealed is verified each time, as before.
+            || (seal(bundle).is_none() && verify(bundle))
+    }
 }
 
 /// The helper is a copy of this program. Validate both live code objects
@@ -301,6 +444,122 @@ mod tests {
             std::fs::rename(&moved, &bundle).unwrap();
             true
         }));
+    }
+
+    fn fixture_bundle() -> (tempfile::TempDir, std::path::PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("Antigravity.app");
+        std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(bundle.join("Contents/Resources/app")).unwrap();
+        std::fs::write(bundle.join("Contents/MacOS/Antigravity"), b"image").unwrap();
+        std::fs::write(bundle.join("Contents/Resources/app/main.js"), b"main").unwrap();
+        (temp, bundle)
+    }
+
+    #[test]
+    fn a_bundle_seal_holds_while_its_files_do_and_changes_with_any_of_them() {
+        let (_temp, bundle) = fixture_bundle();
+        let resource = bundle.join("Contents/Resources/app/main.js");
+        let sealed = seal(&bundle).unwrap();
+        // Reading the bundle is not a change to it.
+        std::fs::read(&resource).unwrap();
+        assert!(seal(&bundle) == Some(sealed));
+
+        // Rewritten in place, at the same length.
+        std::fs::write(&resource, b"evil").unwrap();
+        let rewritten = seal(&bundle).unwrap();
+        assert!(rewritten != sealed);
+
+        // Replaced by another file with the same bytes.
+        let other = bundle.join("Contents/Resources/app/other.js");
+        std::fs::write(&other, b"evil").unwrap();
+        std::fs::rename(&other, &resource).unwrap();
+        let replaced = seal(&bundle).unwrap();
+        assert!(replaced != rewritten);
+
+        // A file added, then a link added beside it.
+        std::fs::write(bundle.join("Contents/Resources/extra"), b"").unwrap();
+        let added = seal(&bundle).unwrap();
+        assert!(added != replaced);
+        std::os::unix::fs::symlink("/etc", bundle.join("Contents/Resources/link")).unwrap();
+        assert!(seal(&bundle).unwrap() != added);
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_bundle_has_no_seal() {
+        let (temp, bundle) = fixture_bundle();
+        assert!(seal(&temp.path().join("Absent.app")).is_none());
+        assert!(seal(&bundle.join("Contents/MacOS/Antigravity")).is_none());
+        let closed = bundle.join("Contents/Resources/app");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = seal(&bundle).is_none();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unreadable);
+    }
+
+    #[test]
+    fn a_bundle_is_verified_once_until_one_of_its_files_changes() {
+        let (_temp, bundle) = fixture_bundle();
+        let cache = BundleCache::default();
+        let calls = std::cell::Cell::new(0);
+        let verify = |_: &Path| {
+            calls.set(calls.get() + 1);
+            true
+        };
+        for _ in 0..5 {
+            assert!(cache.trusted(&bundle, verify));
+        }
+        assert_eq!(calls.get(), 1);
+
+        std::fs::write(bundle.join("Contents/Resources/app/main.js"), b"evil").unwrap();
+        assert!(cache.trusted(&bundle, verify));
+        assert!(cache.trusted(&bundle, verify));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn a_bundle_changed_while_it_was_verified_is_not_trusted() {
+        let (_temp, bundle) = fixture_bundle();
+        let cache = BundleCache::default();
+        let resource = bundle.join("Contents/Resources/app/main.js");
+        assert!(!cache.trusted(&bundle, |_| {
+            std::fs::write(&resource, b"evil").unwrap();
+            true
+        }));
+    }
+
+    #[test]
+    fn a_bundle_that_cannot_be_sealed_is_verified_every_time() {
+        let (temp, _bundle) = fixture_bundle();
+        let cache = BundleCache::default();
+        let calls = std::cell::Cell::new(0);
+        let absent = temp.path().join("Absent.app");
+        for _ in 0..3 {
+            assert!(cache.trusted(&absent, |_| {
+                calls.set(calls.get() + 1);
+                true
+            }));
+        }
+        assert_eq!(calls.get(), 3);
+    }
+
+    /// Prints what one verification and one seal of the installed app cost.
+    #[test]
+    #[ignore = "needs Antigravity installed; prints timings"]
+    fn the_installed_antigravity_seal_costs_far_less_than_its_verification() {
+        let bundle = Path::new("/Applications/Antigravity.app");
+        let time = |work: &dyn Fn() -> bool| {
+            let at = std::time::Instant::now();
+            assert!(work());
+            at.elapsed()
+        };
+        let verified = time(&|| trusted_antigravity_bundle(bundle));
+        let sealed = time(&|| seal(bundle).is_some());
+        let cache = SignatureCache::default();
+        assert!(cache.trusted_antigravity_bundle(bundle));
+        let kept = time(&|| cache.trusted_antigravity_bundle(bundle));
+        eprintln!("verify {verified:?}, seal {sealed:?}, kept verdict {kept:?}");
+        assert!(kept < verified / 5);
     }
 
     #[test]

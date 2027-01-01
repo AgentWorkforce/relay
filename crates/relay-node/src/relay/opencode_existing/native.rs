@@ -3,13 +3,32 @@
 //! busy/refused preflight and prevents a later retry becoming a peer turn.
 use super::*;
 use crate::relay::delivery::policy::MessageRef;
+use std::path::Path;
 
 const INDEX_LIMIT: u64 = 4096;
 
-pub(super) fn may_submit(request: &Request<'_>, admit: Option<&dyn Fn() -> bool>) -> bool {
-    !request.cancelled.load(Ordering::SeqCst)
-        && admit.is_none_or(|check| check())
-        && !request.cancelled.load(Ordering::SeqCst)
+pub(super) fn may_submit(
+    request: &Request<'_>,
+    admit: Option<&dyn crate::relay::inject::NativeAdmission>,
+) -> Result<(), Outcome> {
+    if request.cancelled.load(Ordering::SeqCst) {
+        return Err(Outcome::Refused(Failure::CancelledBeforeSend));
+    }
+    if let Some(admit) = admit {
+        if let Err(outcome) = admit.check() {
+            return Err(match outcome {
+                crate::relay::inject::InjectOutcome::Waiting(_)
+                | crate::relay::inject::InjectOutcome::Retry(_) => {
+                    Outcome::Waiting(Failure::CancelledBeforeSend)
+                }
+                _ => Outcome::Refused(Failure::CancelledBeforeSend),
+            });
+        }
+    }
+    if request.cancelled.load(Ordering::SeqCst) {
+        return Err(Outcome::Refused(Failure::CancelledBeforeSend));
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -293,7 +312,7 @@ impl OpenCodeInjector {
             "/global/health".into()
         };
         let response = self
-            .http
+            .http_for(binding)
             .request(
                 "GET",
                 &format!("{base}{route}"),
@@ -334,7 +353,7 @@ impl OpenCodeInjector {
     pub fn inject_native_guarded(
         &self,
         request: &Request<'_>,
-        admit: &dyn Fn() -> bool,
+        admit: &dyn crate::relay::inject::NativeAdmission,
     ) -> Outcome {
         if !Self::valid_request(request) {
             return Outcome::Refused(Failure::InvalidBinding);

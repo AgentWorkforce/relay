@@ -27,142 +27,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+mod handoff;
 mod hidden_turn;
 mod hosts;
 mod native;
+mod routes;
 mod stalls;
 mod system;
 mod turn_hook;
 pub use hosts::window_turn;
-
-/// Why `codex queue` did not take a message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum QueueError {
-    /// No `codex` with the `queue` command here.
-    NotInstalled,
-    /// Codex ran and refused; nothing was queued.
-    Failed(String),
-    /// It did not finish in time; whether it queued is unknown until the
-    /// queue or the rollout is checked.
-    TimedOut,
-}
-
-impl std::fmt::Display for QueueError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            QueueError::NotInstalled => f.write_str("the codex command line is not installed"),
-            QueueError::Failed(reason) => f.write_str(reason),
-            QueueError::TimedOut => f.write_str("codex did not answer in time"),
-        }
-    }
-}
-
-/// The routes into a thread and what the router reads about it.
-pub trait CodexRoutes: Send + Sync {
-    /// An exact live desktop-window client, never merely a loaded thread.
-    fn native_window_owner(&self, _thread: &str) -> Option<String> {
-        None
-    }
-    /// Exact native client message ID in the existing thread's rollout.
-    fn native_recorded(&self, _thread: &str, _message_id: &str) -> bool {
-        false
-    }
-    /// Private native delivery receipts scoped to this Codex installation.
-    fn native_receipts(&self) -> Option<PathBuf> {
-        None
-    }
-    fn native_window(
-        &self,
-        _thread: &str,
-        _text: &str,
-        _message_id: &str,
-        _owner: &str,
-        _admit: &(dyn Fn() -> bool + Send + Sync),
-    ) -> Result<bool, TurnError> {
-        Ok(false)
-    }
-    /// Whether the rollout records a turn for the message carrying
-    /// `message_ref`.
-    fn recorded(&self, thread: &str, message_ref: &str) -> bool;
-    /// Whether a hidden delivery of it is in the thread's history, waiting
-    /// for its turn (`rollout::hidden_waiting`).
-    fn hidden_waiting(&self, _thread: &str, _message_ref: &str) -> bool {
-        false
-    }
-    /// The references of every hidden delivery in the thread's history
-    /// still waiting for its turn (`RolloutSummary::hidden_refs`).
-    fn hidden_refs(&self, _thread: &str) -> Vec<String> {
-        Vec::new()
-    }
-    /// Whether the relay's queue item for it is still waiting; `None` when
-    /// the queue cannot be read.
-    fn queue_waiting(&self, thread: &str, message_ref: &str) -> Option<bool>;
-    /// Whether any relay message is still waiting in the thread's queue;
-    /// `None` when the queue cannot be read.
-    fn relay_waiting(&self, thread: &str) -> Option<bool>;
-    /// Whether no turn is running.
-    fn idle(&self, thread: &str) -> bool;
-    /// Positive evidence of an active turn and its latest progress. Missing
-    /// evidence cannot authorize recovery.
-    fn progress(&self, _thread: &str) -> Option<crate::relay::codex::stall::Progress> {
-        None
-    }
-    /// `steer` is `None` when steering would show a hidden relay message.
-    fn recover_stalled(
-        &self,
-        _thread: &str,
-        _turn: &str,
-        _steer: Option<&str>,
-        _message_id: &str,
-        _interrupt: bool,
-    ) -> Result<app_server::recovery::Recovery, TurnError> {
-        Ok(app_server::recovery::Recovery::Unavailable)
-    }
-    /// A turn through the shared app-server: `Ok(false)` when it does not
-    /// have the thread loaded.
-    fn app_server(&self, thread: &str, text: &str, message_id: &str) -> Result<bool, TurnError>;
-    /// A registered native spawn may resume its unloaded thread.
-    fn app_server_spawned(
-        &self,
-        thread: &str,
-        text: &str,
-        message_id: &str,
-    ) -> Result<bool, TurnError> {
-        self.app_server(thread, text, message_id)
-    }
-    /// `app_server` as a hidden turn only: `Ok(false)`, with no turn
-    /// started, when the message would go whole.
-    fn app_server_hidden(
-        &self,
-        thread: &str,
-        text: &str,
-        message_id: &str,
-    ) -> Result<bool, TurnError> {
-        self.app_server(thread, text, message_id)
-    }
-    /// A turn through the Codex app window that owns the thread:
-    /// `Ok(false)` when none does.
-    fn window(&self, thread: &str, text: &str, message_id: &str) -> Result<bool, TurnError>;
-    /// Whether a terminal Codex that drains the queue runs the thread.
-    fn terminal_live(&self, thread: &str) -> bool;
-    /// Whether any live Codex runs the thread, and so its turns' hooks
-    /// (`processes::thread_is_live`).
-    fn thread_live(&self, _thread: &str) -> bool {
-        false
-    }
-    /// Hands the message to Codex's queue.
-    fn queue_send(&self, thread: &str, text: &str) -> Result<(), QueueError>;
-    /// Removes the relay's queue copy of a message that arrived otherwise.
-    fn cleanup(&self, thread: &str, message_ref: &str);
-    /// Whether Conductor's app-server for one of its chats holds the thread
-    /// (`processes::is_conductor_codex`): Conductor shows only the turns it
-    /// starts there, so a relayed message should arrive inside one.
-    fn conductor_owned(&self, _thread: &str) -> bool {
-        false
-    }
-}
+pub use routes::{CodexRoutes, QueueError, T3Handoff};
 
 pub const NOT_RUNNING: &str = "Waiting — session not running";
+pub const WAITING_FOR_CODEX_TURN: &str = "Waiting — start a turn in Codex to receive this message";
 pub const NOT_CONSUMED: &str = "Waiting — terminal session has not consumed the message";
 pub const BEHIND_TURN: &str = "Waiting — queued behind the session's active turn";
 pub const HANDED_NOT_RUNNING: &str = "Waiting — handed off; session not running";
@@ -172,9 +49,12 @@ pub const QUEUE_UNREADABLE: &str = "Waiting — Codex queue state is unavailable
 pub const HIDDEN_TURN_PENDING: &str =
     "Waiting — the session holds the message; its turn starts when the session is idle";
 pub const BEHIND_HIDDEN: &str = "Waiting — behind an earlier relay message the session holds";
+pub const BEHIND_QUEUE: &str = "Waiting — earlier Codex queue messages must finish first.";
+pub const T3_QUEUE_UNSUPPORTED: &str =
+    "T3 Code does not expose a queue-only route; `thread send` can answer pending questions mid-turn.";
 
 /// How long a handoff is given to show up in the rollout.
-const HANDOFF_GRACE: Duration = Duration::from_secs(45);
+pub(crate) const HANDOFF_GRACE: Duration = Duration::from_secs(45);
 /// How long a handoff is remembered at all.
 const HANDOFF_MEMORY: Duration = Duration::from_secs(60 * 60);
 
@@ -182,7 +62,9 @@ const HANDOFF_MEMORY: Duration = Duration::from_secs(60 * 60);
 pub struct CodexRouter {
     routes: Arc<dyn CodexRoutes>,
     handed_off: Mutex<HashMap<String, Instant>>,
-    now: Box<dyn Fn() -> Instant + Send + Sync>,
+    /// Proven no-handoff claims whose guarded release needs another I/O attempt.
+    pending_probe_releases: Mutex<HashMap<String, super::turn_hook::ProbeClaim>>,
+    pub(crate) now: Box<dyn Fn() -> Instant + Send + Sync>,
     /// Messages for Conductor chats, handed over by Agent Relay's Codex Stop
     /// hook as a turn Conductor shows ends (`stop_hook`).
     stop_hook: Option<Arc<StopHookInbox>>,
@@ -190,165 +72,90 @@ pub struct CodexRouter {
     hidden: HiddenOrder,
     stalls: Mutex<HashMap<String, super::stall::Watch>>,
     stall_timing: super::stall::Timing,
+    /// The Codex home this router delivers into when it is not the
+    /// desktop's default one (`None`): the hook's readiness is asked for
+    /// this home (`StopHookInbox::ready_for`).
+    hook_home: Option<PathBuf>,
+    /// Whether a busy or stalled turn may be steered, interrupted or
+    /// resumed: never in another Codex home (`for_home`), whichever route
+    /// the message takes.
+    recovery: bool,
 }
 
 impl CodexRouter {
+    pub(crate) fn input_store(&self) -> Option<crate::relay::inject::InputStore> {
+        self.routes.input_store()
+    }
     pub fn new(routes: Arc<dyn CodexRoutes>) -> CodexRouter {
         CodexRouter {
             routes,
             handed_off: Mutex::default(),
+            pending_probe_releases: Mutex::default(),
             now: Box::new(Instant::now),
             stop_hook: None,
             hidden: HiddenOrder::default(),
             stalls: Mutex::default(),
             stall_timing: super::stall::Timing::from_env(&|key| std::env::var(key).ok()),
+            hook_home: None,
+            recovery: true,
         }
     }
 
-    pub fn with_stop_hook(mut self, inbox: Arc<StopHookInbox>) -> CodexRouter {
+    pub(crate) fn with_stop_hook(mut self, inbox: Arc<StopHookInbox>) -> CodexRouter {
         self.stop_hook = Some(inbox);
         self
     }
 
-    /// The Stop-hook route into a Conductor chat, or `None` to go on to the
-    /// queue. A chat that is working gets the message as its turn ends,
-    /// inside a turn Conductor shows; an idle one is not held, as no turn
-    /// may come. A message still held when its turn ended without the hook
-    /// taking it (the hook did not run) goes back to the queue, unless the
-    /// hook took it meanwhile.
-    fn stop_hook_route(&self, thread: &str, message_id: &str, text: &str) -> Option<InjectOutcome> {
-        let inbox = self.stop_hook.as_ref()?;
-        if let Some(at) = inbox.taken_at(message_id) {
-            if at.elapsed() < HANDOFF_GRACE {
-                return Some(InjectOutcome::Accepted(RECORDING.into()));
-            }
-            inbox.forget(message_id);
-            return Some(InjectOutcome::InDoubt(
-                "Agent Relay's Codex hook handed this over, but Codex did not record it".into(),
-            ));
-        }
-        // Never ahead of a relay message already in the thread's queue:
-        // Codex runs those first, after this turn.
-        let holds = inbox.is_ready()
-            && self.routes.conductor_owned(thread)
-            && !self.routes.idle(thread)
-            && self.routes.relay_waiting(thread) == Some(false);
-        if !holds {
-            if inbox.is_held(message_id) && !inbox.withdraw(message_id) {
-                return Some(InjectOutcome::Accepted(RECORDING.into()));
-            }
-            return None;
-        }
-        inbox.hold(thread, message_id, text);
-        Some(InjectOutcome::Accepted(stop_hook::HELD.into()))
-    }
-
-    /// Notes that the message was in Codex's hands just now: the grace
-    /// runs from the last time it was seen queued or handed over, since it
-    /// can only be consumed after that.
-    fn remember(&self, message_id: &str) {
-        let now = (self.now)();
-        let mut handed_off = self.handed_off.lock().unwrap();
-        handed_off.insert(message_id.to_string(), now);
-        handed_off.retain(|_, at| now.saturating_duration_since(*at) < HANDOFF_MEMORY);
-    }
-
-    fn remember_once(&self, message_id: &str) {
-        let now = (self.now)();
-        let mut handed_off = self.handed_off.lock().unwrap();
-        handed_off.entry(message_id.to_string()).or_insert(now);
-        handed_off.retain(|_, at| now.saturating_duration_since(*at) < HANDOFF_MEMORY);
-    }
-
-    fn recently_handed_off(&self, message_id: &str) -> bool {
-        let now = (self.now)();
-        self.handed_off
-            .lock()
-            .unwrap()
-            .get(message_id)
-            .is_some_and(|at| now.saturating_duration_since(*at) < HANDOFF_GRACE)
-    }
-
-    fn missing_handoff_outcome(&self, message_id: &str) -> InjectOutcome {
-        let now = (self.now)();
-        let mut handed_off = self.handed_off.lock().unwrap();
-        match handed_off.get(message_id).copied() {
-            Some(at) if now.saturating_duration_since(at) >= HANDOFF_GRACE => {
-                handed_off.remove(message_id);
-                InjectOutcome::InDoubt(
-                    "Codex accepted this handoff, but it is no longer queued and was not recorded"
-                        .into(),
-                )
-            }
-            Some(_) => InjectOutcome::Accepted(RECORDING.into()),
-            None => {
-                handed_off.insert(message_id.to_string(), now);
-                handed_off.retain(|_, at| now.saturating_duration_since(*at) < HANDOFF_MEMORY);
-                InjectOutcome::Accepted(RECORDING.into())
-            }
+    /// A router for another shared Codex home (`home`) over `routes`, with
+    /// that home's own hook inbox (`stop_hook::HomeHooks`), never this
+    /// router's: the inbox's claims are keyed by message alone, so a claim
+    /// the default home's hook took must not settle the same message for a
+    /// thread in another home. Its hook is ready only once Agent Relay's
+    /// hook is installed and trusted in that home; until then, or with no
+    /// inbox, its threads take the queue route. It never steers, interrupts
+    /// or resumes a turn, by any route.
+    pub(crate) fn for_home(
+        &self,
+        routes: Arc<dyn CodexRoutes>,
+        home: PathBuf,
+        inbox: Option<Arc<StopHookInbox>>,
+    ) -> CodexRouter {
+        CodexRouter {
+            hook_home: Some(home),
+            stop_hook: inbox,
+            recovery: false,
+            ..CodexRouter::new(routes)
         }
     }
 
-    fn forget(&self, message_id: &str) {
-        self.handed_off.lock().unwrap().remove(message_id);
+    #[cfg(test)]
+    pub(crate) fn recovers(&self) -> bool {
+        self.recovery
     }
 
-    fn delivered(&self, thread: &str, message_id: &str, message_ref: &str) -> InjectOutcome {
-        self.forget_waiting(thread, message_id);
-        self.forget(message_id);
-        self.settle_turn_hook(message_id);
-        self.hidden.delivered(thread, message_id);
-        self.routes.cleanup(thread, message_ref);
-        InjectOutcome::Delivered
+    #[cfg(test)]
+    pub(crate) fn has_stop_hook(&self) -> bool {
+        self.stop_hook.is_some()
     }
 
-    /// A handoff in the thread's queue: waiting for the running turn of a
-    /// live terminal to end, or for a terminal to take it. A rollout whose
-    /// last turn never ended, with no terminal running the thread, is a
-    /// stopped session, not a busy one.
-    fn handed(&self, thread: &str, message_id: &str) -> InjectOutcome {
-        self.remember(message_id);
-        if !self.routes.terminal_live(thread) {
-            InjectOutcome::Accepted(HANDED_NOT_RUNNING.into())
-        } else if self.routes.idle(thread) {
-            InjectOutcome::Accepted(NOT_CONSUMED.into())
-        } else {
-            InjectOutcome::WaitingForTurn(BEHIND_TURN.into())
-        }
-    }
-
-    /// Observes an exact queue handoff that a prior attempt already proved
-    /// accepted. This path never writes another queue item: after a restart
-    /// the queue can be consumed before the rollout becomes readable, and a
-    /// resend in that gap would duplicate the user's message.
-    pub fn observe(&self, thread: &str, message_id: &str) -> InjectOutcome {
-        if !queue::is_thread_id(thread) {
-            return InjectOutcome::Refused("not a Codex thread id".into());
-        }
-        if let Some(outcome) = self.previous_native(thread, message_id) {
-            return outcome;
-        }
-        let message_ref = MessageRef::of(message_id);
-        if self.routes.recorded(thread, &message_ref) {
-            return self.delivered(thread, message_id, &message_ref);
-        }
-        match self.routes.queue_waiting(thread, &message_ref) {
-            Some(true) => return self.handed(thread, message_id),
-            Some(false) => return self.missing_handoff_outcome(message_id),
-            None => {}
-        }
-        // An unreadable queue cannot prove the accepted handoff vanished.
-        // Retain its original observation time so a later readable absence
-        // can cross the bounded recording grace without ever resending.
-        self.remember_once(message_id);
-        InjectOutcome::Accepted(QUEUE_UNREADABLE.into())
+    /// Whether Agent Relay's Codex hook is ready in this router's home.
+    pub(crate) fn hook_ready(&self) -> bool {
+        self.stop_hook
+            .as_ref()
+            .is_some_and(|inbox| inbox.ready_for(self.hook_home.as_deref()))
     }
 
     /// Puts `text` into `thread`, never through a running turn's hook:
     /// Relay Connect observes an accepted handoff only through the queue
     /// and the rollout (`observe`). Blocking.
     pub fn inject(&self, thread: &str, message_id: &str, text: &str) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, &|| None, false, false)
+        self.inject_using(
+            thread,
+            message_id,
+            text,
+            &|| None,
+            (false, false, true, true),
+        )
     }
 
     /// `inject` for a registered agent, which a running turn's hook may
@@ -363,12 +170,50 @@ impl CodexRouter {
         text: &str,
         pointer: &dyn Fn() -> Option<String>,
     ) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, pointer, false, true)
+        self.inject_using(thread, message_id, text, pointer, (false, true, true, true))
     }
 
     /// Only the registered native-spawn path grants permission to resume.
     pub fn inject_spawned(&self, thread: &str, message_id: &str, text: &str) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, &|| None, true, true)
+        self.inject_using(thread, message_id, text, &|| None, (true, true, true, true))
+    }
+
+    /// Whether `thread` is owned by a verified T3 Code backend on this host.
+    pub fn is_t3_thread(&self, thread: &str) -> bool {
+        self.routes.t3_owns(thread)
+    }
+
+    /// Queues `text` for `thread` with no route through Agent Relay's hook
+    /// at all, not even a Conductor chat's Stop hook, which `observe` cannot
+    /// see: a Relay Connect handoff into another Codex home, which Connect
+    /// then only observes in the queue and rollout.
+    pub fn inject_queue_only(&self, thread: &str, message_id: &str, text: &str) -> InjectOutcome {
+        self.inject_using(
+            thread,
+            message_id,
+            text,
+            &|| None,
+            (false, false, false, false),
+        )
+    }
+
+    /// Queues `text` for `thread`'s next turn boundary without mid-turn hooks,
+    /// steering, or stall interrupts.
+    pub fn inject_queued(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        pointer: &dyn Fn() -> Option<String>,
+        spawned: bool,
+    ) -> InjectOutcome {
+        self.inject_using(
+            thread,
+            message_id,
+            text,
+            pointer,
+            (spawned, false, false, true),
+        )
     }
 
     fn inject_using(
@@ -377,46 +222,91 @@ impl CodexRouter {
         message_id: &str,
         text: &str,
         pointer: &dyn Fn() -> Option<String>,
-        spawned: bool,
-        hooks: bool,
+        (spawned, hooks, allow_recovery, hold): (bool, bool, bool, bool),
     ) -> InjectOutcome {
+        let allow_recovery = allow_recovery && self.recovery;
         if !queue::is_thread_id(thread) {
             return InjectOutcome::Refused("not a Codex thread id".into());
+        }
+        if let Err(outcome) = self.retry_host_probe_release(message_id) {
+            return outcome;
         }
         if let Some(outcome) = self.previous_native(thread, message_id) {
             return outcome;
         }
         let message_ref = MessageRef::of(message_id);
-        let routes = &self.routes;
-        // A message whose whole text the thread's history already holds goes
-        // on as its line alone, by whichever route takes it; after a restart
-        // the rollout says so.
-        super::compact::recover(
-            thread,
-            message_id,
-            routes.hidden_waiting(thread, &message_ref),
-        );
-        let text = &super::compact::after_injection(thread, message_id, text);
-        self.hidden.refresh(thread, message_id, (self.now)());
-        if routes.recorded(thread, &message_ref) {
-            // Idle deliveries were noted for the recap when queued; one the
-            // hook handed over was shown and is never noted, even after a
-            // restart forgot it was the hook's.
-            if let Some(inbox) = &self.stop_hook {
-                inbox.forget(message_id);
-            }
-            return self.delivered(thread, message_id, &message_ref);
+        let text = self.prepare_injection_text(thread, message_id, &message_ref, text);
+        if let Some(outcome) = self.settle_existing_injection(thread, message_id, &message_ref) {
+            return outcome;
         }
-        let queued = routes.queue_waiting(thread, &message_ref);
+        let queued = self.routes.queue_waiting(thread, &message_ref);
         if queued == Some(true) {
             return self.handed(thread, message_id);
         }
         if self.recently_handed_off(message_id) {
             return InjectOutcome::Accepted(RECORDING.into());
         }
-        if let Some(outcome) = self.hook_routes(thread, message_id, text, queued, hooks) {
+        if let Some(outcome) = self.hook_routes(thread, message_id, &text, queued, (hooks, hold)) {
             return outcome;
         }
+        self.dispatch_after_hooks(
+            thread,
+            message_id,
+            &text,
+            pointer,
+            queued,
+            (spawned, hooks, allow_recovery),
+        )
+    }
+
+    fn prepare_injection_text(
+        &self,
+        thread: &str,
+        message_id: &str,
+        message_ref: &str,
+        text: &str,
+    ) -> String {
+        // A message whose whole text the thread's history already holds goes
+        // on as its line alone, by whichever route takes it; after a restart
+        // the rollout says so.
+        super::compact::recover(
+            thread,
+            message_id,
+            self.routes.hidden_waiting(thread, message_ref),
+        );
+        let text = super::compact::after_injection(thread, message_id, text);
+        self.hidden.refresh(thread, message_id, (self.now)());
+        text
+    }
+
+    fn settle_existing_injection(
+        &self,
+        thread: &str,
+        message_id: &str,
+        message_ref: &str,
+    ) -> Option<InjectOutcome> {
+        if !self.routes.recorded(thread, message_ref) {
+            return None;
+        }
+        // Idle deliveries were noted for the recap when queued; one the
+        // hook handed over was shown and is never noted, even after a
+        // restart forgot it was the hook's.
+        if let Some(inbox) = &self.stop_hook {
+            inbox.forget(message_id);
+        }
+        Some(self.delivered(thread, message_id, message_ref))
+    }
+
+    fn dispatch_after_hooks(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        pointer: &dyn Fn() -> Option<String>,
+        queued: Option<bool>,
+        (spawned, hooks, allow_recovery): (bool, bool, bool),
+    ) -> InjectOutcome {
+        let routes = &self.routes;
         // A live TUI owns its turn scheduling. Hand it the message now
         // rather than waiting for a possibly long-running turn to end, and
         // only through its queue: Codex runs that queue in order, one turn
@@ -441,6 +331,26 @@ impl CodexRouter {
             }
             None => return InjectOutcome::Waiting(QUEUE_UNREADABLE.into()),
         }
+        self.dispatch_to_host(thread, message_id, text, (spawned, hooks, allow_recovery))
+    }
+
+    fn dispatch_to_host(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        (spawned, hooks, allow_recovery): (bool, bool, bool),
+    ) -> InjectOutcome {
+        let routes = &self.routes;
+        if !spawned && routes.t3_supported() {
+            if !allow_recovery {
+                if routes.t3_owns(thread) {
+                    return InjectOutcome::Refused(T3_QUEUE_UNSUPPORTED.into());
+                }
+            } else if let Some(outcome) = self.t3_turn(thread, message_id, text) {
+                return outcome;
+            }
+        }
         // turn/start on a busy host can steer the existing turn. Keep the
         // message pending so it gets a turn of its own after that turn ends.
         // Check again before the window fallback: host discovery can take time.
@@ -450,33 +360,45 @@ impl CodexRouter {
             CodexRoutes::app_server
         };
         for route in [app_server, CodexRoutes::window] {
-            if let Some(outcome) = self.host_turn(route, thread, message_id, text, spawned) {
+            if let Some(outcome) =
+                self.host_turn(route, thread, message_id, text, (spawned, allow_recovery))
+            {
                 return outcome;
             }
+        }
+        if hooks && self.hook_ready() && routes.thread_live(thread) {
+            return InjectOutcome::Waiting(WAITING_FOR_CODEX_TURN.into());
         }
         InjectOutcome::Waiting(NOT_RUNNING.into())
     }
 
     /// A turn through one host while the thread is idle, claimed first for
     /// a route other than the hook; `None` when the host does not have it.
-    /// A busy thread waits for its turn (`wait_for_turn`).
+    /// A busy thread waits for its turn (`wait_for_turn_with`).
     fn host_turn(
         &self,
         route: fn(&(dyn CodexRoutes + 'static), &str, &str, &str) -> Result<bool, TurnError>,
         thread: &str,
         message_id: &str,
         text: &str,
-        spawned: bool,
+        (spawned, allow_recovery): (bool, bool),
     ) -> Option<InjectOutcome> {
         if !self.routes.idle(thread) {
-            return Some(self.wait_for_turn(thread, message_id, text, spawned));
+            return Some(self.wait_for_turn_with(
+                thread,
+                message_id,
+                text,
+                spawned,
+                allow_recovery,
+            ));
         }
-        if let Err(outcome) = self.leave_turn_hook(message_id) {
-            return Some(outcome);
-        }
+        let claim = match self.claim_host_probe(message_id) {
+            Ok(claim) => claim,
+            Err(outcome) => return Some(outcome),
+        };
         match route(self.routes.as_ref(), thread, text, message_id) {
             Ok(true) => Some(self.delivered(thread, message_id, &MessageRef::of(message_id))),
-            Ok(false) => None,
+            Ok(false) => self.release_host_probe(message_id, claim).err(),
             Err(TurnError::Refused(reason)) => Some(self.refused_turn(thread, message_id, reason)),
             Err(TurnError::InDoubt(reason)) => Some(InjectOutcome::InDoubt(reason)),
         }
@@ -513,7 +435,7 @@ impl CodexRouter {
                 // the chat's next turn that it shows recaps it, once Codex
                 // records the agent's answer.
                 if let Some(inbox) = &self.stop_hook {
-                    if inbox.is_ready() && routes.conductor_owned(thread) {
+                    if self.hook_ready() && routes.conductor_owned(thread) {
                         inbox.note_unseen(thread, message_id, text);
                     }
                 }
@@ -534,29 +456,6 @@ impl CodexRouter {
             }
             Err(error) => InjectOutcome::Retry(error.to_string()),
         }
-    }
-
-    /// Removes this relay-owned terminal-queue handoff, if it is still
-    /// waiting. App-server and app-window routes deliver synchronously and
-    /// therefore leave no cancellable copy.
-    pub fn cancel(&self, thread: &str, message_id: &str) {
-        if !queue::is_thread_id(thread) {
-            return;
-        }
-        self.forget(message_id);
-        self.forget_waiting(thread, message_id);
-        // Only a message whose whole text may be in the history leaves a
-        // copy there to give up on.
-        if super::compact::held(thread, message_id).is_some() {
-            self.hidden.abandon(thread, message_id);
-        } else {
-            self.hidden.release(thread, message_id);
-        }
-        if let Some(inbox) = &self.stop_hook {
-            inbox.cancel(message_id);
-        }
-        self.settle_turn_hook(message_id);
-        self.routes.cleanup(thread, &MessageRef::of(message_id));
     }
 }
 
@@ -581,7 +480,7 @@ impl SystemCodexRoutes {
         SystemCodexRoutes::with_runner(config, table, uid, Arc::new(SystemRunner))
     }
 
-    pub fn with_runner(
+    pub(crate) fn with_runner(
         config: CodexConfig,
         table: Arc<dyn ProcessTable>,
         uid: u32,
@@ -612,7 +511,12 @@ impl SystemCodexRoutes {
             .and_then(|m| m.modified())
             .ok();
         let key = (executable.to_path_buf(), modified);
-        if let Some(known) = self.queue_support.lock().unwrap().get(&key) {
+        if let Some(known) = self
+            .queue_support
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return *known;
         }
         let arguments = ["queue".to_string(), "--help".to_string()];
@@ -625,7 +529,10 @@ impl SystemCodexRoutes {
         ) else {
             return false;
         };
-        self.queue_support.lock().unwrap().insert(key, code == 0);
+        self.queue_support
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, code == 0);
         code == 0
     }
 }
@@ -634,6 +541,7 @@ impl SystemCodexRoutes {
 mod tests {
     #[cfg(unix)]
     mod live_turn_hook;
+    mod openidea;
     mod spawned;
     mod stalls;
     mod turn_hook;
@@ -761,6 +669,25 @@ mod tests {
         fn thread_live(&self, _: &str) -> bool {
             self.live.load(Ordering::SeqCst)
         }
+    }
+
+    #[test]
+    fn an_idle_hook_only_chat_waits_for_a_codex_turn() {
+        let routes = Fake::new();
+        routes.live.store(true, Ordering::SeqCst);
+        let inbox = Arc::new(StopHookInbox::default());
+        inbox.set_ready(true);
+        let router = CodexRouter::new(routes.clone()).with_stop_hook(inbox);
+        assert_eq!(
+            router.inject_with(THREAD, "idle-hook", "hello", &|| None),
+            InjectOutcome::Waiting(WAITING_FOR_CODEX_TURN.into())
+        );
+        assert_eq!(routes.queue_sends.load(Ordering::SeqCst), 0);
+        routes.live.store(false, Ordering::SeqCst);
+        assert_eq!(
+            router.inject_with(THREAD, "closed-hook", "hello", &|| None),
+            InjectOutcome::Waiting(NOT_RUNNING.into())
+        );
     }
 
     // A Conductor chat that is working gets the message from Agent Relay's
@@ -1766,51 +1693,81 @@ mod tests {
         assert_eq!(runs[0].1, ["queue", "--help"]);
     }
 
+    // A chat open in the Codex desktop app (the ChatGPT app) is live and
+    // queued with the app's own bundled Codex, which runs it once idle.
+    // Unix paths: macOS app bundles are recognised only there.
+    #[cfg(unix)]
     #[test]
-    fn an_openidea_thread_uses_its_lock_holders_codex_without_a_configured_cli() {
-        openidea_thread_uses_its_lock_holders_codex_without_a_configured_cli(false);
-    }
-
-    #[test]
-    fn an_environment_authorized_openidea_thread_queues_without_a_configured_cli() {
-        openidea_thread_uses_its_lock_holders_codex_without_a_configured_cli(true);
-    }
-
-    fn openidea_thread_uses_its_lock_holders_codex_without_a_configured_cli(environment: bool) {
-        use crate::relay::codex::processes::tests::{lock, process, OTHER};
+    fn a_codex_app_chat_is_live_and_queued_with_the_apps_codex() {
+        use crate::relay::codex::processes::tests::{lock, process};
         let home = tempfile::tempdir().unwrap();
-        let table = trusted_table();
-        let bundled = PathBuf::from("/private/openidea/task-runtime/codex");
-        table.trust(&bundled);
+        let bundled = std::path::PathBuf::from(
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        );
+        let table = crate::relay::process::FakeProcesses::default();
+        table.trust(bundled.clone());
         table.insert(
-            500,
+            501,
             FakeProcess {
-                executable: Some(crate::relay::openidea::tests::app()),
-                ..process(1, 5)
+                executable: Some(std::path::PathBuf::from(
+                    "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)",
+                )),
+                ..process(1, 6)
             },
         );
-        // The first trusted app-server belongs to a different task. It
-        // must not supply the executable for THREAD's queue.
         table.insert(
             600,
             FakeProcess {
-                parent: 500,
-                open_files: vec![lock(OTHER)],
-                ..codex_process(10, &["codex", "app-server"])
+                executable: Some(bundled.clone()),
+                parent: 501,
+                open_files: vec![lock(THREAD)],
+                ..codex_process(10, &["codex", "app-server", "--analytics-default-enabled"])
+            },
+        );
+        let ok = || RunOutcome::Exited {
+            code: 0,
+            stdout: format!("Queued message q1 for thread {THREAD}.\n"),
+            stderr: String::new(),
+        };
+        let runner = Arc::new(FakeRunner::answering([ok(), ok()]));
+        let mut config = config(home.path());
+        config.executable = None;
+        let routes = SystemCodexRoutes::with_runner(config, Arc::new(table), UID, runner.clone());
+        assert!(routes.terminal_live(THREAD));
+        assert!(!routes.conductor_owned(THREAD));
+        assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
+        let runs = runner.runs.lock().unwrap().clone();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|run| run.0 == bundled));
+        assert_eq!(runs[0].1, ["queue", "--help"]);
+        assert_eq!(runs[1].1, ["queue", "--thread", THREAD, "--message=hello"]);
+    }
+
+    #[test]
+    fn a_windows_codex_app_chat_uses_its_own_queue_binary() {
+        use crate::relay::codex::processes::tests::{lock, process};
+        let home = tempfile::tempdir().unwrap();
+        let package = "C:/Program Files/WindowsApps/OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0";
+        let bundled = PathBuf::from(format!("{package}/app/resources/codex.exe"));
+        let table = crate::relay::process::FakeProcesses::default();
+        table.trust(bundled.clone());
+        table.insert(
+            501,
+            FakeProcess {
+                executable: Some(PathBuf::from(format!("{package}/app/ChatGPT.exe"))),
+                ..process(1, 6)
             },
         );
         table.insert(
-            700,
+            600,
             FakeProcess {
-                parent: 500,
                 executable: Some(bundled.clone()),
+                parent: 501,
                 open_files: vec![lock(THREAD)],
-                environment: if environment {
-                    [("CODEX_THREAD_ID".into(), THREAD.into())].into()
-                } else {
-                    Default::default()
-                },
-                ..codex_process(11, &["codex", "app-server"])
+                ..codex_process(
+                    10,
+                    &["codex.exe", "app-server", "--analytics-default-enabled"],
+                )
             },
         );
         let ok = || RunOutcome::Exited {
@@ -1824,54 +1781,11 @@ mod tests {
         let routes = SystemCodexRoutes::with_runner(config, Arc::new(table), UID, runner.clone());
         assert!(routes.terminal_live(THREAD));
         assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
-        let runs = runner.runs.lock().unwrap();
+        let runs = runner.runs.lock().unwrap().clone();
         assert_eq!(runs.len(), 2);
         assert!(runs.iter().all(|run| run.0 == bundled));
         assert_eq!(runs[0].1, ["queue", "--help"]);
         assert_eq!(runs[1].1, ["queue", "--thread", THREAD, "--message=hello"]);
-        assert_eq!(
-            *runner.run_homes.lock().unwrap(),
-            vec![home.path().to_path_buf(); 2]
-        );
-    }
-
-    #[test]
-    fn an_openidea_queue_without_support_falls_back_to_the_configured_cli() {
-        use crate::relay::codex::processes::tests::{lock, process};
-        let home = tempfile::tempdir().unwrap();
-        let table = trusted_table();
-        table.insert(
-            500,
-            FakeProcess {
-                executable: Some(crate::relay::openidea::tests::app()),
-                ..process(1, 5)
-            },
-        );
-        table.insert(
-            600,
-            FakeProcess {
-                parent: 500,
-                open_files: vec![lock(THREAD)],
-                ..codex_process(10, &["codex", "app-server"])
-            },
-        );
-        let exited = |code| RunOutcome::Exited {
-            code,
-            stdout: format!("Queued message q1 for thread {THREAD}.\n"),
-            stderr: String::new(),
-        };
-        let runner = Arc::new(FakeRunner::answering([exited(2), exited(0), exited(0)]));
-        let routes = system(home.path(), runner.clone(), table);
-        assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
-        let runs = runner.runs.lock().unwrap();
-        assert_eq!(runs.len(), 3);
-        assert_eq!(runs[0].0, codex());
-        assert_eq!(runs[0].1, ["queue", "--help"]);
-        let configured = home.path().join("bin/codex");
-        assert_eq!(runs[1].0, configured);
-        assert_eq!(runs[1].1, ["queue", "--help"]);
-        assert_eq!(runs[2].0, configured);
-        assert_eq!(runs[2].1, ["queue", "--thread", THREAD, "--message=hello"]);
     }
 
     // CodexQueueBridge: an older Codex without `queue`, a slow one, a

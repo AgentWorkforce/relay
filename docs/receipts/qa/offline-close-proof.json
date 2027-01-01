@@ -1,0 +1,13 @@
+{
+  "at": "2026-12-16T10:48:25.836Z",
+  "observer_source_sha256": "08ecd33ddb292c918251f5eff1278fa8811be2e1358aa564eb9d30a7c5f1158b",
+  "actual_loopback_websocket": true,
+  "mocked_engine_binding": true,
+  "registration_request_received": true,
+  "registration_response_sent": false,
+  "observer_exit_code": 1,
+  "failure_recorded": true,
+  "native_proof": false,
+  "message_sent": false,
+  "elapsed_ms": 128
+}

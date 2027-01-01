@@ -44,6 +44,7 @@ impl NodeHost for Recovering {
                 resources: resources::Resources::default(),
                 agents: Vec::new(),
                 reclaimed: Vec::new(),
+                usage: Default::default(),
             },
         }
     }
@@ -94,6 +95,7 @@ async fn heartbeats_go_on_while_recovery_runs_and_the_inventory_follows_it() {
         harnesses: vec![codex::ID],
         repositories: Vec::new(),
         desktop_credential: false,
+        chosen_name: None,
     };
     // Already enrolled: no HTTP, only the socket.
     let enrollment = Enrollment {
@@ -104,6 +106,8 @@ async fn heartbeats_go_on_while_recovery_runs_and_the_inventory_follows_it() {
         workspace: fingerprint(&config.workspace_key),
         rotation_key: None,
         bridged: false,
+        chosen: false,
+        renamed_from: None,
     };
     save(&node_file(&config), &enrollment).unwrap();
     let (release, released) = oneshot::channel();
@@ -125,7 +129,9 @@ async fn heartbeats_go_on_while_recovery_runs_and_the_inventory_follows_it() {
     assert_eq!(events[..2], ["claim node_desktop_1 nt_live_x", "advertise"]);
     socket
         .send(Message::Text(
-            json!({"v": 1, "id": register["id"], "type": "reply", "ok": true}).to_string(),
+            json!({"v": 1, "id": register["id"], "type": "reply", "ok": true})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();
@@ -135,7 +141,9 @@ async fn heartbeats_go_on_while_recovery_runs_and_the_inventory_follows_it() {
     assert_eq!(beat["type"], "node.heartbeat");
     socket
         .send(Message::Text(
-            json!({"v": 1, "type": "deliver", "agent": "w1"}).to_string(),
+            json!({"v": 1, "type": "deliver", "agent": "w1"})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();

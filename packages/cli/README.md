@@ -2,6 +2,10 @@
 
 A thin operator console for an agent workforce: connect your agent tools with `relay init`, message and coordinate the agents in a workspace, and place workers on fleet nodes or Cloud sandboxes. Each command is a shallow wrapper over a backing package (`@agent-relay/sdk`, `@agent-relay/cloud`).
 
+`agent-relay share --help` and `agent-relay connect --help` show the locally installed Agent Relay Desktop helper commands; install or update Desktop to use them. For a private Share link, pass `-` and pipe the link through stdin so it does not appear in the command line: `printf '%s' "$LINK" | agent-relay share open -`. The older Connect helper requires its invite as a command argument; follow the installed helper's `connect join --help` instructions.
+
+For a custom Desktop installation, set `AGENT_RELAY_PROBE` to the absolute helper path. The CLI does not discover helpers through `PATH`.
+
 ## Install
 
 Requires Node.js 22 or newer.
@@ -9,6 +13,17 @@ Requires Node.js 22 or newer.
 ```bash
 npm install -g agent-relay
 ```
+
+For a first run without a global install, run `npx -y agent-relay init` from
+a new empty folder or a project you trust. Init installs an exact CLI version in
+Relay's own folder when an agent tool needs MCP. It saves an absolute Node.js
+and CLI path, never an `npx` command; run init again if Node.js moves. If your
+company registry is configured only through `npm_config_*` in your shell, put
+that setting in `~/.npmrc` for this private install. Project
+MCP files with those paths need init on each machine that uses them. Existing
+saved temporary package entries are replaced when init owns them; hand-made
+`npx`, `bunx`, `npm exec`, `pnpm dlx`, and `yarn dlx` entries are left in place
+with a warning.
 
 ## Common commands
 
@@ -65,6 +80,25 @@ that resolves wins:
 The repository pin always beats the machine-global active workspace, so
 `agent-relay workspace switch <name>` never silently re-homes a checkout that
 already pinned one.
+
+The CLI reads supported connection settings from a `.env` file in the current
+folder. If you set an address there, put its credential in the same file, for example
+`RELAY_BASE_URL` with `RELAY_WORKSPACE_KEY` or `RELAYHISTORY_URL` with
+`RELAYHISTORY_TOKEN`. An address with no credential or two possible credentials
+is ignored. An HTTP address on a local network is also ignored; project HTTP
+addresses must use localhost or a loopback IP. If another credential is
+selected, the CLI ignores the project address and writes one line to stderr
+with the reason. A credential without an address stays available only in the
+CLI process. Relay and Relayhistory each use only their own `.env` connection;
+a credential from the launching environment takes precedence within its service.
+A saved credential keeps its saved address. To choose an
+address explicitly, set it in the launching environment. Runtime options,
+executable paths and install locations must also be set in the launching
+environment. Unrelated `.env` entries, such as `POSTHOG_*` or `NODE_OPTIONS`,
+are ignored without a warning. The file command does not use `RELAYFILE_URL` or
+`RELAYFILE_TOKEN` from a project `.env`; set them in the launching environment
+instead. Workflow child processes do not inherit project `.env` connections.
+Set a workflow's connection in its launch environment or its own configuration.
 
 `workspace create`, `join`, and `switch` select a named workspace globally and
 pin it to the current project. A changed selection records the old name, so an
@@ -349,57 +383,9 @@ pinned independently until you explicitly create or select another workspace.
 
 `agent-relay cloud whoami` also prints the current organization and workspace IDs.
 
-## Cloud multiplayer rooms
+## Cloud integrations
 
-Cloud room membership is scoped to one Relay workspace. Every v1 invite creates
-a trusted full room participant: they receive their own revocable Relaycast
-human credential and may use all ordinary agent-level collaboration actions.
-The workspace key itself is never shared, so owner-key administration and Agent
-Relay Cloud organization administration remain owner-only.
-
-```bash
-# Owner: invite and manage people in this workspace.
-agent-relay cloud room invite \
-  --workspace rw_7ccfea89 \
-  --email teammate@example.com \
-  --token-file ./teammate.room-invite
-agent-relay cloud room invites --workspace rw_7ccfea89
-agent-relay cloud room members --workspace rw_7ccfea89
-
-# Share the owner-only token file over a secure channel. The invitee keeps the
-# token out of shell history and process arguments.
-# Tokens use the consumer-neutral relay_room_inv_ prefix followed by exactly
-# 43 URL-safe characters.
-read -rs ROOM_INVITATION_TOKEN
-printf '%s' "$ROOM_INVITATION_TOKEN" |
-  agent-relay cloud room accept --token-stdin
-unset ROOM_INVITATION_TOKEN
-
-# Trusted clients establish one stable session per device.
-# --json intentionally includes the participant credential; capture it in
-# memory and do not log or persist it.
-agent-relay cloud room session \
-  --workspace rw_7ccfea89 \
-  --device-id client-macbook \
-  --json
-
-# Explicitly ending or replacing the device session revokes the old scoped token.
-agent-relay cloud room revoke-session \
-  --workspace rw_7ccfea89 \
-  --device-id client-macbook
-
-# Participants use their scoped token for agent-level Relaycast operations; an
-# ambient owner workspace key is never consulted when --token is present.
-agent-relay agent presence \
-  --token at_live_... \
-  --base-url https://cast.agentrelay.com
-
-# Owner: revoke access and active room sessions.
-agent-relay cloud room remove-member <membership-id> --workspace rw_7ccfea89
-```
-
-There is no room-specific integration grant or credential service. Connect the
-workspace provider through the existing Cloud integration API, then use the
+Connect a workspace provider through the Cloud integration API, then use the
 normal Relayfile workflow for setup, mounts, reads, and writebacks:
 
 ```bash

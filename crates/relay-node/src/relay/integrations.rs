@@ -28,11 +28,16 @@ use std::collections::HashSet;
 use std::time::Duration;
 use url::Url;
 
+mod cleanup;
 mod create;
 mod event_filters;
+mod relayfile;
 mod relayfile_error;
+#[cfg(test)]
+use cleanup::needs_cleanup;
 use create::SubscriptionIntent;
 pub(crate) use event_filters::normalize_event_types;
+use relayfile::{row_id, Relayfile};
 pub(crate) use relayfile_error::retry_after_seconds;
 
 pub const PROVIDERS: [&str; 4] = ["github", "linear", "slack", "jira"];
@@ -78,128 +83,6 @@ fn relaycast(error: &relaycast::RelayError, what: &str) -> RpcError {
     mapped
 }
 
-/// relayfile-cloud for one workspace, with a delegated credential. Requests
-/// never follow a redirect, so the credential stays with its origin.
-struct Relayfile {
-    base_url: String,
-    token: Secret,
-    workspace: String,
-}
-
-impl Relayfile {
-    async fn call(
-        &self,
-        method: &'static str,
-        path: String,
-        body: Option<Value>,
-    ) -> Result<Value, RpcError> {
-        let url = format!(
-            "{}/v1/workspaces/{}{path}",
-            self.base_url,
-            segment(&self.workspace)
-        );
-        let token = self.token.clone();
-        tokio::task::spawn_blocking(move || {
-            let agent = ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout(Duration::from_secs(30))
-                .build();
-            let request = agent
-                .request(method, &url)
-                .set("Authorization", &format!("Bearer {}", token.expose()))
-                .set(
-                    "User-Agent",
-                    &format!("AgentRelayDesktop/{}", crate::VERSION),
-                );
-            let response = match body {
-                Some(body) => request.send_json(body),
-                None => request.call(),
-            };
-            match response {
-                Ok(response) => {
-                    let text = response.into_string().unwrap_or_default();
-                    if text.trim().is_empty() {
-                        Ok(Value::Null)
-                    } else {
-                        serde_json::from_str(&text)
-                            .map_err(|_| failed("Unreadable response from relayfile."))
-                    }
-                }
-                Err(ureq::Error::Status(404, _)) => Err(RpcError::new(
-                    ErrorKind::NotFound,
-                    "relayfile has no such resource.",
-                )),
-                Err(ureq::Error::Status(status, response)) => {
-                    let retry_after = response.header("Retry-After").map(str::to_owned);
-                    let body = response.into_string().unwrap_or_default();
-                    Err(relayfile_error::relayfile_status_error(
-                        status,
-                        retry_after.as_deref(),
-                        &body,
-                    ))
-                }
-                Err(_) => Err(failed("relayfile could not be reached.")),
-            }
-        })
-        .await
-        .unwrap_or_else(|_| Err(failed("relayfile could not be reached.")))
-    }
-
-    fn inner(value: &Value) -> &Value {
-        value.get("data").filter(|d| d.is_object()).unwrap_or(value)
-    }
-
-    /// Where Relaycast posts the agent's thread replies so they go back to
-    /// the provider, and the secret it signs them with.
-    async fn writeback_secret(&self, channel: &str) -> Result<(String, Secret), RpcError> {
-        let value = self
-            .call(
-                "GET",
-                format!(
-                    "/integrations/relay/writeback-secret?channel={}",
-                    segment(channel)
-                ),
-                None,
-            )
-            .await?;
-        let inner = Relayfile::inner(&value);
-        match (inner["url"].as_str(), inner["secret"].as_str()) {
-            (Some(url), Some(secret)) => Ok((url.into(), Secret::new(secret))),
-            _ => Err(failed("Unreadable writeback details from relayfile.")),
-        }
-    }
-
-    async fn subscriptions(&self) -> Result<Vec<Value>, RpcError> {
-        let value = self.call("GET", "/webhooks".into(), None).await?;
-        let rows = match &value {
-            Value::Array(rows) => Some(rows),
-            Value::Object(_) => value["subscriptions"]
-                .as_array()
-                .or(value["data"].as_array()),
-            _ => None,
-        };
-        rows.cloned()
-            .ok_or_else(|| failed("Unreadable subscription list from relayfile."))
-    }
-
-    async fn delete_subscription(&self, id: &str) -> Result<(), RpcError> {
-        match self
-            .call("DELETE", format!("/webhooks/{}", segment(id)), None)
-            .await
-        {
-            Err(error) if error.data.kind == ErrorKind::NotFound => Ok(()),
-            other => other.map(drop),
-        }
-    }
-}
-
-fn row_id(row: &Value) -> Option<String> {
-    row["id"]
-        .as_str()
-        .or(row["subscriptionId"].as_str())
-        .map(str::to_string)
-}
-
 /// Refuses a subscription the agent cannot take now.
 fn can_subscribe(registration: &Registration, provider: &str, glob: &str) -> Result<(), RpcError> {
     let existing = registration.integrations.as_deref().unwrap_or_default();
@@ -224,6 +107,25 @@ fn can_subscribe(registration: &Registration, provider: &str, glob: &str) -> Res
         ));
     }
     Ok(())
+}
+
+fn matches_pull_glob(path: &[&str], entry: &Integration) -> bool {
+    let Some(raw) = entry.path_glob.as_deref() else {
+        return false;
+    };
+    let glob: Vec<&str> = raw.split('/').filter(|p| !p.is_empty()).collect();
+    glob.len() == 7
+        && glob[0] == "github"
+        && glob[1] == "repos"
+        && glob[2] == path[2]
+        && glob[3] == path[3]
+        && glob[4] == "pulls"
+        && glob[5].chars().all(|c| c.is_ascii_digit())
+        && glob[6] == "**"
+        && (path[5] == glob[5]
+            || path[5]
+                .strip_prefix(glob[5])
+                .is_some_and(|suffix| suffix.starts_with("__")))
 }
 
 /// A ready GitHub pull-request subscription ended by this event. GitHub uses
@@ -258,25 +160,7 @@ pub(crate) fn terminal_integration(
         .flatten()
         .filter(|entry| entry.provider == "github" && entry.ready == Some(true))
         .find_map(|entry| {
-            let glob: Vec<&str> = entry
-                .path_glob
-                .as_deref()?
-                .split('/')
-                .filter(|p| !p.is_empty())
-                .collect();
-            let same_pull = glob.len() == 7
-                && glob[0] == "github"
-                && glob[1] == "repos"
-                && glob[2] == path[2]
-                && glob[3] == path[3]
-                && glob[4] == "pulls"
-                && glob[5].chars().all(|c| c.is_ascii_digit())
-                && glob[6] == "**"
-                && (path[5] == glob[5]
-                    || path[5]
-                        .strip_prefix(glob[5])
-                        .is_some_and(|suffix| suffix.starts_with("__")));
-            same_pull.then(|| {
+            matches_pull_glob(&path, entry).then(|| {
                 (
                     entry.id.clone(),
                     entry.provider.clone(),
@@ -286,54 +170,7 @@ pub(crate) fn terminal_integration(
         })
 }
 
-fn needs_cleanup(entry: &Integration) -> bool {
-    entry.ready != Some(true) || entry.terminal == Some(true)
-}
-
 impl Core {
-    /// Retries recovery records left by interrupted or failed setup/cleanup.
-    /// This makes cleanup self-healing; a different unfinished resource never
-    /// prevents a new subscription while this retry waits for a cloud service.
-    pub(crate) async fn retry_unfinished_integrations(&self) {
-        let pending: Vec<(String, String, String)> = self.store.read(|store| {
-            store
-                .registrations
-                .iter()
-                .flat_map(|registration| {
-                    registration
-                        .integrations
-                        .iter()
-                        .flatten()
-                        .filter_map(|entry| {
-                            needs_cleanup(entry).then(|| {
-                                (
-                                    registration.name.clone(),
-                                    entry.provider.clone(),
-                                    entry.resource.clone(),
-                                )
-                            })
-                        })
-                })
-                .collect()
-        });
-        for (name, provider, resource) in pending {
-            if let Err(error) = self
-                .unsubscribe_integration(&name, &provider, &resource)
-                .await
-            {
-                if error.data.kind != ErrorKind::Busy {
-                    self.hub.activity(
-                        crate::relay::state::Level::Warning,
-                        format!(
-                            "Will retry cleanup of @{name}'s {provider} subscription: {}",
-                            error.message
-                        ),
-                    );
-                }
-            }
-        }
-    }
-
     /// The relayfile workspace an agent's integrations live in. Agent
     /// Relay's unified registry gives a workspace one id across Relaycast
     /// and relayfile, so it is the agent's Relaycast workspace.
@@ -601,202 +438,6 @@ impl Core {
         )
         .await
     }
-
-    /// Undoes every step of a subscription (or of an unfinished one),
-    /// including steps whose answer was lost. On failure the recovery
-    /// record is kept, so cleaning up again continues where this stopped.
-    pub async fn unsubscribe_integration(
-        &self,
-        name: &str,
-        provider: &str,
-        resource: &str,
-    ) -> Result<IntegrationChange, RpcError> {
-        let resource = resource.trim();
-        let (registration, _) = self.integration_target(name)?;
-        let lock = self.target_locks.get(&registration.target.key());
-        let (Ok(_changing), Ok(_integrating)) = (lock.try_lock(), self.integration_lock.try_lock())
-        else {
-            return Err(RpcError::new(
-                ErrorKind::Busy,
-                "Another integration or agent change is running.",
-            ));
-        };
-        // Read again under the lock: a change that finished meanwhile is
-        // what this undoes.
-        let held = registration;
-        let (registration, _) = self.integration_target(name)?;
-        if registration.target != held.target {
-            return Err(RpcError::new(
-                ErrorKind::Busy,
-                format!("@{name} changed meanwhile. Try again."),
-            ));
-        }
-        // Boxed: the cleanup's state lives on the heap, so every caller up to
-        // the outbound router (one future per request) stays small.
-        Box::pin(self.unsubscribe_integration_held(name, provider, resource, false)).await
-    }
-
-    /// [`Core::unsubscribe_integration`] for a caller that already holds the
-    /// agent's target lock and the integration lock (agent removal).
-    ///
-    /// `agent_leaving`: the agent itself is deleted from Relaycast next,
-    /// which ends its channel memberships, so its integration channel is
-    /// not left with the agent's own token. That token may already be
-    /// revoked while the workspace key still works; leaving with it would
-    /// fail on every pass and the agent could never be removed.
-    pub(crate) async fn unsubscribe_integration_held(
-        &self,
-        name: &str,
-        provider: &str,
-        resource: &str,
-        agent_leaving: bool,
-    ) -> Result<IntegrationChange, RpcError> {
-        let resource = resource.trim();
-        let (registration, key) = self.integration_target(name)?;
-        // The same subscription may be named another way than it was made:
-        // `owner/repo#123` and that pull request's address are one resource.
-        let glob = relayfile_glob(provider, resource);
-        let Some(entry) = registration
-            .integrations
-            .iter()
-            .flatten()
-            .find(|i| {
-                i.provider == provider
-                    && (i.resource == resource
-                        || i.path_glob.as_deref() == Some(resource)
-                        || (glob.is_some() && i.path_glob == glob))
-            })
-            .cloned()
-        else {
-            return Ok(IntegrationChange {
-                subscribed: false,
-                event_types: Vec::new(),
-                provider: provider.into(),
-                resource: resource.into(),
-                path_glob: None,
-                already_unsubscribed: true,
-            });
-        };
-        let files = self.relayfile(&entry.workspace_id).await?;
-        let base = &registration.base_url;
-        let agent_id = &registration.agent_id;
-        let mut pending = entry.clone();
-        pending.ready = Some(false);
-        self.save_integration(agent_id, &pending)?;
-        let channel_name = registration
-            .integration_channel_name
-            .clone()
-            .unwrap_or_else(|| format!("agent-events-{agent_id}"));
-        // Lists recover creates whose answer or local save was lost.
-        let cloud_rows = files.subscriptions().await?;
-        let http = sdk_gaps::http(base, &key)
-            .map_err(|e| relaycast(&e, "Cleanup could not reach Agent Relay."))?;
-        let hooks = sdk_gaps::list_webhooks(&http)
-            .await
-            .map_err(|e| relaycast(&e, "Cleanup could not read the workspace's webhooks."))?;
-        let outbound = client::list_subscriptions(base, &key)
-            .await
-            .map_err(|e| relaycast(&e, "Cleanup could not read the workspace's subscriptions."))?;
-        let mut cloud_ids: HashSet<String> = cloud_rows
-            .iter()
-            .filter(|row| {
-                entry.inbound_url.is_some() && row["url"].as_str() == entry.inbound_url.as_deref()
-            })
-            .filter_map(row_id)
-            .collect();
-        cloud_ids.extend(entry.cloud_subscription_id.clone());
-        for id in &cloud_ids {
-            files.delete_subscription(id).await?;
-        }
-        let mut outbound_ids: HashSet<String> = outbound
-            .iter()
-            .filter(|s| {
-                entry.writeback_url.is_some()
-                    && Some(s.url.as_str()) == entry.writeback_url.as_deref()
-            })
-            .map(|s| s.id.clone())
-            .collect();
-        outbound_ids.extend(entry.subscription_id.clone());
-        for id in &outbound_ids {
-            client::delete_subscription(base, &key, id)
-                .await
-                .map_err(|e| relaycast(&e, "Could not remove the reply subscription."))?;
-        }
-        // Subscriptions made by earlier versions also created a Relaycast
-        // webhook per subscription.
-        let mut hook_ids: HashSet<String> = hooks
-            .iter()
-            .filter(|hook| hook.name == entry.webhook_name())
-            .map(|hook| hook.id.clone())
-            .collect();
-        hook_ids.extend(entry.webhook_id.clone());
-        for id in &hook_ids {
-            client::delete_webhook(base, &key, id)
-                .await
-                .map_err(|e| relaycast(&e, "Could not remove the integration webhook."))?;
-        }
-        let mut current = self
-            .store
-            .read(|s| {
-                s.registrations
-                    .iter()
-                    .find(|r| &r.agent_id == agent_id)
-                    .cloned()
-            })
-            .ok_or_else(|| RpcError::new(ErrorKind::NotFound, "The agent no longer exists."))?;
-        if let Some(list) = current.integrations.as_mut() {
-            list.retain(|i| i.id != entry.id);
-        }
-        // The shared channel stays while anything else still posts into it.
-        let others_use_channel =
-            current
-                .integration_channel_id
-                .as_ref()
-                .is_some_and(|channel_id| {
-                    let marker = format!("/inbound/{}/{channel_id}", entry.workspace_id);
-                    cloud_rows.iter().any(|row| {
-                        let (Some(url), Some(id)) = (row["url"].as_str(), row_id(row)) else {
-                            return false;
-                        };
-                        Some(url) != entry.inbound_url.as_deref()
-                            && !cloud_ids.contains(&id)
-                            && url.contains(&marker)
-                    })
-                });
-        if !current.has_integrations() && !others_use_channel && !agent_leaving {
-            let token = self
-                .store
-                .read(|s| s.tokens.get(name).cloned())
-                .ok_or_else(|| {
-                    RpcError::new(
-                        ErrorKind::Refused,
-                        "The agent's token is missing; could not leave its integration channel.",
-                    )
-                })?;
-            client::leave_channel(base, &token, &channel_name)
-                .await
-                .map_err(|e| relaycast(&e, "Could not leave the integration channel."))?;
-            // Keep the reserved channel identity as a routing tombstone: queue
-            // reads already in flight (and later leftover pages) must still
-            // take integration admission rather than ordinary post batching.
-            // A new subscription always calls subscription_channel again to
-            // verify/rejoin membership before marking its filter ready.
-            current.integration_channel_name = Some(channel_name);
-            current.integrations = None;
-        }
-        self.store
-            .update(|store| store.update(current))
-            .map_err(|e| RpcError::store(&e))?;
-        self.hub.invalidated(Listing::Agents);
-        Ok(IntegrationChange {
-            subscribed: false,
-            event_types: entry.effective_event_types().to_vec(),
-            provider: provider.into(),
-            resource: resource.into(),
-            path_glob: None,
-            already_unsubscribed: false,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -897,5 +538,83 @@ mod tests {
         assert!(needs_cleanup(
             &registration.integrations.as_ref().unwrap()[0]
         ));
+    }
+
+    /// Answers one request with `reply`.
+    fn answer_once(reply: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        (base, server)
+    }
+
+    fn relayfile(base_url: String) -> Relayfile {
+        Relayfile {
+            base_url,
+            token: Secret::new("synthetic-token"),
+            workspace: "ws_1".into(),
+        }
+    }
+
+    /// An Access login redirect or block page stops a subscription delete
+    /// with a retryable error naming Access, so cleanup keeps it.
+    #[tokio::test]
+    async fn an_access_block_keeps_the_relayfile_subscription_for_retry() {
+        let page = include_str!("../../tests/fixtures/cloudflare-access/403-head.html");
+        for reply in [
+            "HTTP/1.1 302 Found\r\nLocation: /cdn-cgi/access/login/site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            ),
+            // The page's start, then the connection closes before its
+            // declared length: the block is still recognized.
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len() + 4096
+            ),
+        ] {
+            let (base, server) = answer_once(reply);
+            let error = relayfile(base).delete_subscription("sub_1").await.unwrap_err();
+            server.join().unwrap();
+            assert_eq!(error.data.kind, ErrorKind::CloudFailed);
+            assert!(error.data.retryable);
+            assert!(
+                error.message.starts_with("blocked by Cloudflare Access"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    /// A redirect that is not Access's is read as an answer, as before.
+    #[tokio::test]
+    async fn another_redirect_is_read_as_an_answer_as_before() {
+        let (base, server) = answer_once(
+            "HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example.test/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        );
+        let result = relayfile(base)
+            .call("DELETE", "/webhooks/sub_1".into(), None)
+            .await;
+        server.join().unwrap();
+        assert_eq!(result.unwrap(), Value::Null);
     }
 }

@@ -10,8 +10,10 @@ use crate::relay::inject::InjectOutcome;
 use crate::relay::spawn::drive::direct_from;
 use crate::relay::store::{Registration, SessionKind};
 
+mod deliver;
 pub(crate) mod journal;
 mod refusal;
+use deliver::delivery_outcome;
 pub(crate) use journal::Binding;
 pub use journal::Runtime;
 pub(crate) use refusal::Refusal;
@@ -115,6 +117,57 @@ impl Core {
             self.mobile_handoff_changed(registration);
         }
         Ok(())
+    }
+
+    /// Resolve an existing receipt without extending its lease or ringing the plugin.
+    pub(crate) fn observe_mobile_delivery(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        revoke: bool,
+    ) -> Option<InjectOutcome> {
+        if registration.target.kind != SessionKind::ClaudeTerminal
+            || !self
+                .config
+                .app_data_dir
+                .join("mobile-claude-handoff/queue.json")
+                .exists()
+        {
+            return None;
+        }
+        let binding = self.mobile_handoff_registration(registration);
+        let key = binding.as_ref().map(scope);
+        let result = journal::edit(&self.config.app_data_dir, |queue| {
+            let mut changed = false;
+            let outcome = key
+                .as_deref()
+                .and_then(|key| {
+                    let before = (queue.status(key), queue.notice(key));
+                    let outcome = queue.observe_previous(
+                        key,
+                        &delivery.id,
+                        revoke,
+                        crate::relay::state::now_ms(),
+                    );
+                    changed = before != (queue.status(key), queue.notice(key));
+                    outcome
+                })
+                .or_else(|| {
+                    queue
+                        .contains_delivery(&delivery.id)
+                        .then_some(journal::Outcome::InDoubt)
+                });
+            Ok((outcome, changed))
+        });
+        match result {
+            Ok((outcome, changed)) => {
+                if changed {
+                    self.mobile_handoff_changed(registration);
+                }
+                outcome.map(delivery_outcome)
+            }
+            Err(reason) => Some(InjectOutcome::Retry(reason)),
+        }
     }
 
     /// A previously leased native message never falls back to a peer inbox,
@@ -409,85 +462,8 @@ impl Core {
             .await
             .is_some_and(|binding| direct_from(delivery, Some(&binding.owner)))
     }
-
-    /// Queues `text` for the session's plugin to submit as a user turn.
-    /// With `owner_only`, `delivery` must be the verified owner's own
-    /// direct message; otherwise it is a teammate's, delivered under the
-    /// owner's binding so that any tool approval the turn raises still goes
-    /// to the owner, never to the sender.
-    pub(crate) async fn deliver_mobile_turn(
-        &self,
-        registration: &Registration,
-        delivery: &Delivery,
-        text: &str,
-        owner_only: bool,
-    ) -> InjectOutcome {
-        let Some(binding) = self
-            .mobile_handoff_binding(registration)
-            .await
-            .filter(|binding| !owner_only || direct_from(delivery, Some(&binding.owner)))
-        else {
-            return InjectOutcome::Refused(
-                "The signed-in machine owner could not be verified.".into(),
-            );
-        };
-        let result = journal::edit(&self.config.app_data_dir, |queue| {
-            let key = binding.scope.clone();
-            let before = (queue.status(&key), queue.notice(&key));
-            queue.prune(|id| self.store.read(|store| store.was_handled(id)));
-            let now = crate::relay::state::now_ms();
-            let new = !queue.contains_delivery(&delivery.id);
-            let outcome = queue.enqueue_from(binding, &delivery.id, text, !owner_only, now)?;
-            let changed = before != (queue.status(&key), queue.notice(&key));
-            Ok((outcome, changed, new))
-        });
-        if result.as_ref().is_ok_and(|(_, changed, _)| *changed) {
-            self.mobile_handoff_changed(registration);
-        }
-        if result
-            .as_ref()
-            .is_ok_and(|(outcome, _, new)| *new && matches!(outcome, journal::Outcome::Waiting))
-        {
-            self.mobile_claude_plugins.ring(&registration.target);
-        }
-        let result = result.map(|(outcome, _, _)| outcome);
-        result
-            .map(delivery_outcome)
-            .unwrap_or_else(InjectOutcome::Retry)
-    }
 }
 
-impl Core {
-    /// `deliver_mobile_turn` for the verified owner's own direct message.
-    #[cfg(test)]
-    pub(crate) async fn deliver_mobile_owner(
-        &self,
-        registration: &Registration,
-        delivery: &Delivery,
-        text: &str,
-    ) -> InjectOutcome {
-        self.deliver_mobile_turn(registration, delivery, text, true)
-            .await
-    }
-}
-
-fn delivery_outcome(outcome: journal::Outcome) -> InjectOutcome {
-    match outcome {
-            journal::Outcome::Started => InjectOutcome::Delivered,
-            journal::Outcome::Waiting => {
-                InjectOutcome::Waiting("Waiting for Claude's mobile control mod.".into())
-            }
-            journal::Outcome::Unavailable => InjectOutcome::Refused("Restart or reload Claude to enable mobile control, then send the message again. This message was not submitted.".into()),
-            journal::Outcome::Failed => InjectOutcome::Refused(
-                "Claude could not start the mobile message. The message was not submitted.".into(),
-            ),
-            journal::Outcome::Refused(reason) => InjectOutcome::Refused(reason.notice().into()),
-            journal::Outcome::InDoubt => InjectOutcome::InDoubt(
-                "Claude's native submission was not confirmed; the message will not be sent again."
-                    .into(),
-            ),
-    }
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests;

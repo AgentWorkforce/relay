@@ -8,8 +8,17 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+
+mod proxy;
+#[cfg(test)]
+use proxy::describe_proxy_exit;
+pub(crate) use proxy::stderr_tail;
+pub use proxy::ChannelReader;
+#[cfg(test)]
+use proxy::{tail_redacted_by, PROXY_STDERR_KEPT, REASON_TAIL_CHARS};
+use proxy::{ChildProxy, StderrTail};
 
 /// How one command run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +30,8 @@ pub enum RunOutcome {
     },
     /// It did not finish in time and was stopped; what it did is unknown.
     TimedOut,
+    /// The command started, but writing the complete input could not be confirmed.
+    InputIncomplete,
     /// It could not be started.
     NotStarted(String),
 }
@@ -33,6 +44,14 @@ pub trait ProxyStream: Send {
     /// The next bytes, empty at end of stream; a `TimedOut` error once
     /// `deadline` passes with nothing read.
     fn read(&mut self, deadline: Instant) -> io::Result<Vec<u8>>;
+    /// Why the proxy ended its output, once it has: its exit status and
+    /// the end of what it wrote to stderr (for example that no app-server
+    /// control socket exists). `None` when this stream cannot say. It waits
+    /// for the proxy to exit no later than `deadline`, though at least
+    /// `PROXY_EXIT_GRACE`, so a proxy still exiting can read "still running".
+    fn closed_reason(&mut self, _deadline: Instant) -> Option<String> {
+        None
+    }
 }
 
 pub trait CodexRunner: Send + Sync {
@@ -63,6 +82,45 @@ pub trait CodexRunner: Send + Sync {
         _sqlite_home: &Path,
     ) -> io::Result<Box<dyn ProxyStream>> {
         self.proxy(executable)
+    }
+    /// [`Self::run_in_home`] for a spawn that chose its Codex login
+    /// (`spawn::account`): what it starts never inherits a variable that
+    /// would sign Codex in without that home's own login
+    /// ([`LOGIN_OVERRIDES`]). Fakes inherit `run_in_home`.
+    fn run_in_account(
+        &self,
+        executable: &Path,
+        arguments: &[String],
+        timeout: Duration,
+        home: &Path,
+        sqlite_home: &Path,
+    ) -> RunOutcome {
+        self.run_in_home(executable, arguments, timeout, home, sqlite_home)
+    }
+    /// [`Self::proxy_in_home`] without [`LOGIN_OVERRIDES`], as
+    /// [`Self::run_in_account`].
+    fn proxy_in_account(
+        &self,
+        executable: &Path,
+        home: &Path,
+        sqlite_home: &Path,
+    ) -> io::Result<Box<dyn ProxyStream>> {
+        self.proxy_in_home(executable, home, sqlite_home)
+    }
+}
+
+/// What signs Codex in without its home's `auth.json`: an API key or
+/// access token in the environment (the Codex CLI reads each of these).
+pub const LOGIN_OVERRIDES: &[&str] = &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
+
+fn without_login_overrides(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if LOGIN_OVERRIDES
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+        {
+            command.env_remove(name);
+        }
     }
 }
 
@@ -131,6 +189,57 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Option<i32> {
             _ => return None,
         }
     }
+}
+
+/// The exit code of `child` once it exits, by `deadline` (`-1` when a
+/// signal ended it). On Unix it is left unreaped: the zombie keeps its
+/// process group id from naming another group until `stop` signals it.
+#[cfg(unix)]
+fn exited_by(child: &mut Child, deadline: Instant) -> Option<i32> {
+    /// `si_code` of a child that exited (rather than was killed).
+    const CLD_EXITED: libc::c_int = 1;
+    let pid = child.id() as libc::id_t;
+    loop {
+        // SAFETY: an all-zero siginfo_t is valid; `waitid` fills it in.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waiting, without reaping, on a child this core started.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            // Already reaped, or not waitable: ask the child itself.
+            return child
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(|s| s.code().unwrap_or(-1));
+        }
+        // SAFETY: `waitid` filled a SIGCHLD siginfo_t (or left it zeroed).
+        let (exited, code, status) = unsafe { (info.si_pid(), info.si_code, info.si_status()) };
+        if exited != 0 {
+            return Some(if code == CLD_EXITED { status } else { -1 });
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The exit code of `child` once it exits, by `deadline`. Windows stops
+/// a job object, not a reusable group id, so reaping here is safe.
+#[cfg(not(unix))]
+fn exited_by(child: &mut Child, deadline: Instant) -> Option<i32> {
+    wait_until(child, deadline)
 }
 
 /// Stops the process group and waits until its leader is really gone, so
@@ -227,7 +336,7 @@ fn write_input(input: &mut ProxyInput, bytes: &[u8], deadline: Instant) -> io::R
 
 impl CodexRunner for SystemRunner {
     fn run(&self, executable: &Path, arguments: &[String], timeout: Duration) -> RunOutcome {
-        self.run_command(command(executable, arguments), timeout)
+        self.run_command(command(executable, arguments), timeout, None)
     }
 
     fn run_in_home(
@@ -245,7 +354,7 @@ impl CodexRunner for SystemRunner {
         // The daemon this may start outlives the core (on Linux, a
         // systemd-run scope does the same).
         crate::platform::process::leave_job(&mut command);
-        self.run_command(command, timeout)
+        self.run_command(command, timeout, None)
     }
 
     fn proxy(&self, executable: &Path) -> io::Result<Box<dyn ProxyStream>> {
@@ -264,6 +373,37 @@ impl CodexRunner for SystemRunner {
             .env("CODEX_SQLITE_HOME", sqlite_home);
         self.proxy_command(command)
     }
+
+    fn run_in_account(
+        &self,
+        executable: &Path,
+        arguments: &[String],
+        timeout: Duration,
+        home: &Path,
+        sqlite_home: &Path,
+    ) -> RunOutcome {
+        let mut command = command(executable, arguments);
+        command
+            .env("CODEX_HOME", home)
+            .env("CODEX_SQLITE_HOME", sqlite_home);
+        without_login_overrides(&mut command);
+        crate::platform::process::leave_job(&mut command);
+        self.run_command(command, timeout, None)
+    }
+
+    fn proxy_in_account(
+        &self,
+        executable: &Path,
+        home: &Path,
+        sqlite_home: &Path,
+    ) -> io::Result<Box<dyn ProxyStream>> {
+        let mut command = command(executable, &["app-server".into(), "proxy".into()]);
+        command
+            .env("CODEX_HOME", home)
+            .env("CODEX_SQLITE_HOME", sqlite_home);
+        without_login_overrides(&mut command);
+        self.proxy_command(command)
+    }
 }
 
 impl SystemRunner {
@@ -277,10 +417,29 @@ impl SystemRunner {
     ) -> RunOutcome {
         let mut command = command(executable, arguments);
         command.envs(env.iter().map(|(key, value)| (*key, value)));
-        self.run_command(command, timeout)
+        self.run_command(command, timeout, None)
     }
 
-    fn run_command(&self, mut command: Command, timeout: Duration) -> RunOutcome {
+    pub(super) fn run_t3_thread(
+        &self,
+        executable: &Path,
+        arguments: &[String],
+        timeout: Duration,
+        input: &str,
+    ) -> RunOutcome {
+        let mut command = command(executable, arguments);
+        command
+            .env("ELECTRON_RUN_AS_NODE", "1")
+            .stdin(Stdio::piped());
+        self.run_command(command, timeout, Some(input))
+    }
+
+    fn run_command(
+        &self,
+        mut command: Command,
+        timeout: Duration,
+        input: Option<&str>,
+    ) -> RunOutcome {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -296,12 +455,30 @@ impl SystemRunner {
             Err(error) => return RunOutcome::NotStarted(error.to_string()),
         };
         let group = Group::of(&child);
+        let input_written = input.map(|input| {
+            let (sender, receiver) = mpsc::channel();
+            if let Some(mut stdin) = child.stdin.take() {
+                let input = input.as_bytes().to_owned();
+                std::thread::spawn(move || {
+                    let written = stdin.write_all(&input).is_ok();
+                    drop(stdin);
+                    let _ = sender.send(written);
+                });
+            }
+            receiver
+        });
         let stdout = collect(child.stdout.take());
         let stderr = collect(child.stderr.take());
         let Some(code) = wait_until(&mut child, Instant::now() + timeout) else {
             stop(&mut child, &group);
             return RunOutcome::TimedOut;
         };
+        if input_written
+            .is_some_and(|result| result.recv_timeout(Duration::from_secs(2)) != Ok(true))
+        {
+            group.kill();
+            return RunOutcome::InputIncomplete;
+        }
         RunOutcome::Exited {
             code,
             stdout: output(&stdout, &group),
@@ -310,10 +487,12 @@ impl SystemRunner {
     }
 
     fn proxy_command(&self, mut command: Command) -> io::Result<Box<dyn ProxyStream>> {
+        // Its stderr is kept (its end only) so a proxy that exits says why:
+        // no control socket, no daemon, a Codex that cannot run.
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
         let group = Group::of(&child);
         let input = child.stdin.take().map(proxy_input);
@@ -321,79 +500,15 @@ impl SystemRunner {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("no proxy output"))?;
+        let stderr = child.stderr.take().map(StderrTail::new);
         Ok(Box::new(ChildProxy {
             child,
             group,
             input,
             output: ChannelReader::new(output),
+            stderr,
+            reason: None,
         }))
-    }
-}
-
-/// A reader with deadlines: a thread reads the source and hands chunks
-/// over a channel, so a partial frame can never block the caller.
-pub struct ChannelReader {
-    chunks: Receiver<Vec<u8>>,
-}
-
-impl ChannelReader {
-    pub fn new(mut source: impl Read + Send + 'static) -> ChannelReader {
-        let (sender, chunks) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut chunk = vec![0u8; 65_536];
-            loop {
-                match source.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        if sender.send(chunk[..count].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        });
-        ChannelReader { chunks }
-    }
-
-    pub fn read(&mut self, deadline: Instant) -> io::Result<Vec<u8>> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match self.chunks.recv_timeout(remaining) {
-            Ok(chunk) => Ok(chunk),
-            Err(RecvTimeoutError::Timeout) => {
-                Err(io::Error::new(ErrorKind::TimedOut, "no answer in time"))
-            }
-            Err(RecvTimeoutError::Disconnected) => Ok(Vec::new()),
-        }
-    }
-}
-
-struct ChildProxy {
-    child: Child,
-    group: Group,
-    input: Option<ProxyInput>,
-    output: ChannelReader,
-}
-
-impl ProxyStream for ChildProxy {
-    fn write_all(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
-        let input = self
-            .input
-            .as_mut()
-            .ok_or_else(|| io::Error::new(ErrorKind::BrokenPipe, "proxy input closed"))?;
-        write_input(input, bytes, deadline)
-    }
-
-    fn read(&mut self, deadline: Instant) -> io::Result<Vec<u8>> {
-        self.output.read(deadline)
-    }
-}
-
-impl Drop for ChildProxy {
-    fn drop(&mut self) {
-        self.input = None;
-        stop(&mut self.child, &self.group);
     }
 }
 
@@ -416,6 +531,10 @@ pub(crate) mod tests {
         pub proxy_homes: Mutex<Vec<PathBuf>>,
         pub proxy_sqlite_homes: Mutex<Vec<PathBuf>>,
         pub streams: Mutex<VecDeque<Box<dyn ProxyStream>>>,
+        /// The homes of runs and proxies started for a chosen login
+        /// (`run_in_account`, `proxy_in_account`), which drop the login
+        /// overrides.
+        pub account_homes: Mutex<Vec<PathBuf>>,
     }
 
     impl FakeRunner {
@@ -478,6 +597,182 @@ pub(crate) mod tests {
                 .push(sqlite_home.to_path_buf());
             self.proxy(executable)
         }
+
+        fn run_in_account(
+            &self,
+            executable: &Path,
+            arguments: &[String],
+            timeout: Duration,
+            home: &Path,
+            sqlite_home: &Path,
+        ) -> RunOutcome {
+            self.account_homes.lock().unwrap().push(home.to_path_buf());
+            self.run_in_home(executable, arguments, timeout, home, sqlite_home)
+        }
+
+        fn proxy_in_account(
+            &self,
+            executable: &Path,
+            home: &Path,
+            sqlite_home: &Path,
+        ) -> io::Result<Box<dyn ProxyStream>> {
+            self.account_homes.lock().unwrap().push(home.to_path_buf());
+            self.proxy_in_home(executable, home, sqlite_home)
+        }
+    }
+
+    /// linuyc (#2567): with no app-server daemon, `codex app-server proxy`
+    /// prints why on stderr and exits 1. The closed proxy carries that.
+    #[cfg(unix)]
+    #[test]
+    fn a_proxy_that_exits_says_why_with_its_status_and_stderr() {
+        let mut command = command(
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                "printf 'Error: failed to connect to socket at /h/.codex/app-server-control/app-server-control.sock\\n\\nCaused by:\\n    No such file or directory (os error 2)\\n' >&2; exit 1".into(),
+            ],
+        );
+        command.stdin(Stdio::null());
+        let mut stream = SystemRunner.proxy_command(command).unwrap();
+        let error = crate::relay::codex::app_server::try_loaded_threads(
+            stream.as_mut(),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.starts_with("Codex app-server closed the proxy (proxy exit status 1; stderr: Error: failed to connect to socket at"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("Caused by: No such file or directory (os error 2))"),
+            "{message}"
+        );
+        // Asked again, the same answer at once.
+        assert_eq!(
+            stream.closed_reason(Instant::now()).as_deref(),
+            Some(
+                message
+                    .strip_prefix("Codex app-server closed the proxy (proxy ")
+                    .unwrap()
+                    .strip_suffix(')')
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn a_proxy_exit_is_one_short_redacted_line() {
+        assert_eq!(
+            describe_proxy_exit(Some(1), ""),
+            "exit status 1; stderr empty"
+        );
+        assert_eq!(
+            describe_proxy_exit(None, "\u{1b}[31mERROR\u{1b}[0m  no\n daemon\n"),
+            "still running; stderr: ERROR no daemon"
+        );
+        let long = format!("{}THE END", "x ".repeat(1000));
+        let tail = stderr_tail(&long);
+        assert!(tail.ends_with("THE END"));
+        assert_eq!(tail.chars().count(), REASON_TAIL_CHARS);
+        assert!(
+            !stderr_tail("Authorization: Bearer sk-live-abcdefghijklmnop")
+                .contains("sk-live-abcdefghijklmnop")
+        );
+    }
+
+    // Greptile and CodeRabbit on #2569: once older bytes are dropped, the
+    // cut first line is left out, so a credential whose start was dropped
+    // cannot reach the reason.
+    #[test]
+    fn a_cut_stderr_tail_leaves_out_its_partial_first_line() {
+        let mut stderr = b"password=0123456789abcdef0123456789abcdef\n".to_vec();
+        stderr.extend(std::iter::repeat_n(b' ', PROXY_STDERR_KEPT - 32));
+        stderr.extend(b"\nError: no control socket\n");
+        let mut tail = StderrTail::new(io::Cursor::new(stderr));
+        let text = tail.text(Instant::now() + Duration::from_secs(5));
+        assert!(!text.contains("abcdef"), "{text:?}");
+        assert_eq!(stderr_tail(&text), "Error: no control socket");
+        // One not cut keeps its first line.
+        let mut whole = StderrTail::new(io::Cursor::new(b"first\nsecond\n".to_vec()));
+        assert_eq!(
+            whole.text(Instant::now() + Duration::from_secs(5)),
+            "first\nsecond\n"
+        );
+    }
+
+    // CodeRabbit on #2569: a credential from the environment matches only
+    // as written, so it is redacted before whitespace collapses.
+    #[test]
+    fn a_stderr_tail_is_redacted_before_its_whitespace_collapses() {
+        let exact = |text: &str| text.replace("violet  meadow\nfield", "[redacted]");
+        assert_eq!(
+            tail_redacted_by("ERROR: violet  meadow\nfield rejected", exact),
+            "ERROR: [redacted] rejected"
+        );
+    }
+
+    // CodeRabbit on #2569: a proxy that closed its output but has not
+    // exited is waited for no later than the caller's deadline (plus a
+    // short grace), not a fresh second.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_proxy_reason_keeps_to_its_deadline() {
+        let mut command = command(
+            Path::new("/bin/sh"),
+            &["-c".into(), "exec 1>&- 2>&-; sleep 5".into()],
+        );
+        command.stdin(Stdio::null());
+        let mut stream = SystemRunner.proxy_command(command).unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            stream.closed_reason(start).as_deref(),
+            Some("still running; stderr empty")
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(700),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    // CodeRabbit on #2569: the reason does not reap the proxy, so its
+    // process group id stays reserved until the proxy is stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_proxy_reason_leaves_the_proxy_unreaped() {
+        let mut command = command(Path::new("/bin/sh"), &["-c".into(), "exit 3".into()]);
+        command.stdin(Stdio::null());
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let group = Group::of(&child);
+        let output = ChannelReader::new(child.stdout.take().unwrap());
+        let stderr = child.stderr.take().map(StderrTail::new);
+        let pid = child.id() as i32;
+        let mut proxy = ChildProxy {
+            child,
+            group,
+            input: None,
+            output,
+            stderr,
+            reason: None,
+        };
+        assert_eq!(
+            proxy
+                .closed_reason(Instant::now() + Duration::from_secs(5))
+                .as_deref(),
+            Some("exit status 3; stderr empty")
+        );
+        // SAFETY: signal 0 only asks whether the process still exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "the zombie was reaped");
+        drop(proxy);
+        // SAFETY: as above.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "stop reaps it");
     }
 
     #[cfg(unix)]
@@ -524,6 +819,69 @@ pub(crate) mod tests {
             matches!(outcome, RunOutcome::Exited { code: 3, .. }),
             "{outcome:?}"
         );
+    }
+
+    const ECHO_CHILD: &str = "relay::codex::runner::tests::t3_runner_echo_child";
+    // A nonmatching skip filter is accepted by libtest and marks only the
+    // parent-spawned fixture. Ordinary exact/nocapture runs must not read stdin.
+    const ECHO_CHILD_MARKER: &str = "--skip=relay-t3-echo-child-only";
+    const ECHO_START: &str = "\0relay-t3-echo-start\0";
+    const ECHO_END: &str = "\0relay-t3-echo-end\0";
+
+    #[test]
+    fn t3_runner_echo_child() {
+        let args: Vec<_> = std::env::args().collect();
+        if !["--exact", "--nocapture", ECHO_CHILD, ECHO_CHILD_MARKER]
+            .iter()
+            .all(|required| args.iter().any(|arg| arg == required))
+        {
+            return;
+        }
+        // A native fixture, not a shell/PowerShell startup measurement.
+        // Framing separates exact echoed bytes from libtest's own output.
+        let mut input = Vec::new();
+        io::stdin().read_to_end(&mut input).unwrap();
+        let mut output = io::stdout().lock();
+        output.write_all(ECHO_START.as_bytes()).unwrap();
+        output.write_all(&input).unwrap();
+        output.write_all(ECHO_END.as_bytes()).unwrap();
+        output.flush().unwrap();
+    }
+
+    #[test]
+    fn t3_runner_writes_the_entire_message_and_closes_stdin() {
+        let program = std::env::current_exe().unwrap();
+        let args = [
+            "--exact",
+            ECHO_CHILD,
+            "--nocapture",
+            "--test-threads=1",
+            ECHO_CHILD_MARKER,
+        ]
+        .map(String::from);
+        let message = "relay message\nsecond line\n".repeat(500);
+        let outcome =
+            SystemRunner.run_t3_thread(&program, &args, Duration::from_secs(15), &message);
+        let RunOutcome::Exited {
+            code,
+            stdout,
+            stderr,
+        } = outcome
+        else {
+            panic!("native echo child did not complete: {outcome:?}");
+        };
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        assert_eq!(stdout.matches(ECHO_START).count(), 1);
+        assert_eq!(stdout.matches(ECHO_END).count(), 1);
+        let echoed = stdout
+            .split_once(ECHO_START)
+            .unwrap()
+            .1
+            .split_once(ECHO_END)
+            .unwrap()
+            .0;
+        assert_eq!(echoed, message);
     }
 
     /// Two connected byte streams: a Unix socket pair, or a loopback TCP

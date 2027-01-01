@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::relay::sessions::DiscoveredSession;
+use crate::relay::store::Target;
 
 /// What automatic activation decides from: the sessions discovery last
 /// published (every field but when each last wrote: its target, title,

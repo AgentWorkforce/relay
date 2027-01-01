@@ -49,9 +49,10 @@ pub struct CursorConfig {
     /// The user's home. Cursor reads user hooks from `~/.cursor/hooks.json`
     /// whatever the data and config directories are.
     pub home: PathBuf,
-    /// Agent Relay Dev stages and drains its own inbox, so neither build's
-    /// hook consumes the other's messages.
-    pub development: bool,
+    /// Optional inbox override used by legacy `--dev` hooks to run the full
+    /// hook lifecycle against an unmigrated `inbox-dev.d` without reading
+    /// production's `inbox.d`.
+    inbox_override: Option<PathBuf>,
 }
 
 impl CursorConfig {
@@ -68,13 +69,15 @@ impl CursorConfig {
                 .or_else(|| set("XDG_CONFIG_HOME").map(|dir| dir.join("cursor")))
                 .unwrap_or_else(|| home.join(".cursor")),
             home: home.to_path_buf(),
-            development: false,
+            inbox_override: None,
         }
     }
 
-    /// This configuration selecting Agent Relay Dev's inbox.
-    pub fn development(mut self, development: bool) -> CursorConfig {
-        self.development = development;
+    /// Directs this config at a specific inbox directory (used by legacy
+    /// `--dev` hooks to keep the full hook lifecycle against an unmigrated
+    /// `inbox-dev.d` without reading production's `inbox.d`).
+    pub(crate) fn with_inbox(mut self, inbox: PathBuf) -> Self {
+        self.inbox_override = Some(inbox);
         self
     }
 
@@ -88,19 +91,15 @@ impl CursorConfig {
         self.home.join(".cursor").join("hooks.json")
     }
 
-    /// The queue this build's hook drains: `inbox.d` for Agent Relay,
-    /// `inbox-dev.d` for Agent Relay Dev.
+    /// The queue hooks drain into the conversation.
     pub fn inbox(&self) -> PathBuf {
-        let name = if self.development {
-            "inbox-dev.d"
-        } else {
-            "inbox.d"
-        };
-        self.home
-            .join(".agentworkforce")
-            .join("desktop")
-            .join("cursor")
-            .join(name)
+        self.inbox_override.clone().unwrap_or_else(|| {
+            self.home
+                .join(".agentworkforce")
+                .join("desktop")
+                .join("cursor")
+                .join("inbox.d")
+        })
     }
 
     /// Cursor CLI has run on this computer (it writes `cli-config.json`),
@@ -419,215 +418,15 @@ pub fn running(
         || editor::live(config, table, uid, session_id).is_some()
 }
 
-/// How many ancestors a hook climbs to its `cursor-agent`: Cursor runs a
-/// hook through a shell, so it is normally the grandparent.
-const HOOK_ANCESTRY: usize = 8;
-
-/// What a hook runs under, when it may hand over a session's messages.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HookCaller {
-    /// The one `cursor-agent` holding the session's store.
-    Cli { agent: i32 },
-    /// A Cursor window's extension host (`editor`), which runs the
-    /// conversation the payload names.
-    Editor { host: i32 },
-}
-
-/// What the hook process `start` runs under, for `session_id`: the first
-/// agent above the hook, of this user's. Either the `cursor-agent` holding
-/// the session, when it is the one process holding that conversation's
-/// store open, as discovery requires; or a Cursor editor window's extension
-/// host, which runs every conversation of its window and runs their hooks
-/// as its children, when the conversation is not another window's or a
-/// CLI's (`editor::may_claim`). The editor's own `cursor-agent` worker is
-/// walked past. The payload's id alone never drains a session's inbox,
-/// and neither does a second Cursor that resumed the same conversation or a
-/// hook any other agent runs.
-pub fn hook_caller(
-    config: &CursorConfig,
-    table: &dyn ProcessTable,
-    start: i32,
-    session_id: &str,
-) -> Option<HookCaller> {
-    let uid = crate::relay::peer::current_uid();
-    let mut pid = start;
-    for _ in 0..HOOK_ANCESTRY {
-        if pid <= 1 {
-            return None;
-        }
-        let process = table.process(pid)?;
-        if process.uid == uid && is_cursor_process(table, pid) {
-            let holder = held(config, table, uid, session_id).is_some_and(|held| held.pid == pid);
-            if holder {
-                return Some(HookCaller::Cli { agent: pid });
-            }
-            if !editor::is_editor_worker(table, pid) {
-                return None;
-            }
-            pid = process.parent;
-            continue;
-        }
-        if process.uid == uid && editor::is_editor_host(table, pid) {
-            return (platform::SUPPORTED
-                && editor::may_claim(config, table, uid, start, pid, session_id))
-            .then_some(HookCaller::Editor { host: pid });
-        }
-        if crate::relay::hook_agents::is_claude_process(table, pid)
-            || crate::relay::hook_agents::is_other_agent(table, pid)
-        {
-            return None;
-        }
-        pid = process.parent;
-    }
-    None
-}
-
-/// Whether the hook process `start` may hand over `session_id`'s messages
-/// (`hook_caller`).
-pub fn hook_caller_holds(
-    config: &CursorConfig,
-    table: &dyn ProcessTable,
-    start: i32,
-    session_id: &str,
-) -> bool {
-    hook_caller(config, table, start, session_id).is_some()
-}
-
-/// Claims and records the editor conversation the hook process `start`
-/// under `host` runs (`editor::claim`), so delivery and the session list see
-/// it live. `false` when it may not, or the record failed: the hook then
-/// hands nothing over.
-pub fn record_editor_hook(
-    config: &CursorConfig,
-    table: &dyn ProcessTable,
-    start: i32,
-    host: i32,
-    payload: &Value,
-) -> bool {
-    payload_session(payload).is_some_and(|session_id| {
-        editor::claim(
-            config,
-            table,
-            start,
-            host,
-            session_id,
-            editor::Workspace::Window(editor::payload_workspace(payload)),
-        )
-    })
-}
-
-/// One run of Agent Relay's hook for `payload` in the process `pid`. It
-/// first notes a turn starting and retires a hook still waiting after
-/// another turn of the conversation (`wait::turn_seen`); a
-/// `beforeSubmitPrompt` adds only recording an editor conversation, so its
-/// first tool call can register it (`editor_caller`), and hands nothing over.
-/// Then, only under the caller `hook_caller` proves, it hands the
-/// conversation's staged messages over through `write`, which says whether
-/// the answer was written in full: claims are tombstoned once it was and
-/// put back if not. With `watch` (the `stop` entry's `--wait`) a completed
-/// turn, in the editor or a Cursor CLI session, waits for its next message
-/// (`wait::wait`), once its `stop` noted the turn ended, and named it when
-/// it ran no `beforeSubmitPrompt` (`wait::stop_seen`). `true` once it
-/// answered.
-pub fn run_hook(
-    config: &CursorConfig,
-    table: &dyn ProcessTable,
-    pid: i32,
-    payload: &Value,
-    watch: Option<&wait::Watch<'_>>,
-    write: &mut dyn FnMut(&Value) -> bool,
-) -> bool {
-    wait::turn_seen(config, payload);
-    let Some(session) = payload_session(payload) else {
-        return false;
-    };
-    if payload["hook_event_name"] == "beforeSubmitPrompt" {
-        if let Some(HookCaller::Editor { host }) = hook_caller(config, table, pid, session) {
-            let _ = record_editor_hook(config, table, pid, host, payload);
-        }
-        return false;
-    }
-    let holder = match hook_caller(config, table, pid, session) {
-        None => return false,
-        Some(HookCaller::Cli { agent }) => wait::Holder::Cli { agent },
-        Some(HookCaller::Editor { host }) => {
-            if !record_editor_hook(config, table, pid, host, payload) {
-                return false;
-            }
-            wait::Holder::Editor { host }
-        }
-    };
-    wait::stop_seen(config, payload);
-    match watch {
-        Some(watch) if wait::waits_after(payload) => {
-            wait::wait(config, table, holder, payload, watch, write) == wait::Ended::Answered
-        }
-        _ => answer_now(config, payload, write),
-    }
-}
-
-/// What the hook prints when it hands nothing over: `beforeSubmitPrompt`
-/// must say the prompt may go on.
-pub fn no_answer(payload: &Value) -> Value {
-    if payload["hook_event_name"] == "beforeSubmitPrompt" {
-        serde_json::json!({ "continue": true })
-    } else {
-        serde_json::json!({})
-    }
-}
-
-fn answer_now(
-    config: &CursorConfig,
-    payload: &Value,
-    write: &mut dyn FnMut(&Value) -> bool,
-) -> bool {
-    let Some(answer) = hook_answer(config, payload) else {
-        return false;
-    };
-    let written = write(&answer.output);
-    if written {
-        drain(&answer.claimed);
-    } else {
-        unclaim(config, &answer.claimed);
-    }
-    written
-}
-
-/// The caller a tool process `pid` of the editor's agent is, once the walk
-/// up from it reaches the extension host `host` of this user's: the
-/// conversation its `CURSOR_CONVERSATION_ID` names, claimed for this host
-/// (`editor::claim`), or nobody. A tool naming its conversation vouches for
-/// it as a hook it ran itself would, so a new conversation's first tool
-/// call can put it on the relay before Cursor writes the transcript a hook
-/// that names none needs.
-pub fn editor_caller(
-    config: &CursorConfig,
-    table: &dyn ProcessTable,
-    pid: i32,
-    host: i32,
-) -> Option<String> {
-    if !platform::SUPPORTED || !editor::is_editor_host(table, host) {
-        return None;
-    }
-    let session_id = editor::tool_conversation(table, pid, host)?;
-    let workspace = table
-        .cwd(pid)
-        .map(|path| path.to_string_lossy().into_owned());
-    editor::claim(
-        config,
-        table,
-        pid,
-        host,
-        &session_id,
-        editor::Workspace::Fallback(workspace.as_deref()),
-    )
-    .then_some(session_id)
-}
-
 pub mod editor;
+mod hook;
 mod inbox;
 mod settings;
 pub mod wait;
+pub use hook::{
+    editor_caller, hook_caller, hook_caller_holds, no_answer, record_editor_hook, run_hook,
+    run_hook_with, HookCaller, TurnEnd,
+};
 pub use inbox::{
     drain, hook_answer, payload_session, send, unclaim, HookAnswer, HOOK_EVENTS, HOOK_SUBCOMMAND,
 };

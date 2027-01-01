@@ -3,25 +3,16 @@
 
 use super::actions::CompletedSpawn;
 use super::completions::{self, Scope};
-use super::intents::{self, InFlight, Intent};
-use super::launch::{Launch, LaunchError};
-use super::ledger::Starting;
 use super::node::NodeLink;
-use super::report_back::{self, ReportBack};
-use super::unanswered::Unanswered;
-use super::wire::{self, HarnessId, InventoryAgent, SpawnFailure, SpawnRequest};
-use super::{first_text, lifecycle, session_ref, SpawnSettings};
+use super::wire::{self, HarnessId, SpawnRequest};
 use crate::relay::daemon::Core;
-use crate::relay::push::PushState;
-use crate::relay::state::{Level, Listing, SpawnState};
-use crate::relay::store::{CleanupKind, PendingCleanup};
+use crate::relay::state::Level;
 use crate::relay::workspace::Secret;
-use chrono::Utc;
-use launching::LaunchFailure;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod claimed;
 mod error;
 mod launching;
 use error::refusal;
@@ -178,7 +169,7 @@ impl Core {
                 .into());
             }
             let _ = self.preserve_spawn_completion(&saved);
-            return Ok(completions::spawned_output(&saved));
+            return Ok(completions::spawned_output(&saved, self.spawner_answers()));
         }
         let result = match self
             .spawn_agent_once(link, request, launch_credential)
@@ -237,6 +228,14 @@ impl Core {
         if !settings.accept {
             return Err("spawn_disabled: spawning is turned off on this computer".into());
         }
+        if request.approval_profile == Some(wire::ApprovalProfile::FullAccess)
+            && !settings.full_access(request.harness)
+        {
+            return Err(
+                "spawn_full_access_disabled: the machine owner has not enabled full access for this harness"
+                    .into(),
+            );
+        }
         if self.spawns_blocked() {
             let message = super::claim::OWNED_BY_OTHER.to_string();
             return Err(refusal(
@@ -246,19 +245,8 @@ impl Core {
                 message,
             ));
         }
-        if !self.plugins.spawner.available().contains(&request.harness) {
-            let reason = self
-                .plugins
-                .spawner
-                .unavailable_reason(request.harness)
-                .unwrap_or_else(|| {
-                    format!(
-                        "{} is not installed on this computer",
-                        request.harness.label()
-                    )
-                });
-            return Err(self.harness_unavailable(link, request.harness, reason));
-        }
+        let available = self.plugins.spawner.available().contains(&request.harness);
+        let (account, account_label) = self.resolve_spawn_account(link, request, available).await?;
         if self
             .store
             .read(|store| store.registrations.iter().any(|r| r.name == request.name))
@@ -275,7 +263,14 @@ impl Core {
         let result = match self.claim_name(&request.name) {
             Ok(()) => {
                 let result = self
-                    .spawn_claimed(link, request, launch_credential, &settings, &mut left)
+                    .spawn_claimed(
+                        link,
+                        request,
+                        launch_credential,
+                        &settings,
+                        (account, account_label),
+                        &mut left,
+                    )
                     .await;
                 self.release_name(&request.name);
                 result
@@ -296,322 +291,160 @@ impl Core {
         result
     }
 
-    async fn spawn_claimed(
+    async fn resolve_spawn_account(
         &self,
         link: &NodeLink,
         request: &SpawnRequest,
-        launch_credential: &mut Option<Secret>,
-        settings: &SpawnSettings,
-        left: &mut Option<(Intent, Unanswered)>,
-    ) -> Result<Value, SpawnError> {
-        let workspace = self
-            .workspace()
-            .ok_or("spawn_failed: this computer has no Agent Relay workspace")?;
-        let fork = match &request.fork_from {
-            Some(source) => Some(self.fork_source(request, source).await?),
+        available: bool,
+    ) -> Result<(Option<std::path::PathBuf>, Option<String>), SpawnError> {
+        // Before a place is taken: a login its owner does not share is
+        // refused with nothing started. Off the async workers and bounded
+        // (`account::Lookups`), as the working folder's check is: a folder
+        // on a volume that stalls must not hold the node or pile up threads.
+        // The same lookup says whether the harness can host an agent under
+        // that login when its default login cannot (`Spawner::available_in`).
+        // No login named: the host may pick one of the shared logins
+        // (`account::AccountChooser`), checked below as a named one is. A
+        // fork keeps its source's login; a named login always wins.
+        let host_choice = match (&request.account, &request.fork_from) {
+            (None, None) => self.host_account_choice(request.harness).await,
+            _ => None,
+        };
+        // The chosen default login runs as one without `account` does.
+        let requested = request.account.clone().or_else(|| {
+            host_choice
+                .as_ref()
+                .filter(|choice| !choice.default)
+                .map(|choice| choice.path.clone())
+        });
+        let resolved = match &requested {
             None => None,
+            Some(requested) => {
+                self.lookup_spawn_account(request, requested, available)
+                    .await?
+            }
         };
-        let directory = match &fork {
-            Some(fork) => fork.directory.clone(),
-            None => request
-                .directory
-                .clone()
-                .unwrap_or_else(|| self.config.home.clone()),
+        // A harness whose default login cannot host an agent is admitted
+        // only for a spawn naming a shared login that can; one without an
+        // account, or naming any other, is refused as before.
+        // A host's choice that is refused (unshared since it was listed,
+        // say) leaves the spawn on the default login, never refuses it: the
+        // caller named none.
+        let resolved = match resolved {
+            Some((Err(reason), _)) if request.account.is_none() => {
+                crate::relay::diagnostics::write(format_args!(
+                    "spawn @{}: the host's choice of login was refused, using the default login: {reason}",
+                    request.name
+                ));
+                None
+            }
+            resolved => resolved,
         };
-        // TCC approval and unavailable volumes can stall filesystem calls.
-        // Check before registering an agent, without blocking node heartbeats
-        // or the desktop socket. A timed-out check has no launch side effects.
-        let checked_directory = directory.clone();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            async move {
-                let permit = DIRECTORY_CHECKS.acquire().await
-                    .map_err(|_| "spawn_failed: could not check access to the working folder".to_string())?;
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    super::launch::check_directory(&checked_directory)
-                })
-                .await
-                .map_err(|_| "spawn_failed: could not check access to the working folder".to_string())?
-                .map_err(|reason| format!("spawn_invalid_input: {reason}"))
-            },
+        if !available && !matches!(&resolved, Some((Ok(_), true))) {
+            let reason = self
+                .plugins
+                .spawner
+                .unavailable_reason(request.harness)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} is not installed on this computer",
+                        request.harness.label()
+                    )
+                });
+            return Err(self.harness_unavailable(link, request.harness, reason));
+        }
+        Ok(match resolved {
+            // The default login: its label only when the host chose it.
+            None => (
+                None,
+                host_choice
+                    .filter(|choice| choice.default)
+                    .map(|choice| choice.label),
+            ),
+            Some((resolved, _)) => {
+                let resolved = resolved?;
+                (Some(resolved.path), Some(resolved.label))
+            }
+        })
+    }
+
+    async fn lookup_spawn_account(
+        &self,
+        request: &SpawnRequest,
+        requested: &std::path::Path,
+        available: bool,
+    ) -> Result<Option<(Result<super::account::SpawnAccount, String>, bool)>, SpawnError> {
+        let (spawner, harness, requested) = (
+            self.plugins.spawner.clone(),
+            request.harness,
+            requested.to_path_buf(),
+        );
+        let key = format!("{}\0{}", harness.label(), requested.to_string_lossy());
+        // The caller named no login: a host's choice that cannot
+        // be checked leaves the spawn on the default login.
+        let chosen_by_host = request.account.is_none();
+        let resolved = super::account::Lookups::shared()
+            .run(key, super::account::LOOKUP_TIMEOUT, move || {
+                let resolved = super::account::resolve(
+                    harness.label(),
+                    spawner.accounts(harness),
+                    &requested,
+                    crate::relay::paths::home().ok().as_deref(),
+                );
+                // Checked only when needed, on the folder as watched.
+                let hosts = !available
+                    && resolved
+                        .as_ref()
+                        .is_ok_and(|account| spawner.available_in(harness, &account.path));
+                (resolved, hosts)
+            })
+            .await
+            .map_err(|error| match error {
+                None => "spawn_failed: checking the chosen account timed out. Check that its folder is available, then retry.",
+                Some(_) => "spawn_failed: could not check the chosen account",
+            });
+        match resolved {
+            Ok(resolved) => Ok(Some(resolved)),
+            Err(reason) if chosen_by_host => Ok(Some((Err(reason.to_string()), false))),
+            Err(reason) => Err(reason.into()),
+        }
+    }
+
+    /// The login the host picks for a spawn of `harness` that names none
+    /// (`Plugins::spawn_account_chooser`), of those the harness offers
+    /// (`account::offered`), or `None`: no chooser, fewer than two logins,
+    /// no answer, a late one or one naming nothing offered.
+    async fn host_account_choice(
+        &self,
+        harness: HarnessId,
+    ) -> Option<super::account::SpawnAccount> {
+        let chooser = self.plugins.spawn_account_chooser.clone()?;
+        let spawner = self.plugins.spawner.clone();
+        let home = self.config.home.clone();
+        let listed_home = home.clone();
+        let offered = super::account::Lookups::shared()
+            .run(
+                format!("{}\0offered", harness.label()),
+                super::account::LOOKUP_TIMEOUT,
+                move || super::account::offered(spawner.as_ref(), harness, Some(&listed_home)),
+            )
+            .await
+            .ok()?;
+        if offered.len() < 2 {
+            return None;
+        }
+        let answer = tokio::time::timeout(
+            super::account::CHOOSE_TIMEOUT,
+            tokio::spawn(chooser.choose(harness, offered.clone())),
         )
         .await
-        .map_err(|_| "spawn_failed: checking access to the working folder timed out. Check that the drive is available and Agent Relay can access it, then retry.")??;
-        // Who asked, as Relaycast recorded it, read while the agent registers.
-        let requester = tokio::spawn({
-            let workspace = workspace.clone();
-            let invocation_id = request.invocation_id.clone();
-            let app_data_dir = self.config.app_data_dir.clone();
-            async move { report_back::requester(&workspace, &app_data_dir, &invocation_id).await }
-        });
-        // On disk before anything starts, so a restart finds what it left.
-        let mut in_flight = InFlight {
-            app_data_dir: self.config.app_data_dir.clone(),
-            intent: Intent {
-                invocation_id: request.invocation_id.clone(),
-                // Decided before anything is sent, so a restart mid-launch
-                // finds the agent's relaygate registration was in memory.
-                gate_launch: launch_credential.is_some() && workspace.gate_url.is_some(),
-                name: request.name.clone(),
-                harness: request.harness,
-                node_id: link.node.node_id.clone(),
-                node_name: link.node.node_name.clone(),
-                title: intents::title(&request.task, &request.name),
-                base_url: workspace.base_url.clone(),
-                workspace_key: workspace.key.clone(),
-                // The verified id, also for keys from the environment or the
-                // app store: recovery matches by it after a key rotation.
-                workspace_id: self.verified_workspace_id(),
-                machine_prefix: self.machine_prefix.clone(),
-                message_id: report_back::first_message_id(&request.invocation_id),
-                session_id: crate::relay::store::random_uuid(),
-                created_ms: Utc::now().timestamp_millis(),
-                worker_cwd: Some(directory.to_string_lossy().into_owned()),
-                ended: false,
-                launch_failed: false,
-                register_sent: false,
-                agent_id: None,
-                token: None,
-                requester: None,
-                target: None,
-                process: None,
-                control_url: workspace.control_url.clone(),
-            },
-        };
-        in_flight
-            .begin()
-            .map_err(|error| unsaved_intent("spawn", &error))?;
-        let agent = self
-            .register(
-                link,
-                &mut in_flight,
-                left,
-                self.store
-                    .read(crate::relay::store::Store::auto_joins_general),
-            )
-            .await?;
-        let deregister = |intent: &Intent| {
-            self.defer_failed_cleanup(link, intent);
-        };
-        // Nothing starts on an identity a restart could not find again. The
-        // identity stays in memory either way, so its record outlives an
-        // unanswered deregistration.
-        if let Err(error) = in_flight.update(|intent| {
-            intent.agent_id = Some(agent.agent_id.clone());
-            intent.token = Some(Secret::new(agent.token.clone()));
-        }) {
-            // Taken off in the background like every deregistration (never
-            // taken over while it may still land); the record, ended, goes
-            // once Relaycast confirms, and recovery finds it otherwise.
-            in_flight.leave_for_recovery();
-            super::recover::deregister(
-                link.clone(),
-                self.ledger(),
-                self.config.app_data_dir.clone(),
-                agent.agent_id.clone(),
-                in_flight.intent.clone(),
-            );
-            return Err(unsaved_intent("registered agent", &error).into());
-        }
-        let ledger = self.ledger();
-        ledger.lock().starting.insert(
-            request.invocation_id.clone(),
-            (
-                link.node.node_id.clone(),
-                InventoryAgent {
-                    agent_id: agent.agent_id.clone(),
-                    name: request.name.clone(),
-                    invocation_id: request.invocation_id.clone(),
-                    session_ref: session_ref(&request.invocation_id),
-                },
-            ),
-        );
-        let _starting = Starting {
-            ledger,
-            invocation_id: request.invocation_id.clone(),
-        };
-        let address = format!("{}@{}", request.name, link.node.node_name);
-        let requester = requester
-            .await
-            .ok()
-            .flatten()
-            .filter(|requester| requester.name != request.name);
-        // Kept with the intent, so an agent saved after a restart is still
-        // owed its final answer. Without it only that answer is lost.
-        if requester.is_some() {
-            let _ = in_flight.update(|intent| intent.requester = requester.clone());
-        }
-        let report = ReportBack::new(
-            request.harness,
-            &in_flight.intent.message_id,
-            requester.as_ref().map(|requester| requester.name.clone()),
-            self.plugins
-                .relay_send
-                .as_ref()
-                .and_then(|relay_send| relay_send.serving.get()),
-            settings.full_access(request.harness),
-        );
-        let task = match &request.fork_from {
-            Some(source) => super::fork::first_task(source, &request.task),
-            None => request.task.clone(),
-        };
-        let launch = Launch {
-            harness: request.harness,
-            name: request.name.clone(),
-            text: first_text(&request.name, &address, &task, &report),
-            directory: directory.clone(),
-            full_access: settings.full_access(request.harness),
-            message_id: in_flight.intent.message_id.clone(),
-            session_id: in_flight.intent.session_id.clone(),
-            fork: fork.map(|fork| fork.session_id),
-        };
-        // On a gate-only install the launch's one-time credential registers
-        // the agent at relaygate, here and before the harness starts; the
-        // agent's process never sees it. Elsewhere it is dropped unused.
-        let gate_url = workspace.gate_url.clone();
-        let at_gate = match (launch_credential.take(), &gate_url) {
-            (Some(credential), Some(gate_url)) => {
-                if let Err(reason) = self
-                    .register_launch_at_gate(
-                        gate_url,
-                        &request.name,
-                        &request.invocation_id,
-                        credential,
-                    )
-                    .await
-                {
-                    deregister(&in_flight.intent);
-                    return Err(reason.into());
-                }
-                true
-            }
-            _ => false,
-        };
-        // A launch that does not start leaves no relaygate registration.
-        let released = |name: &str| {
-            let name = name.to_owned();
-            let invocation = request.invocation_id.clone();
-            async move {
-                if at_gate {
-                    self.release_launch_gate(&name, &invocation).await;
-                }
-            }
-        };
-        let launched = match self.launch_registered(launch, &mut in_flight).await {
-            Ok(launched) => launched,
-            // Only a harness this computer cannot run is refused as
-            // unavailable; one that is here but did not start (no session
-            // record before its readiness deadline, say) is `spawn_failed`,
-            // with its reason: a new spawn may succeed.
-            Err(LaunchFailure::Launch(LaunchError::Unavailable(reason))) => {
-                released(&request.name).await;
-                deregister(&in_flight.intent);
-                return Err(self.harness_unavailable(
-                    link,
-                    request.harness,
-                    crate::relay::harness::diagnostics::redact(&reason),
-                ));
-            }
-            Err(LaunchFailure::Launch(error @ LaunchError::Failed(_))) => {
-                released(&request.name).await;
-                deregister(&in_flight.intent);
-                return Err(SpawnError::from(error.code()).redacted());
-            }
-            // What it started may still run: it stays registered, its intent
-            // left for recovery to stop it and take it off the node.
-            Err(LaunchFailure::Running(code)) => {
-                released(&request.name).await;
-                return Err(code.into());
-            }
-            Err(failure) => {
-                released(&request.name).await;
-                deregister(&in_flight.intent);
-                return Err(failure.code().into());
-            }
-        };
-        let registration = intents::with_task(
-            in_flight.intent.registration(
-                &agent.agent_id,
-                launched.target.clone(),
-                launched.process,
-                (&link.node.node_id, &link.node.node_name),
-            ),
-            launched.task,
-        );
-        // The requester gets the first turn's final answer unless the agent
-        // sends them something itself (`report_back::owed`).
-        // An identity the session was given of its own before this save
-        // (one registered in the moment before its spawn recorded it) is
-        // replaced here, and taken off Relaycast below: the session is the
-        // spawned agent alone. Its removal is recorded in the same update
-        // that lets go of its token, so a stop before the deletion below
-        // leaves it to the cleanup retries rather than unreachable.
-        let mut displaced = None;
-        let saved = self.store.update(|store| {
-            let earlier = store
-                .registration_for(&registration.target)
-                .filter(|earlier| {
-                    earlier.spawn.is_none()
-                        && earlier.agent_id != registration.agent_id
-                        && earlier.name != registration.name
-                })
-                .cloned();
-            let added = report_back::add_spawned(
-                store,
-                registration.clone(),
-                Secret::new(agent.token.clone()),
-            );
-            if added {
-                displaced = earlier.and_then(|earlier| {
-                    let cleanup = PendingCleanup {
-                        kind: CleanupKind::Agent,
-                        name: earlier.name,
-                        base_url: earlier.base_url,
-                        workspace_key: earlier.workspace_key?,
-                    };
-                    store.add_pending_cleanup(cleanup.clone());
-                    Some(cleanup)
-                });
-            }
-            added
-        });
-        if saved != Ok(true) {
-            released(&request.name).await;
-            if self.abandon(&launched, &mut in_flight).await {
-                deregister(&in_flight.intent);
-            }
-            return Err(match saved {
-                Ok(_) => format!(
-                    "spawn_agent_name_in_use: @{} is already an agent on this computer",
-                    request.name
-                ),
-                Err(error) => format!("spawn_failed: could not save the agent: {error}"),
-            }
-            .into());
-        }
-        if let Some(cleanup) = displaced {
-            self.delete_recorded_cleanup(cleanup).await;
-        }
-        self.watch_spawned(&registration);
-        in_flight.settled();
-        self.hub.update(|status| {
-            if status.spawn.as_ref().map(|spawn| spawn.state) == Some(SpawnState::Live) {
-                status.push.insert(request.name.clone(), PushState::Live);
-            }
-        });
-        self.hub.invalidated(Listing::Agents);
-        self.hub.activity(
-            Level::Info,
-            format!(
-                "Agent Relay spawned @{} ({}) in {}.",
-                request.name,
-                request.harness.label(),
-                directory.display()
-            ),
-        );
-        self.request_drain(&request.name);
-        Ok(completions::spawned_output(&registration))
+        .ok()?
+        .ok()?;
+        // Checked by its absolute path under the home it was listed from.
+        super::account::chosen(offered, answer).map(|account| super::account::SpawnAccount {
+            path: home.join(&account.label),
+            ..account
+        })
     }
 }
 

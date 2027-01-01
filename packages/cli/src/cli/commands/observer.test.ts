@@ -14,7 +14,7 @@ class ExitSignal extends Error {
   }
 }
 
-const WORKSPACE_KEY = 'rk_live_workspacekey000000';
+const WORKSPACE_KEY = 'rk_live_workspace_key';
 const FIXED_NOW = Date.parse('2026-08-03T00:00:00.000Z');
 
 function createdToken(overrides: Record<string, unknown> = {}) {
@@ -176,12 +176,12 @@ describe('agent-relay observer', () => {
       listObserverTokens: vi.fn(async () => [createdToken({ token: undefined })]) as never,
     });
 
-    await program.parseAsync(['observer', 'list', '--json', '--workspace-key', 'rk_live_explicitkey00000'], {
+    await program.parseAsync(['observer', 'list', '--json', '--workspace-key', 'rk_live_explicit_key'], {
       from: 'user',
     });
 
     const [call] = listObserverTokens.mock.calls as unknown as [[Record<string, unknown>]];
-    expect(call[0].workspaceKey).toBe('rk_live_explicitkey00000');
+    expect(call[0].workspaceKey).toBe('rk_live_explicit_key');
     expect(() => JSON.parse(logs.join('\n'))).not.toThrow();
   });
 
@@ -196,6 +196,18 @@ describe('agent-relay observer', () => {
     // The important half: no token was created before the failure.
     expect(createObserverToken).not.toHaveBeenCalled();
   });
+
+  it.each(['', '   ', '${RELAY_OBSERVER_URL}'])(
+    'refuses an empty or unresolved --observer-url %j before minting',
+    async (observerUrl) => {
+      const { program, errors, createObserverToken } = setup();
+      await expect(
+        program.parseAsync(['observer', '--observer-url', observerUrl], { from: 'user' })
+      ).rejects.toBeInstanceOf(ExitSignal);
+      expect(errors.join('\n')).toContain('--observer-url needs a server URL');
+      expect(createObserverToken).not.toHaveBeenCalled();
+    }
+  );
 
   it('collapses duplicate channels before applying the cap', async () => {
     const { program, createObserverToken } = setup();

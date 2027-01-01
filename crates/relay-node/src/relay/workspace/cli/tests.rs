@@ -1,5 +1,9 @@
+#[cfg(windows)]
+use super::store::{canonical_data_dir, is_drive_path};
 use super::*;
 use crate::relay::links::DEFAULT_SITE_URL;
+#[cfg(windows)]
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 const LOCAL: &str = "http://127.0.0.1:8787";

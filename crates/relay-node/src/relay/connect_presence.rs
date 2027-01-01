@@ -51,6 +51,11 @@ pub fn read_cloud_roster(
         CONNECT_ROSTER_TIMEOUT,
     )
     .map_err(|error| {
+        if error == cloud_http::RawError::AccessBlocked {
+            let mapped = crate::relay::connect::access_blocked_error(url);
+            log_connect_failure("roster", connect_id, &mapped.code, error.cause());
+            return mapped;
+        }
         log_connect_failure("roster", connect_id, "connect_unreachable", error.cause());
         OutboundError::new(
             503,
@@ -97,6 +102,11 @@ pub fn read_cloud_expiry(
         CONNECT_ROSTER_TIMEOUT,
     )
     .map_err(|error| {
+        if error == cloud_http::RawError::AccessBlocked {
+            let mapped = crate::relay::connect::access_blocked_error(url);
+            log_connect_failure("expiry", connect_id, &mapped.code, error.cause());
+            return mapped;
+        }
         log_connect_failure("expiry", connect_id, "connect_unreachable", error.cause());
         OutboundError::new(
             503,
@@ -196,7 +206,13 @@ impl Core {
     /// that ownership cannot be read, or before the first pass, the
     /// credential keeps being used as before.
     pub(crate) async fn connect_target_reachable(&self, target: &Target) -> bool {
-        if self.connect.lock().unwrap().discovered_live(target) != Some(false) {
+        if self
+            .connect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .discovered_live(target)
+            != Some(false)
+        {
             return true;
         }
         let sessions = self.plugins.sessions.clone();

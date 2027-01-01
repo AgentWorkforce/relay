@@ -1,0 +1,10 @@
+{
+  "number": 2445,
+  "title": "fix(cli): explain delegate scope refusals for list and claim",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-17T21:58:13Z",
+  "mergeCommit": "d4d9bb4d7d032acad566323afd44d7f31ba76381",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

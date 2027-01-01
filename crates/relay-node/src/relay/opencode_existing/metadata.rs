@@ -1,5 +1,5 @@
 //! Authenticated native session identity and title readback.
-use super::{printable, route_authorization, Binding, Failure, HttpTransport};
+use super::{printable, route_authorization, transport, Binding, Failure, HttpTransport};
 use crate::relay::process::ProcessTable;
 use serde_json::Value;
 use std::time::Duration;
@@ -34,6 +34,7 @@ pub fn inspect_session_metadata(
 ) -> Result<SessionMetadata, Failure> {
     let authorization = route_authorization(table, candidate)?;
     let base = candidate.endpoint.trim_end_matches('/');
+    let http = transport(http, candidate);
     let response = http
         .request(
             "GET",

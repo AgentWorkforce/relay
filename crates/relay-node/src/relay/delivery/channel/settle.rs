@@ -206,27 +206,12 @@ impl Core {
     /// injection does, and may join a different injection next time.
     pub(super) fn posts_failed(self: &Arc<Core>, settle: &Settle<'_>, reason: String) {
         self.revoke_routes(settle);
-        self.forget_posts(settle);
-        let mut longest = 0f64;
-        {
-            let mut state = self.delivery_state();
-            for post in settle.posts {
-                let failures = state.retries.get(&post.id).map_or(0, |r| r.failures) + 1;
-                let units = 30f64.min(3.0 * 2f64.powi(failures as i32 - 1));
-                longest = longest.max(units);
-                let after = Instant::now() + self.config.delivery_timing.retry_unit.mul_f64(units);
-                let agent = settle.registration.name.clone();
-                state.retries.insert(
-                    post.id.clone(),
-                    Retry {
-                        agent,
-                        after,
-                        failures,
-                    },
-                );
-            }
+        if let Some(key) = settle.pin_key {
+            let _ = self.with_pins(|pins| pins.remove(&settle.registration.agent_id, key));
         }
-        self.drain_later(settle.registration, longest + 0.2);
+        for units in self.channel_retry_delays(settle) {
+            self.drain_later(settle.registration, units + 0.2);
+        }
         for post in settle.posts {
             self.record(
                 settle.registration,
@@ -235,6 +220,27 @@ impl Core {
                 Some(reason.clone()),
             );
         }
+    }
+
+    /// A successful early retry cannot wake posts that are still backing off.
+    /// Schedule one drain for each distinct delay in this batch.
+    pub(super) fn channel_retry_delays(&self, settle: &Settle<'_>) -> Vec<f64> {
+        let mut delays = Vec::new();
+        let mut state = self.delivery_state();
+        for post in settle.posts {
+            state.waiting.remove(&post.id);
+            let failures = state.retries.get(&post.id).map_or(0, |r| r.failures) + 1;
+            let units = 30f64.min(3.0 * 2f64.powi(failures as i32 - 1));
+            if !delays.contains(&units) {
+                delays.push(units);
+            }
+            let after = Instant::now() + self.config.delivery_timing.retry_unit.mul_f64(units);
+            let agent = &settle.registration.name;
+            state
+                .retries
+                .insert(post.id.clone(), Retry::new(agent, after, failures, post));
+        }
+        delays
     }
 
     async fn posts_refused(&self, settle: &Settle<'_>, reason: String) {
@@ -281,13 +287,9 @@ impl Core {
         {
             let mut state = self.delivery_state();
             let after = Instant::now() + self.config.delivery_timing.retry_unit.mul_f64(5.0);
-            let agent = settle.registration.name.clone();
+            let agent = &settle.registration.name;
             for post in settle.posts {
-                let retry = Retry {
-                    agent: agent.clone(),
-                    after,
-                    failures: 0,
-                };
+                let retry = Retry::new(agent, after, 0, post);
                 state.retries.insert(post.id.clone(), retry);
             }
         }

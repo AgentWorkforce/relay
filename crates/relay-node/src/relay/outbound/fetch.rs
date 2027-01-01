@@ -79,9 +79,177 @@ impl Outbound {
         uid: u32,
         query: &[(String, String)],
     ) -> Result<Value, OutboundError> {
-        let (session, _, _) = self.authorize(pid, uid).await?;
+        let (session, registration, token) = self.authorize(pid, uid).await?;
+        if let Some((_, message_id)) = query.iter().find(|(key, _)| key == "sent_message_id") {
+            if !crate::relay::delivery::policy::is_plain_id(message_id) {
+                return Err(OutboundError::new(
+                    400,
+                    "invalid_message_id",
+                    "Use a sent message ID.",
+                ));
+            }
+            let path = format!("/v1/messages/{message_id}/deliveries");
+            return sent_message_deliveries(&path, &registration, token).await;
+        }
         let kept = DeliveredTexts::under(&self.core.config.app_data_dir);
-        message_pointer::answer(&kept, &session.target.key(), query, now_ms())
-            .map_err(|(status, code, message)| OutboundError::new(status, code, message))
+        let record = message_pointer::lookup(&kept, &session.target.key(), query, now_ms())
+            .map_err(|(status, code, message)| OutboundError::new(status, code, message))?;
+        let mut rendered = self.core.kept_answer(&registration, &token, &record).await;
+        if self.core.has_native_read_binding(&registration, &record) {
+            if let Some(turn) = self
+                .native_read_turn(pid, &session.target, &record.message_ref)
+                .await
+            {
+                if let Some(ticket) = self.core.native_read_ticket(&registration, &record, &turn) {
+                    rendered["consume_ticket"] = json!(ticket);
+                }
+            }
+        }
+        Ok(rendered)
     }
+
+    async fn native_read_turn(
+        &self,
+        pid: i32,
+        target: &crate::relay::store::Target,
+        message_ref: &str,
+    ) -> Option<crate::relay::native_consumption::ReadTurn> {
+        let sessions = self.core.plugins.sessions.clone();
+        let helper = probe_executable()?;
+        let target = target.clone();
+        let message_ref = message_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            sessions.native_read_turn(pid, &target, &message_ref, &helper)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub(super) async fn consume_message(
+        &self,
+        pid: i32,
+        uid: u32,
+        fields: &Value,
+    ) -> Result<Value, OutboundError> {
+        let denied = || {
+            OutboundError::new(
+                409,
+                "consume_unverified",
+                "No verified helper read is available for this message.",
+            )
+        };
+        if !fields.as_object().is_some_and(|fields| {
+            fields.len() == 2
+                && fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "ref" | "ticket"))
+        }) {
+            return Err(denied());
+        }
+        let (Some(message_ref), Some(ticket)) = (fields["ref"].as_str(), fields["ticket"].as_str())
+        else {
+            return Err(denied());
+        };
+        if message_ref.len() != 12
+            || !message_ref.bytes().all(|b| b.is_ascii_hexdigit())
+            || ticket.len() != 64
+        {
+            return Err(denied());
+        }
+        let (session, registration, _) = self.authorize(pid, uid).await?;
+        let turn = self
+            .native_read_turn(pid, &session.target, message_ref)
+            .await
+            .ok_or_else(denied)?;
+        let kept = DeliveredTexts::under(&self.core.config.app_data_dir)
+            .read(&session.target.key(), message_ref, now_ms())
+            .ok_or_else(denied)?;
+        let admitted = self
+            .core
+            .acknowledge_native_read(&registration, &kept, &turn, ticket)
+            .map_err(|_| {
+                OutboundError::new(
+                    503,
+                    "consume_save_unavailable",
+                    "Message consumption could not be saved; retry the read command.",
+                )
+            })?;
+        if !admitted {
+            return Err(denied());
+        }
+        // Local durable admission is not the sender's Read projection. The
+        // ordinary settlement loop submits this exact event to the Engine.
+        Ok(json!({"consume_queued": true}))
+    }
+}
+
+enum DeliveryAttempt {
+    Fatal(OutboundError),
+    NotFound(OutboundError),
+    AuthRejected(OutboundError),
+}
+
+async fn try_deliveries(
+    path: &str,
+    sender: &crate::relay::store::Registration,
+    token: &crate::relay::workspace::Secret,
+) -> Result<Value, DeliveryAttempt> {
+    let http = crate::relay::sdk_gaps::http(&sender.base_url, token)
+        .map_err(|error| DeliveryAttempt::Fatal(OutboundError::relaycast(&error)))?;
+    match http.get(path, None, None).await {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error) if error.is_auth_rejection() => Err(DeliveryAttempt::AuthRejected(
+            OutboundError::relaycast(&error),
+        )),
+        Err(error) => {
+            let error = OutboundError::relaycast(&error);
+            if error.status != 404 {
+                Err(DeliveryAttempt::Fatal(error))
+            } else {
+                Err(DeliveryAttempt::NotFound(error))
+            }
+        }
+    }
+}
+
+async fn sent_message_deliveries(
+    path: &str,
+    registration: &crate::relay::store::Registration,
+    token: crate::relay::workspace::Secret,
+) -> Result<Value, OutboundError> {
+    let (first, rest): (_, Vec<_>) = match registration.alias_credential() {
+        Some(alias) => (
+            alias,
+            std::iter::once((registration.clone(), token))
+                .chain(registration.retired_credentials())
+                .collect(),
+        ),
+        None => (
+            (registration.clone(), token),
+            registration.retired_credentials().collect(),
+        ),
+    };
+    let mut fallback = match try_deliveries(path, &first.0, &first.1).await {
+        Ok(snapshot) => return Ok(snapshot),
+        Err(DeliveryAttempt::Fatal(error)) => return Err(error),
+        Err(error) => error,
+    };
+    for (sender, token) in rest {
+        match try_deliveries(path, &sender, &token).await {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(DeliveryAttempt::Fatal(error)) => return Err(error),
+            Err(DeliveryAttempt::NotFound(error)) => {
+                if matches!(fallback, DeliveryAttempt::AuthRejected(_)) {
+                    fallback = DeliveryAttempt::NotFound(error);
+                }
+            }
+            Err(DeliveryAttempt::AuthRejected(_)) => {}
+        }
+    }
+    Err(match fallback {
+        DeliveryAttempt::Fatal(error)
+        | DeliveryAttempt::NotFound(error)
+        | DeliveryAttempt::AuthRejected(error) => error,
+    })
 }

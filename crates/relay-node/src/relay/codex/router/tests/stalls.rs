@@ -224,3 +224,57 @@ fn a_steer_claims_the_message_from_the_turn_hook_first() {
     }
     compact::set_enabled(true);
 }
+
+#[test]
+fn inject_queued_waits_on_busy_turn_without_hook_steer_or_interrupt() {
+    use crate::relay::codex::turn_hook::{self, HookEvent, TurnInbox};
+    let _flag = compact::FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    compact::set_enabled(false);
+    for spawned in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, router, clock) = stalled();
+        fake.live.store(true, Ordering::SeqCst);
+        *fake.app_server.lock().unwrap() = Some(Ok(true));
+        let turns = TurnInbox::open(dir.path().join(turn_hook::RECORD));
+        let inbox = Arc::new(StopHookInbox::with_turns(turns));
+        inbox.set_ready(true);
+        let mut router = router.with_stop_hook(inbox.clone());
+        router.stall_timing = Timing {
+            stall: Duration::from_secs(10),
+            interrupt: Duration::from_secs(30),
+        };
+        *fake.recovery.lock().unwrap() = Some(Ok(Recovery::Steered));
+
+        assert_eq!(
+            router.inject_queued(THREAD, "q1", "for next turn", &|| None, spawned),
+            InjectOutcome::Waiting(BUSY.into())
+        );
+        // Past both stall (steer) and interrupt thresholds: still waits cleanly,
+        // while keeping stall-watch accounting visible to `inbox_stall`.
+        *clock.lock().unwrap() = Duration::from_secs(30);
+        assert_eq!(
+            router.inject_queued(THREAD, "q1", "for next turn", &|| None, spawned),
+            InjectOutcome::Waiting(BUSY.into())
+        );
+        let report = router
+            .inbox_stall(THREAD)
+            .expect("queued wait should still report inbox stall");
+        assert_eq!(report.undrained_count, 1);
+        assert!(fake.recoveries.lock().unwrap().is_empty());
+        assert!(fake.steers.lock().unwrap().is_empty());
+        assert_eq!(
+            inbox.turns().answer(THREAD, HookEvent::PostToolUse),
+            serde_json::json!({})
+        );
+
+        // Once the turn ends, the queued message delivers on the next turn boundary
+        // and clears the stall watch.
+        fake.busy.store(false, Ordering::SeqCst);
+        assert_eq!(
+            router.inject_queued(THREAD, "q1", "for next turn", &|| None, spawned),
+            InjectOutcome::Delivered
+        );
+        assert!(router.inbox_stall(THREAD).is_none());
+    }
+    compact::set_enabled(true);
+}

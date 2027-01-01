@@ -1,0 +1,10 @@
+{
+  "number": 2600,
+  "title": "fix(sdk): preserve distinct message edits across agent streams",
+  "author": "karanmrn",
+  "mergedAt": "2026-12-31T15:20:24Z",
+  "mergeCommit": "b6693f902c66536d5f5f1d1e9b5ccaebb275db50",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

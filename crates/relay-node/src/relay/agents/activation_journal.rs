@@ -51,6 +51,62 @@ pub(super) enum ActivationAttempt {
 }
 
 impl Core {
+    /// [`Core::auto_activate_session`] for a test outside this module: one
+    /// automatic registration of `candidate`, bypassing the pass's own
+    /// filters, so the registration's own guards can be tested alone.
+    #[cfg(test)]
+    pub(crate) async fn auto_activate_for_test(
+        &self,
+        candidate: &AutomaticCandidate,
+    ) -> Result<(), String> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        match self.auto_activate_session(candidate, &now).await {
+            ActivationAttempt::Attempted(result) => result,
+            ActivationAttempt::Paused(message) | ActivationAttempt::StoreFailed(message) => {
+                Err(message)
+            }
+        }
+    }
+
+    fn auto_activation_pause_reason(&self, candidate: &AutomaticCandidate) -> Option<String> {
+        let workspace = self.workspace()?;
+        let scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
+        if !self.relaycast_write_allowed(&scope) {
+            return Some(
+                "Relaycast writes to the workspace are paused after an earlier failure."
+                    .to_string(),
+            );
+        }
+        // A pending Desktop owner pauses before admission. A gate 401
+        // happens after admission and still spends the budget.
+        let Err(error) = self.desktop_registration_owner(&workspace) else {
+            return None;
+        };
+        // Grok's saved sign-in may have a bound Cloud account before its
+        // install attaches. Its Cloud lookup happens inside the admitted
+        // attempt, so failed lookups spend the rate budget.
+        if candidate.session.target.kind == SessionKind::GrokOpen
+            && self.grok_open_fallback_account(&workspace).is_some()
+        {
+            return None;
+        }
+        Some(error.message)
+    }
+
+    fn refund_auto_activation_event(&self, now_text: &str) {
+        let _ = self.store.update(|store| {
+            let Some(events) = store.auto_activation_events.as_mut() else {
+                return;
+            };
+            if let Some(index) = events.iter().rposition(|event| event == now_text) {
+                events.remove(index);
+            }
+            if events.is_empty() {
+                store.auto_activation_events = None;
+            }
+        });
+    }
+
     /// One auto-activation attempt: the write-pause check, the durable
     /// admission record, then the registration itself — refunding the
     /// admission when the fleet was never reached.
@@ -59,14 +115,8 @@ impl Core {
         candidate: &AutomaticCandidate,
         now_text: &str,
     ) -> ActivationAttempt {
-        if self.workspace().is_some_and(|workspace| {
-            let scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
-            !self.relaycast_write_allowed(&scope)
-        }) {
-            return ActivationAttempt::Paused(
-                "Relaycast writes to the workspace are paused after an earlier failure."
-                    .to_string(),
-            );
+        if let Some(reason) = self.auto_activation_pause_reason(candidate) {
+            return ActivationAttempt::Paused(reason);
         }
         if let Err(error) = self.store.update(|store| {
             store
@@ -95,17 +145,7 @@ impl Core {
                 // registration was attempted, so it must not spend the
                 // outbound admission budget while a broker is unavailable.
                 if error.data.kind == ErrorKind::FleetUnavailable {
-                    let _ = self.store.update(|store| {
-                        if let Some(events) = store.auto_activation_events.as_mut() {
-                            if let Some(index) = events.iter().rposition(|event| event == now_text)
-                            {
-                                events.remove(index);
-                            }
-                            if events.is_empty() {
-                                store.auto_activation_events = None;
-                            }
-                        }
-                    });
+                    self.refund_auto_activation_event(now_text);
                 }
                 ActivationAttempt::Attempted(Err(error.message))
             }
@@ -135,11 +175,28 @@ impl Core {
             {
                 continue;
             }
+            // A session another build on this computer holds is that build's
+            // to put on: nothing blocks it here, so an earlier failure of this
+            // build's is cleared rather than published as still blocking.
             if remaining == 0 {
-                blocked.insert(key, wait_reason.to_string());
+                if self.activated_elsewhere(&session.target, false).await {
+                    cleared.push(key);
+                } else {
+                    blocked.insert(key, wait_reason.to_string());
+                }
                 continue;
             }
-            match self.auto_activate_session(&candidate, now_text).await {
+            // A build claims it only now, ready to try, and lets it go if it
+            // cannot.
+            if !self.claim_for_activation(&session.target).await {
+                cleared.push(key);
+                continue;
+            }
+            let attempt = self.auto_activate_session(&candidate, now_text).await;
+            if !matches!(attempt, ActivationAttempt::Attempted(Ok(()))) {
+                self.release_activation_claim(&session.target).await;
+            }
+            match attempt {
                 ActivationAttempt::Paused(message) => {
                     blocked.insert(key.clone(), message.clone());
                     failures.push(format!("{key}: {message}"));

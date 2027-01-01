@@ -1,0 +1,10 @@
+{
+  "number": 2482,
+  "title": "fix(cli): keep selected connections and workspace setup consistent",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-18T05:31:03Z",
+  "mergeCommit": "fd714cf26ef38b8ba26545721e36a505fad82495",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

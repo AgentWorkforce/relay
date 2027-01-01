@@ -1,0 +1,10 @@
+{
+  "number": 2429,
+  "title": "fix(cli): keep the skill download timeout active through the response body",
+  "author": "DivyamTalwar",
+  "mergedAt": "2026-12-18T10:09:08Z",
+  "mergeCommit": "f56d6b063f8dfb0748f63bd24005edf56f3e49d0",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

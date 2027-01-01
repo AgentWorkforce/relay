@@ -20,6 +20,9 @@
 //! - `POST /v1/agents`: `CreateAgentRequest` has no `direct_machine_prefix`
 //!   or `auto_join_general`.
 //! - `GET /v1/agents` and `GET /v1/agents/{name}`: `Agent` has no `address`.
+//! - `GET /v1/deliveries/capabilities`, `POST /v1/deliveries/{id}/settle`
+//!   and `/consume` have no public methods for negotiated native acceptance
+//!   and separate explicit consumption.
 //! - `GET /v1/deliveries`: `DeliveryMessage` has no `agent_address` or
 //!   `metadata` (the relayfile path), and requires fields older servers omit.
 //! - `POST /v1/agents/{name}/subscription-channel` and
@@ -34,6 +37,9 @@
 //!   the immutable `agent_id` exact-address proof needs.
 //! - `GET /v1/dm/{id}/messages` and `GET /v1/messages/{id}`:
 //!   `MessageWithMeta` has no `agent_address` or `thread_id`.
+//! - `GET /v1/inbox`: `UnreadDm.last_message` is a string where Relaycast
+//!   sends `{id, text, created_at}`, so the SDK cannot read an inbox with an
+//!   unread DM in it.
 //! - `RelayCast` and `AgentClient` cannot set the origin client and version;
 //!   the clients here send `relay-desktop` and the desktop's version.
 //!
@@ -43,6 +49,8 @@
 //! either answer shape, both forms of `Retry-After`).
 
 mod gate;
+mod messaging;
+mod node_socket;
 pub use gate::{
     gate_delete_self, gate_patch_self, gate_refresh, gate_register, gate_register_launch,
     new_recovery, GateError, GateRefresh, GateRegistration, GateSelfPatch, GATE_DENIED,
@@ -50,19 +58,25 @@ pub use gate::{
 };
 // For the agent-token calls to classify an expired `rg_` token by (re-register).
 pub(crate) use gate::is_gate_unauthenticated;
+pub use messaging::{
+    complete_upload, delivery_by_message, dm_address, dm_conversations, dm_messages,
+    dm_with_attachments, file_info, inbox, message, post_message, request_upload,
+};
+pub use node_socket::{
+    agent_id_of_node, broker_node_socket_url, control_node_socket_url, heartbeat_frame,
+    is_instance_conflict, is_register_refusal, is_register_reply, next_frame, next_read,
+    node_socket_url, open_node_socket, refusal_code, refusal_retry_after, register_frame,
+    send_frame, NodeClose, NodeRead, NodeSocket, INSTANCE_CONFLICT_CLOSE, NODE_HEARTBEAT_SECONDS,
+    REGISTER_REJECTED_CLOSE,
+};
 
 use crate::relay::diagnostic_http::HttpClient;
 use crate::relay::workspace::{Secret, Workspace, WorkspaceRoute};
-use futures_util::{SinkExt, StreamExt};
 use relaycast::types::DirectNodeToken;
-use relaycast::{AgentClient, ClientOptions, RelayError, RequestOptions};
+use relaycast::{AgentClient, ClientOptions, RelayError};
 use serde_json::{json, Map, Value};
+#[cfg(test)]
 use std::time::Duration;
-use tokio::net::TcpStream;
-use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
-
-/// Seconds between `node.heartbeat` frames on a direct node socket.
-pub const NODE_HEARTBEAT_SECONDS: u64 = 15;
 
 /// Mints a direct node token for the agent `agent` authenticates as.
 pub async fn mint_node_token(agent: &AgentClient) -> relaycast::Result<DirectNodeToken> {
@@ -90,17 +104,116 @@ pub fn http(base_url: &str, credential: &Secret) -> relaycast::Result<HttpClient
 
 /// An SDK HTTP client for `route`'s workspace-key calls: Relaycast for a
 /// workspace key, the Control broker for a node-scoped one.
-#[allow(clippy::result_large_err)] // the SDK's own error type
-pub fn route_http(route: &WorkspaceRoute) -> relaycast::Result<HttpClient> {
-    http(&route.base(), &route.credential)
+pub(crate) fn route_http(route: &WorkspaceRoute) -> Result<HttpClient, Box<relaycast::RelayError>> {
+    http(&route.base(), &route.credential).map_err(Box::new)
 }
 
 /// [`route_http`] for `workspace`'s own route. Use it for the calls Control
 /// brokers for a node-scoped credential: `GET /v1/workspace`,
 /// `GET /v1/nodes[/{name}]`, `POST /v1/nodes`, `GET /v1/agents[/{name}]`.
-#[allow(clippy::result_large_err)] // the SDK's own error type
-pub fn workspace_http(workspace: &Workspace) -> relaycast::Result<HttpClient> {
+pub(crate) fn workspace_http(
+    workspace: &Workspace,
+) -> Result<HttpClient, Box<relaycast::RelayError>> {
     route_http(&workspace.route())
+}
+
+const SETTLEMENT_V1: &str = "delivery.settle_without_read.v1";
+
+/// A successful discovery without the capability, or a server that does not
+/// implement the discovery route. Other failures leave capability unknown.
+pub async fn supports_delivery_settlement(http: &HttpClient) -> relaycast::Result<bool> {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Capabilities {
+        capabilities: Vec<String>,
+    }
+    match http
+        .get::<Capabilities>("/v1/deliveries/capabilities", None, None)
+        .await
+    {
+        Ok(data) => Ok(data.capabilities.iter().any(|name| name == SETTLEMENT_V1)),
+        Err(RelayError::Api {
+            status: 404 | 501, ..
+        }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Attested adapter evidence saved before the first settlement attempt.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct NativeDeliveryAcceptance {
+    pub message_id: String,
+    pub evidence_id: String,
+    pub adapter: String,
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub source_at: Option<String>,
+    pub source_authority: Option<String>,
+    pub observed_at: String,
+}
+
+/// A separate explicit helper action. Original acceptance scope is retained;
+/// the provider's later consuming turn is a distinct field.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct NativeDeliveryConsumption {
+    #[serde(flatten)]
+    pub evidence: NativeDeliveryAcceptance,
+    pub consume_turn_id: String,
+}
+
+pub async fn consume_native_delivery(
+    http: &HttpClient,
+    delivery_id: &str,
+    consumption: &NativeDeliveryConsumption,
+) -> relaycast::Result<Value> {
+    if !crate::relay::delivery::policy::is_plain_id(delivery_id) {
+        return Err(RelayError::InvalidResponse(
+            "invalid delivery identifier".into(),
+        ));
+    }
+    #[derive(serde::Serialize)]
+    struct Consumption<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        consumption: &'a NativeDeliveryConsumption,
+    }
+    http.post(
+        &format!("/v1/deliveries/{delivery_id}/consume"),
+        Some(Consumption {
+            kind: "explicit_consume",
+            consumption,
+        }),
+        None,
+    )
+    .await
+}
+
+/// Settle one delivery as the recipient. The caller must replay the original
+/// saved evidence on retry. A failed response never authorizes a legacy ACK.
+pub async fn settle_native_delivery(
+    http: &HttpClient,
+    delivery_id: &str,
+    acceptance: &NativeDeliveryAcceptance,
+) -> relaycast::Result<Value> {
+    if !crate::relay::delivery::policy::is_plain_id(delivery_id) {
+        return Err(RelayError::InvalidResponse(
+            "invalid delivery identifier".into(),
+        ));
+    }
+    #[derive(serde::Serialize)]
+    struct Settlement<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        acceptance: &'a NativeDeliveryAcceptance,
+    }
+    http.post(
+        &format!("/v1/deliveries/{delivery_id}/settle"),
+        Some(Settlement {
+            kind: "native_accepted",
+            acceptance,
+        }),
+        None,
+    )
+    .await
 }
 
 /// The workspace a key belongs to: `GET /v1/workspace`, read leniently, as
@@ -375,115 +488,6 @@ pub async fn create_reply_subscription(
         .ok_or_else(|| RelayError::InvalidResponse("unreadable event subscription".into()))
 }
 
-/// `POST /v1/dm` to an exact `agent@machine` address with an agent token.
-pub async fn dm_address(
-    agent: &HttpClient,
-    address: &str,
-    text: &str,
-    idempotency_key: Option<String>,
-) -> relaycast::Result<Value> {
-    agent
-        .post(
-            "/v1/dm",
-            Some(json!({"address": address, "text": text})),
-            idempotency_key.map(RequestOptions::with_idempotency_key),
-        )
-        .await
-}
-
-/// `POST /v1/dm` by name or exact address, carrying uploaded files.
-pub async fn dm_with_attachments(
-    agent: &HttpClient,
-    recipient: (&str, &str),
-    text: &str,
-    attachments: &[String],
-    idempotency_key: Option<String>,
-) -> relaycast::Result<Value> {
-    let (field, value) = recipient;
-    agent
-        .post(
-            "/v1/dm",
-            Some(json!({(field): value, "text": text, "attachments": attachments})),
-            idempotency_key.map(RequestOptions::with_idempotency_key),
-        )
-        .await
-}
-
-/// `GET /v1/files/{id}`, raw: the SDK's `FileInfo` has no `download_url`
-/// or `status`.
-pub async fn file_info(agent: &HttpClient, file_id: &str) -> relaycast::Result<Value> {
-    agent
-        .get(&format!("/v1/files/{}", segment(file_id)), None, None)
-        .await
-}
-
-/// `POST /v1/files/upload`: `{file_id, upload_url, …}`.
-pub async fn request_upload(
-    agent: &HttpClient,
-    filename: &str,
-    content_type: &str,
-    size_bytes: u64,
-) -> relaycast::Result<Value> {
-    agent
-        .post(
-            "/v1/files/upload",
-            Some(json!({"filename": filename, "content_type": content_type,
-                "size_bytes": size_bytes})),
-            None,
-        )
-        .await
-}
-
-/// `POST /v1/files/{id}/complete`, read leniently.
-pub async fn complete_upload(agent: &HttpClient, file_id: &str) -> relaycast::Result<Value> {
-    agent
-        .post(
-            &format!("/v1/files/{}/complete", segment(file_id)),
-            Some(json!({})),
-            None,
-        )
-        .await
-}
-
-/// `GET /v1/dm/conversations` with an agent token, unflattened. No limit:
-/// Relaycast then answers with every agent-visible conversation, and the
-/// endpoint has no cursor, so a bounded first page would hide older ones.
-pub async fn dm_conversations(agent: &HttpClient) -> relaycast::Result<Vec<Value>> {
-    let data: Value = agent.get("/v1/dm/conversations", None, None).await?;
-    array(data, "conversation list")
-}
-
-/// `GET /v1/dm/{id}/messages?limit=&before=` with an agent token, newest
-/// first, as raw messages.
-pub async fn dm_messages(
-    agent: &HttpClient,
-    conversation_id: &str,
-    limit: u32,
-    before: Option<&str>,
-) -> relaycast::Result<Vec<Value>> {
-    let limit = limit.to_string();
-    let mut query = vec![("limit", limit.as_str())];
-    if let Some(before) = before {
-        query.push(("before", before));
-    }
-    let data: Value = agent
-        .get(
-            &format!("/v1/dm/{}/messages", segment(conversation_id)),
-            Some(&query),
-            None,
-        )
-        .await?;
-    array(data, "message list")
-}
-
-/// `GET /v1/messages/{id}` with an agent token, raw: the single-message
-/// endpoint keeps `thread_id`, which DM history omits.
-pub async fn message(agent: &HttpClient, id: &str) -> relaycast::Result<Value> {
-    agent
-        .get(&format!("/v1/messages/{}", segment(id)), None, None)
-        .await
-}
-
 fn array(data: Value, what: &str) -> relaycast::Result<Vec<Value>> {
     match data {
         Value::Array(items) => Ok(items),
@@ -496,276 +500,6 @@ pub fn segment(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes())
         .collect::<String>()
         .replace('+', "%20")
-}
-
-/// `{ws|wss}://host/v1/node/ws?token=…&origin_surface=desktop&…` for an
-/// already validated origin.
-pub fn node_socket_url(base_url: &str, node_token: &str, version: &str) -> String {
-    node_socket(base_url, "/v1/node/ws", Some(node_token), version)
-}
-
-/// `{ws|wss}://host/v1/node/ws?origin_surface=desktop&…`: the spawn node's
-/// socket, whose token goes in the `Authorization` header instead.
-pub fn broker_node_socket_url(base_url: &str, version: &str) -> String {
-    node_socket(base_url, "/v1/node/ws", None, version)
-}
-
-/// `{ws|wss}://host/relay-node/v1/ws?origin_surface=desktop&…`: Control's
-/// bridge of the spawn node's socket on a gate-only install, where Control
-/// holds the node token. The relay-node credential goes in the
-/// `Authorization` header only, never in the URL.
-pub fn control_node_socket_url(control_url: &str, version: &str) -> String {
-    node_socket(control_url, "/relay-node/v1/ws", None, version)
-}
-
-fn node_socket(base_url: &str, path: &str, node_token: Option<&str>, version: &str) -> String {
-    let (scheme, host) = match base_url.split_once("://") {
-        Some(("http", host)) => ("ws", host),
-        Some((_, host)) => ("wss", host),
-        None => ("wss", base_url),
-    };
-    let socket = format!("{scheme}://{}{path}", host.trim_end_matches('/'));
-    // A validated origin always forms a URL; anything else is returned as
-    // it is, for the connection to refuse, rather than stopping the core.
-    let Ok(mut url) = url::Url::parse(&socket) else {
-        return socket;
-    };
-    {
-        let mut query = url.query_pairs_mut();
-        if let Some(token) = node_token {
-            query.append_pair("token", token);
-        }
-        query
-            .append_pair("origin_surface", "desktop")
-            .append_pair("origin_client", "relay-desktop")
-            .append_pair("origin_version", version);
-    }
-    url.into()
-}
-
-/// The first frame on a direct node socket.
-/// `instance_id` names this install's provider for the node, so two
-/// installs serving one agent are told apart instead of superseding each
-/// other.
-pub fn register_frame(
-    node: &DirectNodeToken,
-    version: &str,
-    machine_id: &str,
-    instance_id: &str,
-) -> Value {
-    json!({
-        "v": 1,
-        "id": format!("register-{}", node.node_id),
-        "type": "node.register",
-        "node_id": node.node_id,
-        "name": node.node_name,
-        "machine_id": machine_id,
-        "capabilities": [],
-        "max_agents": 1,
-        "tags": ["implicit", "direct", "sdk"],
-        "version": format!("relay-desktop/{version}"),
-        "resume_cursor": null,
-        "provider": {"name": "default", "instance_id": instance_id},
-    })
-}
-
-/// The application-level keepalive; there is no WebSocket ping.
-pub fn heartbeat_frame(node: &DirectNodeToken, version: &str) -> Value {
-    json!({
-        "v": 1,
-        "type": "node.heartbeat",
-        "load": null,
-        "active_agents": 1,
-        "handlers_live": false,
-        "node_id": node.node_id,
-        "name": node.node_name,
-        "capabilities": [],
-        "max_agents": 1,
-        "version": format!("relay-desktop/{version}"),
-    })
-}
-
-/// The agent id a direct node id carries (`node_direct_<agent id>`).
-pub fn agent_id_of_node(node_id: &str) -> &str {
-    node_id.strip_prefix("node_direct_").unwrap_or(node_id)
-}
-
-/// Whether a frame is Relaycast's accepting reply to this socket's
-/// `node.register` (a reply echoes the request `id`).
-pub fn is_register_reply(frame: &Value) -> bool {
-    frame["type"] == "reply"
-        && frame["ok"] != false
-        && frame["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("register-"))
-}
-
-/// Whether a frame is Relaycast refusing this socket's `node.register`.
-pub fn is_register_refusal(frame: &Value) -> bool {
-    matches!(frame["type"].as_str(), Some("reply" | "error"))
-        && frame["ok"] == false
-        && frame["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("register-"))
-}
-
-/// Whether a register refusal says another install's provider instance
-/// holds the node (409 `provider_instance_conflict`).
-pub fn is_instance_conflict(frame: &Value) -> bool {
-    let code = refusal_code(frame);
-    let status = frame["status"]
-        .as_u64()
-        .or_else(|| frame["error"]["status"].as_u64());
-    code == Some("provider_instance_conflict") || status == Some(409)
-}
-
-/// The least wait a register refusal asks for: `retry_after_ms`, or
-/// `retry_after` in seconds, on the frame or its `error`.
-pub fn refusal_retry_after(frame: &Value) -> Option<Duration> {
-    retry_after_of(frame).or_else(|| retry_after_of(&frame["error"]))
-}
-
-fn retry_after_of(value: &Value) -> Option<Duration> {
-    if let Some(ms) = value["retry_after_ms"].as_u64() {
-        return Some(Duration::from_millis(ms));
-    }
-    let seconds = &value["retry_after"];
-    seconds.as_u64().map(Duration::from_secs).or_else(|| {
-        // A wait too long for a `Duration` (`1e100`) is the longest one,
-        // as an integer's would be; callers cap it.
-        seconds
-            .as_f64()
-            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-            .map(|seconds| {
-                Duration::try_from_secs_f64(seconds).unwrap_or(Duration::from_secs(u64::MAX))
-            })
-    })
-}
-
-/// The error code of a register refusal, on the frame or its `error`.
-pub fn refusal_code(frame: &Value) -> Option<&str> {
-    frame["code"]
-        .as_str()
-        .or_else(|| frame["error"]["code"].as_str())
-}
-
-pub type NodeSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-/// Opens the socket and sends `node.register`. The caller drives the rest.
-pub async fn open_node_socket(
-    base_url: &str,
-    node: &DirectNodeToken,
-    version: &str,
-    machine_id: &str,
-    instance_id: &str,
-) -> Result<NodeSocket, tokio_tungstenite::tungstenite::Error> {
-    let url = node_socket_url(base_url, &node.token, version);
-    let (mut socket, _) = crate::relay::websocket_tls::connect(url, None).await?;
-    let register = register_frame(node, version, machine_id, instance_id);
-    send_frame(&mut socket, &register).await?;
-    Ok(socket)
-}
-
-pub async fn send_frame(
-    socket: &mut NodeSocket,
-    frame: &Value,
-) -> Result<(), tokio_tungstenite::tungstenite::Error> {
-    socket.send(Message::Text(frame.to_string())).await
-}
-
-/// The next JSON text frame, `None` when the socket ended. Pings are
-/// answered by the transport; binary and malformed frames are skipped.
-pub async fn next_frame(
-    socket: &mut NodeSocket,
-) -> Option<Result<Value, tokio_tungstenite::tungstenite::Error>> {
-    match next_read(socket).await {
-        NodeRead::Frame(value) => Some(Ok(value)),
-        NodeRead::Closed(_) => None,
-        NodeRead::Failed(error) => Some(Err(error)),
-    }
-}
-
-/// What the next read of a node socket brought.
-pub enum NodeRead {
-    Frame(Value),
-    /// The socket ended: with the peer's close frame, if it sent one.
-    Closed(Option<NodeClose>),
-    Failed(tokio_tungstenite::tungstenite::Error),
-}
-
-/// The close frame a peer ended a node socket with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NodeClose {
-    pub code: u16,
-    pub reason: String,
-}
-
-impl NodeClose {
-    /// Relaycast closing a socket whose `node.register` lost to another
-    /// install's provider instance, or held during a flap: 4009
-    /// `provider_instance_conflict`. 4001 (registration rejected) and 4000
-    /// (superseded by a newer socket of this instance) are not.
-    pub fn is_instance_conflict(&self) -> bool {
-        self.code == INSTANCE_CONFLICT_CLOSE
-    }
-
-    /// Relaycast's close after any refused `node.register`: 4009 or 4001.
-    pub fn is_register_refusal(&self) -> bool {
-        matches!(self.code, INSTANCE_CONFLICT_CLOSE | REGISTER_REJECTED_CLOSE)
-    }
-
-    /// The least wait the close's reason asks for, when it is a JSON object
-    /// with `retry_after_ms` or `retry_after`, or carries
-    /// `retry_after_ms=<n>` / `retry_after=<n>`.
-    pub fn retry_after(&self) -> Option<Duration> {
-        if let Ok(reason) = serde_json::from_str::<Value>(&self.reason) {
-            if let Some(wait) = refusal_retry_after(&reason) {
-                return Some(wait);
-            }
-        }
-        let number = |key: &str| {
-            let at = self.reason.find(key)? + key.len();
-            let rest = self.reason[at..].trim_start_matches([' ', '=', ':', '"']);
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            digits.parse::<u64>().ok()
-        };
-        number("retry_after_ms")
-            .map(Duration::from_millis)
-            .or_else(|| {
-                // `retry_after_ms` also contains `retry_after`.
-                (!self.reason.contains("retry_after_ms"))
-                    .then(|| number("retry_after"))
-                    .flatten()
-                    .map(Duration::from_secs)
-            })
-    }
-}
-
-/// Relaycast's close code for a `provider_instance_conflict` refusal.
-pub const INSTANCE_CONFLICT_CLOSE: u16 = 4009;
-/// Relaycast's close code for any other refused `node.register`.
-pub const REGISTER_REJECTED_CLOSE: u16 = 4001;
-
-/// [`next_frame`], keeping the close frame the peer ended the socket with.
-pub async fn next_read(socket: &mut NodeSocket) -> NodeRead {
-    loop {
-        match socket.next().await {
-            None => return NodeRead::Closed(None),
-            Some(Ok(Message::Text(text))) => {
-                if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                    return NodeRead::Frame(value);
-                }
-            }
-            Some(Ok(Message::Close(frame))) => {
-                return NodeRead::Closed(frame.map(|frame| NodeClose {
-                    code: u16::from(frame.code),
-                    reason: frame.reason.into_owned(),
-                }))
-            }
-            Some(Ok(_)) => {}
-            Some(Err(error)) => return NodeRead::Failed(error),
-        }
-    }
 }
 
 #[cfg(test)]

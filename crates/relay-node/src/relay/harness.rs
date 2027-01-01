@@ -1,35 +1,49 @@
-//! Harnesses: the agent command lines Agent Relay drives on this computer,
-//! one adapter module each behind `HarnessAdapter`.
+//! Built-in runtime catalogs for local sessions and gateway agents.
+//! Products Relay can launch also publish a spawn descriptor.
 //!
 //! A harness is known by a stable id (`codex`, `claude`), the one Relaycast
 //! routes spawns by (`spawn:<id>`) and the settings are keyed by
-//! (`spawn_harnesses.<id>`). Each adapter module owns everything particular
-//! to its harness: its descriptor (label, full-access wording and default,
+//! (`spawn_harnesses.<id>`). Each product owns its descriptor (label, full-access wording and default,
 //! whether billing may be stated), whether it is installed, and optional
-//! facets. Spawning is the one facet so far (`SpawnFacet`): starting an
+//! facets. Spawning is the spawn facet (`SpawnFacet`): starting an
 //! agent headless and watching it, behind the spawn module's `Spawner` and
 //! `Observe` seams (`spawn::launch::RegistrySpawner`,
-//! `spawn::observe::RegistryObserver`).
+//! `spawn::observe::RegistryObserver`). Per-runtime message delivery lives
+//! behind `messaging::MessagingHarness`. Runtime catalogs bind transports,
+//! work observations, approval channels and focus plans through `runtime`.
 //!
-//! Adding a harness is one module here and one line in `BUILTINS`; nothing
-//! else names harnesses. The apps render the per-harness settings from the
+//! The registry pairs local session facets with optional spawn factories.
+//! Hosts can link trusted additional harnesses
+//! through `extension::install` before building their core. Snapshot reports
+//! are a separate presentation-only input.
+//! One special case is `HarnessContext::antigravity`:
+//! a spawned `agy` shares the core's Antigravity hook inbox with the
+//! Antigravity hooks, so the core hands it to the context. The apps render the per-harness settings from the
 //! descriptors the core publishes (`SpawnStatus::harness_descriptors`).
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod devin;
 pub(crate) mod diagnostics;
 pub mod droid;
+pub mod extension;
 #[cfg(test)]
 pub mod fake;
 pub mod grok;
+pub mod messaging;
 pub mod muse;
 pub mod opencode;
 pub mod relay_mcp;
+pub(crate) mod reports;
+pub(crate) mod runtime;
+pub mod sessions;
+pub mod surface;
 
 use crate::relay::claude::AgentEnvironment;
 use crate::relay::contract::transcript::{LocalTranscriptCursor, LocalTranscriptPage};
 use crate::relay::inject::InjectOutcome;
+use crate::relay::local::adapters;
 use crate::relay::process::{ProcessTable, SystemProcesses};
 use crate::relay::spawn::intents::Intent;
 use crate::relay::spawn::launch::{
@@ -44,31 +58,86 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Every harness this core knows, in the order the apps list them. Adding
-/// a harness adds its module's `BUILTIN` here.
-static BUILTINS: &[Builtin] = &[
-    codex::BUILTIN,
-    claude::BUILTIN,
-    opencode::BUILTIN,
-    grok::BUILTIN,
-    muse::BUILTIN,
-    devin::BUILTIN,
-    droid::BUILTIN,
+/// One session catalog per discovery domain. Only products with a spawn
+/// factory appear in spawn settings, wire capabilities or recovery.
+struct Registration {
+    builtin: Option<Builtin>,
+    /// Where this catalog's sessions can be reached in their harness (`surface`).
+    surface: Option<surface::Surfaces>,
+    sessions: &'static dyn runtime::BuiltinSessions,
+    // Stable, independent ordering of the pre-existing public lists.
+    scan: u8,
+    display: u8,
+    messaging: u8,
+}
+
+impl Registration {
+    const fn new(
+        sessions: &'static dyn runtime::BuiltinSessions,
+        builtin: Option<Builtin>,
+        [scan, display, messaging]: [u8; 3],
+    ) -> Self {
+        Self {
+            builtin,
+            surface: None,
+            sessions,
+            scan,
+            display,
+            messaging,
+        }
+    }
+
+    /// Names where this catalog's sessions can be reached (`surface::SurfaceFacet`).
+    const fn surface(mut self, surface: surface::Surfaces) -> Self {
+        self.surface = Some(surface);
+        self
+    }
+}
+
+/// Spawn order is declaration order. The final column gives the directory,
+/// sessions.list and transport orders. Ordering never establishes authority.
+static BUILTINS: &[Registration] = &[
+    Registration::new(codex::SESSIONS, Some(codex::BUILTIN), [1, 1, 2])
+        .surface(surface::Surfaces::Built(surface::codex::facet)),
+    Registration::new(claude::SESSIONS, Some(claude::BUILTIN), [2, 2, 1])
+        .surface(surface::Surfaces::Built(surface::claude::facet)),
+    Registration::new(&adapters::OPENCODE, Some(opencode::BUILTIN), [7, 6, 11])
+        .surface(surface::Surfaces::Built(surface::opencode::facet)),
+    Registration::new(&adapters::GROK, Some(grok::BUILTIN), [4, 3, 10])
+        .surface(surface::Surfaces::Built(surface::grok::facet)),
+    Registration::new(&adapters::MUSE, Some(muse::BUILTIN), [5, 4, 12]),
+    Registration::new(&adapters::DEVIN, Some(devin::BUILTIN), [8, 7, 3])
+        .surface(surface::Surfaces::Static(&surface::devin::FACET)),
+    Registration::new(&adapters::DROID, Some(droid::BUILTIN), [9, 12, 5]),
+    Registration::new(&adapters::ANTIGRAVITY, Some(agy::BUILTIN), [12, 13, 7]),
+    Registration::new(&adapters::CURSOR, None, [10, 8, 4]),
+    Registration::new(&adapters::COPILOT, None, [11, 9, 6]),
+    Registration::new(&adapters::PI, None, [6, 5, 9]),
+    Registration::new(&adapters::ASIDE, None, [13, 14, 8]),
+    Registration::new(&adapters::OPENCLAW, None, [14, 10, 13]).surface(surface::Surfaces::Static(&surface::NoResume {
+        kinds: &[crate::relay::store::SessionKind::OpenClaw],
+        detail:
+            "OpenClaw gives each sender a session on its Gateway; there is no thread to reopen.",
+    })),
+    Registration::new(&adapters::HERMES, None, [15, 11, 14]).surface(surface::Surfaces::Static(&surface::NoResume {
+        kinds: &[crate::relay::store::SessionKind::Hermes],
+        detail: "Hermes gives each sender a session of its own; there is no thread to reopen.",
+    })),
 ];
 
+fn builtins() -> impl Iterator<Item = &'static Builtin> {
+    BUILTINS.iter().filter_map(|entry| entry.builtin.as_ref())
+}
+
 /// A harness by its stable id, as Relaycast and the settings name it: only
-/// ids of known harnesses exist, so a `HarnessId` is always one of
-/// `BUILTINS`.
+/// ids of built-ins or explicitly installed host extensions exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HarnessId(&'static str);
 
 impl HarnessId {
     /// The known harness named `name`.
     pub fn from_name(name: &str) -> Option<HarnessId> {
-        BUILTINS
-            .iter()
-            .map(|builtin| builtin.descriptor.id)
-            .find(|id| id.0 == name)
+        descriptors().map(|d| d.id).find(|id| id.0 == name)
     }
 
     pub fn name(self) -> &'static str {
@@ -82,9 +151,7 @@ impl HarnessId {
 
     /// Its descriptor.
     pub fn descriptor(self) -> &'static Descriptor {
-        BUILTINS
-            .iter()
-            .map(|builtin| builtin.descriptor)
+        descriptors()
             .find(|descriptor| descriptor.id == self)
             .unwrap_or(&UNKNOWN)
     }
@@ -95,7 +162,7 @@ impl HarnessId {
     }
 }
 
-/// Never reached: every `HarnessId` is one of `BUILTINS`.
+/// Defensive fallback for an invalid internal descriptor.
 const UNKNOWN: Descriptor = Descriptor {
     id: HarnessId("unknown"),
     label: "Unknown",
@@ -170,6 +237,16 @@ pub struct HarnessContext {
     /// `systemd-run`, where a systemd user manager runs this user's
     /// services (`spawn::launch::systemd_run`).
     pub systemd_run: Option<PathBuf>,
+    /// The core's Antigravity hook inbox, which a spawned `agy` claims each
+    /// message from before writing it to its input (`agy`). `None` when
+    /// this context was not given the inbox (`HarnessContext::system` gives
+    /// none; the core's own context does): a spawned `agy` then writes each
+    /// message to its input without claiming it from the hooks first.
+    pub antigravity: Option<crate::relay::antigravity::AntigravityConfig>,
+    /// The core's session socket for OpenCode's managed owner-inbox tools.
+    pub opencode_owner_socket: Option<PathBuf>,
+    /// CLI discovery shared with the core plugins.
+    pub codex: Option<crate::relay::codex::CodexConfig>,
 }
 
 impl HarnessContext {
@@ -189,6 +266,9 @@ impl HarnessContext {
             uid: crate::relay::peer::current_uid(),
             environment: None,
             systemd_run: crate::relay::spawn::launch::systemd_run(&lookup, &|path| path.exists()),
+            antigravity: None,
+            opencode_owner_socket: None,
+            codex: None,
         }
     }
 
@@ -221,6 +301,9 @@ impl HarnessContext {
 /// One harness. Facets are optional: a harness without one is known (its
 /// descriptor is published) but not offered for it.
 pub trait HarnessAdapter: Send + Sync {
+    /// Connects deferred availability to the core, without waiting for discovery.
+    fn attach(&self, _core: &std::sync::Arc<crate::relay::daemon::Core>) {}
+
     fn descriptor(&self) -> &'static Descriptor;
     /// Whether it is installed and usable here. Files and `PATH` only:
     /// whether it happens to be running must not change what is offered.
@@ -256,6 +339,11 @@ pub(crate) fn await_ended<F: SpawnFacet + ?Sized>(
 /// Starting agents headless and watching them: the per-harness half of the
 /// spawn module's `Spawner` and `Observe`. Every method may block.
 pub trait SpawnFacet: Send + Sync {
+    /// Some older installs can select a model but have no effort control.
+    fn supports_effort(&self) -> bool {
+        true
+    }
+
     /// Whether `target`, a session a spawn saved, is one this harness
     /// started: alive, stop and observe are asked of the facet that owns it.
     fn owns(&self, target: &Target) -> bool;
@@ -266,6 +354,20 @@ pub trait SpawnFacet: Send + Sync {
     /// agent as a copy of it (`Launch::fork`). Blocking.
     fn fork_directory(&self, _target: &Target) -> Option<PathBuf> {
         None
+    }
+    /// Every login folder this harness watches, shared or not, for a spawn
+    /// to run under (`Launch::account`); `None` when it has no logins to
+    /// choose between, so a spawn naming one is refused.
+    fn accounts(&self) -> Option<Vec<crate::relay::spawn::account::SpawnAccount>> {
+        None
+    }
+    /// Whether it can start an agent under `account`, a folder
+    /// [`Self::accounts`] lists as shared, even though its default login
+    /// cannot host one (`HarnessAdapter::detect` is not `Installed::Yes`).
+    /// Blocking: it reads the folder. `false` whenever that cannot be
+    /// confirmed, so a spawn is never admitted on a guess.
+    fn spawnable_in(&self, _account: &std::path::Path) -> bool {
+        false
     }
     /// The session and process of a spawn a restart interrupted, from what
     /// its intent recorded.
@@ -290,10 +392,29 @@ pub trait SpawnFacet: Send + Sync {
     fn deliver(&self, _target: &Target, _message: &Message) -> Option<InjectOutcome> {
         None
     }
+    fn observe_native_receipt(&self, _target: &Target, _message_id: &str) -> Option<InjectOutcome> {
+        None
+    }
+    /// Carry the owner's last-admission verdict through harness preflight.
+    /// Facets that wait on a writer override this and check after that wait.
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        let _ = (target, message, admit);
+        Some(InjectOutcome::Refused(
+            "This harness has no guarded native owner route.".into(),
+        ))
+    }
     /// Whether a message may reach `target`'s agent as its own user turn,
     /// over a channel of its harness (`Message::native`).
     fn native_input(&self, _target: &Target) -> bool {
         false
+    }
+    fn owner_native_supported(&self, target: &Target) -> bool {
+        self.native_input(target)
     }
     /// Takes up `target`'s pending permission requests and writes the
     /// answers due, where its harness's channel carries them: `Some(false)`
@@ -342,7 +463,11 @@ pub struct Builtin {
 
 /// Every known harness's descriptor, in order.
 pub fn descriptors() -> impl Iterator<Item = &'static Descriptor> {
-    BUILTINS.iter().map(|builtin| builtin.descriptor)
+    builtins().map(|builtin| builtin.descriptor).chain(
+        extension::installed()
+            .iter()
+            .map(extension::Extension::descriptor),
+    )
 }
 
 /// Every known harness, in order.
@@ -368,6 +493,40 @@ pub fn published() -> Vec<HarnessDescriptor> {
         .collect()
 }
 
+/// Where `session` can be reached: the answer of the first harness whose surface facet
+/// (its `BUILTINS` line's `Registration::surface`, built on `cx`) handles it,
+/// with `installed` telling whether that harness is installed here; `None`
+/// when no harness claims it. Blocking: a facet reads its harness's records.
+pub fn surface_answer(
+    cx: &HarnessContext,
+    session: &surface::SurfaceSession<'_>,
+    installed: &dyn Fn(HarnessId) -> Installed,
+) -> Option<surface::Answer> {
+    BUILTINS.iter().find_map(|entry| {
+        let facet = entry.surface.as_ref()?.facet(cx);
+        if !facet.handles(session.target) {
+            return None;
+        }
+        let descriptor = entry.builtin.as_ref().map(|builtin| builtin.descriptor);
+        Some(surface::Answer {
+            descriptor,
+            installed: descriptor.map(|d| installed(d.id)),
+            plan: facet.plan(session),
+        })
+    })
+}
+
+/// Builds every harness's facet once. Blocking: building one may read the
+/// harness's install.
+pub fn surface_facets(cx: &HarnessContext) -> surface::Facets {
+    surface::Facets::new(
+        BUILTINS
+            .iter()
+            .filter_map(|entry| entry.surface.as_ref().map(|surfaces| surfaces.facet(cx)))
+            .collect(),
+    )
+}
+
 /// The adapters of a computer, in order.
 #[derive(Clone)]
 pub struct Registry {
@@ -375,12 +534,20 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Every known harness, built for `cx`.
+    /// Every built-in and linked harness, built for `cx`.
     pub fn builtin(cx: &HarnessContext) -> Registry {
         Registry::new(
-            BUILTINS
-                .iter()
+            builtins()
                 .map(|builtin| (builtin.adapter)(cx))
+                .chain(extension::installed().iter().map(|e| {
+                    let adapter = (e.build)(cx, e.descriptor());
+                    assert_eq!(
+                        adapter.descriptor(),
+                        e.descriptor(),
+                        "adapter changed its registered descriptor"
+                    );
+                    adapter
+                }))
                 .collect(),
         )
     }
@@ -408,8 +575,8 @@ impl Registry {
     /// The spawn facet that owns `target`.
     pub fn spawner_of(&self, target: &Target) -> Option<&dyn SpawnFacet> {
         self.spawners()
+            .find(|(id, facet)| id.allows(target) && facet.owns(target))
             .map(|(_, facet)| facet)
-            .find(|facet| facet.owns(target))
     }
 }
 
@@ -428,7 +595,8 @@ mod tests {
                 grok::ID,
                 muse::ID,
                 devin::ID,
-                droid::ID
+                droid::ID,
+                agy::ID
             ]
         );
         assert_eq!(HarnessId::from_name("codex"), Some(codex::ID));
@@ -438,6 +606,9 @@ mod tests {
         assert_eq!(opencode::ID.label(), "OpenCode");
         assert_eq!(HarnessId::from_name("grok"), Some(grok::ID));
         assert_eq!(grok::ID.capability(), "spawn:grok");
+        assert_eq!(HarnessId::from_name("agy"), Some(agy::ID));
+        assert_eq!(agy::ID.capability(), "spawn:agy");
+        assert_eq!(agy::ID.label(), "Antigravity CLI");
         assert_eq!(HarnessId::from_name("Codex"), None);
         assert_eq!(HarnessId::from_name("aider"), None);
         assert_eq!(codex::ID.capability(), "spawn:codex");
@@ -483,11 +654,11 @@ mod tests {
             serde_json::to_value(published()).unwrap(),
             serde_json::json!([
                 {"id": "codex", "label": "Codex", "billing": true,
-                 "full_access": {"detail": "Full access removes the sandbox for spawned Codex. Approval requests can be answered remotely; off keeps Codex in its workspace folder.", "default_on": true}},
+                 "full_access": {"detail": "Full access lets spawned Codex run outside the sandbox and use shell commands and MCP tools without approval prompts. Off uses the workspace sandbox, and its approval prompts go to the agent that spawned it, or to you if that agent cannot answer them.", "default_on": true}},
                 {"id": "claude", "label": "Claude", "billing": true,
-                 "full_access": {"detail": "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask can be answered remotely.", "default_on": true}},
+                 "full_access": {"detail": "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask goes to the agent that spawned it, or to you if that agent cannot answer it.", "default_on": true}},
                 {"id": "opencode", "label": "OpenCode", "billing": true,
-                 "full_access": {"detail": "Spawned OpenCode runs with every permission set to allow. Off lets it read and edit files in its folder and refuses everything else, shell commands included.", "default_on": true}},
+                 "full_access": {"detail": "Spawned OpenCode runs with every permission set to allow. Off allows file work in its folder and questions in the owner's Agent Relay inbox.", "default_on": true}},
                 {"id": "grok", "label": "Grok", "billing": true,
                  "full_access": {"detail": "Spawned Grok runs with --always-approve and without its sandbox. Off runs it in Grok's workspace sandbox, which keeps it to its workspace folder.", "default_on": true}},
                 {"id": "muse", "label": "Muse Code", "billing": true,
@@ -495,6 +666,8 @@ mod tests {
                 {"id": "devin", "label": "Devin", "billing": true,
                  "full_access": {"detail": "Spawned Devin uses dangerous permission mode. Off uses accept-edits and permits only the private Agent Relay send tool; other approval requests are refused.", "default_on": false}},
                 {"id": "droid", "label": "Factory Droid", "billing": true},
+                {"id": "agy", "label": "Antigravity CLI", "billing": true,
+                 "full_access": {"detail": "Spawned agy runs with --dangerously-skip-permissions. Off uses its accept-edits mode, which lets it edit files; anything else that would ask for approval cannot be answered remotely.", "default_on": true}},
             ])
         );
     }
@@ -529,6 +702,8 @@ mod tests {
         assert_eq!(owner(SessionKind::Grok), Some(grok::ID));
         assert_eq!(owner(SessionKind::GrokOpen), None);
         assert_eq!(owner(SessionKind::MuseOpen), Some(muse::ID));
+        // Antigravity chats are agy's only once it started them.
+        assert_eq!(owner(SessionKind::Antigravity), None);
         assert!(registry
             .spawner_of(&Target::new(SessionKind::Devin, "d"))
             .is_none());

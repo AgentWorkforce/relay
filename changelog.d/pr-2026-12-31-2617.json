@@ -1,0 +1,10 @@
+{
+  "number": 2617,
+  "title": "fix(relay-node): retain pending Gate cleanups when a retry pass is cancelled",
+  "author": "N-NeelPatel",
+  "mergedAt": "2026-12-31T17:32:51Z",
+  "mergeCommit": "b6dc0ead458829d114f5853f3421a2f637f8a2e6",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

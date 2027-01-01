@@ -8,7 +8,7 @@
 
 use crate::relay::claude::{self, ClaudeConfig};
 use crate::relay::claude_settings::ClaudeSettings;
-use crate::relay::codex::rollout::{self, RolloutSummary};
+use crate::relay::codex::rollout;
 use crate::relay::codex::{self, CodexConfig, CodexRouter, SystemCodexRoutes};
 use crate::relay::cursor_cli::{self, CursorConfig};
 use crate::relay::daemon::{Config, Plugins};
@@ -29,30 +29,55 @@ use crate::relay::opencode::{OpenCodeConfig, OpenCodeSettings};
 use crate::relay::opencode_existing;
 use crate::relay::outbound::{self, RelaySend, ServingPath};
 use crate::relay::process::{
-    claude_start_matches, codex_caller_thread, codex_locked_threads, resume_argument,
-    ProcessSnapshot, ProcessTable, SystemProcesses, MAX_ANCESTRY,
+    claude_start_matches, codex_locked_threads, codex_process_vouches_for_thread, resume_argument,
+    ProcessInfo, ProcessSnapshot, ProcessTable, SystemProcesses, MAX_ANCESTRY,
 };
 use crate::relay::sessions::{
-    CallerMiss, DiscoveredSession, SessionDirectory, SessionPartition, UnreadableSessionFile,
+    CallerMiss, Contest, DiscoveredSession, SessionDirectory, SessionPartition,
+    UnreadableSessionFile,
 };
 use crate::relay::store::{is_uuid, SessionKind, Target};
 use crate::relay::workspace;
-use std::collections::{HashMap, HashSet};
+use opencode_reply::CallerUse;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub(crate) mod adapters;
+mod codex_homes;
+pub(crate) use codex_homes::proven_config as proven_codex_config;
+pub use codex_homes::CodexHomeIndex;
+pub(crate) use codex_homes::{
+    same_home as same_codex_home, HomeKey as CodexHomeKey, INDEX_FILE as CODEX_INDEX_FILE,
+};
+use codex_homes::{CodexRoute, HomeCodexRouter, HomeRoutes};
 mod codex_router;
 mod directory_trait;
+pub(crate) mod messaging;
 mod native_continuation;
+mod native_read;
 mod paths;
 use paths::{expand_path, is_under};
-mod registered;
 mod session_directory;
 use session_directory::fleet_key;
+mod caller;
+mod codex_witness;
+mod fleet_codex;
 mod routes;
 mod terminal;
+pub(crate) use fleet_codex::fleet_worker_home;
+#[cfg(test)]
+use fleet_codex::{verified_fleet_codex_binding, FleetCodexBinding, FleetCodexBindingError};
+use fleet_codex::{FleetCodexResolution, FleetCodexResolutionRouter, FleetCodexRouter};
+mod grok_routes;
+use grok_routes::{
+    existing_grok_bindings, existing_grok_claim, grok_route, ExistingClaim, GrokInspect, GrokRoute,
+    EXISTING_GROK_INSPECT_TIMEOUT,
+};
+mod injector_impl;
+mod provider_delivery;
 
 /// Where this computer's sessions keep their state, and whose they are.
 #[derive(Clone, Debug)]
@@ -62,6 +87,10 @@ pub struct LocalConfig {
     /// Private records of leaders this core spawned; independent of existing-session discovery.
     pub spawned_grok: Option<PathBuf>,
     pub codex: CodexConfig,
+    /// Every Codex home this person signs in to (`codex_dirs`). A thread in
+    /// a shared home other than `codex`'s is delivered to and read there
+    /// (`codex_homes`); a home that is not shared is never used.
+    pub codex_homes: crate::relay::codex_dirs::CodexHomes,
     pub claude: ClaudeConfig,
     pub grok: GrokConfig,
     pub muse: MuseConfig,
@@ -94,6 +123,9 @@ pub struct LocalConfig {
     /// Cursor hooks drain.
     pub cursor: CursorConfig,
     pub copilot: crate::relay::copilot::CopilotConfig,
+    pub antigravity: crate::relay::antigravity::AntigravityConfig,
+    /// Aside's state, CLI and daemon, and this core's delivery journal for it.
+    pub aside: crate::relay::aside::AsideConfig,
     /// What the build knows about sessions beyond this computer's discovery.
     pub sources: crate::relay::session_sources::SessionSources,
     /// The person's local OpenClaw Gateway and this core's state for it;
@@ -103,6 +135,12 @@ pub struct LocalConfig {
     /// The person's Hermes home and this core's state for it; `None` until
     /// `plugins_with` sets it, and while `AGENT_RELAY_ENABLE_HERMES=0`.
     pub hermes: Option<crate::relay::hermes::HermesConfig>,
+    /// Whether this core is an Agent Relay Dev build; used only for
+    /// backwards-compatible lookup of pre-upgrade `spawned-dev` runtimes.
+    pub(crate) development_build: bool,
+    /// Where daemon-spawned Claude sessions keep their `<session>.input` FIFO
+    /// and `<session>.jsonl` output log (`spawn::launch::SPAWN_LOGS`).
+    pub spawn_logs: Option<PathBuf>,
 }
 
 impl LocalConfig {
@@ -128,7 +166,12 @@ impl LocalConfig {
             pi: crate::relay::pi::PiConfig::from_env(env, home),
             omp: crate::relay::pi::PiConfig::omp_from_env(env, home),
             spawned_grok: None,
-            codex: CodexConfig::from_env(env, home),
+            codex: CodexConfig::for_startup(env, home),
+            codex_homes: crate::relay::codex_dirs::CodexHomes::from_env(
+                env,
+                home,
+                &workspace::relay_home(env, home),
+            ),
             claude: ClaudeConfig::from_env(env, home),
             grok: GrokConfig::from_env(env, home),
             muse: MuseConfig::from_env(env, home),
@@ -144,9 +187,13 @@ impl LocalConfig {
             devin: DevinConfig::from_env(env, home),
             cursor: CursorConfig::from_env(env, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(env, home),
+            antigravity: crate::relay::antigravity::AntigravityConfig::from_env(env, home),
+            aside: crate::relay::aside::AsideConfig::from_env(env, home),
             sources: Default::default(),
             openclaw: None,
             hermes: None,
+            development_build: false,
+            spawn_logs: None,
         }
     }
 }
@@ -163,10 +210,22 @@ pub struct LocalSessions {
     /// The fleet's sessions as last read, kept out of the listing while
     /// a broker cannot be read.
     fleet_owned: std::sync::Mutex<HashSet<Target>>,
+    /// The repositories the organization makes join the relay by
+    /// themselves, read on every check
+    /// (`SessionDirectory::forced_repositories_from`).
+    forced_repositories: std::sync::Mutex<Option<crate::relay::sessions::ForcedRepositories>>,
     /// Codex's threads as last read, kept while Codex holds its database.
     codex_threads: std::sync::Mutex<session_directory::CodexDiscoveryCache>,
+    /// The other shared Codex homes' threads as last read, kept while one
+    /// of their databases cannot be read (`codex_homes::discover_others`).
+    codex_other_threads: std::sync::Mutex<codex_homes::OtherHomeThreads>,
     /// The app-server's loaded threads as last read.
     codex_loaded: codex::LoadedThreads,
+    /// Which shared Codex home each thread was last proven in, shared with
+    /// the injector (`codex_homes`).
+    codex_home_index: CodexHomeIndex,
+    /// The installed, trusted hook reaches runtime-proven Codex user chats.
+    codex_hook: Option<Arc<codex::stop_hook::StopHookInbox>>,
     managed: Option<Arc<ManagedSessions>>,
     /// The Gateway's agents as last listed.
     openclaw: crate::relay::openclaw::Listing,
@@ -175,736 +234,42 @@ pub struct LocalSessions {
 }
 
 impl LocalSessions {
-    /// Whether a live `grok-open` row can be reached. Never bound, or bound
-    /// and proving, it can. A stored binding that no longer proves can be
-    /// reached only once its leader is proven dead: delivery then rebinds the
-    /// session to the running leader (`rebind_open_grok`), as after Grok
-    /// restarts its leader. While that leader is not proven dead, delivery
-    /// waits and does not rebind, so the session is not reachable even when
-    /// another leader of this user keeps its row live. Fails closed when
-    /// either registry cannot be read.
-    fn grok_open_reachable(&self, session_id: &str) -> bool {
-        let Some(paths) = &self.config.existing_grok else {
-            return false;
-        };
-        let Ok(existing) =
-            existing_grok_bindings(&self.config, &self.table, self.managed.as_deref())
-        else {
-            return false;
-        };
-        if existing
-            .free
-            .iter()
-            .any(|binding| binding.session_id == session_id)
-        {
-            return true;
-        }
-        let stored = match enablement::Registry::open(&paths.bindings)
-            .map(|registry| registry.stored(session_id))
-        {
-            Ok(Ok(stored)) => stored,
-            _ => return false,
-        };
-        match stored {
-            None => true,
-            Some(binding) => {
-                use crate::relay::existing_session::grok::Authority;
-                use crate::relay::existing_session::grok::ExistingLeaderAuthority;
-                ExistingLeaderAuthority::new(self.table.clone()).dead(&binding)
-            }
-        }
-    }
-
-    pub fn with_managed(mut self, managed: Arc<ManagedSessions>) -> Self {
+    pub(crate) fn with_managed(mut self, managed: Arc<ManagedSessions>) -> Self {
         self.managed = Some(managed);
         self
     }
-
-    /// The Grok sessions this user has open, from Grok's own live-session
-    /// registry and from `grok agent stdio` processes Paseo is driving, as
-    /// `grok-open` rows that adding binds. A session already listed from its
-    /// binding, or claimed by the managed registry, is not listed again; a
-    /// managed registry that cannot be read lists none, as a conflict cannot
-    /// be ruled out. A TUI row is live only while an already-open leader of
-    /// this user is running. A Paseo row is live only while that stdio client
-    /// is attached to a leader that is running: a `--no-leader` client is
-    /// listed and is not deliverable.
-    fn open_grok_sessions(&self, existing: &ExistingGrokBindings) -> Vec<DiscoveredSession> {
-        if self.config.existing_grok.is_none() {
-            return Vec::new();
-        }
-        let Ok(claims) = ManagedGrokClaims::read(self.managed.as_deref()) else {
-            return Vec::new();
-        };
-        let bound: HashSet<&str> = existing
-            .free
-            .iter()
-            .map(|binding| binding.session_id.as_str())
-            .collect();
-        let leader =
-            !crate::relay::existing_session::grok::open_leader_pids(&*self.scans, self.config.uid)
-                .is_empty();
-        crate::relay::grok::discover(
-            &self.config.grok,
-            &*self.scans,
-            self.config.uid,
-            leader,
-            &|session| bound.contains(session) || claims.sessions.contains(session),
-        )
-    }
-
-    /// The Claude Code terminal session or Codex thread the process `pid`
-    /// is nearest inside: the first ancestor (itself included) that is a
-    /// live Claude Code session with its recorded start time, or a trusted
-    /// Codex, which names its thread only by `resume <thread>`; the walk
-    /// ends at the first Codex either way, so a Codex process never lends a
-    /// caller an outer session's identity. A running Claude Code session
-    /// whose registry file does not parse also ends the walk, as
-    /// `CallerMiss::Unreadable`. A present `CODEX_THREAD_ID`
-    /// decides alone after the nearest trusted Codex's writer lock is
-    /// checked, including the claimed lock of a shared app-server.
-    fn caller_target(&self, pid: i32) -> Result<Target, CallerMiss> {
-        let table = &*self.table;
-        let uid = self.config.uid;
-        let claude = claude::registry(&self.config.claude, table);
-        // An agent started inside another inherits its session variables,
-        // so while OpenCode is the nearest agent above the caller, an
-        // inherited `CODEX_THREAD_ID` or `GROK_SESSION_ID` names nobody, and
-        // otherwise an inherited OpenCode tag does not.
-        let opencode_nearest = self.opencode_is_nearest(pid, &claude);
-        // And while Devin or Cursor CLI is the nearest agent — a session
-        // nested inside Codex, say — an inherited `CODEX_THREAD_ID` or
-        // `GROK_SESSION_ID` names nobody either: the walk below must reach
-        // that ancestor and let the file it holds decide.
-        let devin_nearest = self.devin_is_nearest(pid, &claude);
-        if grok_caller::codex_tag_names_caller(table, pid, uid, opencode_nearest, devin_nearest) {
-            return codex_caller_thread(table, pid, uid)
-                .map(|id| Target::new(SessionKind::Codex, id))
-                .ok_or(CallerMiss::NotASession);
-        }
-        // Grok gives each tool process its session's id as
-        // `GROK_SESSION_ID`, the way Codex gives `CODEX_THREAD_ID`. It
-        // decides alone, once the process is proven to run under a Grok
-        // leader of this user and Grok lists that session.
-        if let Some(session_id) = table
-            .environment_var(pid, "GROK_SESSION_ID")
-            .map(|id| id.trim().to_lowercase())
-            .filter(|id| !opencode_nearest && !devin_nearest && is_uuid(id))
-        {
-            return self
-                .grok_target(pid, &session_id)
-                .ok_or(CallerMiss::NotASession);
-        }
-        // OpenCode's shells carry `AGENT_RELAY_OPENCODE_SESSION`, which
-        // Agent Relay's plugin sets from OpenCode's own `shell.env` hook.
-        // Where it can be read, it decides alone, once the nearest OpenCode
-        // process above the caller is proven to hold that session in its
-        // plugin record. macOS shows no other process the environment of an
-        // Apple binary such as `curl` or `zsh`, so there the walk below
-        // decides instead.
-        if let Some(session_id) = table
-            .environment_var(pid, OPENCODE_SESSION_VAR)
-            .map(|id| id.trim().to_string())
-            .filter(|id| opencode_nearest && crate::relay::opencode::is_session_id(id))
-        {
-            return self
-                .opencode_caller(pid, Some(&session_id))
-                .ok_or(CallerMiss::NotASession);
-        }
-        // One Grok leader can hold several sessions, and without
-        // `GROK_SESSION_ID` nothing in a tool process says which one started
-        // it. So while the already-open route is on, such a process under
-        // any Grok leader of this user is nobody: the walk stops there rather
-        // than naming one of its sessions, or an outer session, as the
-        // sender. It is read from argv alone, so no registry or socket
-        // failure can let the walk past a leader.
-        let stop_at_grok_leaders =
-            self.config.existing_grok.is_some() || self.config.spawned_grok.is_some();
-        let mut current = pid;
-        // The process the walk came up from: the session's own child once
-        // the walk reaches a session.
-        let mut below = None;
-        for _ in 0..MAX_ANCESTRY {
-            if current <= 1 {
-                return Err(CallerMiss::NotASession);
-            }
-            // An intermediate of another user (a `sudo`, say) is walked
-            // past; only a session of this user's can be the caller's.
-            let process = table.process(current).ok_or(CallerMiss::NotASession)?;
-            let own = process.uid == uid;
-            if let Some(found) = own
-                .then(|| self.claude_caller(&claude, process, below.as_ref()))
-                .flatten()
-            {
-                return found;
-            }
-            // This process is a running Claude Code session whose own
-            // registry file does not parse. It is the caller's nearest
-            // session, so the walk ends here rather than naming an outer
-            // one, and the caller learns which file to look at.
-            if let Some(file) = claude.unreadable.iter().find(|f| own && f.pid == current) {
-                return Err(CallerMiss::Unreadable(file.clone()));
-            }
-            if own && lock_held::unattributed_runtime(table, current, stop_at_grok_leaders) {
-                return Err(CallerMiss::NotASession);
-            }
-            // Under OpenCode, without a session tag that can be read, the
-            // caller is the one session that OpenCode process holds, or
-            // nobody when it holds several or none: the walk never passes an
-            // OpenCode process to name an outer session.
-            if own && crate::relay::opencode::is_opencode_process(table, current) {
-                return self
-                    .opencode_caller(pid, None)
-                    .ok_or(CallerMiss::NotASession);
-            }
-            // Muse gives a tool process no session id, only a call id, but
-            // its runtime registry records each open TUI's pid, and a Paseo
-            // `muse serve` is itself the session. So the nearest Muse process
-            // of this user's decides: the caller is the session listed for
-            // that exact pid, still the same process after the lookup, or
-            // nobody. Stopping at any Muse means a courier's tools are the
-            // courier, which is never registered, and never the person's
-            // session or an outer one.
-            if own && self.config.muse_open && crate::relay::muse::is_muse_process(table, current) {
-                let session =
-                    crate::relay::muse::session_for_pid(&self.config.muse, table, uid, current);
-                let same = table.process(current) == Some(process);
-                return session
-                    .filter(|_| same)
-                    .map(|session| Target::new(SessionKind::MuseOpen, session.session_id))
-                    .ok_or(CallerMiss::NotASession);
-            }
-            if let Some(caller) = lock_held::caller(&self.config, table, pid, current, process) {
-                return caller;
-            }
-            let trusted = own
-                && table
-                    .executable(current)
-                    .is_some_and(|exe| table.is_trusted_codex(&exe));
-            if trusted {
-                let arguments = table.arguments(current);
-                let thread = resume_argument(&arguments)
-                    .map(str::to_lowercase)
-                    .filter(|id| is_uuid(id));
-                let same = table.process(current) == Some(process);
-                return thread
-                    .filter(|_| same)
-                    .map(|id| Target::new(SessionKind::Codex, id))
-                    .ok_or(CallerMiss::NotASession);
-            }
-            current = process.parent;
-            below = Some(process);
-        }
-        Err(CallerMiss::NotASession)
-    }
 }
-
-/// What Agent Relay's OpenCode plugin names a shell's session by.
-const OPENCODE_SESSION_VAR: &str = "AGENT_RELAY_OPENCODE_SESSION";
-
-/// Grok 1.0.46 can take this long to initialize an ACP client against a
-/// resident leader; the managed route allows the same at launch.
-const EXISTING_GROK_INSPECT_TIMEOUT: Duration = Duration::from_secs(20);
-
-impl LocalSessions {
-    /// `register_existing` with the provider readback supplied, so tests need
-    /// no Grok CLI. A session or leader the managed registry claims is
-    /// refused, and so is any session while that registry is unreadable.
-    fn register_existing_with(
-        &self,
-        request: enablement::OpenLeaderRequest,
-        inspect: &dyn Fn(
-            &crate::relay::existing_session::Binding,
-            Arc<dyn crate::relay::existing_session::grok::Authority>,
-        )
-            -> Result<(String, String), crate::relay::existing_session::Failure>,
-    ) -> Result<DiscoveredSession, String> {
-        let Some(paths) = &self.config.existing_grok else {
-            return Err("Already-open Grok registration is turned off.".into());
-        };
-        let claims = ManagedGrokClaims::read(self.managed.as_deref())
-            .map_err(|_| "Managed session registry is unavailable.".to_string())?;
-        if claims.sessions.contains(&request.session_id) {
-            return Err("This Grok session already has a probe-managed binding.".into());
-        }
-        let registry = enablement::Registry::open(&paths.bindings)
-            .map_err(|_| "The registered Grok binding store is unavailable.".to_string())?;
-        if let Some(reason) = crate::relay::grok::paseo_unbindable(
-            &self.config.grok,
-            &*self.table,
-            self.config.uid,
-            &request.session_id,
-        ) {
-            return Err(reason);
-        }
-        let preferred = self.session_leader_socket(&request.session_id);
-        let binding = enablement::register_open_leader_preferring(
-            &registry,
-            self.table.clone(),
-            &request,
-            &claims.leaders,
-            inspect,
-            preferred.as_deref(),
-        )?;
-        let mut session = enablement::session(&binding);
-        if let Some(title) = crate::relay::grok::binding_title(&binding, &*self.table) {
-            session.title = title;
-        }
-        Ok(session)
-    }
-}
-
-impl LocalSessions {
-    /// The leader socket the client of `session_id` is attached to, from the
-    /// process Grok lists for it (the TUI, or a Paseo stdio client that
-    /// shares a running leader) and that process's own argv and environment.
-    /// `None` when Grok does not list the session as deliverable, including
-    /// a Paseo client started with `--no-leader`.
-    fn session_leader_socket(&self, session_id: &str) -> Option<PathBuf> {
-        let tui =
-            crate::relay::grok::open_sessions(&self.config.grok, &*self.table, self.config.uid)
-                .into_iter()
-                .find(|session| session.session_id == session_id)?
-                .pid;
-        session_leader_socket_of(&*self.table, tui)
-    }
-}
-
-/// The leader socket registration prefers for a listed Grok client. See
-/// [`crate::relay::grok::preferred_leader_socket`]. A Paseo client started
-/// with `--no-leader` is not listed, so this is not asked for it.
-pub(crate) fn session_leader_socket_of(table: &dyn ProcessTable, tui: i32) -> Option<PathBuf> {
-    crate::relay::grok::preferred_leader_socket(table, tui)
-}
-
-/// The target a fleet worker would own for `target`. A fleet Grok worker is
-/// listed as `grok`, and an already-open registration of that same session
-/// must not become its second identity.
-/// Which Grok route may carry a delivery to one session. The probe-managed
-/// and already-open routes have separate registries and journals; a session
-/// both claim is refused rather than resolved by preference.
-enum GrokRoute {
-    Managed(ManagedBinding),
-    Existing(crate::relay::existing_session::Binding),
-    Ambiguous,
-    /// A registry could not be read, so a conflicting claim cannot be ruled
-    /// out.
-    Unavailable,
-    None,
-}
-
-fn grok_route(
-    config: &LocalConfig,
-    table: &Arc<dyn ProcessTable>,
-    managed: Option<&ManagedSessions>,
-    target: &Target,
-) -> GrokRoute {
-    // The target's kind names its one route; a registration can never be
-    // carried by the other route, even after its own binding is gone.
-    let managed_binding = || managed.and_then(|managed| managed.binding(target));
-    match target.kind {
-        SessionKind::Grok if config.existing_grok.is_none() => {
-            // The other route is off: exactly main's managed lookup.
-            managed_binding().map_or(GrokRoute::None, GrokRoute::Managed)
-        }
-        SessionKind::Grok => match existing_grok_claim(config, table, managed, &target.id) {
-            Err(()) => GrokRoute::Unavailable,
-            // The same session also has an already-open binding.
-            Ok(ExistingClaim::Free(_) | ExistingClaim::Conflicted) => GrokRoute::Ambiguous,
-            Ok(ExistingClaim::Absent) => {
-                managed_binding().map_or(GrokRoute::None, GrokRoute::Managed)
-            }
-        },
-        SessionKind::GrokOpen => match existing_grok_claim(config, table, managed, &target.id) {
-            Err(()) => GrokRoute::Unavailable,
-            Ok(ExistingClaim::Conflicted) => GrokRoute::Ambiguous,
-            Ok(ExistingClaim::Free(binding)) => GrokRoute::Existing(binding),
-            Ok(ExistingClaim::Absent) => GrokRoute::None,
-        },
-        _ => GrokRoute::None,
-    }
-}
-
-/// Every Grok binding in the managed registry, live or not, as claims on a
-/// session and on a leader process.
-#[derive(Default)]
-struct ManagedGrokClaims {
-    sessions: HashSet<String>,
-    leaders: HashSet<(i32, u64)>,
-}
-
-impl ManagedGrokClaims {
-    fn read(managed: Option<&ManagedSessions>) -> Result<Self, ()> {
-        let Some(managed) = managed else {
-            return Ok(Self::default());
-        };
-        let bindings = managed.grok_claims().map_err(|_| ())?;
-        Ok(Self {
-            sessions: bindings.iter().map(|b| b.session_id.clone()).collect(),
-            leaders: bindings
-                .iter()
-                .map(|b| (b.leader_pid, b.leader_start))
-                .collect(),
-        })
-    }
-
-    fn covers(&self, binding: &crate::relay::existing_session::Binding) -> bool {
-        self.sessions.contains(&binding.session_id)
-            || self
-                .leaders
-                .contains(&(binding.leader_pid, binding.leader_start))
-    }
-}
-
-enum ExistingClaim {
-    Free(crate::relay::existing_session::Binding),
-    /// Proved, but the managed registry claims its session or its leader.
-    Conflicted,
-    Absent,
-}
-
-/// The already-open binding of one session, judged against the managed
-/// registry. `Err` when either registry cannot be read: a conflict cannot
-/// then be ruled out. `Absent` while the route is off.
-fn existing_grok_claim(
-    config: &LocalConfig,
-    table: &Arc<dyn ProcessTable>,
-    managed: Option<&ManagedSessions>,
-    session_id: &str,
-) -> Result<ExistingClaim, ()> {
-    let Some(paths) = &config.existing_grok else {
-        return Ok(ExistingClaim::Absent);
-    };
-    let claims = ManagedGrokClaims::read(managed)?;
-    let registry = enablement::Registry::open(&paths.bindings).map_err(|_| ())?;
-    let binding = registry
-        .proved_binding(session_id, &ExistingLeaderAuthority::new(table.clone()))
-        .map_err(|_| ())?;
-    Ok(match binding {
-        Some(binding) if claims.covers(&binding) => ExistingClaim::Conflicted,
-        Some(binding) => ExistingClaim::Free(binding),
-        None => ExistingClaim::Absent,
-    })
-}
-
-/// Every proved already-open binding no managed claim covers. Empty while
-/// the route is off. `Err` when either registry cannot be read, so no
-/// conflict can be ruled out.
-#[derive(Default)]
-struct ExistingGrokBindings {
-    free: Vec<crate::relay::existing_session::Binding>,
-}
-
-fn existing_grok_bindings(
-    config: &LocalConfig,
-    table: &Arc<dyn ProcessTable>,
-    managed: Option<&ManagedSessions>,
-) -> Result<ExistingGrokBindings, ()> {
-    let Some(paths) = &config.existing_grok else {
-        return Ok(ExistingGrokBindings::default());
-    };
-    let claims = ManagedGrokClaims::read(managed)?;
-    let registry = enablement::Registry::open(&paths.bindings).map_err(|_| ())?;
-    let authority = ExistingLeaderAuthority::new(table.clone());
-    let mut found = ExistingGrokBindings::default();
-    for binding in registry.proved(&authority).map_err(|_| ())? {
-        if !claims.covers(&binding) {
-            found.free.push(binding);
-        }
-    }
-    Ok(found)
-}
-
-/// Reads back a Grok session's model and version through its leader, as
-/// `grok::inspect_session` does; tests supply one that starts no Grok.
-type GrokInspect = Arc<
-    dyn Fn(
-            &crate::relay::existing_session::Binding,
-            Arc<dyn crate::relay::existing_session::grok::Authority>,
-        ) -> Result<(String, String), crate::relay::existing_session::Failure>
-        + Send
-        + Sync,
->;
 
 /// Each session kind's route in, reply command and final answer.
+#[derive(Clone)]
 pub struct LocalInjector {
-    config: LocalConfig,
+    config: Arc<LocalConfig>,
     table: Arc<dyn ProcessTable>,
-    codex: CodexRouter,
+    codex: Arc<CodexRouter>,
     grok_inspect: GrokInspect,
     /// Fleet PTY Codex workers carry an isolated `CODEX_SQLITE_HOME`.
     /// Routers are retained by their kernel-proven process binding so a
     /// Waiting handoff keeps its duplicate fence across Connect polls.
-    fleet_codex: Mutex<HashMap<String, FleetCodexRouter>>,
+    fleet_codex: Arc<Mutex<HashMap<String, FleetCodexRouter>>>,
+    /// Which shared Codex home each thread was last proven in, shared with
+    /// `LocalSessions` (`codex_homes`).
+    home_index: CodexHomeIndex,
+    /// A router for each other shared Codex home, built on first use.
+    home_codex: Arc<Mutex<HashMap<PathBuf, HomeCodexRouter>>>,
+    home_routes: HomeRoutes,
+    /// Each other shared home's hook inbox, which its router holds
+    /// (`codex::stop_hook::HomeHooks`); none without Agent Relay's hook.
+    home_hooks: Option<Arc<codex::stop_hook::HomeHooks>>,
+    input_route_pins: Arc<Mutex<HashSet<(String, String)>>>,
+    input_stores: Arc<
+        Mutex<std::collections::VecDeque<((String, String), crate::relay::inject::InputStore)>>,
+    >,
     serving: ServingPath,
     /// Runs `claude --cloud`, with the agents' environment.
     claude: claude::SystemRunner,
     managed: Option<Arc<ManagedSessions>>,
-    opencode: Option<opencode_existing::OpenCodeInjector>,
-    managed_cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FleetCodexBinding {
-    worker_name: String,
-    pid: i32,
-    start: u64,
-    config: CodexConfig,
-}
-
-struct FleetCodexRouter {
-    binding: FleetCodexBinding,
-    router: Arc<CodexRouter>,
-}
-
-enum FleetCodexResolution {
-    NotManaged,
-    Bound(FleetCodexBinding),
-    Unavailable(String),
-    Refused(String),
-}
-
-#[derive(Debug)]
-enum FleetCodexBindingError {
-    Unavailable(String),
-    Refused(String),
-}
-
-impl FleetCodexBindingError {
-    #[cfg(test)]
-    fn reason(&self) -> &str {
-        match self {
-            FleetCodexBindingError::Unavailable(reason)
-            | FleetCodexBindingError::Refused(reason) => reason,
-        }
-    }
-}
-
-fn descends_from(table: &dyn ProcessTable, mut pid: i32, root: i32, uid: u32) -> bool {
-    for _ in 0..MAX_ANCESTRY {
-        if pid == root {
-            return true;
-        }
-        let Some(process) = table.process(pid).filter(|process| process.uid == uid) else {
-            return false;
-        };
-        if process.parent <= 1 || process.parent == pid {
-            return false;
-        }
-        pid = process.parent;
-    }
-    false
-}
-
-/// The fleet worker name encoded by the broker's isolated SQLite home.
-fn fleet_worker_name(table: &dyn ProcessTable, pid: i32) -> Option<String> {
-    fleet_worker_home(table, pid).map(|(name, _)| name)
-}
-
-fn fleet_worker_home(table: &dyn ProcessTable, pid: i32) -> Option<(String, PathBuf)> {
-    let raw = table.environment_var(pid, "CODEX_SQLITE_HOME")?;
-    let path = PathBuf::from(raw.trim());
-    if !path.is_absolute() || path.parent()?.file_name()? != "relay-agents" {
-        return None;
-    }
-    let name = path
-        .file_name()?
-        .to_str()
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)?;
-    Some((name, path))
-}
-
-fn local_fleet_codex_names(
-    config: &LocalConfig,
-    table: &dyn ProcessTable,
-    target: &Target,
-) -> HashSet<String> {
-    table
-        .all_pids()
-        .into_iter()
-        .filter(|pid| {
-            table
-                .process(*pid)
-                .is_some_and(|process| process.uid == config.uid)
-                && codex::processes::is_terminal_codex(table, *pid)
-                && {
-                    let locked = codex_locked_threads(table, *pid);
-                    locked.len() == 1 && locked.contains(&target.id)
-                }
-        })
-        .filter_map(|pid| fleet_worker_name(table, pid))
-        .collect()
-}
-
-/// Same-user fleet SQLite homes whose own Codex catalog contains `target`.
-/// Inherited environment alone is not authority: shells and MCP servers below
-/// an unrelated fleet worker carry the same home. The catalog tie is what
-/// permits a broker lookup while that target's Codex process is still starting.
-fn local_fleet_codex_catalog_names(
-    config: &LocalConfig,
-    table: &dyn ProcessTable,
-    target: &Target,
-) -> HashSet<String> {
-    let homes: HashSet<(String, PathBuf)> = table
-        .all_pids()
-        .into_iter()
-        .filter(|pid| {
-            table
-                .process(*pid)
-                .is_some_and(|process| process.uid == config.uid)
-        })
-        .filter_map(|pid| fleet_worker_home(table, pid))
-        .collect();
-    homes
-        .into_iter()
-        .filter_map(|(name, sqlite_home)| {
-            let candidate = CodexConfig {
-                sqlite_home,
-                ..config.codex.clone()
-            };
-            codex::threads::contains_unarchived(&candidate, &target.id)
-                .is_some_and(|found| found)
-                .then_some(name)
-        })
-        .collect()
-}
-
-fn verified_fleet_codex_binding(
-    config: &LocalConfig,
-    table: &dyn ProcessTable,
-    worker: &Worker,
-    target: &Target,
-) -> Result<FleetCodexBinding, FleetCodexBindingError> {
-    let hinted_roots: Vec<i32> = [worker.pid, worker.worker_pid]
-        .into_iter()
-        .flatten()
-        .filter_map(|pid| i32::try_from(pid).ok())
-        .collect();
-    let roots: Vec<(i32, crate::relay::process::ProcessInfo)> = hinted_roots
-        .iter()
-        .copied()
-        .filter_map(|pid| {
-            table
-                .process(pid)
-                .filter(|process| process.uid == config.uid)
-                .map(|process| (pid, process))
-        })
-        .collect();
-    if roots.is_empty() {
-        let reason = "The fleet Codex worker has no live provider process.".into();
-        return Err(
-            if !hinted_roots.is_empty() && hinted_roots.iter().all(|pid| table.process_gone(*pid)) {
-                FleetCodexBindingError::Refused(reason)
-            } else {
-                FleetCodexBindingError::Unavailable(reason)
-            },
-        );
-    }
-
-    let mut candidates = Vec::new();
-    let mut saw_terminal_codex = false;
-    for pid in table.all_pids() {
-        let Some(process) = table
-            .process(pid)
-            .filter(|process| process.uid == config.uid)
-        else {
-            continue;
-        };
-        if !roots
-            .iter()
-            .any(|(root, _)| descends_from(table, pid, *root, config.uid))
-        {
-            continue;
-        }
-        if !codex::processes::is_terminal_codex(table, pid) {
-            continue;
-        }
-        saw_terminal_codex = true;
-        let locked = codex_locked_threads(table, pid);
-        if locked.len() != 1 || !locked.contains(&target.id) || table.process(pid) != Some(process)
-        {
-            continue;
-        }
-        let Some(executable) = table
-            .executable(pid)
-            .filter(|path| table.is_trusted_codex(path))
-        else {
-            continue;
-        };
-        candidates.push((pid, process, executable));
-    }
-    if roots
-        .iter()
-        .any(|(pid, process)| table.process(*pid) != Some(*process))
-    {
-        return Err(FleetCodexBindingError::Unavailable(
-            "The fleet Codex worker process changed during verification.".into(),
-        ));
-    }
-    let [(pid, process, executable)] = candidates.as_slice() else {
-        return Err(if candidates.is_empty() && !saw_terminal_codex {
-            FleetCodexBindingError::Unavailable(
-                "The fleet worker has not started an injectable Codex process.".into(),
-            )
-        } else {
-            FleetCodexBindingError::Refused(if candidates.is_empty() {
-                "The fleet Codex process does not own this thread.".into()
-            } else {
-                "More than one fleet Codex process claims this thread.".into()
-            })
-        });
-    };
-    if worker
-        .session_id
-        .as_deref()
-        .is_some_and(|session| !session.eq_ignore_ascii_case(&target.id))
-    {
-        return Err(FleetCodexBindingError::Refused(
-            "The fleet worker reports a different Codex thread.".into(),
-        ));
-    }
-    let home = match table.environment_var(*pid, "CODEX_HOME") {
-        Some(raw) if !raw.trim().is_empty() => {
-            let path = PathBuf::from(raw.trim());
-            if !path.is_absolute() {
-                return Err(FleetCodexBindingError::Refused(
-                    "The fleet Codex process has an invalid CODEX_HOME.".into(),
-                ));
-            }
-            path
-        }
-        _ => config.codex.home.clone(),
-    };
-    let sqlite_home = match table.environment_var(*pid, "CODEX_SQLITE_HOME") {
-        Some(raw) if !raw.trim().is_empty() => {
-            let path = PathBuf::from(raw.trim());
-            if !path.is_absolute()
-                || fleet_worker_name(table, *pid).as_deref() != Some(&worker.name)
-            {
-                return Err(FleetCodexBindingError::Refused(
-                    "The fleet Codex process has an invalid CODEX_SQLITE_HOME.".into(),
-                ));
-            }
-            path
-        }
-        _ => {
-            return Err(FleetCodexBindingError::Unavailable(
-                "The fleet Codex process has no isolated SQLite home yet.".into(),
-            ))
-        }
-    };
-    Ok(FleetCodexBinding {
-        worker_name: worker.name.clone(),
-        pid: *pid,
-        start: process.start,
-        config: CodexConfig {
-            ipc_socket: home.join("ipc/ipc.sock"),
-            home,
-            sqlite_home,
-            executable: Some(executable.clone()),
-        },
-    })
+    opencode: Option<Arc<opencode_existing::OpenCodeInjector>>,
+    managed_cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl LocalInjector {
@@ -914,10 +279,12 @@ impl LocalInjector {
         codex: CodexRouter,
         serving: ServingPath,
     ) -> LocalInjector {
+        let home_index = CodexHomeIndex::for_config(&config);
         LocalInjector {
-            config,
+            home_index,
+            config: Arc::new(config),
             table,
-            codex,
+            codex: Arc::new(codex),
             grok_inspect: Arc::new(|binding, authority| {
                 crate::relay::existing_session::grok::inspect_session(
                     binding,
@@ -925,12 +292,17 @@ impl LocalInjector {
                     EXISTING_GROK_INSPECT_TIMEOUT,
                 )
             }),
-            fleet_codex: Mutex::default(),
+            fleet_codex: Arc::new(Mutex::default()),
+            home_codex: Arc::new(Mutex::default()),
+            home_routes: codex_homes::system_home_routes(),
+            home_hooks: None,
+            input_stores: Arc::new(Mutex::default()),
+            input_route_pins: Arc::new(Mutex::default()),
             serving,
             claude: claude::SystemRunner::default(),
             managed: None,
             opencode: None,
-            managed_cancellations: Mutex::default(),
+            managed_cancellations: Arc::new(Mutex::default()),
         }
     }
 
@@ -941,938 +313,47 @@ impl LocalInjector {
         self
     }
 
-    /// Whether Grok still lists `session_id` as deliverable in `directory`:
-    /// its TUI registry, or a Paseo `grok agent stdio` of this user that is
-    /// attached to a leader that is running.
-    fn grok_session_open(&self, session_id: &str, directory: Option<&Path>) -> bool {
-        crate::relay::grok::open_sessions(&self.config.grok, &*self.table, self.config.uid)
-            .iter()
-            .any(|session| {
-                session.session_id == session_id
-                    && directory.is_none_or(|wanted| {
-                        session.cwd.as_deref().is_some_and(|cwd| {
-                            let recorded = Path::new(cwd);
-                            recorded == wanted
-                                || std::fs::canonicalize(recorded).ok()
-                                    == std::fs::canonicalize(wanted).ok()
-                        })
-                    })
-            })
-    }
-
-    /// Rebinds an already-open Grok session whose leader Grok replaced (as it
-    /// does on update) to the leader now running, under the stored
-    /// workspace, owner and uid. `Ok(None)` when there is nothing to rebind.
-    fn rebind_open_grok(
-        &self,
-        target: &Target,
-    ) -> Result<Option<crate::relay::existing_session::Binding>, String> {
-        let Some(paths) = &self.config.existing_grok else {
-            return Ok(None);
-        };
-        let claims = ManagedGrokClaims::read(self.managed.as_deref())
-            .map_err(|_| "Managed session registry is unavailable.".to_string())?;
-        let registry = enablement::Registry::open(&paths.bindings)
-            .map_err(|_| "The registered Grok binding store is unavailable.".to_string())?;
-        let inspect = self.grok_inspect.clone();
-        let preferred =
-            crate::relay::grok::open_sessions(&self.config.grok, &*self.table, self.config.uid)
-                .into_iter()
-                .find(|session| session.session_id == target.id)
-                .and_then(|session| session_leader_socket_of(&*self.table, session.pid));
-        enablement::rebind_replaced_leader(
-            &registry,
-            self.table.clone(),
-            &target.id,
-            &|stored| self.grok_session_open(&stored.session_id, Some(&stored.cwd)),
-            &claims.leaders,
-            &move |binding, authority| inspect(binding, authority),
-            preferred.as_deref(),
-        )
-    }
-
-    /// The directory the session's stored binding was made in, proven or not.
-    fn stored_grok_directory(&self, target: &Target) -> Option<PathBuf> {
-        let paths = self.config.existing_grok.as_ref()?;
-        let registry = enablement::Registry::open(&paths.bindings).ok()?;
-        registry.stored(&target.id).ok().flatten().map(|b| b.cwd)
-    }
-
-    /// Whether `pinned` names `binding` or a binding it replaced after its
-    /// leader was proven gone. `Err` when the registry cannot be read.
-    fn existing_pin_accepts(
-        &self,
-        binding: &crate::relay::existing_session::Binding,
-        pinned: &str,
-    ) -> Result<bool, ()> {
-        let paths = self.config.existing_grok.as_ref().ok_or(())?;
-        let registry = enablement::Registry::open(&paths.bindings).map_err(|_| ())?;
-        registry.pin_accepts(binding, pinned).map_err(|_| ())
-    }
-
-    /// Resolves a broker-owned Codex target to the exact provider process
-    /// and that process's isolated SQLite home. Broker I/O is attempted only
-    /// after trusted local fleet SQLite-home evidence or a cached binding.
-    /// An exact writer lock binds immediately; a still-starting provider stays
-    /// unavailable instead of falling through to the desktop Codex queue.
-    fn fleet_codex_binding(&self, target: &Target) -> FleetCodexResolution {
-        let exact_names = local_fleet_codex_names(&self.config, &*self.table, target);
-        let catalog_names = local_fleet_codex_catalog_names(&self.config, &*self.table, target);
-        let cached = self
-            .fleet_codex
-            .lock()
-            .unwrap()
-            .get(&target.key())
-            .map(|cached| cached.binding.clone());
-        if exact_names.is_empty() && catalog_names.is_empty() && cached.is_none() {
-            return FleetCodexResolution::NotManaged;
-        }
-        let workers = match self.config.fleet.workers_blocking() {
-            Ok(workers) => workers,
-            Err(error) => return FleetCodexResolution::Unavailable(error.message),
-        };
-        let mut bound = Vec::new();
-        let mut unavailable = None;
-        let mut refused = None;
-        for worker in workers
-            .into_iter()
-            .filter(|worker| worker.provider_key() == "codex")
-        {
-            let broker_target = worker.managed_target();
-            let exact = exact_names.contains(&worker.name);
-            let cached_worker = cached
-                .as_ref()
-                .is_some_and(|binding| binding.worker_name == worker.name);
-            let catalog = catalog_names.contains(&worker.name);
-            if broker_target.as_ref() != Some(target) && !exact && !catalog && !cached_worker {
-                continue;
-            }
-            match verified_fleet_codex_binding(&self.config, &*self.table, &worker, target) {
-                Ok(binding) => bound.push(binding),
-                Err(FleetCodexBindingError::Unavailable(reason)) => unavailable = Some(reason),
-                Err(FleetCodexBindingError::Refused(reason)) => refused = Some(reason),
-            }
-        }
-        match bound.as_slice() {
-            [binding] => FleetCodexResolution::Bound(binding.clone()),
-            [] if unavailable.is_some() => FleetCodexResolution::Unavailable(unavailable.unwrap()),
-            [] if refused.is_some() => FleetCodexResolution::Refused(refused.unwrap()),
-            [] if cached.is_some() => {
-                let binding = cached.unwrap();
-                if catalog_names.contains(&binding.worker_name) {
-                    FleetCodexResolution::Unavailable(
-                        "The fleet Codex worker is restarting its provider process.".into(),
-                    )
-                } else {
-                    match self.table.process(binding.pid) {
-                        Some(process)
-                            if process.start == binding.start && process.uid == self.config.uid =>
-                        {
-                            FleetCodexResolution::Unavailable(
-                                "The fleet worker registration is temporarily unavailable.".into(),
-                            )
-                        }
-                        Some(_) => FleetCodexResolution::Refused(
-                            "The fleet Codex process was replaced.".into(),
-                        ),
-                        None if self.table.process_gone(binding.pid) => {
-                            FleetCodexResolution::Refused("The fleet Codex process ended.".into())
-                        }
-                        None => FleetCodexResolution::Unavailable(
-                            "The fleet Codex process could not be verified.".into(),
-                        ),
-                    }
-                }
-            }
-            [] if !catalog_names.is_empty() => FleetCodexResolution::Unavailable(
-                "The fleet broker has not published this local Codex worker yet.".into(),
-            ),
-            [] => FleetCodexResolution::NotManaged,
-            _ => FleetCodexResolution::Refused(
-                "More than one fleet worker claims this Codex thread.".into(),
-            ),
-        }
-    }
-
     /// Launches agent CLIs with the supplied `environment` hook.
     pub fn with_agent_environment(mut self, environment: Option<claude::AgentEnvironment>) -> Self {
         self.claude = claude::SystemRunner { environment };
         self
     }
-
-    fn can_reply(&self, target: &Target) -> bool {
-        match target.kind {
-            SessionKind::Codex => codex::thread_is_live(
-                &self.config.codex,
-                &*self.table,
-                self.config.uid,
-                &target.id,
-            ),
-            SessionKind::ClaudeTerminal => {
-                claude::terminal_session(&self.config.claude, &*self.table, &target.id)
-                    .is_some_and(|session| session.can_reply())
-            }
-            SessionKind::ClaudeCloud | SessionKind::Copilot => false,
-            SessionKind::OpenCode => self.managed.as_ref().is_some_and(|managed| {
-                crate::relay::opencode::managed::can_reply(
-                    managed,
-                    &self.config.opencode,
-                    &*self.table,
-                    target,
-                )
-            }),
-            // A Grok tool process names its session through
-            // `GROK_SESSION_ID`, so an open session can answer on the socket.
-            // The managed route's sessions run under a probe-launched leader
-            // with no such registry entry, so no reply command is offered.
-            SessionKind::GrokOpen => {
-                self.config.existing_grok.is_some()
-                    && crate::relay::grok::open_sessions(
-                        &self.config.grok,
-                        &*self.table,
-                        self.config.uid,
-                    )
-                    .iter()
-                    .any(|session| session.session_id == target.id)
-            }
-            SessionKind::Grok => {
-                grok_caller::bound(&self.config, &self.table, &target.id).is_some()
-            }
-            // A Muse tool is identified by its nearest Muse ancestor: the
-            // pid the registry records, or the `muse serve` process Paseo
-            // is driving. While that session is open it gets the same reply
-            // command as the other CLIs. The walk still stops at the first
-            // Muse process, so a courier's tools are never this session.
-            SessionKind::MuseOpen => {
-                self.config.muse_open
-                    && crate::relay::muse::open_session(
-                        &self.config.muse,
-                        &*self.table,
-                        self.config.uid,
-                        &target.id,
-                    )
-                    .is_some()
-            }
-            // Agent Relay's plugin tags each of the session's shells, so a
-            // session one live plugin process holds can answer on the socket.
-            SessionKind::OpenCodeOpen => {
-                self.config.opencode_open
-                    && crate::relay::opencode::holder(
-                        &self.config.opencode,
-                        &*self.table,
-                        self.config.uid,
-                        &target.id,
-                    )
-                    .is_ok()
-            }
-            SessionKind::Droid | SessionKind::Devin | SessionKind::CursorCli => {
-                lock_held::can_reply(&self.config, &*self.table, target)
-            }
-            // OpenClaw's tools never run under this core's socket: its
-            // answer is read back from the Gateway (`final_answer`).
-            SessionKind::OpenClaw | SessionKind::Hermes | SessionKind::Pi | SessionKind::Omp => {
-                false
-            }
-        }
-    }
-
-    /// One delivery to a Grok session through the single route that claims
-    /// it. A session both routes claim is refused before either is asked.
-    fn inject_grok(
-        &self,
-        target: &Target,
-        delivery_id: &str,
-        message_id: &str,
-        text: &str,
-        pinned: Option<&str>,
-    ) -> InjectOutcome {
-        match grok_route(&self.config, &self.table, self.managed.as_deref(), target) {
-            GrokRoute::Managed(binding) => match &self.managed {
-                Some(manager) => {
-                    self.deliver_managed(manager, target, binding, delivery_id, message_id, text)
-                }
-                None => InjectOutcome::Refused(
-                    "No verified probe-managed route for this session.".into(),
-                ),
-            },
-            GrokRoute::Existing(binding) => {
-                // An agent is pinned to the binding it registered against,
-                // or to one that binding replaced after its leader was
-                // proven gone under the same workspace, owner and uid.
-                let accepted = match pinned {
-                    Some(pinned) => self.existing_pin_accepts(&binding, pinned),
-                    None => Ok(false),
-                };
-                match accepted {
-                    Ok(true) => {
-                        if let Some(reason) = crate::relay::grok::paseo_delivery_block(
-                            &self.config.grok,
-                            &*self.table,
-                            self.config.uid,
-                            &target.id,
-                            &binding.socket_path,
-                        ) {
-                            return InjectOutcome::Refused(reason);
-                        }
-                        self.deliver_existing_grok(target, delivery_id, message_id, text, pinned)
-                    }
-                    Ok(false) => InjectOutcome::Refused(
-                        "This agent's Grok binding changed; turn this agent off, then add the session again.".into(),
-                    ),
-                    Err(()) => {
-                        InjectOutcome::Retry("A Grok binding store is unavailable.".into())
-                    }
-                }
-            }
-            GrokRoute::Ambiguous => InjectOutcome::Refused(
-                "Both Grok routes claim this session; neither binding is used.".into(),
-            ),
-            GrokRoute::Unavailable => {
-                InjectOutcome::Retry("A Grok binding store is unavailable.".into())
-            }
-            // With the already-open route off, main's managed refusal.
-            GrokRoute::None
-                if target.kind == SessionKind::Grok && self.config.existing_grok.is_none() =>
-            {
-                InjectOutcome::Refused("No verified probe-managed route for this session.".into())
-            }
-            // Grok replaces its own leader on update; a pinned session it
-            // still runs is rebound to the new leader and delivered, or waits
-            // while the new leader comes up.
-            GrokRoute::None if target.kind == SessionKind::GrokOpen && pinned.is_some() => {
-                // Waiting is right only while a rebind can still happen: Grok
-                // lists the session in the directory the binding was made in.
-                let still_open = || {
-                    self.stored_grok_directory(target)
-                        .is_some_and(|cwd| self.grok_session_open(&target.id, Some(&cwd)))
-                };
-                match self.rebind_open_grok(target) {
-                    Ok(Some(_)) => {
-                        self.deliver_existing_grok(target, delivery_id, message_id, text, pinned)
-                    }
-                    Ok(None) if still_open() => InjectOutcome::Waiting(
-                        "Grok's leader was replaced; waiting to rebind this session.".into(),
-                    ),
-                    Ok(None) => {
-                        InjectOutcome::Refused("No verified Grok route for this session.".into())
-                    }
-                    Err(message) if still_open() => InjectOutcome::Waiting(message),
-                    Err(message) => InjectOutcome::Refused(message),
-                }
-            }
-            GrokRoute::None => {
-                InjectOutcome::Refused("No verified Grok route for this session.".into())
-            }
-        }
-    }
-
-    /// One Agent Relay message into an already-open Grok session through the
-    /// proved ACP adapter. The binding is proved again from the registry, so
-    /// a missing or stale one never reaches the transport.
-    fn deliver_existing_grok(
-        &self,
-        target: &Target,
-        delivery_id: &str,
-        message_id: &str,
-        text: &str,
-        pinned: Option<&str>,
-    ) -> InjectOutcome {
-        use crate::relay::existing_session::{grok, Outcome};
-        let Some(paths) = &self.config.existing_grok else {
-            return InjectOutcome::Refused("No verified Grok route for this session.".into());
-        };
-        let Ok(registry) = enablement::Registry::open(&paths.bindings) else {
-            return InjectOutcome::Retry(
-                "The registered Grok binding store is unavailable.".into(),
-            );
-        };
-        let authority = Arc::new(ExistingLeaderAuthority::new(self.table.clone()));
-        let outcome = enablement::deliver(
-            &registry,
-            &paths.journal,
-            authority.clone(),
-            Arc::new(grok::SystemAcpTransport::new(authority)),
-            &target.id,
-            delivery_id,
-            message_id,
-            text,
-            Duration::from_secs(30),
-            pinned,
-        );
-        match outcome {
-            Outcome::Delivered { .. } => InjectOutcome::Delivered,
-            Outcome::Retry(_) => {
-                InjectOutcome::Retry("The registered Grok endpoint is unavailable.".into())
-            }
-            Outcome::Waiting(_) => {
-                InjectOutcome::Waiting("The registered Grok session is not ready.".into())
-            }
-            Outcome::InDoubt(_) => InjectOutcome::InDoubt(
-                "Grok may have accepted this message; operator reconciliation is required.".into(),
-            ),
-            Outcome::Refused(_) => {
-                InjectOutcome::Refused("The registered Grok binding was refused.".into())
-            }
-        }
-    }
-
-    fn deliver_managed(
-        &self,
-        manager: &ManagedSessions,
-        target: &Target,
-        binding: ManagedBinding,
-        delivery_id: &str,
-        message_id: &str,
-        text: &str,
-    ) -> InjectOutcome {
-        match binding {
-            ManagedBinding::OpenCode(binding) => {
-                let Some(injector) = &self.opencode else {
-                    return InjectOutcome::Refused(
-                        "The managed OpenCode route is unavailable.".into(),
-                    );
-                };
-                let key = format!("{}\0{message_id}", target.key());
-                let cancelled = Arc::new(AtomicBool::new(false));
-                self.managed_cancellations
-                    .lock()
-                    .unwrap()
-                    .insert(key.clone(), cancelled.clone());
-                let request = opencode_existing::Request {
-                    binding: &binding,
-                    relay_workspace_id: &binding.relay_workspace_id,
-                    delivery_id,
-                    message_id,
-                    text,
-                    timeout: Duration::from_secs(120),
-                    cancelled: &cancelled,
-                };
-                let outcome = injector.inject(&request);
-                self.managed_cancellations.lock().unwrap().remove(&key);
-                match outcome {
-                    opencode_existing::Outcome::Completed { .. } => InjectOutcome::Delivered,
-                    opencode_existing::Outcome::Waiting(_) => {
-                        InjectOutcome::Waiting("The managed OpenCode session is not ready.".into())
-                    }
-                    opencode_existing::Outcome::InDoubt(_) => InjectOutcome::InDoubt(
-                        "OpenCode may have accepted this message; operator reconciliation is required."
-                            .into(),
-                    ),
-                    opencode_existing::Outcome::Refused(_) => {
-                        InjectOutcome::Refused("The managed OpenCode binding was refused.".into())
-                    }
-                }
-            }
-            ManagedBinding::Grok(binding) => {
-                use crate::relay::existing_session::{self, grok, Provider};
-                let authority = Arc::new(grok::SystemAuthority::new(self.table.clone()));
-                let adapter = Arc::new(grok::GrokAdapter::new(
-                    binding.workspace_id.clone(),
-                    binding.owner_id.clone(),
-                    binding.owner_uid,
-                    authority.clone(),
-                    Arc::new(grok::SystemAcpTransport::new(authority)),
-                ));
-                let journal = match existing_session::Journal::new(manager.journal("grok")) {
-                    Ok(journal) => journal,
-                    // Nothing has been sent yet.
-                    Err(_) => {
-                        return InjectOutcome::Retry(
-                            "The managed Grok delivery journal is unavailable.".into(),
-                        )
-                    }
-                };
-                let Some(coordinator) = existing_session::Coordinator::new(
-                    existing_session::Gate::enabled([Provider::Grok]),
-                    journal,
-                    vec![adapter],
-                ) else {
-                    return InjectOutcome::Refused("The managed Grok route is unavailable.".into());
-                };
-                let request = existing_session::Request {
-                    binding: &binding,
-                    delivery_id,
-                    message_id,
-                    text,
-                    timeout: Duration::from_secs(30),
-                };
-                match coordinator.inject(&request) {
-                    existing_session::Outcome::Delivered { .. } => InjectOutcome::Delivered,
-                    existing_session::Outcome::Retry(_) => {
-                        InjectOutcome::Retry("The managed Grok endpoint is unavailable.".into())
-                    }
-                    existing_session::Outcome::Waiting(_) => {
-                        InjectOutcome::Waiting("The managed Grok session is not ready.".into())
-                    }
-                    existing_session::Outcome::InDoubt(_) => InjectOutcome::InDoubt(
-                        "Grok may have accepted this message; operator reconciliation is required."
-                            .into(),
-                    ),
-                    existing_session::Outcome::Refused(_) => {
-                        InjectOutcome::Refused("The managed Grok binding was refused.".into())
-                    }
-                }
-            }
-        }
-    }
 }
 
-enum FleetCodexResolutionRouter {
-    NotManaged,
-    Bound(Arc<CodexRouter>),
-    Unavailable(String),
-    Refused(String),
-}
-
-impl LocalInjector {
-    /// One relay message into an open Muse session through a probe-owned
-    /// courier. The session is proved live in Muse's own registry and its
-    /// workspace is read from the kernel; the courier launches there and the
-    /// The binding for an open OpenCode agent's session: the one live
-    /// process whose plugin holds it, proven and read back over its socket.
-    fn opencode_open_binding(
-        &self,
-        registration: &crate::relay::store::Registration,
-    ) -> Result<opencode_existing::Binding, InjectOutcome> {
-        if !self.config.opencode_open {
-            return Err(InjectOutcome::Refused(
-                "The OpenCode plugin route is turned off.".into(),
-            ));
-        }
-        let (process, session) = crate::relay::opencode::holder(
-            &self.config.opencode,
-            &*self.table,
-            self.config.uid,
-            &registration.target.id,
-        )
-        .map_err(|miss| match miss {
-            crate::relay::opencode::Miss::NotOpen => InjectOutcome::Waiting(
-                "This OpenCode session is not open with the Agent Relay plugin right now; it will be delivered when it is."
-                    .into(),
-            ),
-            crate::relay::opencode::Miss::Ambiguous => InjectOutcome::Waiting(
-                "This OpenCode session is open in more than one OpenCode window; close all but one."
-                    .into(),
-            ),
-        })?;
-        crate::relay::opencode::binding(
-            &*self.table,
-            &opencode_existing::SystemHttp,
-            &process,
-            &session,
-            &registration.agent_id,
-            &registration.name,
-        )
-        .map_err(|_| InjectOutcome::Retry("This OpenCode session could not be verified.".into()))
-    }
-
-    /// One relayed message into an open Muse session. A TUI is reached by a
-    /// probe-owned courier, and the receipt is `inbox_item_drained` in the
-    /// target log. A Paseo `muse serve` session is not in Muse's registry, so
-    /// that courier's `send_session_message` cannot find it. That host is
-    /// reached through Paseo's daemon `send_agent_prompt`, and the receipt
-    /// is the serve log's `turn_queue_submit`. Dedupe and never-resend come
-    /// from the shared journal.
-    fn inject_muse_open(
-        &self,
-        registration: &crate::relay::store::Registration,
-        delivery_id: &str,
-        message_id: &str,
-        text: &str,
-    ) -> InjectOutcome {
-        let target_id = &registration.target.id;
-        let Some(journal) = &self.config.existing_muse_journal else {
-            return InjectOutcome::Refused("The Muse courier route is turned off.".into());
-        };
-        // Prove the session is still one this user has open — a TUI in
-        // Muse's registry, or the `muse serve` Paseo is driving — and read
-        // its exact workspace from the kernel. The store is the one that
-        // holds the session log: the probe's for a TUI, the serve process's
-        // own when Paseo started it somewhere else.
-        let Some(open) = crate::relay::muse::open_session(
-            &self.config.muse,
-            &*self.table,
-            self.config.uid,
-            target_id,
-        ) else {
-            return InjectOutcome::Waiting(
-                "This Muse session is not open right now; it will be delivered when it is.".into(),
-            );
-        };
-        // Remember the store before the workspace check. The answer is read
-        // from it after this process exits, including when delivery retries
-        // because the kernel working directory could not be read.
-        crate::relay::muse::remember_store(journal, target_id, &open.store);
-        let Some(workspace_root) = crate::relay::muse::session_cwd(&*self.table, open.session.pid)
-        else {
-            return InjectOutcome::Retry("This Muse session's workspace is unavailable.".into());
-        };
-        let target = muse_open::Target {
-            session_id: target_id.clone(),
-            workspace_root,
-            // Stable, non-empty identity for the delivery journal; the route's
-            // real authority is the live-registry and kernel-workspace proof.
-            workspace_id: registration.agent_id.clone(),
-            owner_id: registration.name.clone(),
-            owner_uid: self.config.uid,
-        };
-        // Muse answers a relayed message only as a request its person passed
-        // on; see `muse::framed`.
-        let text = crate::relay::muse::framed(text);
-        // A Paseo serve session is addressed by `PASEO_AGENT_ID` on the
-        // daemon that owns its MSP connection. A TUI still gets one courier
-        // pointed at the target's store: a shared courier would look for its
-        // registry and the receipt in the probe's store and miss a session
-        // Paseo keeps elsewhere.
-        let hosted = open.paseo_agent.is_some();
-        let (courier, receipts): (Arc<dyn muse_open::Courier>, Arc<dyn muse_open::Receipts>) =
-            if let Some(agent_id) = open.paseo_agent.clone() {
-                // `PASEO_LISTEN` on the serve process, or on its daemon
-                // parent, overrides `daemon.listen`. The URL stays on loopback.
-                let endpoint = paseo_muse::agents_endpoint(
-                    crate::relay::paseo::home_of(&*self.table, open.session.pid).as_deref(),
-                    paseo_muse::listen_of(&*self.table, open.session.pid).as_deref(),
-                );
-                let (courier, receipts) =
-                    paseo_muse::PaseoCourier::system(agent_id, endpoint, open.store.clone());
-                (Arc::new(courier), Arc::new(receipts))
-            } else {
-                (
-                    Arc::new(muse_open::SystemCourier::for_open_session(
-                        open.store.clone(),
-                    )),
-                    Arc::new(muse_open::SystemReceipts::new(&open.store)),
-                )
-            };
-        match muse_open::deliver(
-            journal,
-            courier,
-            receipts,
-            &target,
-            delivery_id,
-            message_id,
-            &text,
-            muse_open::DELIVERY_TIMEOUT,
-        ) {
-            crate::relay::existing_session::Outcome::Delivered { .. } => InjectOutcome::Delivered,
-            crate::relay::existing_session::Outcome::Retry(_) if hosted => {
-                InjectOutcome::Retry("Paseo could not take this message.".into())
-            }
-            crate::relay::existing_session::Outcome::Retry(_) => {
-                InjectOutcome::Retry("The Muse courier is unavailable.".into())
-            }
-            crate::relay::existing_session::Outcome::Waiting(_) if hosted => {
-                InjectOutcome::Waiting("Paseo is not ready for this message.".into())
-            }
-            crate::relay::existing_session::Outcome::Waiting(_) => {
-                InjectOutcome::Waiting("The Muse courier is not ready.".into())
-            }
-            crate::relay::existing_session::Outcome::InDoubt(_) if hosted => {
-                InjectOutcome::InDoubt(
-                    "Paseo may have received this message; operator reconciliation is required."
-                        .into(),
-                )
-            }
-            crate::relay::existing_session::Outcome::InDoubt(_) => InjectOutcome::InDoubt(
-                "Muse may have received this message; operator reconciliation is required.".into(),
-            ),
-            crate::relay::existing_session::Outcome::Refused(_) if hosted => {
-                InjectOutcome::Refused("The Paseo delivery was refused.".into())
-            }
-            crate::relay::existing_session::Outcome::Refused(_) => {
-                InjectOutcome::Refused("The Muse courier binding was refused.".into())
-            }
-        }
-    }
-}
-
-impl Injector for LocalInjector {
-    fn codex_mobile_control(
-        &self,
-        registration: &crate::relay::store::Registration,
-        message: &str,
-    ) -> Option<Box<dyn crate::relay::codex_mobile::provider::Control>> {
-        (registration.target.kind == SessionKind::Codex)
-            .then(|| {
-                self.codex
-                    .mobile_control(&self.config.codex, &registration.target.id, message)
-            })
-            .flatten()
-    }
-    fn native_continuation(&self, registration: &crate::relay::store::Registration) -> bool {
-        self.can_continue_native(registration)
-    }
-
-    fn native_continuation_reserved(
-        &self,
-        registration: &crate::relay::store::Registration,
-        route: &crate::relay::inject::DeliveryRoute<'_>,
-    ) -> bool {
-        self.has_native_continuation_choice(registration, route)
-    }
-
-    fn inject_native(
-        &self,
-        registration: &crate::relay::store::Registration,
-        route: &crate::relay::inject::DeliveryRoute<'_>,
-        text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
-    ) -> InjectOutcome {
-        self.deliver_native_continuation(registration, route, text, admit)
-    }
-    fn inject(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
-        match target.kind {
-            SessionKind::Codex | SessionKind::ClaudeTerminal => {
-                self.inject_terminal(target, message_id, text)
-            }
-            SessionKind::ClaudeCloud => {
-                claude::send_to_cloud(&self.config.claude, &self.claude, &target.id, text)
-            }
-            SessionKind::Grok => self.inject_grok(target, message_id, message_id, text, None),
-            // Only its registered agent, pinned to one binding, may send.
-            SessionKind::GrokOpen => InjectOutcome::Refused(
-                "An already-open Grok session takes messages only for its registered agent.".into(),
-            ),
-            SessionKind::OpenCode => self.inject_managed(target, message_id, message_id, text),
-            // Only its registered agent, pinned to a binding, may send.
-            SessionKind::MuseOpen => InjectOutcome::Refused(
-                "An open Muse session takes messages only for its registered agent.".into(),
-            ),
-            SessionKind::OpenCodeOpen => InjectOutcome::Refused(
-                "An open OpenCode session takes messages only for its registered agent.".into(),
-            ),
-            SessionKind::Copilot => InjectOutcome::Refused(
-                "A Copilot chat takes messages only through its registered Relay identity.".into(),
-            ),
-            SessionKind::Droid | SessionKind::Devin | SessionKind::CursorCli => {
-                lock_held::inject(&self.config, &*self.table, target, message_id, text)
-            }
-            // Each sender has a session of its own (`inject_routed`).
-            SessionKind::OpenClaw | SessionKind::Hermes | SessionKind::Pi | SessionKind::Omp => {
-                InjectOutcome::Refused(
-                    "This agent takes messages only through its registered agent.".into(),
-                )
-            }
-        }
-    }
-
-    fn inject_routed(
-        &self,
-        registration: &crate::relay::store::Registration,
-        route: &crate::relay::inject::DeliveryRoute<'_>,
-        text: &str,
-    ) -> InjectOutcome {
-        self.inject_gateway(registration, route, text)
-            .unwrap_or_else(|| {
-                self.inject_registered(registration, route.delivery_id, route.message_id, text)
-            })
-    }
-
-    fn inject_connect(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
-        self.connect_inject(target, message_id, text)
-    }
-
-    fn waiting_codex_turn(
-        &self,
-        registration: &crate::relay::store::Registration,
-        message_id: &str,
-        text: &str,
-    ) -> Option<InjectOutcome> {
-        let spawned = registration
-            .spawn
-            .as_ref()
-            .is_some_and(|s| s.harness == "codex" && s.taken_over_at.is_none());
-        (registration.target.kind == SessionKind::Codex).then(|| {
-            self.codex
-                .wait_for_turn(&registration.target.id, message_id, text, spawned)
-        })
-    }
-
-    fn forget_codex_wait(&self, target: &Target, message_id: &str) {
-        if target.kind == SessionKind::Codex {
-            self.codex.forget_waiting(&target.id, message_id);
-        }
-    }
-
-    fn codex_inbox_stall(
-        &self,
-        target: &Target,
-    ) -> Option<crate::relay::claude::inbox::InboxStall> {
-        (target.kind == SessionKind::Codex)
-            .then(|| self.codex_stall(target))
-            .flatten()
-    }
-
-    fn observe_connect(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
-        self.connect_observe(target, message_id, text)
-    }
-
-    fn cancel_connect(&self, target: &Target, message_id: &str) {
-        self.connect_cancel(target, message_id);
-    }
-
-    fn inject_registered(
-        &self,
-        registration: &crate::relay::store::Registration,
-        delivery_id: &str,
-        message_id: &str,
-        text: &str,
-    ) -> InjectOutcome {
-        self.deliver_registered(registration, delivery_id, message_id, text)
-    }
-    fn note_pending(&self, target: &Target, from: &str, all: &[String], ids: Option<&[String]>) {
-        if target.kind == SessionKind::Codex {
-            self.codex.note_pending(&target.id, from, all, ids);
-        }
-    }
-
-    fn cancel(&self, target: &Target, message_id: &str) {
-        if target.kind == SessionKind::Codex {
-            self.codex.cancel(&target.id, message_id);
-        } else if matches!(
-            target.kind,
-            SessionKind::OpenCode | SessionKind::OpenCodeOpen
-        ) {
-            let key = format!("{}\0{message_id}", target.key());
-            if let Some(cancelled) = self.managed_cancellations.lock().unwrap().get(&key) {
-                cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-    }
-
-    fn relay_socket(&self, target: &Target) -> Option<(PathBuf, bool)> {
-        let socket = self.serving.get()?;
-        (self.can_reply(target)).then(|| (socket, self.needs_probe_client(target)))
-    }
-
-    fn codex_recorded(&self, target: &Target, message_ref: &str) -> bool {
-        target.kind == SessionKind::Codex
-            && codex::rollout::recorded(&self.config.codex, &target.id, message_ref)
-    }
-
-    fn relay_started_turn(&self, target: &Target, turn: &str) -> bool {
-        target.kind == SessionKind::Codex
-            && codex::rollout::started_by_relay(&self.config.codex, &target.id, turn)
-    }
-
-    fn host_note(&self, target: &Target) -> Option<String> {
-        self.claude_host_note(target)
-    }
-
-    fn native_pointer(&self, target: &Target, message_id: &str, text: &str) -> Option<String> {
-        self.claude_native_pointer(target, message_id, text)
-    }
-
-    fn held_for_approval(&self, target: &Target) -> Option<String> {
-        self.claude_held(target)
-    }
-
-    fn inbox_transcript_tail(&self, target: &Target, max: u64) -> Option<claude::inbox::Tail> {
-        self.claude_inbox_tail(target, max)
-    }
-
-    fn final_answer(&self, target: &Target, message_ref: &str) -> Option<String> {
-        match target.kind {
-            SessionKind::Copilot => {
-                crate::relay::copilot::final_answer(&self.config.copilot, &target.id, message_ref)
-            }
-            SessionKind::OpenClaw | SessionKind::Hermes => self.gateway_answer(target, message_ref),
-            SessionKind::Codex if is_uuid(&target.id) => {
-                codex::final_answer(&self.config.codex, &target.id, message_ref)
-            }
-            SessionKind::ClaudeTerminal => {
-                claude::final_answer(&self.config.claude, &*self.table, &target.id, message_ref)
-            }
-            // Muse answers the courier that delivered the message; its reply,
-            // or its final text, is read from its session log. A Paseo serve
-            // keeps that log in its own store. Remember the store while the
-            // process is open. After it exits, a remembered log is the only
-            // one read, including when its turn has not ended yet.
-            SessionKind::MuseOpen if self.config.muse_open => {
-                let open = crate::relay::muse::open_session(
-                    &self.config.muse,
-                    &*self.table,
-                    self.config.uid,
-                    &target.id,
-                );
-                if let (Some(journal), Some(open)) = (&self.config.existing_muse_journal, &open) {
-                    crate::relay::muse::remember_store(journal, &target.id, &open.store);
-                }
-                let store = match open {
-                    Some(open) => open.store,
-                    None => self
-                        .config
-                        .existing_muse_journal
-                        .as_deref()
-                        .and_then(|journal| {
-                            crate::relay::muse::remembered_store(journal, &target.id)
-                        })
-                        .filter(|store| {
-                            crate::relay::muse::session_log(store, &target.id).is_some()
-                        })
-                        .unwrap_or_else(|| self.config.muse.clone()),
-                };
-                crate::relay::muse::final_answer(&store, &target.id, message_ref)
-            }
-            _ => None,
-        }
-    }
-
-    fn final_answer_registered(
-        &self,
-        registration: &crate::relay::store::Registration,
-        message_ref: &str,
-    ) -> Option<String> {
-        if let Some(extension) = self.config.extension(registration.target.kind) {
-            return crate::relay::pi::final_answer(
-                extension,
-                self.config.uid,
-                registration,
-                message_ref,
-            );
-        }
-        if registration.target.kind == SessionKind::OpenCodeOpen {
-            let pinned = registration.route_binding.as_deref()?;
-            if !crate::relay::opencode::is_route_reference(pinned, &registration.target.id) {
-                return None;
-            }
-            let binding = self.opencode_open_binding(registration).ok()?;
-            let journal = self.config.opencode_open_journal.as_ref()?;
-            return opencode_existing::OpenCodeInjector::system(self.table.clone(), journal)
-                .ok()?
-                .final_answer(&binding, message_ref);
-        }
-        if registration.target.kind != SessionKind::OpenCode {
-            return self.final_answer(&registration.target, message_ref);
-        }
-        let ManagedBinding::OpenCode(binding) =
-            self.managed.as_ref()?.binding(&registration.target)?
-        else {
-            return None;
-        };
-        self.opencode.as_ref()?.final_answer(&binding, message_ref)
-    }
-}
-
+mod aside;
 mod connect_codex;
 mod gateways;
 mod grok_caller;
+mod held_sessions;
 mod lock_held;
 mod nearest;
+mod notice_observe;
+#[cfg(test)]
+pub(crate) use notice_observe::observe_codex_notice;
 mod opencode_reply;
+mod pi_caller;
 mod plugins;
 pub use plugins::{
-    is_development, local_config, plugins, plugins_for, plugins_with, plugins_with_options,
-    ClientProfile,
+    discovery_plugins, is_development, local_config, plugins, plugins_for, plugins_with,
+    plugins_with_options, ClientProfile,
 };
+
+// Codex runtime admission uses portable process and file fixtures. Keep it
+// outside the Unix-only provider tests so Windows exercises this path too.
+#[cfg(test)]
+#[path = "local/tests/runtime_registration.rs"]
+mod runtime_registration;
 
 // The fixtures are Unix sockets, shell scripts, file modes and `/tmp`, for
 // the Grok, Muse and OpenCode routes Windows does not have.
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
+    mod aside;
     mod automatic_admission;
-    mod runtime_registration;
+    mod codex_homes;
+    mod pi_caller;
+    mod retired_threads;
 
     mod spawned_delivery;
     use super::*;
@@ -1923,6 +404,8 @@ mod tests {
     #[derive(Default)]
     struct ObservingCodexRoutes {
         recorded: AtomicBool,
+        terminal_live: bool,
+        queue_texts: Mutex<Vec<String>>,
     }
 
     impl CodexRoutes for ObservingCodexRoutes {
@@ -1945,9 +428,10 @@ mod tests {
             Ok(false)
         }
         fn terminal_live(&self, _: &str) -> bool {
-            false
+            self.terminal_live
         }
-        fn queue_send(&self, _: &str, _: &str) -> Result<(), QueueError> {
+        fn queue_send(&self, _: &str, text: &str) -> Result<(), QueueError> {
+            self.queue_texts.lock().unwrap().push(text.to_string());
             Ok(())
         }
         fn cleanup(&self, _: &str, _: &str) {}
@@ -2084,9 +568,99 @@ mod tests {
         seed_codex_thread_with_source(home, thread, "cli");
     }
 
+    #[test]
+    fn ordinary_person_lookups_are_quiet_but_agent_refusals_remain_visible() {
+        for kind in ["person", "agent"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "relay::local::tests::emit_plain_person_lookup",
+                    "--nocapture",
+                ])
+                .env("RELAY_TEST_CALLER_LOG_KIND", kind)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{kind}: {stderr}");
+            if kind == "person" {
+                assert!(!stderr.contains("session attribution:"), "{stderr}");
+            } else {
+                assert!(stderr.contains("codex_walk_resume_unproven"), "{stderr}");
+            }
+        }
+    }
+
+    #[test]
+    fn emit_plain_person_lookup() {
+        let Ok(kind) = std::env::var("RELAY_TEST_CALLER_LOG_KIND") else {
+            return;
+        };
+        let world = world();
+        let executable = if kind == "agent" {
+            codex_exe()
+        } else {
+            PathBuf::from("/bin/bash")
+        };
+        world.table.insert(
+            500,
+            FakeProcess {
+                executable: Some(executable),
+                ..process(1, 900)
+            },
+        );
+        let found = world.sessions.caller(500);
+        if kind == "person" {
+            assert!(matches!(found, Err(CallerMiss::NotASession)));
+        } else {
+            assert!(matches!(found, Err(CallerMiss::Unattributed)));
+        }
+    }
+
+    #[test]
+    fn registry_work_requires_the_same_claude_process() {
+        use crate::relay::session_status::SessionWorkState as State;
+        let world = world();
+        let path = world._temp.path().join(".claude/sessions/300.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let target = Target::new(SessionKind::ClaudeTerminal, CLAUDE);
+        let read = || {
+            world
+                .sessions
+                .work_observations(std::slice::from_ref(&target))
+        };
+        for (status, expected) in [
+            ("busy", State::Working),
+            ("waiting_for_approval", State::WaitingForApproval),
+            ("waiting", State::Unknown),
+            ("idle", State::Idle),
+        ] {
+            record["status"] = status.into();
+            std::fs::write(&path, record.to_string()).unwrap();
+            assert_eq!(read()[&target].state, expected);
+        }
+        world.table.insert(300, process(1, 200));
+        assert!(read().is_empty());
+        record.as_object_mut().unwrap().remove("procStart");
+        record["status"] = "busy".into();
+        std::fs::write(&path, record.to_string()).unwrap();
+        assert!(
+            claude::registry(&world.sessions.config.claude, &*world.table)
+                .sessions
+                .iter()
+                .any(|s| s.session_id == target.id)
+        );
+        assert!(read().is_empty());
+        assert!(world.sessions.navigation(&target).pid.is_none());
+    }
+
     /// A Claude Code session (pid 300, started at tick 100) with a shell
     /// (310) and a command (320) inside it.
     fn world() -> World {
+        world_with_clock(StartClock::Ticks)
+    }
+
+    fn world_with_clock(clock: StartClock) -> World {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let registry = home.join(".claude/sessions");
@@ -2101,7 +675,7 @@ mod tests {
         )
         .unwrap();
         let table = Arc::new(FakeProcesses {
-            clock: Some(StartClock::Ticks),
+            clock: Some(clock),
             ..FakeProcesses::default()
         });
         table.trust(codex_exe());
@@ -2113,11 +687,13 @@ mod tests {
             omp: crate::relay::pi::PiConfig::omp_from_env(&|_| None, home),
             spawned_grok: None,
             codex: CodexConfig {
+                startup_executable: None,
                 home: home.join(".codex"),
                 sqlite_home: home.join(".codex"),
                 executable: None,
                 ipc_socket: home.join("ipc.sock"),
             },
+            codex_homes: Default::default(),
             claude: ClaudeConfig {
                 home: home.join(".claude"),
                 executable: None,
@@ -2141,10 +717,14 @@ mod tests {
             opencode_open_journal: None,
             devin: DevinConfig::from_env(&|_| None, home),
             cursor: CursorConfig::from_env(&|_| None, home),
+            aside: crate::relay::aside::AsideConfig::from_env(&|_| None, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(&|_| None, home),
+            antigravity: crate::relay::antigravity::AntigravityConfig::from_env(&|_| None, home),
             sources: Default::default(),
             openclaw: None,
             hermes: None,
+            development_build: false,
+            spawn_logs: None,
         };
         World {
             sessions: LocalSessions::new(config, table.clone()),
@@ -2159,6 +739,270 @@ mod tests {
             .caller(pid)
             .ok()
             .map(|session| session.target)
+    }
+
+    #[test]
+    fn native_consumption_original_fleet_store_survives_worker_exit_and_replacement() {
+        use crate::relay::inject::InputStore;
+        let world = world();
+        let original = world._temp.path().join("original-worker");
+        let replacement = world._temp.path().join("replacement-worker");
+        let message = "fleet-message";
+        let text = format!(
+            "[via Agent Relay — from @fixture · ref {}]\nbody",
+            crate::relay::delivery::policy::MessageRef::of(message)
+        );
+        let write = |home: &Path, session: &str, turn: &str| {
+            let directory = home.join("sessions/2026/12/16");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(format!("rollout-2026-12-16T08-00-00-{THREAD}.jsonl")), format!("{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":session}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":session,"turn_id":turn,
+                    "item":{"type":"UserMessage","content":[{"type":"text","text":text}]}}}))).unwrap();
+        };
+        write(&original, THREAD, "original-turn");
+        write(&replacement, THREAD, "replacement-turn");
+        let original_config = CodexConfig {
+            startup_executable: None,
+            home: original.clone(),
+            sqlite_home: world._temp.path().join("original-sqlite"),
+            executable: None,
+            ipc_socket: original.join("unused.sock"),
+        };
+        let route = CodexRouter::new(Arc::new(SystemCodexRoutes::new(
+            original_config,
+            Arc::new(UnreadProcesses),
+            UID,
+        )));
+        let snapshot = route.input_store().unwrap();
+        let target = Target::new(SessionKind::Codex, THREAD);
+        let injector = LocalInjector::new(
+            world.sessions.config.clone(),
+            Arc::new(UnreadProcesses),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        injector.remember_input_store(&target, message, snapshot.clone());
+        // Crossing the tracking limit must not evict an unfinished original.
+        for n in 0..1_001 {
+            injector.remember_input_store(&target, &format!("later-{n}"), snapshot.clone());
+        }
+        assert_eq!(injector.input_stores.lock().unwrap().len(), 1_000);
+        assert_eq!(
+            injector.input_store(&target, "later-1000"),
+            Some(InputStore::Unavailable)
+        );
+        // A later route for the same message cannot replace the first store.
+        injector.remember_input_store(
+            &target,
+            message,
+            InputStore::Codex {
+                home: replacement.clone(),
+                sqlite_home: replacement.clone(),
+            },
+        );
+        assert_eq!(
+            injector.input_store(&target, message),
+            Some(snapshot.clone())
+        );
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        injector.input_store_persisted(&target, message);
+        injector.remember_input_store(&target, "admitted-after-persistence", snapshot.clone());
+        assert_eq!(
+            injector.input_store(&target, "admitted-after-persistence"),
+            Some(snapshot.clone())
+        );
+        assert_eq!(injector.input_stores.lock().unwrap().len(), 1_000);
+        drop(injector);
+        let restored: InputStore = serde_json::from_slice(&bytes).unwrap();
+        // No process or broker lookup is permitted after restart/worker exit.
+        let restarted = LocalInjector::new(
+            world.sessions.config.clone(),
+            Arc::new(UnreadProcesses),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        assert_eq!(
+            restarted.input_store(&target, message),
+            Some(InputStore::Unavailable)
+        );
+        assert_eq!(
+            restarted
+                .consumed_input_in_store(&target, message, &text, Some(&restored))
+                .as_deref(),
+            Some("original-turn")
+        );
+        write(
+            &original,
+            "11111111-2222-3333-4444-555555555556",
+            "foreign-turn",
+        );
+        assert!(
+            restarted
+                .consumed_input_in_store(&target, message, &text, Some(&restored))
+                .is_none(),
+            "an invalid original must never fall back to the replacement worker"
+        );
+    }
+
+    #[test]
+    fn native_consumption_route_store_is_pinned_before_dispatch_and_replacement_is_rejected() {
+        use crate::relay::inject::InputStore;
+        let world = world();
+        let config = |name: &str| {
+            let home = world._temp.path().join(name);
+            CodexConfig {
+                startup_executable: None,
+                home: home.clone(),
+                sqlite_home: home.join("sqlite"),
+                executable: None,
+                ipc_socket: home.join("ipc.sock"),
+            }
+        };
+        let original = CodexRouter::new(Arc::new(SystemCodexRoutes::new(
+            config("original-worker"),
+            Arc::new(UnreadProcesses),
+            UID,
+        )));
+        let replacement = CodexRouter::new(Arc::new(SystemCodexRoutes::new(
+            config("replacement-worker"),
+            Arc::new(UnreadProcesses),
+            UID,
+        )));
+        let injector = LocalInjector::new(
+            world.sessions.config.clone(),
+            Arc::new(UnreadProcesses),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        let target = Target::new(SessionKind::Codex, THREAD);
+        let expected = original.input_store().unwrap();
+        assert_eq!(
+            injector.pin_codex_input_router(&target, "first", &original),
+            expected
+        );
+        assert_eq!(
+            injector.input_store(&target, "first"),
+            Some(expected.clone())
+        );
+        assert!(injector.codex_input_router_matches(&target, "first", &original));
+        assert!(!injector.codex_input_router_matches(&target, "first", &replacement));
+        assert_eq!(
+            injector.pin_codex_input_router(&target, "first", &replacement),
+            expected
+        );
+        // This is pre-dispatch state: no provider/process call was permitted.
+        let frozen: InputStore =
+            serde_json::from_slice(&serde_json::to_vec(&expected).unwrap()).unwrap();
+        assert!(matches!(frozen,InputStore::Codex {home,..} if home.ends_with("original-worker")));
+        // Ordinary fallback is free of receipt-only route pins.
+        injector.abandon_input_store_preparation(&target, "first", false);
+        assert!(injector.codex_input_router_matches(&target, "first", &replacement));
+    }
+
+    #[test]
+    fn native_consumption_changed_worker_before_handover_can_reprepare_and_deliver_once() {
+        use crate::relay::inject::InputStore;
+        struct Routes {
+            store: InputStore,
+            sends: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl crate::relay::codex::router::CodexRoutes for Routes {
+            fn input_store(&self) -> Option<InputStore> {
+                Some(self.store.clone())
+            }
+            fn recorded(&self, _: &str, _: &str) -> bool {
+                false
+            }
+            fn queue_waiting(&self, _: &str, _: &str) -> Option<bool> {
+                Some(false)
+            }
+            fn relay_waiting(&self, _: &str) -> Option<bool> {
+                Some(false)
+            }
+            fn idle(&self, _: &str) -> bool {
+                true
+            }
+            fn app_server(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<bool, crate::relay::codex::app_server::TurnError> {
+                self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(true)
+            }
+            fn window(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<bool, crate::relay::codex::app_server::TurnError> {
+                Ok(false)
+            }
+            fn terminal_live(&self, _: &str) -> bool {
+                false
+            }
+            fn queue_send(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<(), crate::relay::codex::router::QueueError> {
+                panic!("unexpected queue write")
+            }
+            fn cleanup(&self, _: &str, _: &str) {}
+        }
+        let world = world();
+        let source = |name: &str| InputStore::Codex {
+            home: world._temp.path().join(name),
+            sqlite_home: world._temp.path().join(name).join("sqlite"),
+        };
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let original = CodexRouter::new(Arc::new(Routes {
+            store: source("original"),
+            sends: sends.clone(),
+        }));
+        let replacement = CodexRouter::new(Arc::new(Routes {
+            store: source("replacement"),
+            sends: sends.clone(),
+        }));
+        let injector = LocalInjector::new(
+            world.sessions.config.clone(),
+            world.table.clone(),
+            replacement,
+            ServingPath::default(),
+        );
+        let target = Target::new(SessionKind::Codex, THREAD);
+        let message = "changed-before-first-handover";
+        assert_eq!(
+            injector.pin_codex_input_router(&target, message, &original),
+            source("original")
+        );
+        assert!(matches!(
+            injector.inject(&target, message, "body"),
+            InjectOutcome::Waiting(_)
+        ));
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!injector
+            .input_route_pins
+            .lock()
+            .unwrap()
+            .contains(&(target.key(), message.into())));
+        assert!(!injector
+            .input_stores
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| *key == (target.key(), message.into())));
+        assert_eq!(
+            injector.prepare_input_store(&target, message),
+            Some(source("replacement"))
+        );
+        assert_eq!(
+            injector.inject(&target, message, "body"),
+            InjectOutcome::Delivered
+        );
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -2357,6 +1201,123 @@ mod tests {
     }
 
     #[test]
+    fn terminal_codex_queues_a_pointer_only_with_reader_proof() {
+        use crate::relay::delivery::policy::MessageRef;
+        use crate::relay::message_pointer::DeliveredTexts;
+        use crate::relay::process::{OpenFilesError, ProcessSnapshot};
+
+        let _flag = codex::compact::FLAG_LOCK.lock().unwrap();
+        let hidden = codex::compact::enabled();
+        codex::compact::set_enabled(true);
+        let cases = [
+            (
+                "timed out",
+                Some(OpenFilesError::TimedOut),
+                false,
+                false,
+                false,
+            ),
+            (
+                "saturated",
+                Some(OpenFilesError::Saturated),
+                false,
+                false,
+                false,
+            ),
+            ("unproven root", None, true, false, false),
+            ("shared app-server", None, true, true, false),
+            ("verified reader", None, false, false, true),
+        ];
+        for (index, (case, error, several_locks, app_server, pointer)) in
+            cases.into_iter().enumerate()
+        {
+            let world = world();
+            let root = world._temp.path();
+            let lock = |id| root.join("thread-writer-locks").join(format!("{id}.lock"));
+            let mut open_files = vec![lock(THREAD)];
+            if several_locks {
+                open_files.push(lock(OTHER_THREAD));
+            }
+            let arguments = if app_server {
+                vec!["codex", "app-server"]
+            } else {
+                vec!["codex", "resume", THREAD]
+            };
+            world.table.insert(
+                500,
+                FakeProcess {
+                    executable: Some(codex_exe()),
+                    arguments: arguments.into_iter().map(str::to_string).collect(),
+                    open_files,
+                    ..process(1, 500)
+                },
+            );
+            if let Some(error) = error {
+                world
+                    .table
+                    .open_files_errors
+                    .lock()
+                    .unwrap()
+                    .insert(500, error);
+            }
+            if several_locks {
+                assert!(
+                    codex::processes::thread_is_live(&*world.table, UID, THREAD),
+                    "{case}"
+                );
+            }
+            // The queue already accepts this recipient, even if proof for a
+            // separate read command is unavailable at the handoff.
+            let routes = Arc::new(ObservingCodexRoutes {
+                terminal_live: true,
+                ..Default::default()
+            });
+            let injector = LocalInjector::new(
+                world.sessions.config.clone(),
+                Arc::new(ProcessSnapshot::new(world.table.clone())),
+                CodexRouter::new(routes.clone()),
+                ServingPath::default(),
+            );
+            let target = Target::new(SessionKind::Codex, THREAD);
+            let id = format!("reader-proof-{index}");
+            let reference = MessageRef::of(&id);
+            let text = format!(
+                "[via Agent Relay — from @peer · ref {reference}]\n\nA complete relayed message."
+            );
+            let prepare = || {
+                injector.prepare_terminal_pointer(&target, &id, &text, true, || {
+                    Some((DeliveredTexts::under(root), "probe read".to_string()))
+                })
+            };
+            assert!(
+                matches!(
+                    injector.codex.inject_with(THREAD, &id, &text, &prepare),
+                    InjectOutcome::Accepted(_)
+                ),
+                "{case}"
+            );
+            let queued = routes.queue_texts.lock().unwrap();
+            assert_eq!(queued.len(), 1, "{case}");
+            let stored = DeliveredTexts::under(root).read(
+                &target.key(),
+                &reference,
+                crate::relay::state::now_ms(),
+            );
+            if pointer {
+                assert!(
+                    queued[0].ends_with(&format!("probe read {reference}]")),
+                    "{case}"
+                );
+                assert_eq!(stored.unwrap().text, text, "{case}");
+            } else {
+                assert_eq!(queued[0], text, "{case}");
+                assert!(stored.is_none(), "{case}");
+            }
+        }
+        codex::compact::set_enabled(hidden);
+    }
+
+    #[test]
     fn fleet_codex_binding_refuses_a_mismatched_or_ambiguous_process_tree() {
         let world = world();
         world.table.insert(500, process(1, 50));
@@ -2509,7 +1470,9 @@ mod tests {
             executable: executable.clone(),
             directory: PathBuf::from("/work/project"),
             project_id: "prj_exact".into(),
+            model_options: Default::default(),
             opencode_workspace_id: Some("wrk_exact".into()),
+            api: Default::default(),
             credential_reference: String::new(),
         };
         binding.credential_reference = opencode_existing::credential_reference(&binding, marker);
@@ -2543,7 +1506,7 @@ mod tests {
             ServingPath::default(),
         )
         .with_managed(manager.clone());
-        injector.opencode = Some(
+        injector.opencode = Some(Arc::new(
             opencode_existing::OpenCodeInjector::new(
                 table,
                 http.clone(),
@@ -2551,7 +1514,7 @@ mod tests {
                 &manager.journal("opencode"),
             )
             .unwrap(),
-        );
+        ));
         (injector, http)
     }
 
@@ -2687,6 +1650,721 @@ mod tests {
         assert!(found.live);
     }
 
+    #[test]
+    fn a_claude_record_names_no_caller_unless_its_process_is_claude_code() {
+        let world = world();
+        world.table.untrusted_claude.lock().unwrap().insert(300);
+        // The record's pid and start time match, but the kernel does not
+        // show Claude Code there: nobody, and never an outer session.
+        assert!(matches!(
+            world.sessions.caller(320),
+            Err(CallerMiss::Unattributed)
+        ));
+        assert!(matches!(
+            world.sessions.caller(300),
+            Err(CallerMiss::Unattributed)
+        ));
+        world.table.untrusted_claude.lock().unwrap().clear();
+        assert_eq!(
+            target_of(&world, 320),
+            Some(Target::new(SessionKind::ClaudeTerminal, CLAUDE))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_npm_native_claude_session_names_its_caller() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = world();
+        world
+            .table
+            .kernel_claude
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let install = tempfile::tempdir().unwrap();
+        let place = |relative: &str| {
+            let path = install.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::canonicalize(path).unwrap()
+        };
+        // `npm i -g @anthropic-ai/claude-code`: the kernel reports the
+        // package's native `bin/claude.exe`, and an SDK run's arguments
+        // need not name Claude at all.
+        let native = place("lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+        let elsewhere = place("bin/claude.exe");
+        let run = |executable: &Path| {
+            let mut claude = world.table.process_record(300).unwrap();
+            claude.executable = Some(executable.to_path_buf());
+            claude.arguments = vec!["claude.exe".into(), "--resume".into()];
+            world.table.insert(300, claude);
+        };
+        run(&native);
+        let claude = Target::new(SessionKind::ClaudeTerminal, CLAUDE);
+        assert_eq!(target_of(&world, 320), Some(claude.clone()));
+        assert_eq!(target_of(&world, 300), Some(claude));
+        // Writable by its group, or a `claude.exe` outside the package: the
+        // record names nobody.
+        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            world.sessions.caller(320),
+            Err(CallerMiss::Unattributed)
+        ));
+        run(&elsewhere);
+        assert!(matches!(
+            world.sessions.caller(320),
+            Err(CallerMiss::Unattributed)
+        ));
+    }
+
+    #[test]
+    fn a_send_token_may_pick_only_among_its_app_servers_own_chats() {
+        let world = world();
+        let second = "019a0000-0000-7000-8000-0000000000b2";
+        let lock = |thread: &str| {
+            PathBuf::from(format!(
+                "/Users/me/.codex/thread-writer-locks/{thread}.lock"
+            ))
+        };
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "app-server".into()],
+                open_files: vec![lock(THREAD), lock(second)],
+                ..process(1, 130)
+            },
+        );
+        world.table.insert(410, process(400, 140));
+        let held = |id: &str| Target::new(SessionKind::Codex, id);
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        assert_eq!(
+            world
+                .sessions
+                .caller_among_held(world.table.process(410).unwrap(), &held(THREAD))
+                .map(|row| row.target),
+            Some(held(THREAD))
+        );
+        assert_eq!(
+            world
+                .sessions
+                .caller_among_held(world.table.process(410).unwrap(), &held(second))
+                .map(|row| row.target),
+            Some(held(second))
+        );
+        let original = world.table.process(410).unwrap();
+        world.table.insert(410, process(400, 141));
+        assert!(world
+            .sessions
+            .caller_among_held(original, &held(THREAD))
+            .is_none());
+        world.table.insert(410, process(400, 140));
+        // A chat this app-server does not hold, or a session of another kind.
+        let elsewhere = "019a0000-0000-7000-8000-0000000000b3";
+        assert!(world
+            .sessions
+            .caller_among_held(world.table.process(410).unwrap(), &held(elsewhere))
+            .is_none());
+        assert!(world
+            .sessions
+            .caller_among_held(
+                world.table.process(410).unwrap(),
+                &Target::new(SessionKind::ClaudeTerminal, CLAUDE)
+            )
+            .is_none());
+        // One chat: not a host of several sessions, so a token picks
+        // nothing (its tools carry `CODEX_THREAD_ID`, which the lock proves).
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "app-server".into()],
+                open_files: vec![lock(THREAD)],
+                ..process(1, 130)
+            },
+        );
+        assert!(world
+            .sessions
+            .caller_among_held(world.table.process(410).unwrap(), &held(THREAD))
+            .is_none());
+        // A CLI Codex is not a multi-session host.
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into()],
+                open_files: vec![lock(THREAD), lock(second)],
+                ..process(1, 130)
+            },
+        );
+        assert!(world
+            .sessions
+            .caller_among_held(world.table.process(410).unwrap(), &held(second))
+            .is_none());
+    }
+
+    // Codex's app-server daemon runs every terminal chat's commands, so it
+    // holds several chats' locks and a command's tags alone name nobody: a
+    // caller is named only when the app-server reports the tagged chat
+    // running the caller's command (`CODEX_TOOL_CALL_ID`) and the caller's
+    // ancestor directly under it is the process started for that command.
+    #[test]
+    fn a_shared_app_server_caller_is_named_by_the_command_its_chat_runs() {
+        let world = world_with_clock(StartClock::Micros);
+        let second = "019a0000-0000-7000-8000-0000000000c2";
+        let lock = |thread: &str| {
+            PathBuf::from(format!(
+                "/Users/me/.codex/thread-writer-locks/{thread}.lock"
+            ))
+        };
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec![
+                    "codex".into(),
+                    "app-server".into(),
+                    "--listen".into(),
+                    "unix://".into(),
+                ],
+                open_files: vec![lock(THREAD), lock(second)],
+                ..process(1, 130)
+            },
+        );
+        // Started at 5 s past the epoch, in the kernel's microseconds.
+        const STARTED_MS: i64 = 5_000;
+        let script = "agent-relay-probe whoami";
+        let shell_argv = || vec!["/bin/zsh".to_string(), "-c".into(), script.into()];
+        let tool = |parent: i32, thread: &str, call: &str, argv: Vec<String>| FakeProcess {
+            environment: [
+                ("CODEX_THREAD_ID".to_string(), thread.to_string()),
+                ("CODEX_TOOL_CALL_ID".to_string(), call.to_string()),
+            ]
+            .into(),
+            arguments: argv,
+            ..process(parent, (STARTED_MS as u64 + 20) * 1_000)
+        };
+        let announced = ["/bin/zsh", "-lc", script];
+        let codex = |id: &str| Target::new(SessionKind::Codex, id);
+        // The app-server reports nothing yet: nobody.
+        world.table.insert(
+            410,
+            tool(400, THREAD, "exec-shared-caller-unseen", shell_argv()),
+        );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        // It reports the tagged chat running this command, and the caller's
+        // shell is the process it started for it: that chat. The probe the
+        // shell runs (411) is vouched for through the same shell.
+        let own = "exec-shared-caller-own";
+        codex::app_server::watch::seed(THREAD, own, &announced, STARTED_MS);
+        world
+            .table
+            .insert(410, tool(400, THREAD, own, shell_argv()));
+        world.table.insert(
+            411,
+            tool(
+                410,
+                THREAD,
+                own,
+                vec!["agent-relay-probe".into(), "whoami".into()],
+            ),
+        );
+        assert_eq!(
+            world.sessions.caller(411).map(|row| row.target).ok(),
+            Some(codex(THREAD))
+        );
+        assert_eq!(
+            world.sessions.caller(410).map(|row| row.target).ok(),
+            Some(codex(THREAD))
+        );
+        // Another chat on the same app-server claiming that command: nobody.
+        world.table.insert(412, tool(410, second, own, Vec::new()));
+        assert!(matches!(
+            world.sessions.caller(412),
+            Err(CallerMiss::Unattributed)
+        ));
+        // A process of another command that copied both tags: its shell is
+        // not the one the app-server started for this command.
+        world.table.insert(
+            420,
+            tool(
+                400,
+                THREAD,
+                own,
+                vec!["/bin/zsh".into(), "-c".into(), "sleep 60".into()],
+            ),
+        );
+        world.table.insert(421, tool(420, THREAD, own, Vec::new()));
+        assert!(matches!(
+            world.sessions.caller(421),
+            Err(CallerMiss::Unattributed)
+        ));
+        // Not even one running the same command line: the command already
+        // vouched for its own shell.
+        world
+            .table
+            .insert(430, tool(400, THREAD, own, shell_argv()));
+        assert!(matches!(
+            world.sessions.caller(430),
+            Err(CallerMiss::Unattributed)
+        ));
+        // A chat this app-server does not hold, even with a running command.
+        let elsewhere = "019a0000-0000-7000-8000-0000000000c3";
+        let theirs = "exec-shared-caller-elsewhere";
+        codex::app_server::watch::seed(elsewhere, theirs, &announced, STARTED_MS);
+        world
+            .table
+            .insert(440, tool(400, elsewhere, theirs, shell_argv()));
+        assert!(world.sessions.caller(440).is_err());
+
+        // A Python child can use the command witness only if the launching
+        // process still carries the whole script, including the heredoc.
+        let wrapped = "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['agent-relay-probe', 'settings'])\nPY";
+        let call = "exec-shared-caller-python-settings";
+        codex::app_server::watch::seed(THREAD, call, &["/bin/zsh", "-lc", wrapped], STARTED_MS);
+        let python = |parent| FakeProcess {
+            executable: Some("/usr/bin/python3".into()),
+            ..tool(parent, THREAD, call, vec!["python3".into(), "-".into()])
+        };
+        let settings = |parent| FakeProcess {
+            executable: Some("/opt/relay/agent-relay-probe".into()),
+            ..tool(
+                parent,
+                THREAD,
+                call,
+                vec!["agent-relay-probe".into(), "settings".into()],
+            )
+        };
+        world.table.insert(450, python(400));
+        world.table.insert(451, settings(450));
+        assert!(matches!(
+            world.sessions.caller(451),
+            Err(CallerMiss::Unattributed)
+        ));
+        // Under the same complete announcement, the retained shell can
+        // establish caller identity for its ordinary descendant.
+        world.table.insert(
+            460,
+            tool(
+                400,
+                THREAD,
+                call,
+                vec!["/bin/zsh".into(), "-c".into(), wrapped.into()],
+            ),
+        );
+        world.table.insert(461, python(460));
+        world.table.insert(462, settings(461));
+        assert_eq!(target_of(&world, 462), Some(codex(THREAD)));
+        world.table.insert(
+            463,
+            FakeProcess {
+                uid: 0,
+                ..settings(461)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(463),
+            Err(CallerMiss::Unattributed)
+        ));
+    }
+
+    #[test]
+    fn native_read_turn_requires_a_trusted_read_helper_and_provider_turn() {
+        let world = world_with_clock(StartClock::Micros);
+        let helper = PathBuf::from("/opt/relay/agent-relay-probe");
+        let message_ref = "0123456789ab";
+        let call = "exec-native-explicit-read-proof";
+        let turn = "019a0000-0000-7000-8000-0000000000c2";
+        let script = "/opt/relay/agent-relay-probe read 0123456789ab --socket /socket";
+        let target = Target::new(SessionKind::Codex, THREAD);
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec![
+                    "codex".into(),
+                    "app-server".into(),
+                    "--listen".into(),
+                    "unix://".into(),
+                ],
+                ..process(1, 130)
+            },
+        );
+        let tool = |parent, argv: Vec<String>| FakeProcess {
+            environment: [
+                ("CODEX_THREAD_ID".into(), THREAD.into()),
+                ("CODEX_TOOL_CALL_ID".into(), call.into()),
+            ]
+            .into(),
+            arguments: argv,
+            ..process(parent, 5_020_000)
+        };
+        world.table.insert(
+            410,
+            tool(400, vec!["/bin/zsh".into(), "-c".into(), script.into()]),
+        );
+        let helper_process = || FakeProcess {
+            executable: Some(helper.clone()),
+            ..tool(
+                410,
+                vec![
+                    helper.to_string_lossy().into(),
+                    "read".into(),
+                    message_ref.into(),
+                    "--socket".into(),
+                    "/socket".into(),
+                ],
+            )
+        };
+        world.table.insert(411, helper_process());
+        codex::app_server::watch::seed_turn(
+            THREAD,
+            call,
+            &["/bin/zsh", "-lc", script],
+            5_000,
+            turn,
+        );
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world
+            .table
+            .trusted_relay_helpers
+            .lock()
+            .unwrap()
+            .insert(helper.clone());
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world
+            .table
+            .trusted_native_read_helpers
+            .lock()
+            .unwrap()
+            .insert(helper.clone());
+        let proven = world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .unwrap();
+        assert_eq!(proven.turn_id, turn);
+        assert_eq!(proven.session_id, THREAD);
+        assert_eq!(proven.pid, 411);
+        world.table.executable_sequence.lock().unwrap().insert(
+            400,
+            vec![codex_exe(), PathBuf::from("/usr/bin/replaced-server")],
+        );
+        assert!(
+            world
+                .sessions
+                .native_read_turn(411, &target, message_ref, &helper)
+                .is_none(),
+            "an exec keeps PID/start but must invalidate provider proof"
+        );
+        world.table.executable_sequence.lock().unwrap().remove(&400);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, "aaaaaaaaaaaa", &helper)
+            .is_none());
+        assert!(world
+            .sessions
+            .native_read_turn(
+                411,
+                &Target::new(SessionKind::Codex, turn),
+                message_ref,
+                &helper
+            )
+            .is_none());
+        let mut other = helper_process();
+        other.arguments = vec!["probe".into(), "relay".into(), "socket-request".into()];
+        world.table.insert(411, other);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world.table.insert(411, helper_process());
+        codex::app_server::watch::seed(THREAD, call, &["/bin/zsh", "-lc", script], 5_000);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+    }
+
+    // An app-server another program runs over stdio (the ChatGPT desktop
+    // app's) cannot be watched, so the transcripts of the chats it holds
+    // decide: the caller is named only when the tagged chat, and no other,
+    // has a pending tool call that asked for the caller's command.
+    #[test]
+    fn a_stdio_app_server_caller_is_named_by_its_chats_pending_call() {
+        use crate::relay::sessions::CodexWitnessRefusal as Witness;
+        let world = world_with_clock(StartClock::Micros);
+        let home = world.sessions.config.codex.home.clone();
+        let second = "019a0000-0000-7000-8000-0000000000d2";
+        let lock = |thread: &str| home.join(format!("thread-writer-locks/{thread}.lock"));
+        let sessions = home.join("sessions/2026/11/25");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let rollout =
+            |thread: &str| sessions.join(format!("rollout-2026-11-25T16-29-28-{thread}.jsonl"));
+        // Started at 5 s past the epoch, in the kernel's microseconds.
+        const STARTED_MS: i64 = 5_000;
+        let stamp = |ms: i64| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .unwrap()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        let write = |thread: &str, calls: &[(&str, &str)]| {
+            let mut text = serde_json::json!({"timestamp": stamp(0), "type": "event_msg",
+                "payload": {"type": "task_started"}})
+            .to_string()
+                + "\n";
+            for (call, script) in calls {
+                let input = format!(
+                    "const r=await tools.exec_command({{cmd:{}}}); text(r.output)",
+                    serde_json::to_string(script).unwrap()
+                );
+                text += &(serde_json::json!({"timestamp": stamp(STARTED_MS - 40),
+                    "type": "response_item", "payload": {"type": "custom_tool_call",
+                    "call_id": call, "name": "exec", "input": input}})
+                .to_string()
+                    + "\n");
+            }
+            std::fs::write(rollout(thread), text).unwrap();
+        };
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec![
+                    "codex".into(),
+                    "-c".into(),
+                    "features.code_mode_host=true".into(),
+                    "app-server".into(),
+                ],
+                open_files: vec![lock(THREAD), rollout(THREAD), lock(second), rollout(second)],
+                ..process(1, 130)
+            },
+        );
+        let script = "agent-relay-probe whoami";
+        let shell_argv = |script: &str| vec!["/bin/zsh".to_string(), "-c".into(), script.into()];
+        let tool = |parent: i32, thread: &str, argv: Vec<String>| FakeProcess {
+            environment: [("CODEX_THREAD_ID".to_string(), thread.to_string())].into(),
+            arguments: argv,
+            ..process(parent, (STARTED_MS as u64 + 20) * 1_000)
+        };
+        let codex = |id: &str| Target::new(SessionKind::Codex, id);
+        // No chat has asked for the command yet: nobody.
+        write(THREAD, &[]);
+        write(second, &[]);
+        world
+            .table
+            .insert(410, tool(400, THREAD, shell_argv(script)));
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::CodexWitness(Witness::CommandNotSeen))
+        ));
+        // The tagged chat's pending call asked for it: that chat, for the
+        // shell and the probe it runs.
+        write(THREAD, &[("call_stdio_own", script)]);
+        world.table.insert(
+            411,
+            tool(
+                410,
+                THREAD,
+                vec!["agent-relay-probe".into(), "whoami".into()],
+            ),
+        );
+        assert_eq!(
+            world.sessions.caller(411).map(|row| row.target).ok(),
+            Some(codex(THREAD))
+        );
+        assert_eq!(
+            world.sessions.caller(410).map(|row| row.target).ok(),
+            Some(codex(THREAD))
+        );
+        // Another chat's command copying the tagged chat's thread: the
+        // copying chat asked for its command itself, so two chats did.
+        let copied = "agent-relay-probe send --to lead --body hi";
+        write(
+            THREAD,
+            &[("call_stdio_own", script), ("call_stdio_a", copied)],
+        );
+        write(second, &[("call_stdio_b", copied)]);
+        world
+            .table
+            .insert(420, tool(400, THREAD, shell_argv(copied)));
+        assert!(matches!(
+            world.sessions.caller(420),
+            Err(CallerMiss::CodexWitness(Witness::OtherChats))
+        ));
+        // Only the other chat asked for it: the copied tag names nobody.
+        let theirs = "agent-relay-probe register --name impostor";
+        write(second, &[("call_stdio_c", theirs)]);
+        world
+            .table
+            .insert(430, tool(400, THREAD, shell_argv(theirs)));
+        assert!(matches!(
+            world.sessions.caller(430),
+            Err(CallerMiss::CodexWitness(Witness::OtherChats))
+        ));
+        // A second process running the tagged chat's command line: the call
+        // already vouched for its own shell.
+        world
+            .table
+            .insert(440, tool(400, THREAD, shell_argv(script)));
+        assert!(matches!(
+            world.sessions.caller(440),
+            Err(CallerMiss::CodexWitness(Witness::AlreadyBound))
+        ));
+        // A held chat without an open rollout leaves every caller refused.
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "app-server".into()],
+                open_files: vec![lock(THREAD), rollout(THREAD), lock(second)],
+                ..process(1, 130)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::CodexWitness(Witness::UninspectableStore))
+        ));
+
+        // A different app-server CODEX_HOME cannot borrow the relay's store
+        // verdict. Even once every durable record is absent, that does not
+        // prove whether this is a never-written chat or a delete whose
+        // runtime shutdown timed out or failed to submit.
+        let ghost = "019a0000-0000-7000-8000-0000000000d3";
+        let relay_db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        relay_db
+            .execute_batch("create table if not exists threads (id text primary key)")
+            .unwrap();
+        assert_eq!(
+            codex::rollout::durable_history(
+                &world.sessions.config.codex,
+                &BTreeSet::from([ghost.to_string()]),
+            ),
+            codex::rollout::DurableHistory::Absent
+        );
+        let other_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other_home.path().join("sessions")).unwrap();
+        let other_db =
+            rusqlite::Connection::open(other_home.path().join("state_5.sqlite")).unwrap();
+        other_db
+            .execute_batch("create table threads (id text primary key)")
+            .unwrap();
+        other_db
+            .execute("insert into threads (id) values (?1)", [ghost])
+            .unwrap();
+        world.table.remove(411);
+        world.table.remove(420);
+        world.table.remove(430);
+        world.table.remove(440);
+        write(THREAD, &[("call_stdio_own", script)]);
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "app-server".into()],
+                environment: [(
+                    "CODEX_HOME".to_string(),
+                    other_home.path().to_string_lossy().into_owned(),
+                )]
+                .into(),
+                open_files: vec![lock(THREAD), rollout(THREAD), lock(ghost)],
+                ..process(1, 130)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::CodexWitness(Witness::RecordedWithoutRollout))
+        ));
+        other_db.execute("delete from threads", []).unwrap();
+        let archive = other_home.path().join("archived_sessions");
+        std::fs::create_dir(&archive).unwrap();
+        let archived = archive.join(format!("rollout-2026-11-25T16-29-28-{ghost}.jsonl"));
+        std::fs::write(&archived, b"{}\n").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::CodexWitness(Witness::RecordedWithoutRollout))
+        ));
+        std::fs::remove_file(&archived).unwrap();
+        std::fs::remove_dir(&archive).unwrap();
+        std::fs::write(&archive, b"not a directory").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::CodexWitness(Witness::UninspectableStore))
+        ));
+        std::fs::remove_file(&archive).unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::CodexHistoryUnavailable)
+        ));
+        assert_eq!(
+            world
+                .sessions
+                .caller_among_held(world.table.process(410).unwrap(), &codex(THREAD))
+                .unwrap()
+                .target,
+            codex(THREAD),
+            "the existing opt-in token fallback still checks this caller's own host"
+        );
+        assert!(world
+            .sessions
+            .caller_among_held(
+                world.table.process(410).unwrap(),
+                &codex("019a0000-0000-7000-8000-0000000000ff")
+            )
+            .is_none());
+        // A sibling lock appearing during vouch's wait must produce the
+        // same actionable refusal as one present at the first observation.
+        let after = world.table.opened_files(400);
+        let before = after
+            .iter()
+            .filter(|file| file.path != lock(ghost))
+            .cloned()
+            .collect();
+        world
+            .table
+            .opened_files_sequence
+            .lock()
+            .unwrap()
+            .insert(400, vec![before, after]);
+        let app_server = world.table.process(400).unwrap();
+        let spawned = world.table.process(410).unwrap();
+        assert!(matches!(
+            world.sessions.transcript_vouches(
+                &app_server,
+                THREAD,
+                &codex::app_server::watch::Spawned {
+                    pid: spawned.pid,
+                    start: spawned.start,
+                    start_ms: STARTED_MS + 20,
+                    argv: world.table.arguments(410),
+                }
+            ),
+            Err(CallerMiss::CodexHistoryUnavailable)
+        ));
+        world.table.opened_files_sequence.lock().unwrap().clear();
+        world
+            .table
+            .unreadable_environment
+            .lock()
+            .unwrap()
+            .insert(400);
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::CodexWitness(Witness::UninspectableStore))
+        ));
+    }
+
     /// A `devin` process (pid 400) holding its session lock open, with a
     /// tool shell (410) and a command (420) inside it.
     fn devin_session_process(world: &World, session: &str) {
@@ -2789,6 +2467,30 @@ mod tests {
         let mut world = world();
         openclaw_gateway_process(&mut world, &["main", "work"]);
         assert_eq!(target_of(&world, 630), None);
+        // Its Codex runtime is an app-server holding two threads: a send
+        // token for either still names nobody under the Gateway.
+        let thread = "11111111-2222-3333-4444-555555555555";
+        let other = "11111111-2222-3333-4444-666666666666";
+        let lock =
+            |id: &str| PathBuf::from(format!("/Users/me/.codex/thread-writer-locks/{id}.lock"));
+        world.table.insert(
+            610,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "app-server".into()],
+                open_files: vec![lock(thread), lock(other)],
+                ..process(600, 610)
+            },
+        );
+        for id in [thread, other] {
+            assert!(world
+                .sessions
+                .caller_among_held(
+                    world.table.process(630).unwrap(),
+                    &Target::new(SessionKind::Codex, id)
+                )
+                .is_none());
+        }
     }
 
     #[test]
@@ -2959,6 +2661,26 @@ mod tests {
         assert_eq!(
             remote.sent.lock().unwrap().as_slice(),
             [(target, "relay message".to_string())]
+        );
+    }
+
+    #[test]
+    fn claude_cloud_delivery_uses_the_builds_remote_source() {
+        let mut world = world();
+        let remote = Arc::new(FakeRemote::new(&[]));
+        with_remote(&mut world, remote.clone());
+        let injector = LocalInjector::new(
+            world.sessions.config.clone(),
+            world.table.clone(),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        let target = Target::new(SessionKind::ClaudeCloud, "cse_01AbCdEfGhIjKlMn");
+        let outcome = injector.inject(&target, "chat-message-1", "test message");
+        assert!(matches!(outcome, InjectOutcome::Delivered), "{outcome:?}");
+        assert_eq!(
+            remote.sent.lock().unwrap().as_slice(),
+            [(target, "test message".into())]
         );
     }
 
@@ -3299,11 +3021,15 @@ mod tests {
     #[test]
     fn the_walk_ends_at_the_first_codex() {
         let world = world();
+        let held = PathBuf::from(format!(
+            "/Users/me/.codex/thread-writer-locks/{THREAD}.lock"
+        ));
         world.table.insert(
             400,
             FakeProcess {
                 executable: Some(codex_exe()),
                 arguments: vec!["codex".into(), "resume".into(), THREAD.into()],
+                open_files: vec![held.clone()],
                 ..process(310, 130)
             },
         );
@@ -3312,6 +3038,35 @@ mod tests {
             target_of(&world, 410),
             Some(Target::new(SessionKind::Codex, THREAD))
         );
+        // `resume <thread>` without that thread's writer lock names nobody,
+        // and the walk still never passes on to the outer session.
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "resume".into(), THREAD.into()],
+                ..process(310, 130)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "resume".into(), THREAD.into()],
+                open_files: vec![PathBuf::from(
+                    "/Users/me/.codex/thread-writer-locks/22222222-2222-4222-8222-222222222222.lock",
+                )],
+                ..process(310, 130)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
         world.table.insert(
             400,
             FakeProcess {
@@ -3327,6 +3082,31 @@ mod tests {
             target_of(&world, 410),
             Some(Target::new(SessionKind::ClaudeTerminal, CLAUDE))
         );
+        // Outside every other agent, its tools are still under an agent:
+        // unattributed, never served as the person.
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into()],
+                ..process(1, 130)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some("/usr/bin/bash".into()),
+                ..process(1, 130)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::NotASession)
+        ));
     }
 
     // OutboundTests.testCallerResolutionStaysUnderOneHundredMillisecondsWithLargeFakeTable,
@@ -3440,6 +3220,41 @@ mod tests {
             .has_terminal = true;
         world.sessions.config.auto_activate_excluded_dirs = vec![PathBuf::from("/Users/me")];
         assert!(world.sessions.auto_activation_sessions().is_empty());
+    }
+
+    /// A session in a repository the organization makes join is eligible
+    /// even in an excluded directory; another repository is not.
+    #[test]
+    fn a_forced_repository_overrides_the_excluded_directories() {
+        let mut world = world();
+        {
+            let mut processes = world.table.processes.lock().unwrap();
+            let claude = processes.get_mut(&300).unwrap();
+            claude.arguments = vec!["claude".into()];
+            claude.has_terminal = true;
+        }
+        let repo = world._temp.path().join("work/web");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:Acme/Web.git\n",
+        )
+        .unwrap();
+        let registry = world._temp.path().join(".claude/sessions/300.json");
+        let mut record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&registry).unwrap()).unwrap();
+        record["cwd"] = repo.to_str().unwrap().into();
+        std::fs::write(&registry, record.to_string()).unwrap();
+        world.sessions.config.auto_activate_excluded_dirs = vec![world._temp.path().join("work")];
+        assert!(world.sessions.auto_activation_sessions().is_empty());
+        world
+            .sessions
+            .forced_repositories_from(std::sync::Arc::new(|| vec!["acme/api".into()]));
+        assert!(world.sessions.auto_activation_sessions().is_empty());
+        world
+            .sessions
+            .forced_repositories_from(std::sync::Arc::new(|| vec!["acme/*".into()]));
+        assert_eq!(world.sessions.auto_activation_sessions().len(), 1);
     }
 
     // An open Muse session goes on the relay by itself, like a Codex one:
@@ -4345,6 +4160,13 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let root = world._temp.path().join("open-grok");
         std::fs::create_dir_all(&root).unwrap();
+        // The test binary stands in for Grok's executable.
+        world
+            .table
+            .trusted_grok
+            .lock()
+            .unwrap()
+            .insert(executable.clone());
         let socket_path = root.join("leader.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
         let socket = std::fs::symlink_metadata(&socket_path).unwrap();
@@ -5150,7 +4972,9 @@ mod tests {
                 ..FakeProcess::default()
             },
         );
-        assert_eq!(mine.caller(tool).ok(), None);
+        // It runs under this user's Grok leader all the same, so it is not
+        // outside every agent either: nothing may send for it as the person.
+        assert!(matches!(mine.caller(tool), Err(CallerMiss::Unattributed)));
 
         // With `GROK_SESSION_ID`, as Grok sets it for every tool process,
         // the tool names its session, once Grok's registry lists it for a
@@ -5164,18 +4988,27 @@ mod tests {
             .unwrap()
             .environment
             .insert("GROK_SESSION_ID".to_string(), session.to_uppercase());
-        assert!(matches!(mine.caller(tool), Err(CallerMiss::NotASession)));
+        // Before Grok lists it, the tag names nobody, under a leader.
+        assert!(matches!(mine.caller(tool), Err(CallerMiss::Unattributed)));
         let grok_home = &mine.config.grok.home;
         std::fs::create_dir_all(grok_home).unwrap();
         let tui = tool + 1;
+        let tui_on = |socket: &Path| FakeProcess {
+            uid: crate::relay::peer::current_uid(),
+            start: 902,
+            executable: Some("/Users/me/.grok/bin/grok".into()),
+            arguments: vec![
+                "grok".into(),
+                "--leader-socket".into(),
+                socket.to_string_lossy().into_owned(),
+            ],
+            ..FakeProcess::default()
+        };
+        // Listed, but its TUI is attached to another leader's socket: the
+        // session is not this leader's, so the tag names nobody.
         world.table.insert(
             tui,
-            FakeProcess {
-                uid: crate::relay::peer::current_uid(),
-                start: 902,
-                executable: Some("/Users/me/.grok/bin/grok".into()),
-                ..FakeProcess::default()
-            },
+            tui_on(&binding.socket_path.with_file_name("other.sock")),
         );
         std::fs::write(
             grok_home.join("active_sessions.json"),
@@ -5183,6 +5016,8 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
+        assert!(matches!(mine.caller(tool), Err(CallerMiss::Unattributed)));
+        world.table.insert(tui, tui_on(&binding.socket_path));
         let caller = mine.caller(tool).unwrap();
         assert_eq!(caller.target, target);
         assert!(caller.live);
@@ -5899,21 +5734,15 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         config.uid = uid;
         let sessions = LocalSessions::new(config.clone(), world.table.clone());
         let target = Target::new(SessionKind::CursorCli, conversation);
-        // Before Cursor wrote the conversation's transcript, a hook naming
-        // no conversation may not take it up; its tool naming it does.
-        assert!(!cursor_cli::record_editor_hook(
-            &config.cursor,
-            world.table.as_ref(),
-            700,
-            700,
-            &serde_json::json!({"hook_event_name": "beforeSubmitPrompt", "conversation_id": conversation}),
-        ));
+        // Before Cursor wrote the conversation's transcript and before any
+        // hook recorded it, its tool naming it puts it on this window.
         assert_eq!(sessions.caller_target(710).ok(), Some(target.clone()));
         // Without the conversation's own id, an inherited Codex thread or
-        // the Claude Code session above names nobody.
+        // the Claude Code session above names nobody, and the tool is still
+        // under the window's extension host.
         assert!(matches!(
             sessions.caller_target(720),
-            Err(CallerMiss::NotASession)
+            Err(CallerMiss::Unattributed)
         ));
         let injector = LocalInjector::new(
             config.clone(),
@@ -5959,11 +5788,100 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         );
         assert!(matches!(
             sessions.caller_target(742),
-            Err(CallerMiss::NotASession)
+            Err(CallerMiss::Unattributed)
         ));
         // A reloaded window is another extension host.
         world.table.insert(700, host(701));
         assert!(!injector.can_reply(&target));
+    }
+
+    /// Agent Relay's OpenCode plugin asks from the OpenCode process itself:
+    /// the session it names is taken only when that process's plugin record
+    /// holds it, whichever of its sessions it is. A shell under OpenCode
+    /// cannot speak as its OpenCode, a server Agent Relay runs is reached by
+    /// its own route, and nothing is named with the route off.
+    #[test]
+    fn the_opencode_plugin_speaks_for_the_sessions_its_own_process_holds() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = world();
+        let uid = crate::relay::peer::current_uid();
+        let runtime = tempfile::tempdir_in("/tmp").unwrap();
+        let mut config = world.sessions.config.clone();
+        config.uid = uid;
+        config.opencode_open = true;
+        config.opencode.runtime = runtime.path().join("rt");
+        std::fs::create_dir_all(&config.opencode.runtime).unwrap();
+        std::fs::set_permissions(
+            &config.opencode.runtime,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let (held, other) = ("ses_held0000000000", "ses_other000000000");
+        let socket = config.opencode.runtime.join("600.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let record = config.opencode.runtime.join("600.json");
+        std::fs::write(
+            &record,
+            serde_json::json!({"version": 1, "pid": 600, "socket": socket, "directory": "/w",
+                "sessions": [{"id": held, "title": "Held", "directory": "/w", "updated": 2},
+                             {"id": other, "title": "Other", "directory": "/w", "updated": 1}]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let opencode = FakeProcess {
+            parent: 1,
+            uid,
+            start: 600,
+            executable: Some(PathBuf::from("/opt/opencode/bin/opencode")),
+            ..FakeProcess::default()
+        };
+        world.table.insert(600, opencode.clone());
+        world.table.insert(
+            610,
+            FakeProcess {
+                parent: 600,
+                uid,
+                start: 610,
+                ..FakeProcess::default()
+            },
+        );
+        let sessions = LocalSessions::new(config.clone(), world.table.clone());
+        let named = |sessions: &LocalSessions, pid: i32, id: &str| {
+            sessions
+                .opencode_plugin_caller(pid, id)
+                .map(|row| row.target)
+        };
+        // Two sessions: the process alone names neither...
+        assert!(matches!(
+            sessions.caller_target(600),
+            Err(CallerMiss::Unattributed)
+        ));
+        // ...and the plugin speaks for either, but nothing else.
+        for id in [held, other] {
+            assert_eq!(
+                named(&sessions, 600, id),
+                Some(Target::new(SessionKind::OpenCodeOpen, id))
+            );
+        }
+        assert_eq!(named(&sessions, 600, "ses_notheld00000000"), None);
+        assert_eq!(named(&sessions, 600, "not-a-session"), None);
+        // A shell under that OpenCode is not its plugin.
+        assert_eq!(named(&sessions, 610, held), None);
+        // A server Agent Relay runs is reached by its own route.
+        let mut served = opencode.clone();
+        served
+            .environment
+            .insert(crate::relay::opencode_serve::MARKER.into(), "marker".into());
+        world.table.insert(600, served);
+        assert_eq!(named(&sessions, 600, held), None);
+        world.table.insert(600, opencode);
+        assert!(named(&sessions, 600, held).is_some());
+        // The route off names nobody.
+        let mut off = config.clone();
+        off.opencode_open = false;
+        let off = LocalSessions::new(off, world.table.clone());
+        assert_eq!(named(&off, 600, held), None);
     }
 
     #[test]
@@ -6007,6 +5925,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         )
         .unwrap();
         std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let outer = "ses_outer00000000";
         world.table.insert(
             600,
             FakeProcess {
@@ -6014,6 +5933,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
                 uid,
                 start: 600,
                 executable: Some(PathBuf::from("/opt/opencode/bin/opencode")),
+                environment: [("AGENT_RELAY_OPENCODE_SESSION".into(), outer.into())].into(),
                 ..FakeProcess::default()
             },
         );
@@ -6022,7 +5942,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             uid,
             start: pid as u64,
             environment: session
-                .map(|id| [(OPENCODE_SESSION_VAR.to_string(), id.to_string())].into())
+                .map(|id| [("AGENT_RELAY_OPENCODE_SESSION".to_string(), id.to_string())].into())
                 .unwrap_or_default(),
             ..FakeProcess::default()
         };
@@ -6036,8 +5956,12 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             sessions.caller_target(610).ok(),
             Some(Target::new(SessionKind::OpenCodeOpen, held))
         );
-        // A session that OpenCode does not hold is nobody's claim.
-        assert!(sessions.caller_target(620).is_err());
+        // A session that OpenCode does not hold is nobody's claim, from a
+        // shell that is under OpenCode all the same.
+        assert!(matches!(
+            sessions.caller_target(620),
+            Err(CallerMiss::Unattributed)
+        ));
         // A shell whose tag cannot be read (an Apple binary on macOS) is the
         // one session its OpenCode holds, never the Claude Code session
         // OpenCode runs inside.
@@ -6078,7 +6002,11 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
                 start: 650,
                 executable: Some(codex_exe()),
                 arguments: vec!["codex".into(), "resume".into(), codex_thread.into()],
-                environment: [(OPENCODE_SESSION_VAR.to_string(), held.to_string())].into(),
+                environment: [("AGENT_RELAY_OPENCODE_SESSION".to_string(), held.to_string())]
+                    .into(),
+                open_files: vec![PathBuf::from(format!(
+                    "/Users/me/.codex/thread-writer-locks/{codex_thread}.lock"
+                ))],
                 ..FakeProcess::default()
             },
         );
@@ -6089,7 +6017,116 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             sessions.caller_target(660).ok(),
             Some(Target::new(SessionKind::Codex, codex_thread))
         );
-        // Holding two sessions, only a readable tag says which one.
+        let mut nested = shell(670, Some(outer));
+        nested
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), held.into());
+        world.table.insert(670, nested);
+        assert_eq!(
+            sessions.caller(670).unwrap().target,
+            Target::new(SessionKind::OpenCodeOpen, held)
+        );
+        assert!(matches!(
+            sessions.caller_for_person_guard(670),
+            Err(CallerMiss::Unattributed)
+        ));
+        // The walk captured the holder before its PID was reused. The
+        // old registry and caller still exist when we check the binding.
+        let caller = world.table.process(670).unwrap();
+        let holder = world.table.process(600).unwrap();
+        let original = world.table.process_record(600).unwrap();
+        let mut restarted = original.clone();
+        restarted.start += 1;
+        world.table.insert(600, restarted);
+        assert!(
+            sessions
+                .opencode_caller(caller, holder, CallerUse::Session)
+                .is_none(),
+            "a plugin record cannot vouch for a reused holder PID"
+        );
+        world.table.insert(600, original);
+        world.table.insert(671, shell(671, Some(outer)));
+        assert!(matches!(
+            sessions.caller(671),
+            Err(CallerMiss::Unattributed)
+        ));
+        // The preliminary check sees OpenCode. Its child is reparented
+        // before the next walk reaches that child, so the host disappears
+        // from the ancestry of the still-running caller.
+        world.table.insert(672, shell(672, Some(held)));
+        let mut caller = shell(673, Some(held));
+        caller.parent = 672;
+        world.table.insert(673, caller);
+        let mut reparented = shell(672, Some(held));
+        reparented.parent = 1;
+        *world.table.replace_after_first_caller_read.lock().unwrap() = Some((672, reparented));
+        assert!(matches!(
+            sessions.caller_for_person_guard(673),
+            Err(CallerMiss::Unattributed)
+        ));
+        // Reparented instead under the Claude Code session OpenCode ran
+        // inside (a subreaper, say), the caller is still nobody: losing the
+        // OpenCode host must not lend it the outer session.
+        world.table.insert(672, shell(672, Some(held)));
+        let mut under_claude = shell(672, Some(held));
+        under_claude.parent = 300;
+        *world.table.replace_after_first_caller_read.lock().unwrap() =
+            Some((672, under_claude.clone()));
+        assert!(matches!(
+            sessions.caller(673),
+            Err(CallerMiss::Unattributed)
+        ));
+        world.table.insert(672, shell(672, Some(held)));
+        *world.table.replace_after_first_caller_read.lock().unwrap() = Some((672, under_claude));
+        assert!(matches!(
+            sessions.caller_for_person_guard(673),
+            Err(CallerMiss::Unattributed)
+        ));
+        // The same under a live outer Codex session, outside OpenCode.
+        let outer_thread = "0199a213-81c0-7800-8aa1-bbab2a035a54";
+        world.table.insert(
+            680,
+            FakeProcess {
+                parent: 1,
+                uid,
+                start: 680,
+                executable: Some(codex_exe()),
+                arguments: vec!["codex".into(), "resume".into(), outer_thread.into()],
+                open_files: vec![PathBuf::from(format!(
+                    "/Users/me/.codex/thread-writer-locks/{outer_thread}.lock"
+                ))],
+                ..FakeProcess::default()
+            },
+        );
+        let mut under_codex = shell(672, Some(held));
+        under_codex.parent = 680;
+        for person in [false, true] {
+            world.table.insert(672, shell(672, Some(held)));
+            *world.table.replace_after_first_caller_read.lock().unwrap() =
+                Some((672, under_codex.clone()));
+            let found = if person {
+                sessions.caller_for_person_guard(673)
+            } else {
+                sessions.caller(673)
+            };
+            assert!(
+                matches!(found, Err(CallerMiss::Unattributed)),
+                "a caller orphaned under an outer Codex is nobody (person guard: {person})"
+            );
+        }
+        // Without the race, a shell under that Codex is its thread.
+        world.table.insert(681, {
+            let mut tool = shell(681, None);
+            tool.parent = 680;
+            tool
+        });
+        assert_eq!(
+            sessions.caller_target(681).ok(),
+            Some(Target::new(SessionKind::Codex, outer_thread))
+        );
+        world.table.insert(672, shell(672, Some(held)));
+        // Holding two sessions, the tag cannot be told from one another
+        // shell under the same OpenCode set: it names neither.
         let other = "ses_other000000000";
         std::fs::write(
             &record,
@@ -6100,11 +6137,65 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         )
         .unwrap();
         let two = LocalSessions::new(config.clone(), world.table.clone());
-        assert_eq!(
-            two.caller_target(610).ok(),
-            Some(Target::new(SessionKind::OpenCodeOpen, held))
+        assert!(matches!(
+            two.caller_target(610),
+            Err(CallerMiss::Unattributed)
+        ));
+        assert!(matches!(two.caller(670), Err(CallerMiss::Unattributed)));
+        // And no reply command is offered for either while the send-token
+        // setting is off: the socket would refuse it.
+        let injector = LocalInjector::new(
+            config.clone(),
+            world.table.clone(),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
         );
-        assert!(two.caller_target(630).is_err());
+        assert!(!injector.can_reply(&Target::new(SessionKind::OpenCodeOpen, held)));
+        // Nor does a tag naming the other session.
+        world.table.insert(680, shell(680, Some(other)));
+        assert!(matches!(
+            two.caller_target(680),
+            Err(CallerMiss::Unattributed)
+        ));
+        // A send token may still pick either of the sessions that OpenCode
+        // holds, and nothing else.
+        for id in [held, other] {
+            assert_eq!(
+                two.caller_among_held(
+                    world.table.process(680).unwrap(),
+                    &Target::new(SessionKind::OpenCodeOpen, id)
+                )
+                .map(|row| row.target),
+                Some(Target::new(SessionKind::OpenCodeOpen, id))
+            );
+        }
+        assert!(two
+            .caller_among_held(
+                world.table.process(680).unwrap(),
+                &Target::new(SessionKind::OpenCodeOpen, "ses_notheld00000000")
+            )
+            .is_none());
+        // Without one, the shell names neither, but it is under OpenCode:
+        // never outside every agent, so nothing sends for it as the person.
+        assert!(matches!(
+            two.caller_target(630),
+            Err(CallerMiss::Unattributed)
+        ));
+        // A process of this user's under no agent at all is outside every
+        // session, whatever OpenCode holds.
+        world.table.insert(
+            670,
+            FakeProcess {
+                parent: 1,
+                uid,
+                start: 670,
+                ..FakeProcess::default()
+            },
+        );
+        assert!(matches!(
+            two.caller_target(670),
+            Err(CallerMiss::NotASession)
+        ));
         // With the route off, OpenCode is not a caller: its tag is ignored
         // and the walk goes on as it did before the route existed.
         config.opencode_open = false;
@@ -6367,24 +6458,22 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         let cli = world._temp.path().join("opencode");
         std::fs::write(&cli, "").unwrap();
         let marker = "synthetic-private-server";
-        world.table.insert(
-            600,
-            FakeProcess {
-                uid: config.uid,
-                parent: 300,
-                start: 600,
-                executable: Some(cli.clone()),
-                arguments: vec!["opencode".into(), "serve".into()],
-                environment: [(crate::relay::opencode_serve::MARKER.into(), marker.into())].into(),
-                ..Default::default()
-            },
-        );
+        let mut server = FakeProcess {
+            uid: config.uid,
+            parent: 300,
+            start: 600,
+            executable: Some(cli.clone()),
+            arguments: vec!["opencode".into(), "serve".into()],
+            environment: [(crate::relay::opencode_serve::MARKER.into(), marker.into())].into(),
+            ..Default::default()
+        };
+        world.table.insert(600, server.clone());
         let tool = |session: Option<&str>| FakeProcess {
             uid: config.uid,
             parent: 600,
             start: 610,
             environment: session
-                .map(|id| (OPENCODE_SESSION_VAR.into(), id.into()))
+                .map(|id| ("AGENT_RELAY_OPENCODE_SESSION".into(), id.into()))
                 .into_iter()
                 .chain(Some(("CODEX_THREAD_ID".into(), THREAD.into())))
                 .collect(),
@@ -6393,6 +6482,17 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         world.table.insert(610, tool(Some("ses_exact")));
         world.table.insert(611, tool(Some("ses_wrong")));
         world.table.insert(612, tool(None));
+        // OpenCode 2.6.7 sets its native ID after the plugin's shell hook.
+        let mut v2_tool = tool(None);
+        v2_tool
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_exact".into());
+        world.table.insert(613, v2_tool.clone());
+        let mut wrong = tool(None);
+        wrong
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_wrong".into());
+        world.table.insert(614, wrong);
         let mut binding = opencode_existing::Binding {
             relay_workspace_id: "test-workspace".into(),
             owner_id: "test-owner".into(),
@@ -6404,6 +6504,8 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             executable: cli,
             directory: world._temp.path().to_path_buf(),
             project_id: "test-project".into(),
+            model_options: Default::default(),
+            api: Default::default(),
             opencode_workspace_id: None,
             credential_reference: String::new(),
         };
@@ -6428,6 +6530,79 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         assert!(sessions.caller_target(611).is_err());
         assert!(sessions.caller_target(612).is_err());
         assert_eq!(sessions.caller(610).unwrap().target, target);
+        assert_eq!(sessions.caller(613).unwrap().target, target);
+        assert_eq!(
+            sessions.caller_for_person_guard(610).unwrap().target,
+            target
+        );
+        assert!(matches!(
+            sessions.caller_for_person_guard(613),
+            Err(CallerMiss::Unattributed)
+        ));
+        assert!(sessions.caller_target(614).is_err());
+        // A clean OpenCode 2.x agent Relay spawned: its plugin loads but cannot
+        // tag the shell, so the command the shell tool runs (here `node`)
+        // carries only the native ID it inherited from that shell. It still
+        // names the session for a reply, and never acts as the person.
+        let mut command = tool(None);
+        command.parent = 613;
+        command.start = 619;
+        command.executable = Some(PathBuf::from("/usr/local/bin/node"));
+        command.arguments = vec!["node".into(), "-e".into(), "0".into()];
+        command
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_exact".into());
+        world.table.insert(619, command);
+        assert_eq!(sessions.caller(619).unwrap().target, target);
+        assert!(matches!(
+            sessions.caller_for_person_guard(619),
+            Err(CallerMiss::Unattributed)
+        ));
+        // A nested OpenCode can inherit the native ID from its parent. The
+        // unchanged value does not identify a tool of this server.
+        server
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_exact".into());
+        world.table.insert(600, server.clone());
+        assert!(sessions.caller_target(613).is_err());
+        let mut v1_tool = tool(Some("ses_exact"));
+        v1_tool
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_wrong".into());
+        server
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_wrong".into());
+        world.table.insert(600, server);
+        world.table.insert(615, v1_tool);
+        assert_eq!(sessions.caller(615).unwrap().target, target);
+        v2_tool
+            .environment
+            .insert("AGENT_RELAY_OPENCODE_SESSION".into(), "ses_wrong".into());
+        world.table.insert(616, v2_tool.clone());
+        assert_eq!(sessions.caller(616).unwrap().target, target);
+        assert!(matches!(
+            sessions.caller_for_person_guard(616),
+            Err(CallerMiss::Unattributed)
+        ));
+        v2_tool
+            .environment
+            .insert("AGENT_RELAY_OPENCODE_SESSION".into(), "ses_unknown".into());
+        world.table.insert(617, v2_tool);
+        assert!(matches!(
+            sessions.caller_target(617),
+            Err(CallerMiss::Unattributed)
+        ));
+        // Even a Relay tag that matches the binding cannot win an
+        // unexplained conflict with a fresh, different native ID.
+        let mut conflicting = tool(Some("ses_exact"));
+        conflicting
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_unknown".into());
+        world.table.insert(618, conflicting);
+        assert!(matches!(
+            sessions.caller(618),
+            Err(CallerMiss::Unattributed)
+        ));
         let injector = LocalInjector::new(
             config,
             world.table.clone(),
@@ -6440,6 +6615,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         std::fs::remove_file(attestation).unwrap();
         assert!(!injector.can_reply(&target));
         assert!(sessions.caller_target(610).is_err());
+        assert!(sessions.caller_target(613).is_err());
     }
     #[test]
     fn mobile_native_runtime_requires_exact_native_process_and_rejects_tool_descendants() {
