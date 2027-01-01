@@ -301,6 +301,16 @@ describe('telemetry client events', () => {
       expect(event.groups).toBeUndefined();
     });
 
+    it('keeps delegated sessions anonymous even with an explicit identity override', () => {
+      vi.stubEnv('CLOUD_API_ACCESS_TOKEN', 'synthetic-B');
+      initTelemetry({ showNotice: false, identity: IDENTITY });
+      track('cli_command_run', { command_name: 'status' });
+      const event = posthogMocks.capture.mock.calls.at(-1)![0];
+      expect(event.properties.is_authenticated).toBe(false);
+      expect(event.distinctId).not.toBe(IDENTITY.userId);
+      expect(process.env.AGENT_RELAY_USER_ID).toBeUndefined();
+    });
+
     it('honors an explicit anonymous override', async () => {
       await writeStoredIdentity(IDENTITY, process.env);
       initTelemetry({ cliVersion: '1.2.3', identity: null });

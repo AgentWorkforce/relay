@@ -9,15 +9,11 @@ import { Command } from 'commander';
 
 import { checkForUpdatesInBackground } from '@agent-relay/utils';
 import { redactCredentialValues, recoverStoredCloudIdentity } from '@agent-relay/cloud';
-import { publishCloudIdentity, resolveCloudIdentity, IDENTITY_ENV_KEYS } from '@agent-relay/cloud/identity';
 import {
-  MACHINE_ID_ENV,
   ORCHESTRATOR_HARNESS_ENV,
   detectOrchestratorHarness,
-  syncAuthGeneration,
-  createDistinctId,
+  syncTelemetryIdentity,
   initTelemetry,
-  isEnabled as isTelemetryEnabled,
   shutdown as shutdownTelemetry,
   track,
 } from './telemetry/index.js';
@@ -112,7 +108,6 @@ function resolveSdkVersion(): string | undefined {
 
 export const SDK_VERSION = resolveSdkVersion();
 
-const AGENT_RELAY_DISTINCT_ID_ENV = 'AGENT_RELAY_DISTINCT_ID';
 const TELEMETRY_CLIENT_ENV = 'AGENT_RELAY_TELEMETRY_CLIENT';
 
 function resolveProgramName(argv: string[] = process.argv): string {
@@ -123,13 +118,6 @@ function resolveProgramName(argv: string[] = process.argv): string {
 
   const commandName = path.basename(invocationPath).trim().toLowerCase();
   return commandName === 'relay' ? 'relay' : 'agent-relay';
-}
-
-/** Remove inherited hints before an opted-out process can pass them to children. */
-function clearInheritedIdentity(): void {
-  for (const key of [...Object.values(IDENTITY_ENV_KEYS), AGENT_RELAY_DISTINCT_ID_ENV, MACHINE_ID_ENV]) {
-    delete process.env[key];
-  }
 }
 
 /**
@@ -160,23 +148,8 @@ export function propagateTelemetryContextToChildren(): string {
   if (!process.env[TELEMETRY_CLIENT_ENV]) {
     process.env[TELEMETRY_CLIENT_ENV] = 'agent-relay';
   }
-  // Identity forwarding is gated on the telemetry *preference* only — not on
-  // whether this process happens to carry a PostHog key. The relaycast gateway
-  // captures with its own key, so gating on ours meant an npm-installed CLI
-  // (which bakes no key) forwarded nothing and every hosted event fell back to
-  // being keyed on the workspace.
-  if (isTelemetryEnabled()) {
-    // Replace stale parent hints even when this CLI has no local PostHog key.
-    const identity = resolveCloudIdentity();
-    publishCloudIdentity(identity);
-    const anonymousId = syncAuthGeneration(identity?.userId);
-    if (!process.env[MACHINE_ID_ENV]) process.env[MACHINE_ID_ENV] = createDistinctId();
-    if (!identity && !process.env.CLOUD_API_ACCESS_TOKEN?.trim()) {
-      process.env[AGENT_RELAY_DISTINCT_ID_ENV] = anonymousId;
-    }
-  } else {
-    clearInheritedIdentity();
-  }
+  // Forwarding also applies to builds without a local PostHog key.
+  syncTelemetryIdentity();
 
   return orchestratorHarness;
 }

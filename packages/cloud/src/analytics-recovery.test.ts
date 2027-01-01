@@ -43,6 +43,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
 
@@ -73,8 +74,20 @@ describe('Cloud-owned analytics profile repair', () => {
     await recoverStoredCloudIdentity(env);
     expect(request).toHaveBeenCalledTimes(1);
     expect(await readStoredIdentity(env)).toBeNull();
-    fs.writeFileSync(path.join(dataDir, 'cloud-identity.json.repair'), String(Date.now() - 300_001));
+    fs.writeFileSync(
+      path.join(dataDir, 'cloud-identity.json.repair'),
+      JSON.stringify({ revision: '', attempted: Date.now() - 300_001 })
+    );
     request.mockImplementation(async () => new Response(JSON.stringify(payload)));
+    await recoverStoredCloudIdentity(env);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(await readStoredIdentity(env)).toMatchObject({ userId: 'usr_A' });
+  });
+
+  it('does not apply a failed account’s cooldown to the next login', async () => {
+    request.mockResolvedValueOnce(new Response('{}', { status: 503 }));
+    await recoverStoredCloudIdentity(env);
+    await clearStoredIdentity(env);
     await recoverStoredCloudIdentity(env);
     expect(request).toHaveBeenCalledTimes(2);
     expect(await readStoredIdentity(env)).toMatchObject({ userId: 'usr_A' });
@@ -233,7 +246,7 @@ describe('Cloud-owned analytics profile repair', () => {
         String(file) === `${AUTH_FILE_PATH}.lock` ? Promise.resolve() : rm(file, options)
       );
       request.mockImplementation(async () => new Response('{}', { status: 400 }));
-      const writes = vi.spyOn(fsp, 'writeFile');
+      const renames = vi.spyOn(fsp, 'rename');
       const pending = recoverStoredCloudIdentity(env);
       await vi.waitFor(() => expect(release).toBeTypeOf('function'));
       await clearStoredIdentity(env);
@@ -252,7 +265,7 @@ describe('Cloud-owned analytics profile repair', () => {
       release(new Response('{}', { status: 401 }));
       await pending;
       expect(request).toHaveBeenCalledTimes(1);
-      expect(writes.mock.calls.some(([file]) => String(file) === AUTH_FILE_PATH)).toBe(false);
+      expect(renames.mock.calls.some(([, target]) => String(target) === AUTH_FILE_PATH)).toBe(false);
       expect((await readStoredIdentity(env))?.userId ?? null).toBe(transition === 'logout' ? null : 'usr_B');
     }
   );

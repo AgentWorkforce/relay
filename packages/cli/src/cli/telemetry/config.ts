@@ -40,15 +40,30 @@ function statePath(): string {
   return path.join(path.dirname(getPrefsPath()), 'telemetry-state.json');
 }
 
-function readState(): TelemetryState {
+let fallback: { file: string; state: TelemetryState } | undefined;
+
+function saveState(state: TelemetryState): void {
+  const file = statePath();
   try {
-    const state = JSON.parse(fs.readFileSync(statePath(), 'utf8')) as TelemetryState;
+    writeSnapshot(file, state);
+    fallback = undefined;
+  } catch {
+    // Keep one generation for this process if storage is unavailable.
+    fallback = { file, state };
+  }
+}
+
+function readState(): TelemetryState {
+  const file = statePath();
+  if (fallback?.file === file) return fallback.state;
+  try {
+    const state = JSON.parse(fs.readFileSync(file, 'utf8')) as TelemetryState;
     if (typeof state.authGeneration === 'string' && state.authGeneration) return state;
   } catch {
     // A missing or damaged state file starts a new anonymous generation.
   }
   const state = { authGeneration: randomUUID() };
-  writeSnapshot(statePath(), state);
+  saveState(state);
   return state;
 }
 
@@ -82,10 +97,18 @@ function writeSnapshot(prefsPath: string, prefs: object): void {
   try {
     fs.mkdirSync(configDir, { recursive: true });
     fs.writeFileSync(temporaryPath, JSON.stringify(prefs, null, 2), { encoding: 'utf-8', mode: 0o600 });
-    fs.renameSync(temporaryPath, prefsPath);
-  } catch (err) {
-    // Silently fail - telemetry shouldn't break the app
-    console.error('[telemetry] Failed to save preferences:', err);
+    // Windows may briefly deny replacement while a reader has the file
+    // open. Never unlink live consent, even if every retry fails.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(temporaryPath, prefsPath);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (attempt >= 3 || !code || !['EPERM', 'EACCES', 'EBUSY'].includes(code)) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1));
+      }
+    }
   } finally {
     try {
       fs.rmSync(temporaryPath, { force: true });
@@ -124,11 +147,11 @@ export function disableTelemetry(): void {
   const prefs = loadPrefs();
   prefs.enabled = false;
   savePrefs(prefs);
-  writeSnapshot(statePath(), { authGeneration: randomUUID(), notifiedAt: prefs.notifiedAt });
+  saveState({ authGeneration: randomUUID(), notifiedAt: prefs.notifiedAt });
 }
 
 export function markNotified(): void {
-  writeSnapshot(statePath(), { ...readState(), notifiedAt: new Date().toISOString() });
+  saveState({ ...readState(), notifiedAt: new Date().toISOString() });
 }
 
 export function wasNotified(): boolean {
@@ -149,7 +172,7 @@ export function syncAuthGeneration(userId?: string): string {
   if (state.authUserId !== userId) {
     if (state.authUserId) state.authGeneration = randomUUID();
     state.authUserId = userId;
-    writeSnapshot(statePath(), state);
+    saveState(state);
   }
   return state.authGeneration;
 }

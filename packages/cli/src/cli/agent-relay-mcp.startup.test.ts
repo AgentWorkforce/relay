@@ -360,7 +360,13 @@ async function loadAgentRelayMcpModule(options: LoadOptions = {}) {
     });
     return { ...actual, AgentRelay: AgentRelayMock, createRealtimeClient };
   });
+  const repairIdentity = vi.fn(async () => undefined);
+  vi.doMock('@agent-relay/cloud', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('@agent-relay/cloud')>()),
+    recoverStoredCloudIdentity: repairIdentity,
+  }));
   vi.doMock('./telemetry/index.js', () => ({
+    syncTelemetryIdentity: vi.fn(),
     initTelemetry: telemetryInit,
     shutdown: telemetryShutdown,
     track: telemetryTrack,
@@ -387,6 +393,7 @@ async function loadAgentRelayMcpModule(options: LoadOptions = {}) {
       serverInstances,
       relayInstances,
       telemetryTrack,
+      repairIdentity,
       telemetryInit,
       telemetryShutdown,
       persistWorkspaceSession,
@@ -2012,6 +2019,7 @@ describe('createAgentRelayMcpServer', () => {
     vi.stubEnv('AGENT_RELAY_ORIGIN_ACTOR', 'agent-relay-cli/agent/claude-code');
     vi.stubEnv('AGENT_RELAY_DISTINCT_ID', 'stale-distinct');
     vi.stubEnv('AGENT_RELAY_USER_ID', 'stale-person');
+    vi.stubEnv('AGENT_RELAY_MACHINE_ID', 'stale-machine');
     vi.stubEnv('AGENT_RELAY_ORG_ID', 'stale-org');
     const { mod, mocks } = await loadAgentRelayMcpModule();
     mod.createAgentRelayMcpServer({
@@ -2023,7 +2031,13 @@ describe('createAgentRelayMcpServer', () => {
     await mocks.serverInstances[0].tools.get('check_inbox')?.handler({});
     const client = mocks.relayInstances.find((instance) => instance.config.apiKey === 'at_live_existing');
     expect(client?.config).toMatchObject({ apiKey: 'at_live_existing' });
-    for (const key of ['originActor', 'agentRelayDistinctId', 'agentRelayUserId', 'agentRelayOrgId'])
+    for (const key of [
+      'originActor',
+      'agentRelayDistinctId',
+      'agentRelayUserId',
+      'agentRelayOrgId',
+      'agentRelayMachineId',
+    ])
       expect(client?.config).not.toHaveProperty(key);
   });
 
@@ -2524,6 +2538,7 @@ describe('startAgentRelayMcpStdio', () => {
     const server = mocks.serverInstances[0];
     expect(server.connect).toHaveBeenCalledTimes(1);
     expect(server.connect.mock.calls[0][0]).toBeInstanceOf(mocks.FakeTransport);
+    expect(mocks.repairIdentity).toHaveBeenCalledBefore(mocks.telemetryInit);
     expect(mocks.telemetryInit).toHaveBeenCalledWith(
       expect.objectContaining({
         showNotice: false,

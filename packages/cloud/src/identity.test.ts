@@ -130,6 +130,10 @@ describe('shouldPersistResolvedCloudIdentity', () => {
     ).toBe(false);
   });
 
+  it('rejects a logout between credential selection and the whoami response', () => {
+    expect(shouldPersistResolvedCloudIdentity({ ...current, revisionNow: 'rev-B' })).toBe(false);
+  });
+
   it('rejects a delegated credential and a credential file that no longer matches', () => {
     expect(shouldPersistResolvedCloudIdentity({ ...current, delegatedCredentials: true })).toBe(false);
     expect(
@@ -150,6 +154,21 @@ describe('writeStoredIdentity / readStoredIdentity', () => {
 
     const mode = fs.statSync(identityFilePath(env)).mode & 0o777;
     expect(mode).toBe(0o600);
+  });
+
+  it('removes hints if a concurrent logout rotates the revision during publication', async () => {
+    const rotatingEnv = new Proxy(env, {
+      set(target, key, value) {
+        if (key === IDENTITY_ENV_KEYS.userId) {
+          fs.writeFileSync(`${identityFilePath(env)}.generation`, 'rev-logout');
+        }
+        return Reflect.set(target, key, value);
+      },
+    });
+    await writeStoredIdentity(IDENTITY, rotatingEnv);
+    expect(await readStoredIdentity(env)).toBeNull();
+    expect(env.AGENT_RELAY_USER_ID).toBeUndefined();
+    expect(env.AGENT_RELAY_DISTINCT_ID).toBeUndefined();
   });
 
   it('leaves no temp file behind', async () => {
@@ -174,6 +193,14 @@ describe('writeStoredIdentity / readStoredIdentity', () => {
     await writeStoredIdentity(IDENTITY, env);
     await clearStoredIdentity(env);
     expect(await readStoredIdentity(env)).toBeNull();
+  });
+
+  it('removes the cached account even if its revision cannot be rotated', async () => {
+    const file = identityFilePath(env);
+    fs.writeFileSync(file, JSON.stringify(IDENTITY));
+    fs.mkdirSync(`${file}.generation`);
+    await clearStoredIdentity(env);
+    expect(fs.existsSync(file)).toBe(false);
   });
 
   it('clearing a missing identity is not an error', async () => {

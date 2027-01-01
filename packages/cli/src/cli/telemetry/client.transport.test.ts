@@ -30,6 +30,7 @@ beforeEach(() => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-wire-'));
   batches = [];
   vi.stubEnv('AGENT_RELAY_DATA_DIR', dataDir);
+  vi.stubEnv('CLOUD_API_ACCESS_TOKEN', '');
   vi.stubEnv('POSTHOG_API_KEY', 'synthetic-test-key');
   vi.stubEnv('AGENT_RELAY_TELEMETRY_DISABLED', '');
   vi.stubEnv('DO_NOT_TRACK', '');

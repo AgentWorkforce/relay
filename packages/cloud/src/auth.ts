@@ -32,6 +32,7 @@ import {
   type WhoAmIResponse,
 } from './types.js';
 
+const WHOAMI_PATH = '/api/v1/auth/whoami';
 const AUTH_DIR_PATH = path.dirname(AUTH_FILE_PATH);
 const AUTH_LOCK_PATH = `${AUTH_FILE_PATH}.lock`;
 const AUTH_LOCK_RETRY_DELAY_MS = 50;
@@ -191,7 +192,7 @@ export async function refreshStoredCloudIdentity(
     const eligible = isCloudAnalyticsEnabled(env) && !env.CLOUD_API_ACCESS_TOKEN?.trim();
     const { response } = await authorizedApiFetch(
       auth,
-      '/api/v1/auth/whoami',
+      WHOAMI_PATH,
       {
         method: 'GET',
         signal: AbortSignal.timeout(DEFAULT_REFRESH_TIMEOUT_MS),
@@ -228,7 +229,7 @@ async function storeWhoamiResponse(
 }
 
 /** Only the configured Cloud endpoint can receive credentials during startup. */
-function analyticsRepairUrl(env: NodeJS.ProcessEnv, storedApiUrl: string): URL | null {
+function analyticsRepairBase(env: NodeJS.ProcessEnv, storedApiUrl: string): string | null {
   const configured = new URL(defaultApiUrl(env));
   if (
     configured.protocol !== 'https:' ||
@@ -238,8 +239,9 @@ function analyticsRepairUrl(env: NodeJS.ProcessEnv, storedApiUrl: string): URL |
     configured.hash
   )
     return null;
-  const endpoint = buildApiUrl(configured.href, '/api/v1/auth/whoami');
-  return endpoint.href === buildApiUrl(storedApiUrl, '/api/v1/auth/whoami').href ? endpoint : null;
+  return buildApiUrl(configured.href, WHOAMI_PATH).href === buildApiUrl(storedApiUrl, WHOAMI_PATH).href
+    ? configured.href
+    : null;
 }
 
 /**
@@ -255,15 +257,20 @@ export async function recoverStoredCloudIdentity(env: NodeJS.ProcessEnv = proces
     const revision = identityRevision(env);
     const auth = await readStoredAuth(env);
     if (!auth) return;
-    const endpoint = analyticsRepairUrl(env, auth.apiUrl);
+    const endpoint = analyticsRepairBase(env, auth.apiUrl);
     if (!endpoint) return;
     const existing = await readStoredIdentity(env);
     if (existing?.apiUrl === auth.apiUrl && Date.now() - Date.parse(existing.updatedAt) < 86_400_000) return;
     const marker = `${identityFilePath(env)}.repair`;
-    const attempted = Number(await fs.readFile(marker, 'utf8').catch(() => '0'));
-    if (Date.now() - attempted < 300_000) return;
+    const previous = await fs
+      .readFile(marker, 'utf8')
+      .then((raw) => JSON.parse(raw) as { revision: string; attempted: number })
+      .catch(() => null);
+    const now = Date.now();
+    if (previous?.revision === revision && previous.attempted <= now && now - previous.attempted < 300_000)
+      return;
     await fs.mkdir(path.dirname(marker), { recursive: true, mode: 0o700 });
-    await fs.writeFile(marker, String(Date.now()), { mode: 0o600 });
+    await fs.writeFile(marker, JSON.stringify({ revision, attempted: now }), { mode: 0o600 });
     if (
       identityRevision(env) !== revision ||
       !isCloudAnalyticsEnabled(env) ||
@@ -272,12 +279,18 @@ export async function recoverStoredCloudIdentity(env: NodeJS.ProcessEnv = proces
       return;
     // A background 401 must never refresh credentials. Send no inherited
     // identity hints, since bootstrap has yet to replace them.
-    const response = await fetch(endpoint, {
-      method: 'GET',
-      headers: { 'X-Agent-Relay-Analytics': 'enabled', authorization: `Bearer ${auth.accessToken}` },
-      redirect: 'error',
-      signal: AbortSignal.timeout(2_000),
-    });
+    const response = await apiFetch(
+      endpoint,
+      auth.accessToken,
+      WHOAMI_PATH,
+      {
+        method: 'GET',
+        headers: { 'X-Agent-Relay-Analytics': 'enabled' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(2_000),
+      },
+      { includeTelemetryHints: false }
+    );
     await storeWhoamiResponse(response, auth.apiUrl, env, revision);
   } catch {
     /* Analytics recovery must never prevent a command. */
@@ -959,14 +972,15 @@ function apiFetch(
   apiUrl: string,
   accessToken: string,
   requestPath: string,
-  init: RequestInit
+  init: RequestInit,
+  options: { includeTelemetryHints?: boolean } = {}
 ): Promise<Response> {
   const headers = new Headers(init.headers);
   if (!headers.has('content-type')) {
     headers.set('content-type', 'application/json');
   }
   headers.set('authorization', `Bearer ${accessToken}`);
-  appendAgentRelayTelemetryHeaders(headers);
+  if (options.includeTelemetryHints !== false) appendAgentRelayTelemetryHeaders(headers);
 
   return fetch(buildApiUrl(apiUrl, requestPath), {
     ...init,

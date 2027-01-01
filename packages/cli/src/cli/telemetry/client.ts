@@ -8,7 +8,12 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { publishCloudIdentity, resolveCloudIdentity, type CloudIdentity } from '@agent-relay/cloud/identity';
+import {
+  identityRevision,
+  publishCloudIdentity,
+  resolveCloudIdentity,
+  type CloudIdentity,
+} from '@agent-relay/cloud/identity';
 import {
   isTelemetryEnabled,
   getDistinctId,
@@ -249,25 +254,47 @@ export function initTelemetry(options: InitTelemetryOptions = {}): void {
   }
 }
 
+/**
+ * Refresh child hints and capture identity together, even without a PostHog key.
+ * @param override - Optional local identity used by the caller, or null for anonymous events
+ * @returns Current capture context, or null if consent or login changed during publication
+ */
+export function syncTelemetryIdentity(override?: CloudIdentity | null) {
+  if (!isTelemetryEnabled()) {
+    publishCloudIdentity(null);
+    delete process.env[MACHINE_ID_ENV];
+    return null;
+  }
+
+  const revision = identityRevision();
+  const delegated = Boolean(process.env.CLOUD_API_ACCESS_TOKEN?.trim());
+  const identity = delegated ? null : override === undefined ? safeResolveCloudIdentity() : override;
+  const anonymousId = syncAuthGeneration(identity?.userId);
+  publishCloudIdentity(identity);
+  const machine = safeMachineId();
+  if (machine) process.env[MACHINE_ID_ENV] = machine;
+  if (!identity && !delegated) process.env.AGENT_RELAY_DISTINCT_ID = anonymousId;
+
+  if (!isTelemetryEnabled() || identityRevision() !== revision) {
+    publishCloudIdentity(null);
+    delete process.env[MACHINE_ID_ENV];
+    return null;
+  }
+  return { identity, distinctId: identity?.userId ?? anonymousId };
+}
+
 export function track<E extends TelemetryEventName>(
   event: E,
   properties?: TelemetryEventMap[E] & Partial<CommonProperties>
 ): void {
   if (!client || !commonProps) return;
-  if (!isTelemetryEnabled()) {
+  const context = syncTelemetryIdentity(identityOverride);
+  if (!context) {
     clearPendingEvents();
-    publishCloudIdentity(null);
     return;
   }
-  // Files may change while an MCP/CLI process stays alive. Reconcile before
-  // capture, never rely on the identity cached at process bootstrap.
-  const identity = identityOverride === undefined ? safeResolveCloudIdentity() : identityOverride;
-  const anonymousId = syncAuthGeneration(identity?.userId);
-  const distinctId = identity?.userId ?? anonymousId;
+  const { identity, distinctId } = context;
   const groups = identityGroups(identity);
-  publishCloudIdentity(identity);
-  if (!identity && !process.env.CLOUD_API_ACCESS_TOKEN?.trim())
-    process.env.AGENT_RELAY_DISTINCT_ID = anonymousId;
   const {
     user_id: _user,
     organization_id: _org,

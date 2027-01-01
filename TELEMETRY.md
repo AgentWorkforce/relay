@@ -32,8 +32,9 @@ caches this information in `~/.agentworkforce/relay/cloud-identity.json`.
 Running `agent-relay cloud logout` clears the cache.
 
 Signed-out events use a random ID that changes after logout. The CLI keeps
-the machine hash as a separate event property. It never links anonymous
-history or other accounts through that hash. A delegated
+the machine hash as a separate event property. It allows activity on one
+installation to be correlated across accounts and signed-out sessions.
+The CLI does not use it to merge those accounts into one profile. A delegated
 `CLOUD_API_ACCESS_TOKEN` keeps CLI events anonymous and cannot replace the
 local user's cached identity through `cloud whoami`.
 

@@ -102,6 +102,10 @@ beforeEach(() => {
   vi.stubEnv('AGENT_RELAY_ORIGIN_ACTOR', '');
   vi.stubEnv('AGENT_RELAY_TELEMETRY_DISABLED', '');
   vi.stubEnv('DO_NOT_TRACK', '');
+  vi.stubEnv('AGENT_RELAY_USER_ID', '');
+  vi.stubEnv('AGENT_RELAY_MACHINE_ID', '');
+  vi.stubEnv('AGENT_RELAY_ORG_ID', '');
+  vi.stubEnv('AGENT_RELAY_ORG_SLUG', '');
   vi.stubEnv('CLOUD_API_ACCESS_TOKEN', '');
   vi.stubEnv('AGENT_RELAY_HARNESS', '');
   vi.stubEnv('AGENT_RELAY_ORCHESTRATOR_HARNESS', '');

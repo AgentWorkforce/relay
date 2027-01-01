@@ -488,6 +488,23 @@ describe('telemetry context propagation', () => {
     }
   });
 
+  it('drops child hints if another CLI disables telemetry during startup', () => {
+    const dataDir = setup();
+    const rename = fs.renameSync;
+    const race = vi.spyOn(fs, 'renameSync').mockImplementationOnce((from, to) => {
+      fs.writeFileSync(path.join(dataDir, 'telemetry.json'), '{"enabled":false}');
+      rename(from, to);
+    });
+    try {
+      propagateTelemetryContextToChildren();
+      expect(race).toHaveBeenCalled();
+      for (const key of IDENTITY_KEYS) expect(process.env[key]).toBeUndefined();
+    } finally {
+      race.mockRestore();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('rotates the anonymous child ID after logout even without a local PostHog client', () => {
     const dataDir = setup();
     try {

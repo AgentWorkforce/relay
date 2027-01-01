@@ -180,7 +180,10 @@ export async function writeStoredIdentity(
       { mode: 0o600 }
     );
     await fsp.rename(tmp, target);
-    if (identityRevision(env) === revision) publishCloudIdentity(normalized, env);
+    // Resolve again after asynchronous I/O. A newer login or logout may
+    // have invalidated this snapshot while the rename was pending.
+    publishCloudIdentity(resolveCloudIdentity(env), env);
+    if (identityRevision(env) !== revision) publishCloudIdentity(null, env);
   } catch {
     // Identity is an analytics convenience — never fail a command over it.
     await fsp.rm(tmp, { force: true }).catch(() => undefined);
@@ -191,6 +194,10 @@ export async function clearStoredIdentity(env: NodeJS.ProcessEnv = process.env):
   publishCloudIdentity(null, env);
   try {
     rotateIdentityRevision(env);
+  } catch {
+    // A broken generation marker must not prevent removal of the identity.
+  }
+  try {
     await fsp.rm(identityFilePath(env), { force: true });
   } catch {
     // Best-effort.

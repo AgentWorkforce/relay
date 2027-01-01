@@ -129,6 +129,35 @@ describe('telemetry preferences', () => {
     }
   );
 
+  it('keeps a stable anonymous generation when state cannot be written', () => {
+    vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+      throw Object.assign(new Error('read only'), { code: 'EROFS' });
+    });
+    const id = getDistinctId();
+    expect(getDistinctId()).toBe(id);
+    syncAuthGeneration('usr_A');
+    const afterLogout = syncAuthGeneration();
+    expect(afterLogout).not.toBe(id);
+    expect(getDistinctId()).toBe(afterLogout);
+  });
+
+  it('retries a transient sharing violation without removing live consent', () => {
+    enableTelemetry();
+    vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('sharing violation'), { code: 'EPERM' });
+    });
+    disableTelemetry();
+    expect(isTelemetryEnabled()).toBe(false);
+  });
+
+  it('reports a failed opt-out instead of claiming it was saved', () => {
+    enableTelemetry();
+    vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+      throw Object.assign(new Error('read only'), { code: 'EROFS' });
+    });
+    expect(() => disableTelemetry()).toThrow('read only');
+  });
+
   it('replaces preferences atomically so readers observe the complete previous snapshot', () => {
     savePrefs({ enabled: false, distinctId: 'generation' });
     const write = fs.writeFileSync;
