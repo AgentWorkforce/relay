@@ -428,6 +428,44 @@ describe('sandbox preparation records', () => {
     expect(fs.readdirSync(dir)).toEqual([]);
   });
 
+  it.runIf(process.platform === 'linux')(
+    'compares the process start marker even when a PID liveness probe receives EPERM',
+    () => {
+      const original = 'sbx_123e4567-e89b-42d3-a456-426614174000';
+      const key = 'c'.repeat(64);
+      claimPreparation(key, 'workspace', original, false);
+      const file = path.join(dir, fs.readdirSync(dir)[0]);
+      const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+      expect(record.ownerStart).toBeTruthy();
+      const permissionDenied = () => {
+        throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+      };
+      const kill = vi.spyOn(process, 'kill');
+      try {
+        // A different process now owns the saved PID. Recover the original ID.
+        fs.writeFileSync(file, JSON.stringify({ ...record, ownerStart: 'earlier-process' }));
+        kill.mockImplementationOnce(permissionDenied);
+        const resumed = claimPreparation(key, 'workspace', original, true);
+        expect(resumed).toMatchObject({ sandboxId: original, resume: true });
+
+        // Do not steal the claim if its live owner still has the same identity.
+        kill.mockImplementationOnce(permissionDenied);
+        expect(() => claimPreparation(key, 'workspace', original, true)).toThrow('still running');
+        expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(record);
+
+        // Nor when the original identity is unknown.
+        fs.writeFileSync(file, JSON.stringify({ ...record, ownerStart: undefined }));
+        kill.mockImplementationOnce(permissionDenied);
+        expect(() => claimPreparation(key, 'workspace', original, true)).toThrow('still running');
+
+        resumed?.release(true);
+        expect(fs.readdirSync(dir)).toEqual([]);
+      } finally {
+        kill.mockRestore();
+      }
+    }
+  );
+
   it('excludes concurrent runs, recovers a dead owner and leaves unrelated explicit IDs alone', () => {
     const original = 'sbx_123e4567-e89b-42d3-a456-426614174000';
     const next = 'sbx_223e4567-e89b-42d3-a456-426614174000';

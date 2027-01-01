@@ -1222,15 +1222,16 @@ export async function ensureCloudFleetSandbox(
     ensureResolvedSandbox(request, options, resolved, preparationPollIntervalMs, repoRevisions, resume);
   if (!asyncPreparation || !options.preparationKey || !sandboxIdentity.sandboxId) return run(input, false);
 
-  // The generated ID and derived name are the only fields that change on a
-  // plain retry. Keep task text, routes and credentials out of the journal.
+  // The generated ID and derived name change on a plain retry. The resolved
+  // Cloud workspace ID already scopes the record, regardless of its input alias.
+  // Keep task text, routes and credentials out of the journal.
   const fingerprint = createHash('sha256')
     .update(
       JSON.stringify([
         resolved.auth.apiUrl,
         resolved.cloudWorkspaceId,
         options.preparationKey,
-        { ...input, sandboxId: undefined, name: undefined },
+        { ...input, workspaceId: undefined, sandboxId: undefined, name: undefined },
       ])
     )
     .digest('hex');

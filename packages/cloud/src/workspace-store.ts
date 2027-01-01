@@ -531,13 +531,20 @@ export function claimPreparation(
     if (previous?.pid !== undefined) {
       if (!Number.isSafeInteger(previous.pid) || previous.pid <= 0)
         throw new Error('Invalid preparation owner.');
+      let ownerExists = true;
       try {
         process.kill(previous.pid, 0);
+      } catch (error) {
+        if (!isNodeError(error)) throw error;
+        if (error.code === 'ESRCH') ownerExists = false;
+        // EPERM means the PID exists, but may now belong to another user.
+        // Check the start marker instead of assuming it is the saved owner.
+        else if (error.code !== 'EPERM') throw error;
+      }
+      if (ownerExists) {
         const start = preparationOwnerStart(previous.pid);
         if (!previous.ownerStart || !start || start === previous.ownerStart)
-          throw new Error('A matching sandbox preparation is still running.');
-      } catch (error) {
-        if (!isNodeError(error) || error.code !== 'ESRCH') throw error;
+          throw new Error(`A matching sandbox preparation is still running (record: ${file}).`);
       }
     }
     const sandboxId = previous?.sandboxId ?? proposed;
