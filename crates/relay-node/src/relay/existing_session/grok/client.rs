@@ -299,8 +299,8 @@ impl AcpTransport for SystemAcpTransport {
         timeout: Duration,
         admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Outcome {
-        if !self.authority.verify(binding) {
-            return Outcome::Refused(Failure::IdentityMismatch);
+        if let Err(outcome) = self.authority.check_delivery(binding) {
+            return outcome;
         }
         let Some(mut client) =
             LeaderClient::start(&binding.executable, &binding.socket_path, &binding.cwd)
@@ -319,8 +319,8 @@ impl AcpTransport for SystemAcpTransport {
         if let Err(outcome) = validate_loaded_response(loaded, &binding.session_id) {
             return outcome;
         }
-        if !self.authority.verify(binding) {
-            return Outcome::Refused(Failure::IdentityMismatch);
+        if let Err(outcome) = self.authority.check_delivery(binding) {
+            return outcome;
         }
         client.prompt_checked(
             &binding.session_id,

@@ -4589,7 +4589,10 @@ mod tests {
         }
         let world = grok_world();
         let session = "01a0fe0c-8b26-7ec2-ad2f-bab882c091f4";
-        let binding = grok_binding(session);
+        let mut binding = grok_binding(session);
+        binding.executable = "/Users/me/.grok/downloads/agent-host-2.0.31-linux-x86_64".into();
+        binding.credential_reference =
+            crate::relay::existing_session::grok::existing_reference(&binding);
         // The leader the binding names was replaced: same pid, new start.
         world.table.insert(
             binding.leader_pid,
@@ -4609,7 +4612,8 @@ mod tests {
             FakeProcess {
                 uid: UID,
                 start: 7,
-                executable: Some("/Users/me/.grok/bin/grok-1.0.46".into()),
+                executable: Some("/Users/me/.grok/downloads/agent-host-2.0.31-linux-x86_64".into()),
+                arguments: vec!["grok".into(), "--leader".into()],
                 ..FakeProcess::default()
             },
         );
@@ -4637,6 +4641,66 @@ mod tests {
             injector.inject_registered(&pinned, "d-1", "m-1", "relay message do-not-log"),
             InjectOutcome::Waiting(_)
         ));
+        // A unified client may still be reconnecting to its shared leader.
+        // Missing socket proof alone must not settle the queued message.
+        {
+            let mut processes = world.table.processes.lock().unwrap();
+            let client = processes.get_mut(&tui).unwrap();
+            client.executable =
+                Some("/Users/me/.grok/downloads/agent-host-2.0.31-linux-x86_64".into());
+            client.arguments = vec!["grok".into(), "--leader".into()];
+        }
+        assert!(matches!(
+            injector.inject_registered(&pinned, "d-1", "m-1", "relay message do-not-log"),
+            InjectOutcome::Waiting(_)
+        ));
+        // Explicitly changing sockets is detachment from the stored binding,
+        // even when neither the old nor the requested leader can be found.
+        for option in [
+            vec!["--leader-socket".into(), "/other/leader.sock".into()],
+            vec!["--leader-socket=/other/leader.sock".into()],
+        ] {
+            world
+                .table
+                .processes
+                .lock()
+                .unwrap()
+                .get_mut(&tui)
+                .unwrap()
+                .arguments = [vec!["grok".into(), "--leader".into()], option].concat();
+            assert!(matches!(
+                injector.inject_registered(&pinned, "d-1", "m-1", "test message"),
+                InjectOutcome::Refused(_)
+            ));
+        }
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&tui)
+            .unwrap()
+            .arguments = vec!["grok".into(), "--leader".into()];
+        std::fs::write(grok_home.join("active_sessions.json"), "{").unwrap();
+        assert!(matches!(
+            injector.inject_registered(&pinned, "d-1", "m-1", "relay message do-not-log"),
+            InjectOutcome::Waiting(_)
+        ));
+        listing(true);
+        // A chat explicitly resumed without a leader cannot rebind. Refuse
+        // it so the queue can continue to other registered agents.
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&tui)
+            .unwrap()
+            .arguments = vec!["grok".into(), "--no-leader".into()];
+        assert!(matches!(
+            injector.inject_registered(&pinned, "d-1", "m-1", "relay message do-not-log"),
+            InjectOutcome::Refused(_)
+        ));
         // Grok no longer runs the session: nothing will rebind it.
         listing(false);
         assert!(matches!(
@@ -4651,6 +4715,250 @@ mod tests {
         ));
         // The stored binding was kept for the rebinding, not replaced.
         assert_eq!(registry.stored(session).unwrap(), Some(binding));
+    }
+
+    #[test]
+    fn a_unified_grok_client_follows_a_proven_replacement_to_a_different_socket() {
+        use crate::relay::existing_session::grok::{self, Authority};
+        use crate::relay::existing_session::Binding;
+        use crate::relay::process::UnixSocketPaths;
+        struct Yes;
+        impl Authority for Yes {
+            fn verify(&self, _: &Binding) -> bool {
+                true
+            }
+        }
+        let world = grok_world();
+        let session = "01a0fe0c-8b26-7ec2-ad2f-bab882c091f4";
+        let executable = world
+            ._temp
+            .path()
+            .join("downloads/agent-host-2.0.31-linux-x86_64");
+        std::fs::create_dir(executable.parent().unwrap()).unwrap();
+        // Deliberately not executable: reaching transport retries without a prompt.
+        std::fs::write(&executable, []).unwrap();
+        let (_listener, replacement) =
+            open_grok_leader_running(&world, session, executable.clone());
+        let home = world.sessions.config.grok.home.clone();
+        let environment = [("GROK_HOME".into(), home.to_string_lossy().into_owned())]
+            .into_iter()
+            .collect();
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&replacement.leader_pid)
+            .unwrap()
+            .environment = environment;
+        let client_pid = replacement.leader_pid + 1;
+        world.table.insert(
+            client_pid,
+            FakeProcess {
+                uid: replacement.owner_uid,
+                start: 901,
+                executable: Some(executable),
+                arguments: vec!["grok".into(), "--leader".into()],
+                environment: [("GROK_HOME".into(), home.to_string_lossy().into_owned())]
+                    .into_iter()
+                    .collect(),
+                unix_sockets: UnixSocketPaths {
+                    connected_to: vec![replacement.socket_path.clone()],
+                    ..UnixSocketPaths::default()
+                },
+                ..FakeProcess::default()
+            },
+        );
+        let mut old = replacement.clone();
+        old.leader_start -= 1;
+        old.socket_path = home.join("old.sock");
+        old.credential_reference = grok::existing_reference(&old);
+        let registry = enablement::Registry::open(&existing_grok_paths(&world).bindings).unwrap();
+        registry.register(&old, &Yes).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("active_sessions.json"),
+            serde_json::json!([
+                {"session_id": session, "pid": client_pid, "cwd": old.cwd}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = world.sessions.config.clone();
+        config.uid = replacement.owner_uid;
+        let injector = LocalInjector::new(
+            config,
+            world.table.clone(),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        )
+        .with_grok_inspect(Arc::new(|_, _| Ok(("grok-4.7".into(), "2.0.31".into()))));
+        let pinned = grok_registration(session, &old.credential_reference);
+        // The new route does not authorize abandoning a still-live old leader.
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&old.leader_pid)
+            .unwrap()
+            .start = old.leader_start;
+        assert!(matches!(
+            injector.inject_registered(&pinned, "d-1", "m-1", "test message"),
+            InjectOutcome::Refused(_)
+        ));
+        assert_eq!(registry.stored(session).unwrap(), Some(old.clone()));
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&old.leader_pid)
+            .unwrap()
+            .start = replacement.leader_start;
+        assert!(matches!(
+            injector.inject_registered(&pinned, "d-1", "m-1", "test message"),
+            InjectOutcome::Retry(_)
+        ));
+        let rebound = registry.stored(session).unwrap().unwrap();
+        assert_eq!(rebound.socket_path, replacement.socket_path);
+        assert_eq!(rebound.leader_start, replacement.leader_start);
+        assert!(registry
+            .pin_accepts(&rebound, &old.credential_reference)
+            .unwrap());
+    }
+
+    #[test]
+    fn grok_rebind_waits_when_the_registry_breaks_after_the_attachment_check() {
+        use crate::relay::existing_session::{grok::Authority, Binding};
+        use crate::relay::process::{CommandLine, FakeProcess, ProcessInfo, ProcessTable};
+        struct Yes;
+        impl Authority for Yes {
+            fn verify(&self, _: &Binding) -> bool {
+                true
+            }
+        }
+        struct RegistryChanges {
+            inner: Arc<FakeProcesses>,
+            registry: PathBuf,
+            client: i32,
+            changed: std::sync::atomic::AtomicBool,
+        }
+        impl ProcessTable for RegistryChanges {
+            fn process(&self, pid: i32) -> Option<ProcessInfo> {
+                self.inner.process(pid)
+            }
+            fn all_pids(&self) -> Vec<i32> {
+                self.inner.all_pids()
+            }
+            fn executable(&self, pid: i32) -> Option<PathBuf> {
+                let executable = self.inner.executable(pid);
+                if pid == self.client
+                    && !self.changed.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    std::fs::write(&self.registry, "{").unwrap();
+                }
+                executable
+            }
+            fn environment_var(&self, pid: i32, key: &str) -> Option<String> {
+                self.inner.environment_var(pid, key)
+            }
+            fn unix_socket_paths(&self, pid: i32) -> crate::relay::process::UnixSocketPaths {
+                self.inner.unix_socket_paths(pid)
+            }
+            fn is_trusted_codex(&self, executable: &Path) -> bool {
+                self.inner.is_trusted_codex(executable)
+            }
+            fn command_line(&self, pid: i32) -> CommandLine {
+                self.inner.command_line(pid)
+            }
+            fn open_files(&self, pid: i32) -> Vec<PathBuf> {
+                self.inner.open_files(pid)
+            }
+            fn cwd(&self, pid: i32) -> Option<PathBuf> {
+                self.inner.cwd(pid)
+            }
+            fn start_clock(&self) -> StartClock {
+                self.inner.start_clock()
+            }
+        }
+        let world = grok_world();
+        let session = "01a0fe0c-8b26-7ec2-ad2f-bab882c091f4";
+        let executable = world
+            ._temp
+            .path()
+            .join("downloads/agent-host-2.0.31-linux-x86_64");
+        std::fs::create_dir(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, []).unwrap();
+        let (_listener, mut binding) =
+            open_grok_leader_running(&world, session, executable.clone());
+        binding.leader_start -= 1;
+        binding.credential_reference =
+            crate::relay::existing_session::grok::existing_reference(&binding);
+        let home = world.sessions.config.grok.home.display().to_string();
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&binding.leader_pid)
+            .unwrap()
+            .environment
+            .insert("GROK_HOME".into(), home.clone());
+        let bindings = enablement::Registry::open(&existing_grok_paths(&world).bindings).unwrap();
+        bindings.register(&binding, &Yes).unwrap();
+        let client = 777;
+        world.table.insert(
+            client,
+            FakeProcess {
+                uid: binding.owner_uid,
+                start: 7,
+                executable: Some(executable),
+                arguments: vec!["grok".into(), "--leader".into()],
+                environment: [("GROK_HOME".into(), home)].into_iter().collect(),
+                unix_sockets: crate::relay::process::UnixSocketPaths {
+                    connected_to: vec![binding.socket_path.clone()],
+                    ..crate::relay::process::UnixSocketPaths::default()
+                },
+                ..FakeProcess::default()
+            },
+        );
+        let mut config = world.sessions.config.clone();
+        config.uid = binding.owner_uid;
+        std::fs::create_dir_all(&config.grok.home).unwrap();
+        let registry = config.grok.active_sessions();
+        std::fs::write(
+            &registry,
+            serde_json::json!([{
+                "session_id": session, "pid": client, "cwd": binding.cwd,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let table = Arc::new(RegistryChanges {
+            inner: world.table.clone(),
+            registry: registry.clone(),
+            client,
+            changed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let injector = LocalInjector::new(
+            config.clone(),
+            table.clone(),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        assert!(matches!(
+            injector.inject_registered(
+                &grok_registration(session, &binding.credential_reference),
+                "d-1",
+                "m-1",
+                "test message"
+            ),
+            InjectOutcome::Waiting(_)
+        ));
+        assert!(table.changed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(std::fs::read_to_string(&registry).unwrap(), "{");
+        assert_eq!(bindings.stored(session).unwrap(), Some(binding));
     }
 
     #[test]
@@ -5404,6 +5712,96 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             InjectOutcome::Delivered
         );
         assert_eq!(prompts_sent(&prompts), 3);
+    }
+
+    #[test]
+    fn grok_registration_rechecks_the_client_after_readback_before_storing() {
+        use crate::relay::process::UnixSocketPaths;
+        let mut world = grok_world();
+        world.sessions.config.uid = crate::relay::peer::current_uid();
+        let home = world.sessions.config.grok.home.clone();
+        let executable = home.join("downloads/agent-host-2.0.31-linux-x86_64");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, []).unwrap();
+        let session = "01a0fe0c-8b26-7ec2-ad2f-bab882c091f4";
+        let (_listener, binding) = open_grok_leader_running(&world, session, executable.clone());
+        let environment = HashMap::from([("GROK_HOME".into(), home.to_str().unwrap().into())]);
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&binding.leader_pid)
+            .unwrap()
+            .environment = environment.clone();
+        let client_pid = binding.leader_pid + 1;
+        world.table.insert(
+            client_pid,
+            FakeProcess {
+                uid: binding.owner_uid,
+                start: 901,
+                executable: Some(executable),
+                arguments: vec!["grok".into(), "--leader".into()],
+                environment,
+                unix_sockets: UnixSocketPaths {
+                    connected_to: vec![binding.socket_path.clone()],
+                    ..UnixSocketPaths::default()
+                },
+                ..FakeProcess::default()
+            },
+        );
+        std::fs::write(
+            home.join("active_sessions.json"),
+            serde_json::json!([
+                {"session_id": session, "pid": client_pid, "cwd": binding.cwd}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            grok_routes::session_leader_socket_of(&*world.table, client_pid),
+            Some(binding.socket_path)
+        );
+        let inspected = AtomicBool::new(false);
+        let inspect =
+            |_: &crate::relay::existing_session::Binding,
+             _: Arc<dyn crate::relay::existing_session::grok::Authority>| {
+                inspected.store(true, std::sync::atomic::Ordering::SeqCst);
+                world
+                    .table
+                    .processes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&client_pid)
+                    .unwrap()
+                    .arguments
+                    .push("--no-leader".into());
+                Ok(("grok-4.7".to_string(), "2.0.31".to_string()))
+            };
+        assert!(world
+            .sessions
+            .register_existing_with(open_leader_request(&world, session), &inspect)
+            .is_err());
+        let registry = enablement::Registry::open(&existing_grok_paths(&world).bindings).unwrap();
+        assert!(registry.stored(session).unwrap().is_none());
+        assert!(inspected.load(std::sync::atomic::Ordering::SeqCst));
+        world
+            .table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&client_pid)
+            .unwrap()
+            .arguments
+            .retain(|arg| arg != "--no-leader");
+        assert!(world
+            .sessions
+            .register_existing_with(open_leader_request(&world, session), &|_, _| Ok((
+                "grok-4.7".to_string(),
+                "2.0.31".to_string()
+            )),)
+            .is_ok());
+        assert!(registry.stored(session).unwrap().is_some());
     }
 
     #[test]

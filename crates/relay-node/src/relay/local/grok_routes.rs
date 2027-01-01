@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod attachment;
+
 /// Grok 1.0.46 can take this long to initialize an ACP client against a
 /// resident leader; the managed route allows the same at launch.
 pub(super) const EXISTING_GROK_INSPECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -270,13 +272,17 @@ impl LocalSessions {
         ) {
             return Err(reason);
         }
-        let preferred = self.session_leader_socket(&request.session_id);
+        let preferred = self.session_leader_socket(&request.session_id)?;
         let binding = enablement::register_open_leader_preferring(
             &registry,
             self.table.clone(),
             &request,
             &claims.leaders,
-            inspect,
+            &|binding, authority| {
+                let identity = inspect(binding, authority)?;
+                verify_grok_attachment(&self.config, self.table.clone(), binding)?;
+                Ok(identity)
+            },
             preferred.as_deref(),
         )?;
         let mut session = enablement::session(&binding);
@@ -291,25 +297,27 @@ impl LocalSessions {
     /// shares a running leader) and that process's own argv and environment.
     /// `None` when Grok does not list the session as deliverable, including
     /// a Paseo client started with `--no-leader`.
-    fn session_leader_socket(&self, session_id: &str) -> Option<PathBuf> {
-        let tui =
-            crate::relay::grok::open_sessions(&self.config.grok, &*self.table, self.config.uid)
-                .into_iter()
-                .find(|session| session.session_id == session_id)?
-                .pid;
-        session_leader_socket_of(&*self.table, tui)
+    fn session_leader_socket(&self, session_id: &str) -> Result<Option<PathBuf>, String> {
+        session_leader_socket(&self.config, &*self.table, session_id)
     }
 }
 
 impl LocalInjector {
-    /// Whether Grok still lists `session_id` as deliverable in `directory`:
-    /// its TUI registry, or a Paseo `grok agent stdio` of this user that is
-    /// attached to a leader that is running.
-    fn grok_session_open(&self, session_id: &str, directory: Option<&Path>) -> bool {
-        crate::relay::grok::open_sessions(&self.config.grok, &*self.table, self.config.uid)
-            .iter()
-            .any(|session| {
-                session.session_id == session_id
+    /// Whether the checked snapshot lists this session in its bound directory.
+    /// A listed Paseo client may be waiting to reconnect; rebinding separately
+    /// requires a verified leader socket before storing a replacement.
+    fn grok_session_open(
+        &self,
+        sessions: &[crate::relay::grok::ActiveSession],
+        session_id: &str,
+        directory: Option<&Path>,
+    ) -> bool {
+        sessions.iter().any(|session| {
+            session.session_id == session_id
+                    // Explicitly detached unified chats cannot regain a shared
+                    // leader without a restart, so queued delivery must settle.
+                    && !(crate::relay::grok::is_unified_client(&*self.table, session.pid)
+                        && self.table.arguments(session.pid).iter().any(|arg| arg == "--no-leader"))
                     && directory.is_none_or(|wanted| {
                         session.cwd.as_deref().is_some_and(|cwd| {
                             let recorded = Path::new(cwd);
@@ -318,7 +326,7 @@ impl LocalInjector {
                                     == std::fs::canonicalize(wanted).ok()
                         })
                     })
-            })
+        })
     }
 
     /// Rebinds an already-open Grok session whose leader Grok replaced (as it
@@ -327,6 +335,7 @@ impl LocalInjector {
     fn rebind_open_grok(
         &self,
         target: &Target,
+        sessions: &[crate::relay::grok::ActiveSession],
     ) -> Result<Option<crate::relay::existing_session::Binding>, String> {
         let Some(paths) = &self.config.existing_grok else {
             return Ok(None);
@@ -336,27 +345,30 @@ impl LocalInjector {
         let registry = enablement::Registry::open(&paths.bindings)
             .map_err(|_| "The registered Grok binding store is unavailable.".to_string())?;
         let inspect = self.grok_inspect.clone();
-        let preferred =
-            crate::relay::grok::open_sessions(&self.config.grok, &*self.table, self.config.uid)
-                .into_iter()
-                .find(|session| session.session_id == target.id)
-                .and_then(|session| session_leader_socket_of(&*self.table, session.pid));
+        let preferred = session_leader_socket_from_rows(sessions, &*self.table, &target.id)?;
         enablement::rebind_replaced_leader(
             &registry,
             self.table.clone(),
             &target.id,
-            &|stored| self.grok_session_open(&stored.session_id, Some(&stored.cwd)),
+            &|stored| self.grok_session_open(sessions, &stored.session_id, Some(&stored.cwd)),
             &claims.leaders,
-            &move |binding, authority| inspect(binding, authority),
+            &move |binding, authority| {
+                let identity = inspect(binding, authority)?;
+                verify_grok_attachment(&self.config, self.table.clone(), binding)?;
+                Ok(identity)
+            },
             preferred.as_deref(),
         )
     }
 
-    /// The directory the session's stored binding was made in, proven or not.
-    fn stored_grok_directory(&self, target: &Target) -> Option<PathBuf> {
+    /// The stored binding, whether its current leader can be proved or not.
+    fn stored_grok_binding(
+        &self,
+        target: &Target,
+    ) -> Option<crate::relay::existing_session::Binding> {
         let paths = self.config.existing_grok.as_ref()?;
         let registry = enablement::Registry::open(&paths.bindings).ok()?;
-        registry.stored(&target.id).ok().flatten().map(|b| b.cwd)
+        registry.stored(&target.id).ok().flatten()
     }
 
     /// Whether `pinned` names `binding` or a binding it replaced after its
@@ -434,18 +446,7 @@ impl LocalInjector {
             None => Ok(false),
         };
         match accepted {
-            Ok(true) => {
-                if let Some(reason) = crate::relay::grok::paseo_delivery_block(
-                    &self.config.grok,
-                    &*self.table,
-                    self.config.uid,
-                    &target.id,
-                    &binding.socket_path,
-                ) {
-                    return InjectOutcome::Refused(reason);
-                }
-                self.deliver_existing_grok(target, delivery_id, message_id, text, pinned)
-            }
+            Ok(true) => self.deliver_existing_grok(target, delivery_id, message_id, text, pinned),
             Ok(false) => InjectOutcome::Refused(
                 "This agent's Grok binding changed; turn this agent off, then add the session again.".into(),
             ),
@@ -463,17 +464,43 @@ impl LocalInjector {
     ) -> InjectOutcome {
         // Waiting is right only while a rebind can still happen: Grok
         // lists the session in the directory the binding was made in.
-        let still_open = self
-            .stored_grok_directory(target)
-            .is_some_and(|cwd| self.grok_session_open(&target.id, Some(&cwd)));
-        match self.rebind_open_grok(target) {
-            Ok(Some(_)) => {
-                self.deliver_existing_grok(target, delivery_id, message_id, text, pinned)
+        let Some(stored) = self.stored_grok_binding(target) else {
+            return InjectOutcome::Refused("No verified Grok route for this session.".into());
+        };
+        let attachment_failure =
+            || attachment::rebind_failure(&self.config.grok, &self.table, &stored);
+        if let Some(failure) = attachment_failure() {
+            return failure;
+        }
+        // Every rebind decision uses the same successfully read registry.
+        // Do not reread an unknown listing into apparent absence or recovery.
+        let sessions = match crate::relay::grok::checked_open_sessions(
+            &self.config.grok,
+            &*self.table,
+            &stored,
+        ) {
+            Ok(sessions) => sessions,
+            Err(()) => {
+                return InjectOutcome::Waiting(
+                    "The Grok session listing cannot yet be read.".into(),
+                )
             }
-            Ok(None) if still_open => InjectOutcome::Waiting(
+        };
+        let still_open = self.grok_session_open(&sessions, &target.id, Some(&stored.cwd));
+        let rebound = self.rebind_open_grok(target, &sessions);
+        // Delivery rechecks the newly stored binding and its client before a
+        // prompt. The old socket no longer describes a successful replacement.
+        if matches!(&rebound, Ok(Some(_))) {
+            return self.deliver_existing_grok(target, delivery_id, message_id, text, pinned);
+        }
+        if let Some(failure) = attachment_failure() {
+            return failure;
+        }
+        match rebound {
+            Ok(_) if still_open => InjectOutcome::Waiting(
                 "Grok's leader was replaced; waiting to rebind this session.".into(),
             ),
-            Ok(None) => InjectOutcome::Refused("No verified Grok route for this session.".into()),
+            Ok(_) => InjectOutcome::Refused("No verified Grok route for this session.".into()),
             Err(message) if still_open => InjectOutcome::Waiting(message),
             Err(message) => InjectOutcome::Refused(message),
         }
@@ -499,11 +526,14 @@ impl LocalInjector {
                 "The registered Grok binding store is unavailable.".into(),
             );
         };
-        let authority = Arc::new(ExistingLeaderAuthority::new(self.table.clone()));
+        let authority = Arc::new(grok::AttachedClientAuthority::new(
+            self.table.clone(),
+            self.config.grok.clone(),
+        ));
         let outcome = enablement::deliver(
             &registry,
             &paths.journal,
-            authority.clone(),
+            Arc::new(ExistingLeaderAuthority::new(self.table.clone())),
             Arc::new(grok::SystemAcpTransport::new(authority)),
             &target.id,
             delivery_id,
@@ -528,4 +558,49 @@ impl LocalInjector {
             }
         }
     }
+}
+
+fn session_leader_socket(
+    config: &LocalConfig,
+    table: &dyn ProcessTable,
+    session_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    session_leader_socket_from_rows(
+        &crate::relay::grok::open_sessions(&config.grok, table, config.uid),
+        table,
+        session_id,
+    )
+}
+
+fn session_leader_socket_from_rows(
+    sessions: &[crate::relay::grok::ActiveSession],
+    table: &dyn ProcessTable,
+    session_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let session = sessions
+        .iter()
+        .find(|session| session.session_id == session_id);
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    let socket = session_leader_socket_of(table, session.pid);
+    if socket.is_none() && crate::relay::grok::is_unified_client(table, session.pid) {
+        return Err(
+            "This Grok session has no verified shared leader. Restart it with grok --leader."
+                .into(),
+        );
+    }
+    Ok(socket)
+}
+
+fn verify_grok_attachment(
+    config: &LocalConfig,
+    table: Arc<dyn ProcessTable>,
+    binding: &crate::relay::existing_session::Binding,
+) -> Result<(), crate::relay::existing_session::Failure> {
+    use crate::relay::existing_session::grok::{AttachedClientAuthority, Authority};
+    AttachedClientAuthority::new(table, config.grok.clone())
+        .verify(binding)
+        .then_some(())
+        .ok_or(crate::relay::existing_session::Failure::IdentityMismatch)
 }

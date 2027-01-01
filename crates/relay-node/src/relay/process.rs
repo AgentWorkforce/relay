@@ -30,6 +30,10 @@ mod macos_listener;
 #[cfg(target_os = "macos")]
 mod macos_signing;
 mod matching;
+mod unix_sockets;
+pub use unix_sockets::UnixSocketPaths;
+#[cfg(target_os = "macos")]
+mod macos_sockets;
 mod rollout;
 mod snapshot;
 mod start_clock;
@@ -48,7 +52,6 @@ pub(crate) use codex_runtime::{
 };
 pub use command_line::CommandLine;
 pub use fake::{FakeProcess, FakeProcesses};
-pub(crate) use matching::scan_codex_locked_threads;
 #[cfg(target_os = "macos")]
 use matching::terminal_device;
 pub use matching::{
@@ -56,6 +59,7 @@ pub use matching::{
     codex_selection_is_ambiguous, codex_thread_of_lock, resume_argument, trusted_claude_process,
     trusted_grok_executable, windows_start_matches,
 };
+pub(crate) use matching::{is_grok_executable, scan_codex_locked_threads, unified_grok_version};
 #[cfg(target_os = "linux")]
 use matching::{linux_has_terminal, split_nul};
 #[cfg(test)]
@@ -71,7 +75,7 @@ use rollout::{
 pub use snapshot::ProcessSnapshot;
 pub(crate) use start_clock::start_epoch_ms;
 pub use start_clock::StartClock;
-pub use table::{OpenFilesError, OpenedFile, ProcessInfo, ProcessTable};
+pub use table::{OpenFilesError, OpenedFile, ProcessInfo, ProcessTable, SystemProcesses};
 pub(crate) use watch::ProcessWatch;
 #[cfg(any(target_os = "macos", windows, test))]
 mod signature_cache;
@@ -122,29 +126,6 @@ fn birth_of_proc_fd(proc_fd: &Path) -> Option<i128> {
         return None;
     }
     Some(stat.stx_btime.tv_sec as i128 * 1_000_000_000 + stat.stx_btime.tv_nsec as i128)
-}
-
-/// This computer's processes.
-#[derive(Default)]
-pub struct SystemProcesses {
-    #[cfg(target_os = "macos")]
-    signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    cursor_signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    vscode_signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    copilot_signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    antigravity_signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    antigravity_cli_signatures: macos_signing::SignatureCache,
-    #[cfg(target_os = "macos")]
-    aside_signatures: macos_signing::SignatureCache,
-    #[cfg(windows)]
-    windows: windows::Cache,
-    #[cfg(windows)]
-    windows_signatures: windows_signing::SignatureCache,
 }
 
 #[cfg(target_os = "linux")]
@@ -387,7 +368,8 @@ mod macos {
                 && macos_signing::trusted_antigravity_process(pid)
         }
         fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
-            self.antigravity_signatures.trusted_antigravity_bundle(bundle)
+            self.antigravity_signatures
+                .trusted_antigravity_bundle(bundle)
         }
         fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
             self.antigravity_cli_signatures
@@ -492,6 +474,10 @@ mod macos {
             (read == expected)
                 .then(|| path_of(&info.pvi_cdir))
                 .flatten()
+        }
+
+        fn unix_socket_paths(&self, pid: i32) -> UnixSocketPaths {
+            super::macos_sockets::paths(self, pid)
         }
 
         fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {
