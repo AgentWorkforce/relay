@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(cli): accept every listed type in MCP action tool inputs (#2560, zuraiz-anjum, 2027-01-01)
 - fix(relay-node): 识别 OpenIDEA 的 Codex app-server 会话 (#2163, yumengjh, 2027-01-01)
 
 ## [18.28.0] - 2026-12-31
