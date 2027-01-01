@@ -11,18 +11,16 @@
 //!   recorded for it, once that process's own Grok session directory exists.
 //!   A client started with `--no-leader`, or whose leader is not the one
 //!   running, is listed and is not deliverable.
-//! - **The route.** With leader mode on (`[cli] use_leader = true` in
-//!   `<grok home>/config.toml`, or `grok --leader`), the TUI spawns a shared
-//!   `grok agent leader` on `<grok home>/leader.sock`, and that leader loads
-//!   and prompts the TUI's own session for a second ACP client. The
-//!   already-open route in `existing_session` binds and proves it.
-//! - **The setting.** `GrokSettings` serves `use_leader` as the `grok_leader`
-//!   setting. It rewrites only that one line of `config.toml`, keeping every
-//!   other byte, with the same symlink, mode and backup rules as the Claude
-//!   settings editor.
+//! - **The route.** The TUI can share a leader with other clients. That
+//!   leader loads and prompts the TUI's own session for a second ACP client.
+//!   The already-open route in `existing_session` binds and proves it.
+//! - **The setting.** `GrokSettings` manages `[cli] use_leader` on legacy
+//!   Grok and `[features] shared_daemon` on unified Grok.
 //!
 //! Processes are read through a `ProcessTable`, so tests never start Grok.
 
+mod attachment;
+pub(crate) use attachment::{delivery_attachment, rebind_attachment, ClientAttachment};
 mod component;
 mod config_toml;
 mod paseo;
@@ -155,12 +153,9 @@ pub fn decode_active_sessions(data: &[u8]) -> Vec<ActiveSession> {
 /// `grok` or `grok-<version>`, as Grok installs itself. A record whose pid
 /// another program now has is a stale record, not a session.
 pub(super) fn is_grok_process(table: &dyn ProcessTable, pid: i32) -> bool {
-    table.executable(pid).is_some_and(|executable| {
-        executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == "grok" || name.starts_with("grok-"))
-    })
+    table
+        .executable(pid)
+        .is_some_and(|executable| crate::relay::process::is_grok_executable(&executable))
 }
 
 /// The sessions the registry names whose process is alive, this user's and
@@ -178,7 +173,15 @@ pub fn active_sessions(
     let Ok(data) = std::fs::read(config.active_sessions()) else {
         return Vec::new();
     };
-    decode_active_sessions(&data)
+    eligible_sessions(decode_active_sessions(&data), table, uid)
+}
+
+fn eligible_sessions(
+    sessions: Vec<ActiveSession>,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> Vec<ActiveSession> {
+    sessions
         .into_iter()
         .filter(|session| {
             table
@@ -199,13 +202,83 @@ pub fn open_sessions(
     table: &dyn ProcessTable,
     uid: u32,
 ) -> Vec<ActiveSession> {
-    let mut sessions = active_sessions(config, table, uid);
+    with_paseo_sessions(
+        active_sessions(config, table, uid),
+        paseo_sessions(table, uid),
+        table,
+        uid,
+        true,
+    )
+}
+
+/// A single registry snapshot for rebinding. A failed read is not an absent
+/// session, even if a later read would recover before delivery settles.
+pub(crate) fn checked_open_sessions(
+    config: &GrokConfig,
+    table: &dyn ProcessTable,
+    binding: &crate::relay::existing_session::Binding,
+) -> Result<Vec<ActiveSession>, ()> {
+    let uid = binding.owner_uid;
+    let session_id = &binding.session_id;
+    let records = attachment::read_registry(config)?;
+    let missing = records.is_none();
+    let mut eligible = Vec::new();
+    for session in records
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| &row.session_id == session_id)
+    {
+        let Some(process) = table.process(session.pid) else {
+            if table.process_gone(session.pid) {
+                continue;
+            }
+            return Err(());
+        };
+        if process.uid != uid {
+            continue;
+        }
+        let executable = table.executable(session.pid).ok_or(())?;
+        if crate::relay::process::is_grok_executable(&executable) {
+            eligible.push(session);
+        }
+    }
+    // Keep listed Paseo clients even while their socket is unavailable. Rebind
+    // still proves the candidate socket before accepting any replacement.
+    let hosted = paseo_sessions(table, uid);
+    let hosted_session_known = hosted.iter().any(|row| &row.session_id == session_id);
+    let sessions: Vec<_> = with_paseo_sessions(eligible, hosted, table, uid, false)
+        .into_iter()
+        .filter(|row| &row.session_id == session_id)
+        .collect();
+    if missing
+        && sessions.is_empty()
+        && !hosted_session_known
+        && crate::relay::process::unified_grok_version(&binding.executable).is_some()
+    {
+        Err(())
+    } else {
+        Ok(sessions)
+    }
+}
+
+fn with_paseo_sessions(
+    mut sessions: Vec<ActiveSession>,
+    hosted: Vec<ActiveSession>,
+    table: &dyn ProcessTable,
+    uid: u32,
+    require_attached: bool,
+) -> Vec<ActiveSession> {
     let seen: HashSet<String> = sessions
         .iter()
         .map(|session| session.session_id.clone())
         .collect();
-    sessions.extend(paseo_sessions(table, uid).into_iter().filter(|session| {
-        !seen.contains(&session.session_id) && client_reaches_leader(table, uid, session.pid)
+    sessions.extend(hosted.into_iter().filter(|session| {
+        !seen.contains(&session.session_id)
+            && !table
+                .arguments(session.pid)
+                .iter()
+                .any(|arg| arg == "--no-leader")
+            && (!require_attached || client_reaches_leader(table, uid, session.pid))
     }));
     sessions
 }
@@ -261,7 +334,7 @@ pub fn discover(
                 host: hosted
                     .contains(&session.session_id)
                     .then(|| crate::relay::paseo::HOST.to_string()),
-                live: if from_paseo_only {
+                live: if from_paseo_only || is_unified_client(table, session.pid) {
                     client_reaches_leader(table, uid, session.pid)
                 } else {
                     live
@@ -285,18 +358,33 @@ impl GrokSettings {
         }
     }
 
-    /// Whether the user's config turns leader mode on. Unreadable or
-    /// ambiguous files read as off.
+    fn unified(&self) -> bool {
+        crate::relay::harness::grok::find_executable(
+            std::env::var("PATH").ok().as_deref(),
+            &self.config.home,
+        )
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .is_some_and(|path| crate::relay::process::unified_grok_version(&path).is_some())
+    }
+
+    /// Whether the user's config turns leader mode on.
     pub fn leader_enabled(&self) -> bool {
+        if self.unified() {
+            return self.shared_daemon_enabled();
+        }
         std::fs::read_to_string(self.config.config_file())
             .ok()
             .and_then(|text| use_leader(&text).ok().flatten())
             .unwrap_or(false)
     }
 
-    /// Sets `[cli] use_leader` in the user's config. A file already as asked
-    /// is not rewritten. Sessions Grok opens afterwards run on the shared
-    /// leader; ones already open keep running as they are.
+    pub(crate) fn shared_daemon_enabled(&self) -> bool {
+        std::fs::read_to_string(self.config.config_file())
+            .is_ok_and(|text| shared_daemon_setting(&text) == Ok(Some(true)))
+    }
+
+    /// Sets the installed CLI's leader preference for subsequent sessions.
+    /// A file already as requested is left alone.
     pub fn set_leader(&self, enabled: bool) -> Result<(), String> {
         let path = resolve_symlinks(&self.config.config_file());
         let existing = match std::fs::read(&path) {
@@ -308,11 +396,21 @@ impl GrokSettings {
             Some(bytes) => String::from_utf8(bytes.clone()).map_err(|_| Ambiguous.to_string())?,
             None => String::new(),
         };
-        let current = use_leader(&text).map_err(|e| e.to_string())?;
-        if current.unwrap_or(false) == enabled {
+        let updated = if self.unified() {
+            with_shared_daemon(&text, enabled)
+        } else if use_leader(&text)
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false)
+            != enabled
+        {
+            with_use_leader(&text, enabled)
+        } else {
             return Ok(());
         }
-        let updated = with_use_leader(&text, enabled).map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?;
+        if updated == text {
+            return Ok(());
+        }
         write_keeping_file(
             &path,
             existing.as_deref(),
@@ -326,6 +424,62 @@ impl GrokSettings {
     }
 }
 
+/// An explicit legacy disable also disables unified sharing. An explicit
+/// legacy enable alone has no effect on the daemon backend.
+fn shared_daemon_setting(text: &str) -> Result<Option<bool>, Ambiguous> {
+    let document = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| Ambiguous)?;
+    if document
+        .get("cli")
+        .and_then(|cli| cli.get("use_leader"))
+        .and_then(|value| value.as_bool())
+        == Some(false)
+    {
+        return Ok(Some(false));
+    }
+    Ok(document
+        .get("features")
+        .and_then(|features| features.get("shared_daemon"))
+        .and_then(|value| value.as_bool()))
+}
+
+fn with_shared_daemon(text: &str, enabled: bool) -> Result<String, Ambiguous> {
+    let mut document = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| Ambiguous)?;
+    if enabled {
+        if let Some(legacy) = document
+            .get_mut("cli")
+            .and_then(|cli| cli.get_mut("use_leader"))
+            .filter(|item| item.as_bool() == Some(false))
+        {
+            replace_boolean(legacy, true);
+        }
+    }
+    let table = document
+        .entry("features")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut()
+        .ok_or(Ambiguous)?;
+    if let Some(item) = table.get_mut("shared_daemon") {
+        if item.as_bool().ok_or(Ambiguous)? != enabled {
+            replace_boolean(item, enabled);
+        }
+    } else {
+        table.insert("shared_daemon", toml_edit::value(enabled));
+    }
+    Ok(document.to_string())
+}
+
+fn replace_boolean(item: &mut toml_edit::Item, new: bool) {
+    let mut updated = toml_edit::Value::from(new);
+    if let Some(old) = item.as_value() {
+        *updated.decor_mut() = old.decor().clone();
+    }
+    *item = toml_edit::Item::Value(updated);
+}
+
 impl SettingsExtension for GrokSettings {
     /// Leader mode is on by default wherever Grok is installed: only a Grok
     /// session on its shared leader can be listed and messaged. A config that
@@ -333,6 +487,7 @@ impl SettingsExtension for GrokSettings {
     /// person's choice and is left alone.
     fn default_on(&self) -> Vec<&'static str> {
         let unset = match std::fs::read_to_string(self.config.config_file()) {
+            Ok(text) if self.unified() => matches!(shared_daemon_setting(&text), Ok(None)),
             Ok(text) => matches!(use_leader(&text), Ok(None)),
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         };
@@ -396,6 +551,12 @@ mod windows_tests {
     }
 }
 
+pub(crate) fn is_unified_client(table: &dyn ProcessTable, pid: i32) -> bool {
+    table
+        .executable(pid)
+        .is_some_and(|path| crate::relay::process::unified_grok_version(&path).is_some())
+}
+
 // Its fixtures assume Grok runs here, as it does only on Unix.
 #[cfg(test)]
 #[cfg(unix)]
@@ -412,13 +573,21 @@ mod tests {
         }
     }
 
+    fn install_legacy(settings: &GrokSettings) {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = settings.config.home.join("bin/grok");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, []).unwrap();
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn leader_mode_defaults_on_only_where_grok_has_no_choice_recorded() {
         let temp = tempfile::tempdir().unwrap();
         let settings = GrokSettings::new(&config(temp.path()));
         // Grok not installed: nothing to turn on.
         assert!(settings.default_on().is_empty());
-        std::fs::create_dir_all(temp.path().join(".grok")).unwrap();
+        install_legacy(&settings);
         assert_eq!(settings.default_on(), vec![SETTING]);
         let file = temp.path().join(".grok/config.toml");
         std::fs::write(&file, "[ui]\ntheme = \"dark\"\n").unwrap();
@@ -553,6 +722,47 @@ mod tests {
         assert!(!found[0].live);
         // A session already listed from its binding is not listed twice.
         assert!(discover(&config(temp.path()), &table, 501, true, &|id| id == SESSION).is_empty());
+    }
+
+    #[test]
+    fn unified_installer_sessions_are_discovered_without_guessing_a_leader() {
+        let temp = tempfile::tempdir().unwrap();
+        registry(
+            temp.path(),
+            serde_json::json!([
+                {"session_id": SESSION, "pid": 100, "cwd": "/w/api"}
+            ]),
+        );
+        let table = FakeProcesses::default();
+        for version in ["2.0.25", "2.0.31"] {
+            table.insert(
+                100,
+                FakeProcess {
+                    uid: 501,
+                    executable: Some(
+                        format!("/home/me/.grok/downloads/agent-host-{version}-linux-x86_64")
+                            .into(),
+                    ),
+                    arguments: vec!["grok".into(), "--leader".into()],
+                    ..FakeProcess::default()
+                },
+            );
+            let found = discover(&config(temp.path()), &table, 501, true, &|_| false);
+            assert_eq!(found.len(), 1, "{version}");
+            assert_eq!(found[0].target, Target::new(SessionKind::GrokOpen, SESSION));
+            // A leader flag or another live leader is not proof of this route.
+            assert!(!found[0].live, "{version}");
+            assert!(discover(&config(temp.path()), &table, 502, true, &|_| false).is_empty());
+        }
+        table.insert(
+            100,
+            FakeProcess {
+                uid: 501,
+                executable: Some("/tmp/agent-host-2.0.31-linux-x86_64".into()),
+                ..FakeProcess::default()
+            },
+        );
+        assert!(discover(&config(temp.path()), &table, 501, true, &|_| false).is_empty());
     }
 
     #[test]
@@ -858,6 +1068,41 @@ mod tests {
             ),
             None
         );
+        // Both a default and custom leader run. An equals-form option must
+        // select the custom leader for registration as well as discovery.
+        let custom = temp.path().join("custom.sock");
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&21)
+            .unwrap()
+            .arguments
+            .push(format!("--leader-socket={}", custom.display()));
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&30)
+            .unwrap()
+            .arguments
+            .push(format!("--leader-socket={}", custom.display()));
+        assert!(discover(&config, &table, 501, false, &|_| false)
+            .iter()
+            .any(|row| row.target.id == SESSION && row.live));
+        assert_eq!(attached_leader_socket(&table, 30), Some(custom.clone()));
+        assert_eq!(preferred_leader_socket(&table, 30), Some(custom));
+        // Conflicting socket options never silently select the default.
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&30)
+            .unwrap()
+            .arguments
+            .push(format!("--leader-socket={}", socket.display()));
+        assert_eq!(attached_leader_socket(&table, 30), None);
+        assert_eq!(preferred_leader_socket(&table, 30), None);
     }
 
     #[test]
@@ -1040,6 +1285,30 @@ mod tests {
     }
 
     #[test]
+    fn unified_settings_use_shared_daemon_and_keep_other_settings() {
+        let text = "[cli]\nuse_leader = false # explicit\n[features]\nhistory_tree = true\nshared_daemon = false # keep\n";
+        assert_eq!(shared_daemon_setting(text), Ok(Some(false)));
+        let enabled = with_shared_daemon(text, true).unwrap();
+        assert_eq!(
+            enabled,
+            "[cli]\nuse_leader = true # explicit\n[features]\nhistory_tree = true\nshared_daemon = true # keep\n"
+        );
+        assert_eq!(shared_daemon_setting(&enabled), Ok(Some(true)));
+        assert_eq!(
+            shared_daemon_setting(&with_shared_daemon(&enabled, false).unwrap()),
+            Ok(Some(false))
+        );
+        assert_eq!(
+            shared_daemon_setting("[cli]\nuse_leader = true\n"),
+            Ok(None)
+        );
+        assert_eq!(
+            shared_daemon_setting("features = { shared_daemon = true }"),
+            Ok(Some(true))
+        );
+    }
+
+    #[test]
     fn use_leader_is_read_from_the_cli_table_or_a_dotted_key() {
         assert_eq!(use_leader(""), Ok(None));
         assert_eq!(use_leader("[cli]\nuse_leader = true\n"), Ok(Some(true)));
@@ -1174,7 +1443,7 @@ mod tests {
         let settings = GrokSettings::new(&config(temp.path()));
         assert!(settings.get().is_empty());
         assert_eq!(settings.set("direct_delivery", &Value::Bool(true)), None);
-        std::fs::create_dir_all(&settings.config.home).unwrap();
+        install_legacy(&settings);
         assert_eq!(settings.get()[SETTING], Value::Bool(false));
         assert_eq!(
             settings.set(SETTING, &Value::String("yes".into())),
@@ -1215,7 +1484,7 @@ mod tests {
     fn an_ambiguous_config_is_left_alone() {
         let temp = tempfile::tempdir().unwrap();
         let settings = GrokSettings::new(&config(temp.path()));
-        std::fs::create_dir_all(&settings.config.home).unwrap();
+        install_legacy(&settings);
         let text = "[cli]\nuse_leader = true\n[ui]\n[cli]\n";
         std::fs::write(settings.config.config_file(), text).unwrap();
         assert!(!settings.leader_enabled());

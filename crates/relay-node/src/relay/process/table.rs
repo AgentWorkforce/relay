@@ -47,7 +47,8 @@ pub trait ProcessTable: Send + Sync {
     /// or this user and writable by no one else.
     fn is_trusted_codex(&self, executable: &Path) -> bool;
     /// Whether `executable` is a Grok CLI this user may trust: named `grok`
-    /// or `grok-…`, owned by root or this user and writable by no one else
+    /// or `grok-…`, or a versioned unified `agent-host` inside `downloads`,
+    /// owned by root or this user and writable by no one else
     /// (`trusted_grok_executable`). A `grok agent leader` is recognised by
     /// this, never by its argv alone.
     fn is_trusted_grok(&self, executable: &Path) -> bool {
@@ -193,6 +194,11 @@ pub trait ProcessTable: Send + Sync {
         Ok(files)
     }
     fn cwd(&self, pid: i32) -> Option<PathBuf>;
+    /// The listen addresses and connected peer addresses reported by the kernel.
+    fn unix_socket_paths(&self, _pid: i32) -> super::UnixSocketPaths {
+        super::UnixSocketPaths::default()
+    }
+
     /// Whether the kernel reports a listening TCP socket on this exact
     /// process. Provider adapters use this in addition to argv and
     /// authentication so a stale or port-stealing process cannot inherit a
@@ -232,4 +238,27 @@ pub enum OpenFilesError {
     TimedOut,
     Saturated,
     Unavailable,
+}
+
+/// This computer's processes.
+#[derive(Default)]
+pub struct SystemProcesses {
+    #[cfg(target_os = "macos")]
+    pub(super) signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) cursor_signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) vscode_signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) copilot_signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) antigravity_signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) antigravity_cli_signatures: super::macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    pub(super) aside_signatures: super::macos_signing::SignatureCache,
+    #[cfg(windows)]
+    pub(super) windows: super::windows::Cache,
+    #[cfg(windows)]
+    pub(super) windows_signatures: super::windows_signing::SignatureCache,
 }

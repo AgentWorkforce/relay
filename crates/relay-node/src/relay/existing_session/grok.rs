@@ -10,6 +10,7 @@ mod client;
 mod events;
 mod proof;
 mod rpc;
+mod sockets;
 pub use client::SystemAcpTransport;
 #[cfg(all(test, unix))]
 use client::{ensure_budget, validate_loaded_response};
@@ -20,6 +21,7 @@ use events::Event;
 use events::{decode_event, PromptEvidence};
 use proof::leader_proves;
 pub(crate) use proof::verify_title_binding;
+pub(crate) use sockets::{explicit_socket, leader_socket_paths, socket_for_client};
 
 #[cfg(unix)]
 use super::platform::UnixStream;
@@ -39,6 +41,12 @@ use std::time::Instant;
 
 pub trait Authority: Send + Sync {
     fn verify(&self, binding: &Binding) -> bool;
+    /// A transiently unreadable route must remain retryable before any prompt.
+    fn check_delivery(&self, binding: &Binding) -> Result<(), Outcome> {
+        self.verify(binding)
+            .then_some(())
+            .ok_or(Outcome::Refused(Failure::IdentityMismatch))
+    }
     /// Whether the bound leader process is positively gone or replaced, as
     /// opposed to failing a check for now. Only a dead binding may be
     /// replaced; an unproved live one is hidden and kept.
@@ -105,12 +113,57 @@ impl Authority for ExistingLeaderAuthority {
     }
 
     fn verify(&self, binding: &Binding) -> bool {
-        // "No marker" must mean the kernel showed an environment without
-        // one. An unreadable environment could hide a managed leader's.
-        self.processes.environment_readable(binding.leader_pid)
-            && leader_proves(&*self.processes, binding, true, |marker| {
-                marker.is_none() && binding.credential_reference == existing_reference(binding)
-            })
+        self.check_delivery(binding).is_ok()
+    }
+
+    fn check_delivery(&self, binding: &Binding) -> Result<(), Outcome> {
+        // An unreadable environment could hide a managed leader's marker.
+        let processes = self.processes.uncached().unwrap_or(&*self.processes);
+        if !processes.environment_readable(binding.leader_pid) {
+            return Err(Outcome::Refused(Failure::IdentityMismatch));
+        }
+        proof::check_leader(processes, binding, true, |marker| {
+            marker.is_none() && binding.credential_reference == existing_reference(binding)
+        })
+    }
+}
+
+/// Delivery must prove both the leader and the open client's current route.
+/// The ACP transport repeats this check after load, immediately before prompt.
+pub(crate) struct AttachedClientAuthority {
+    leader: ExistingLeaderAuthority,
+    config: crate::relay::grok::GrokConfig,
+}
+
+impl AttachedClientAuthority {
+    pub(crate) fn new(
+        processes: Arc<dyn ProcessTable>,
+        config: crate::relay::grok::GrokConfig,
+    ) -> Self {
+        Self {
+            leader: ExistingLeaderAuthority::new(processes),
+            config,
+        }
+    }
+}
+
+impl Authority for AttachedClientAuthority {
+    fn verify(&self, binding: &Binding) -> bool {
+        self.check_delivery(binding).is_ok()
+    }
+
+    fn check_delivery(&self, binding: &Binding) -> Result<(), Outcome> {
+        use crate::relay::grok::ClientAttachment;
+        let table = &*self.leader.processes;
+        self.leader.check_delivery(binding)?;
+        match crate::relay::grok::delivery_attachment(&self.config, table, binding) {
+            ClientAttachment::Detached => return Err(Outcome::Refused(Failure::IdentityMismatch)),
+            ClientAttachment::Unknown => return Err(Outcome::Retry(Failure::EndpointUnavailable)),
+            ClientAttachment::Attached => {}
+        }
+        // delivery_attachment also checks legacy Paseo clients; repeating
+        // its socket read here would discard the unknown/attached distinction.
+        Ok(())
     }
 }
 
@@ -141,14 +194,9 @@ pub(crate) fn leader_socket(
     if !is_leader(arguments) {
         return None;
     }
-    let mut sockets = arguments
-        .windows(2)
-        .filter(|pair| pair[0] == "--leader-socket")
-        .map(|pair| std::path::PathBuf::from(&pair[1]));
-    let Some(socket) = sockets.next() else {
-        return default.map(Path::to_path_buf);
-    };
-    sockets.next().is_none().then_some(socket)
+    sockets::explicit_socket(arguments)
+        .ok()?
+        .or_else(|| default.map(Path::to_path_buf))
 }
 
 /// Grok's home for `pid`: its `GROK_HOME`, else `~/.grok` of its own `HOME`.
@@ -199,16 +247,6 @@ pub(crate) fn carries_managed_marker(processes: &dyn ProcessTable, pid: i32) -> 
     processes
         .environment_readable(pid)
         .then(|| processes.environment_var(pid, MANAGED_MARKER).is_some())
-}
-
-/// Whether a leader's argv binds it to `socket_path`: it names that socket,
-/// or names none while `default` is that socket.
-fn leader_arguments_match(
-    arguments: &[String],
-    socket_path: &Path,
-    default: Option<&Path>,
-) -> bool {
-    leader_socket(arguments, default).is_some_and(|socket| socket == socket_path)
 }
 
 pub(crate) const MANAGED_MARKER: &str = "AGENT_RELAY_MANAGED_SESSION_MARKER";
@@ -264,19 +302,18 @@ fn identity_reference(prefix: &str, binding: &Binding, marker: &str) -> String {
 /// Verify the connected socket peer, not only the pathname's metadata. A
 /// replacement listener must not inherit an otherwise valid leader binding.
 #[cfg(unix)]
-fn socket_peer_matches(binding: &Binding) -> bool {
-    let Ok(peer) = UnixStream::connect(&binding.socket_path) else {
+fn socket_peer_matches(socket: &Path, uid: u32, pid: i32) -> bool {
+    let Ok(peer) = UnixStream::connect(socket) else {
         return false;
     };
-    crate::relay::peer::peer_credentials(&peer).is_ok_and(|credentials| {
-        credentials.uid == binding.owner_uid && credentials.pid == Some(binding.leader_pid)
-    })
+    crate::relay::peer::peer_credentials(&peer)
+        .is_ok_and(|credentials| credentials.uid == uid && credentials.pid == Some(pid))
 }
 
 /// Grok's leader listens on a Unix socket, which Windows has none of: no
 /// binding is ever proved here, and the route is reported unavailable.
 #[cfg(windows)]
-fn socket_peer_matches(_binding: &Binding) -> bool {
+fn socket_peer_matches(_socket: &Path, _uid: u32, _pid: i32) -> bool {
     false
 }
 
@@ -325,8 +362,8 @@ impl Adapter for GrokAdapter {
     }
 
     fn inject(&self, request: &Request<'_>, _command_id: &str) -> Outcome {
-        if !self.binding_is_current(request.binding) {
-            return Outcome::Refused(Failure::IdentityMismatch);
+        if let Err(outcome) = self.check_binding(request.binding) {
+            return outcome;
         }
         self.transport
             .prompt(request.binding, request.text, request.timeout)
@@ -337,8 +374,8 @@ impl Adapter for GrokAdapter {
         _command_id: &str,
         admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Outcome {
-        if !self.binding_is_current(request.binding) {
-            return Outcome::Refused(Failure::IdentityMismatch);
+        if let Err(outcome) = self.check_binding(request.binding) {
+            return outcome;
         }
         self.transport
             .prompt_checked(request.binding, request.text, request.timeout, admit)
@@ -346,13 +383,16 @@ impl Adapter for GrokAdapter {
 }
 
 impl GrokAdapter {
-    fn binding_is_current(&self, binding: &Binding) -> bool {
-        binding.provider == Provider::Grok
+    fn check_binding(&self, binding: &Binding) -> Result<(), Outcome> {
+        let matches = binding.provider == Provider::Grok
             && binding.transport == Transport::Acp
             && binding.workspace_id == self.workspace_id
             && binding.owner_id == self.owner_id
-            && binding.owner_uid == self.owner_uid
-            && self.authority.verify(binding)
+            && binding.owner_uid == self.owner_uid;
+        if !matches {
+            return Err(Outcome::Refused(Failure::IdentityMismatch));
+        }
+        self.authority.check_delivery(binding)
     }
 }
 
@@ -361,6 +401,7 @@ impl GrokAdapter {
 mod tests {
     use super::*;
     use crate::relay::process::{FakeProcess, FakeProcesses};
+    use std::collections::HashMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -567,6 +608,719 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         assert!(!ExistingLeaderAuthority::new(table).verify(&launched));
     }
 
+    fn leader_arguments_match(arguments: &[String], socket: &Path, default: Option<&Path>) -> bool {
+        leader_socket(arguments, default).as_deref() == Some(socket)
+    }
+
+    fn unified_client_fixture() -> (
+        tempfile::TempDir,
+        std::os::unix::net::UnixListener,
+        Arc<FakeProcesses>,
+        Binding,
+        FakeProcess,
+    ) {
+        use crate::relay::process::UnixSocketPaths;
+
+        let (directory, _legacy_listener, table, mut binding) = real_leader(None);
+        let home = directory.path();
+        let executable = home.join("downloads/agent-host-2.0.25-linux-x86_64");
+        fs::create_dir(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, []).unwrap();
+        let socket = home.join("daemon.sock.leader.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let metadata = fs::symlink_metadata(&socket).unwrap();
+        binding.executable = executable.clone();
+        binding.socket_path = socket.clone();
+        binding.socket_device = metadata.dev();
+        binding.socket_inode = metadata.ino();
+        binding.credential_reference = existing_reference(&binding);
+        let environment =
+            HashMap::from([("GROK_HOME".to_string(), home.to_str().unwrap().to_string())]);
+        table.insert(
+            binding.leader_pid,
+            FakeProcess {
+                parent: 1,
+                uid: binding.owner_uid,
+                start: binding.leader_start,
+                executable: Some(executable.clone()),
+                arguments: ["agent-host", "agent", "leader"].map(String::from).to_vec(),
+                environment: environment.clone(),
+                unix_sockets: UnixSocketPaths {
+                    listening: vec![socket.clone(), socket.clone()],
+                    ..UnixSocketPaths::default()
+                },
+                ..FakeProcess::default()
+            },
+        );
+        let client_pid = binding.leader_pid + 1;
+        let client = FakeProcess {
+            uid: binding.owner_uid,
+            start: 901,
+            executable: Some(executable),
+            arguments: ["agent", "--leader"].map(String::from).to_vec(),
+            environment,
+            unix_sockets: UnixSocketPaths {
+                connected_to: vec![home.join("daemon.sock")],
+                ..UnixSocketPaths::default()
+            },
+            ..FakeProcess::default()
+        };
+        table.insert(client_pid, client.clone());
+        assert!(ExistingLeaderAuthority::new(table.clone()).verify(&binding));
+        assert_eq!(socket_for_client(&*table, client_pid), Some(socket));
+        (directory, _listener, table, binding, client)
+    }
+
+    #[test]
+    fn a_unified_leader_proves_the_daemon_socket_and_its_connected_client() {
+        let (directory, _listener, table, binding, mut client) = unified_client_fixture();
+        let home = directory.path();
+        let client_pid = binding.leader_pid + 1;
+        let config = crate::relay::grok::GrokConfig {
+            home: home.to_path_buf(),
+        };
+        let registry = home.join("active_sessions.json");
+        let record = |pid| {
+            serde_json::json!([{
+                "session_id": binding.session_id, "pid": pid, "cwd": binding.cwd,
+            }])
+            .to_string()
+        };
+        fs::write(&registry, record(client_pid)).unwrap();
+        let authority = Arc::new(AttachedClientAuthority::new(table.clone(), config));
+        assert!(authority.verify(&binding));
+
+        // Read/parse failure is unknown, while a readable absent session keeps
+        // the existing behavior. Duplicate descriptors above name one route.
+        for invalid in ["{", "{}"] {
+            fs::write(&registry, invalid).unwrap();
+            assert_eq!(
+                authority.check_delivery(&binding),
+                Err(Outcome::Retry(Failure::EndpointUnavailable))
+            );
+        }
+        fs::rename(&registry, home.join("saved-registry.json")).unwrap();
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        fs::write(&registry, "[]").unwrap();
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+        fs::write(&registry, record(client_pid)).unwrap();
+
+        // An unavailable kernel route must not settle an unsent delivery.
+
+        let attached = client.clone();
+        client.unix_sockets.connected_to = vec![home.join("private.sock")];
+        table.insert(client_pid, client.clone());
+        assert_eq!(socket_for_client(&*table, client_pid), None);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        // A different kernel-proved leader socket is a permanent mismatch.
+        let other_socket = home.join("other.sock.leader.sock");
+        let _other_listener = std::os::unix::net::UnixListener::bind(&other_socket).unwrap();
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&binding.leader_pid)
+            .unwrap()
+            .unix_sockets
+            .listening
+            .push(other_socket);
+        client.unix_sockets.connected_to = vec![home.join("other.sock")];
+        table.insert(client_pid, client.clone());
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+        client.arguments.push("--no-leader".into());
+        table.insert(client_pid, client.clone());
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+
+        // Start loading through the correct leader, then move the active
+        // session to a detached client while ACP load is in flight. The
+        // production transport must recheck attachment before writing prompt.
+        table.insert(client_pid, attached);
+        table.insert(client_pid + 1, client);
+        let changed = home.join("changed.json");
+        fs::write(&changed, record(client_pid + 1)).unwrap();
+        let script_binding = fake_grok(home, 0, 1);
+        let script = fs::read_to_string(&script_binding.executable)
+            .unwrap()
+            .replace(
+                "read -r load\n",
+                &format!(
+                    "read -r load\ncp '{}' '{}'\n",
+                    changed.display(),
+                    registry.display()
+                ),
+            );
+        let marker = home.join("prompt-written");
+        fs::write(
+            &binding.executable,
+            format!(
+                "{script}if read -r prompt; then touch '{}'; fi\n",
+                marker.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&binding.executable, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(authority.verify(&binding));
+        let transport = SystemAcpTransport::new(authority.clone());
+        for (next_registry, expected) in [
+            (
+                record(client_pid + 1),
+                Outcome::Refused(Failure::IdentityMismatch),
+            ),
+            ("{".into(), Outcome::Retry(Failure::EndpointUnavailable)),
+        ] {
+            fs::write(&registry, record(client_pid)).unwrap();
+            fs::write(&changed, &next_registry).unwrap();
+            assert!(authority.verify(&binding));
+            assert_eq!(
+                transport.prompt(&binding, "test message", Duration::from_secs(5)),
+                expected
+            );
+            assert_eq!(fs::read_to_string(&registry).unwrap(), next_registry);
+        }
+        assert!(
+            !marker.exists(),
+            "the detached client's old leader must receive no prompt"
+        );
+    }
+
+    #[test]
+    fn an_explicit_client_socket_mismatch_refuses_without_kernel_evidence() {
+        let (directory, _listener, table, binding, mut client) = unified_client_fixture();
+        let home = directory.path();
+        let pid = binding.leader_pid + 1;
+        let config = crate::relay::grok::GrokConfig {
+            home: home.to_path_buf(),
+        };
+        fs::write(
+            config.active_sessions(),
+            serde_json::json!([{
+                "session_id": binding.session_id, "pid": pid, "cwd": binding.cwd,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let authority = AttachedClientAuthority::new(table.clone(), config);
+        client.unix_sockets.connected_to.clear();
+        let original_arguments = client.arguments.clone();
+        let other = home.join("absent-other.sock");
+        assert!(!other.exists());
+        for path in [&other, &binding.socket_path] {
+            for option in [
+                vec!["--leader-socket".into(), path.display().to_string()],
+                vec![format!("--leader-socket={}", path.display())],
+            ] {
+                client.arguments = original_arguments.clone();
+                client.arguments.extend(option);
+                table.insert(pid, client.clone());
+                assert_eq!(socket_for_client(&*table, pid), None);
+                assert_eq!(
+                    authority.check_delivery(&binding),
+                    Err(if path == &other {
+                        Outcome::Refused(Failure::IdentityMismatch)
+                    } else {
+                        Outcome::Retry(Failure::EndpointUnavailable)
+                    }),
+                    "an explicit different route is decisive even without a kernel route"
+                );
+            }
+        }
+        client.arguments = original_arguments;
+        table.insert(pid, client);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+    }
+
+    struct SocketReadTable {
+        inner: Arc<FakeProcesses>,
+        unavailable: Box<dyn Fn(i32) -> bool + Send + Sync>,
+    }
+
+    impl ProcessTable for SocketReadTable {
+        fn process(&self, pid: i32) -> Option<crate::relay::process::ProcessInfo> {
+            self.inner.process(pid)
+        }
+        fn process_gone(&self, pid: i32) -> bool {
+            self.inner.process_gone(pid)
+        }
+        fn all_pids(&self) -> Vec<i32> {
+            self.inner.all_pids()
+        }
+        fn executable(&self, pid: i32) -> Option<PathBuf> {
+            self.inner.executable(pid)
+        }
+        fn is_trusted_codex(&self, path: &Path) -> bool {
+            self.inner.is_trusted_codex(path)
+        }
+        fn is_trusted_grok(&self, path: &Path) -> bool {
+            self.inner.is_trusted_grok(path)
+        }
+        fn command_line(&self, pid: i32) -> crate::relay::process::CommandLine {
+            self.inner.command_line(pid)
+        }
+        fn open_files(&self, pid: i32) -> Vec<PathBuf> {
+            self.inner.open_files(pid)
+        }
+        fn cwd(&self, pid: i32) -> Option<PathBuf> {
+            self.inner.cwd(pid)
+        }
+        fn start_clock(&self) -> crate::relay::process::StartClock {
+            self.inner.start_clock()
+        }
+        fn unix_socket_paths(&self, pid: i32) -> crate::relay::process::UnixSocketPaths {
+            if (self.unavailable)(pid) {
+                Default::default()
+            } else {
+                self.inner.unix_socket_paths(pid)
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_unified_leader_socket_stays_retryable_through_registry_and_adapter() {
+        use crate::relay::existing_session::enablement;
+        let (directory, _listener, table, binding, _) = unified_client_fixture();
+        let authority = Arc::new(ExistingLeaderAuthority::new(table.clone()));
+        let registry = enablement::Registry::open(directory.path().join("bindings")).unwrap();
+        registry.register(&binding, &*authority).unwrap();
+        let leader = table.process_record(binding.leader_pid).unwrap();
+        let mut unknown = leader.clone();
+        unknown.unix_sockets.listening.clear();
+        table.insert(binding.leader_pid, unknown);
+        let retry = Outcome::Retry(Failure::EndpointUnavailable);
+        assert_eq!(authority.check_delivery(&binding), Err(retry.clone()));
+        assert!(!authority.verify(&binding));
+        assert_eq!(
+            registry.proved_binding(&binding.session_id, &*authority),
+            Err(Failure::EndpointUnavailable)
+        );
+        let transport = Arc::new(CountingTransport(AtomicUsize::new(0)));
+        let adapter = GrokAdapter::new(
+            binding.workspace_id.clone(),
+            binding.owner_id.clone(),
+            binding.owner_uid,
+            authority.clone(),
+            transport.clone(),
+        );
+        let request = Request {
+            binding: &binding,
+            delivery_id: "d-1",
+            message_id: "m-1",
+            text: "test message",
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(adapter.inject(&request, "c-1"), retry);
+        assert_eq!(adapter.inject_checked(&request, "c-1", &|| true), retry);
+        assert_eq!(
+            enablement::deliver(
+                &registry,
+                &directory.path().join("journal"),
+                authority.clone(),
+                transport.clone(),
+                &binding.session_id,
+                "d-1",
+                "m-1",
+                "test message",
+                Duration::from_secs(5),
+                Some(&binding.credential_reference)
+            ),
+            retry
+        );
+        assert_eq!(transport.0.load(Ordering::SeqCst), 0);
+        // Positive mismatches stay permanent even if the socket scan is empty.
+        let mut replaced = leader.clone();
+        replaced.start += 1;
+        replaced.unix_sockets.listening.clear();
+        table.insert(binding.leader_pid, replaced);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+        let mut partial = leader.clone();
+        partial.unix_sockets.listening = vec![directory.path().join("other.sock.leader.sock")];
+        table.insert(binding.leader_pid, partial);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(retry),
+            "a best-effort scan may return another path while omitting the bound one"
+        );
+        let mut moved = leader.clone();
+        moved.arguments.extend([
+            "--leader-socket".into(),
+            directory
+                .path()
+                .join("other.sock.leader.sock")
+                .display()
+                .to_string(),
+        ]);
+        table.insert(binding.leader_pid, moved);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch)),
+            "an explicit different socket remains a proved mismatch"
+        );
+        table.insert(binding.leader_pid, leader.clone());
+        let changed = table.clone();
+        let pid = binding.leader_pid;
+        let changing = Arc::new(SocketReadTable {
+            inner: table.clone(),
+            unavailable: Box::new(move |queried| {
+                if queried == pid {
+                    let mut replacement = changed.process_record(pid).unwrap();
+                    replacement.start += 1;
+                    changed.insert(pid, replacement);
+                }
+                false
+            }),
+        });
+        let cached = Arc::new(crate::relay::process::ProcessSnapshot::with_window(
+            changing,
+            Duration::from_secs(3600),
+        ));
+        assert_eq!(cached.process(pid).unwrap().start, binding.leader_start);
+        assert_eq!(
+            ExistingLeaderAuthority::new(cached).check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch)),
+            "a process replacement during socket enumeration must not prove the old binding"
+        );
+        table.insert(binding.leader_pid, leader);
+        fs::set_permissions(&binding.executable, fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+        table.remove(binding.leader_pid);
+        table.gone.lock().unwrap().insert(binding.leader_pid);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+    }
+
+    #[test]
+    fn a_unified_leader_exec_during_socket_scan_refuses_even_with_a_cached_identity() {
+        let (_directory, _listener, table, binding, _) = unified_client_fixture();
+        let pid = binding.leader_pid;
+        let before = table.process(pid).unwrap();
+        let changed = table.clone();
+        let changing = Arc::new(SocketReadTable {
+            inner: table.clone(),
+            unavailable: Box::new(move |queried| {
+                if queried == pid {
+                    let mut replacement = changed.process_record(pid).unwrap();
+                    replacement.executable = Some("/tmp/different-executable".into());
+                    changed.insert(pid, replacement);
+                }
+                false
+            }),
+        });
+        let cached = Arc::new(crate::relay::process::ProcessSnapshot::with_window(
+            changing,
+            Duration::from_secs(3600),
+        ));
+        assert_eq!(cached.process(pid), Some(before));
+        assert_eq!(cached.executable(pid), Some(binding.executable.clone()));
+        assert_eq!(
+            ExistingLeaderAuthority::new(cached).check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+        assert_eq!(
+            table.process(pid),
+            Some(before),
+            "exec retains process start identity"
+        );
+    }
+
+    #[test]
+    fn a_unified_leader_socket_scan_lost_after_load_sends_no_prompt_and_retries() {
+        let (directory, _listener, table, binding, _) = unified_client_fixture();
+        let home = directory.path();
+        let loaded = home.join("loaded");
+        let prompt = home.join("prompt-written");
+        let script_binding = fake_grok(home, 0, 1);
+        let script = fs::read_to_string(script_binding.executable)
+            .unwrap()
+            .replace(
+                "read -r load\n",
+                &format!("read -r load\ntouch '{}'\n", loaded.display()),
+            );
+        fs::write(
+            &binding.executable,
+            format!(
+                "{script}if read -r prompt; then touch '{}'; fi\n",
+                prompt.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&binding.executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let pid = binding.leader_pid;
+        let processes = Arc::new(SocketReadTable {
+            inner: table,
+            unavailable: Box::new(move |queried| queried == pid && loaded.exists()),
+        });
+        let authority = Arc::new(ExistingLeaderAuthority::new(processes));
+        assert!(authority.verify(&binding));
+        let transport = SystemAcpTransport::new(authority);
+        assert_eq!(
+            transport.prompt(&binding, "test message", Duration::from_secs(5)),
+            Outcome::Retry(Failure::EndpointUnavailable)
+        );
+        assert!(!prompt.exists());
+    }
+
+    #[test]
+    fn unified_attachment_keeps_unreadable_client_identity_retryable() {
+        let (directory, _listener, table, binding, mut client) = unified_client_fixture();
+        let config = crate::relay::grok::GrokConfig {
+            home: directory.path().into(),
+        };
+        let pid = binding.leader_pid + 1;
+        fs::write(
+            config.active_sessions(),
+            serde_json::json!([{
+                "session_id": binding.session_id, "pid": pid, "cwd": binding.cwd,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let authority = AttachedClientAuthority::new(table.clone(), config);
+        client.executable = None;
+        table.insert(pid, client.clone());
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        table.remove(pid);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        table.gone.lock().unwrap().insert(pid);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+        client.executable = Some("/usr/bin/another-program".into());
+        table.insert(pid, client);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+    }
+
+    #[test]
+    fn unified_paseo_attachment_works_without_a_tui_registry_and_ignores_stale_rows() {
+        let (directory, _listener, table, mut binding, mut client) = unified_client_fixture();
+        let home = directory.path();
+        let pid = binding.leader_pid + 1;
+        let helper_pid = pid + 2;
+        let agent = "b90723ba-d4a3-4a9e-986d-a08ee7400fc4";
+        let paseo_home = home.join("paseo");
+        let record = paseo_home
+            .join("agents/cloud")
+            .join(format!("{agent}.json"));
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        fs::write(
+            record,
+            serde_json::json!({
+                "provider": "grok", "cwd": binding.cwd,
+                "runtimeInfo": {"sessionId": binding.session_id},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let client_config = crate::relay::grok::GrokConfig { home: home.into() };
+        fs::create_dir_all(
+            client_config.session_dir(binding.cwd.to_str().unwrap(), &binding.session_id),
+        )
+        .unwrap();
+        table.insert(helper_pid, FakeProcess {
+            uid: binding.owner_uid,
+            executable: Some("/Applications/Paseo.app/Contents/Frameworks/Paseo Helper.app/Contents/MacOS/Paseo Helper".into()),
+            ..FakeProcess::default()
+        });
+        client.parent = helper_pid;
+        client.arguments = ["grok", "agent", "stdio", "--leader"]
+            .map(String::from)
+            .to_vec();
+        client.environment.extend([
+            ("PASEO_HOME".into(), paseo_home.display().to_string()),
+            ("PASEO_AGENT_ID".into(), agent.into()),
+            ("PASEO_AGENT_CWD".into(), binding.cwd.display().to_string()),
+        ]);
+        table.insert(pid, client.clone());
+        assert_eq!(
+            crate::relay::grok::paseo_sessions(&*table, binding.owner_uid).len(),
+            1
+        );
+        // Desktop probes a different home; this stdio client writes no TUI registry.
+        let config = crate::relay::grok::GrokConfig {
+            home: home.join("desktop-probe"),
+        };
+        fs::create_dir(&config.home).unwrap();
+        let registry = config.active_sessions();
+        let authority = AttachedClientAuthority::new(table.clone(), config);
+        assert!(!registry.exists());
+        assert!(authority.verify(&binding));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let socket_reads = reads.clone();
+        let processes = Arc::new(SocketReadTable {
+            inner: table.clone(),
+            unavailable: Box::new(move |queried| {
+                queried == pid && socket_reads.fetch_add(1, Ordering::SeqCst) > 0
+            }),
+        });
+        let checked = AttachedClientAuthority::new(
+            processes,
+            crate::relay::grok::GrokConfig {
+                home: home.join("desktop-probe"),
+            },
+        );
+        assert_eq!(checked.check_delivery(&binding), Ok(()));
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "one tri-state client check, no boolean recheck"
+        );
+        // A present but malformed or unreadable registry remains unknown.
+        for invalid in ["{", "{}"] {
+            fs::write(&registry, invalid).unwrap();
+            assert_eq!(
+                authority.check_delivery(&binding),
+                Err(Outcome::Retry(Failure::EndpointUnavailable))
+            );
+        }
+        fs::remove_file(&registry).unwrap();
+        fs::create_dir(&registry).unwrap();
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        fs::remove_dir(&registry).unwrap();
+        client.unix_sockets.connected_to.clear();
+        table.insert(pid, client.clone());
+        assert_eq!(
+            crate::relay::grok::checked_open_sessions(
+                &crate::relay::grok::GrokConfig {
+                    home: home.join("desktop-probe")
+                },
+                &*table,
+                &binding
+            )
+            .unwrap()
+            .len(),
+            1,
+            "an unknown Paseo route is still an open session for rebind"
+        );
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Retry(Failure::EndpointUnavailable))
+        );
+        // Proved-dead, wrong-user and recycled non-Grok rows do not hide Paseo.
+        let stale_pid = helper_pid + 1;
+        table.gone.lock().unwrap().insert(stale_pid);
+        fs::write(
+            &registry,
+            serde_json::json!([{
+                "session_id": binding.session_id, "pid": stale_pid, "cwd": binding.cwd,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        for stale in [
+            None,
+            Some(FakeProcess {
+                uid: binding.owner_uid + 1,
+                executable: client.executable.clone(),
+                ..FakeProcess::default()
+            }),
+            Some(FakeProcess {
+                uid: binding.owner_uid,
+                executable: Some("/usr/bin/another-program".into()),
+                ..FakeProcess::default()
+            }),
+            Some(FakeProcess {
+                uid: binding.owner_uid,
+                executable: Some("/usr/bin/grok".into()),
+                ..FakeProcess::default()
+            }),
+        ] {
+            if let Some(stale) = stale {
+                table.insert(stale_pid, stale);
+            }
+            assert_eq!(
+                authority.check_delivery(&binding),
+                Err(Outcome::Retry(Failure::EndpointUnavailable))
+            );
+        }
+        client.executable = Some("/usr/bin/grok".into());
+        client.arguments = vec![
+            "grok".into(),
+            "agent".into(),
+            "stdio".into(),
+            "--leader-socket".into(),
+            binding.socket_path.display().to_string(),
+        ];
+        table.insert(pid, client.clone());
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch)),
+            "a legacy client cannot prove a unified binding"
+        );
+        // A legacy leader/client pair keeps its existing explicit-socket behavior.
+        let legacy = home.join("grok");
+        fs::write(&legacy, []).unwrap();
+        binding.executable = legacy.clone();
+        binding.credential_reference = existing_reference(&binding);
+        {
+            let mut processes = table.processes.lock().unwrap();
+            let leader = processes.get_mut(&binding.leader_pid).unwrap();
+            leader.executable = Some(legacy);
+            leader.arguments.extend([
+                "--leader-socket".into(),
+                binding.socket_path.display().to_string(),
+            ]);
+        }
+        fs::write(&registry, "[]").unwrap();
+        assert!(
+            authority.verify(&binding),
+            "legacy Paseo still checks its explicit socket"
+        );
+        client.arguments.push("--no-leader".into());
+        table.insert(pid, client);
+        assert_eq!(
+            authority.check_delivery(&binding),
+            Err(Outcome::Refused(Failure::IdentityMismatch))
+        );
+        // Explicit legacy Paseo detachment is absence for rebinding, including
+        // with no TUI registry. It must not become an endless unknown wait.
+        fs::remove_file(&registry).unwrap();
+        let probe = crate::relay::grok::GrokConfig {
+            home: home.join("desktop-probe"),
+        };
+        assert!(
+            crate::relay::grok::checked_open_sessions(&probe, &*table, &binding)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn only_one_leader_socket_names_a_candidate() {
         let leader = |extra: &[&str]| {
@@ -689,14 +1443,26 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
         bound.socket_path = path;
         bound.owner_uid = current_uid();
         bound.leader_pid = std::process::id() as i32;
-        assert!(socket_peer_matches(&bound));
+        assert!(socket_peer_matches(
+            &bound.socket_path,
+            bound.owner_uid,
+            bound.leader_pid
+        ));
         bound.owner_uid = bound.owner_uid.saturating_add(1);
-        assert!(!socket_peer_matches(&bound));
+        assert!(!socket_peer_matches(
+            &bound.socket_path,
+            bound.owner_uid,
+            bound.leader_pid
+        ));
         #[cfg(target_os = "linux")]
         {
             bound.owner_uid = current_uid();
             bound.leader_pid += 1;
-            assert!(!socket_peer_matches(&bound));
+            assert!(!socket_peer_matches(
+                &bound.socket_path,
+                bound.owner_uid,
+                bound.leader_pid
+            ));
         }
     }
 

@@ -79,6 +79,8 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
+# Edit Grok configuration without reformatting unrelated settings.
+toml_edit = "0.25"
 # Leased provider credentials are zeroed in memory when dropped
 # (relay::credential_lease); already in the tree through rustls.
 zeroize = "1"
@@ -107,12 +109,13 @@ schemars = { version = "1", default-features = false, features = ["derive", "std
 [target.'cfg(unix)'.dependencies]
 socket2 = { version = "0.6", features = ["all"] }
 signal-hook = "=0.3.18"
-nix = { version = "=0.25.1", default-features = false, features = ["signal", "process", "fs", "user", "poll"] }
+nix = { version = "=0.25.1", default-features = false, features = ["signal", "process", "fs", "user", "poll", "socket"] }
 
 # Codex is trusted on macOS only with OpenAI's code signature (see
 # src/relay/process.rs), and Claude Code's login lives in the login Keychain;
 # these crates are already linked by the TLS stack.
 [target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.15"
 core-foundation = "0.10"
 security-framework = "3"
 # Received attachments are quarantined (src/relay/files/store.rs).
@@ -138,6 +141,4 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 [dev-dependencies]
 # Tests compare what the executables report with the stamp itself.
 agent-relay-build-info = { path = "build-info" }
-# Tests read and write the agent CLIs' TOML config files.
-toml_edit = "0.25"
 tokio = { version = "1", features = ["test-util"] }
