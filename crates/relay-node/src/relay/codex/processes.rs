@@ -18,6 +18,7 @@ use std::time::Instant;
 mod hosts;
 mod openidea;
 pub(super) use hosts::is_stdio_app_server;
+pub(crate) use hosts::runtime_drains_queue;
 pub use hosts::{
     app_server_login_problem, codex_app_executable, conductor_executable, drains_queue,
     is_codex_app_codex, is_conductor_codex, is_paseo_codex, is_proxied_app_server,
@@ -31,7 +32,7 @@ use hosts::{
 };
 pub(super) use hosts::{queue_host, session_drains_queue, QueueHost};
 #[cfg(test)]
-pub(super) use openidea::tests::app as openidea_app;
+pub(crate) use openidea::tests::app as openidea_app;
 
 #[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -366,6 +367,16 @@ pub(super) fn terminal_live(
 /// home alone. A lock in another home, a copied profile's or a link out of
 /// the folder never counts, nor does a process's `CODEX_HOME`.
 pub fn queue_drained_in_home(table: &dyn ProcessTable, uid: u32, home: &Path) -> BTreeSet<String> {
+    queue_drained_in_profile(table, uid, home, home)
+}
+
+/// Like `queue_drained_in_home`, with the selected SQLite store.
+pub(crate) fn queue_drained_in_profile(
+    table: &dyn ProcessTable,
+    uid: u32,
+    home: &Path,
+    sqlite_home: &Path,
+) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let Ok(home) = home.canonicalize() else {
         return found;
@@ -378,7 +389,13 @@ pub fn queue_drained_in_home(table: &dyn ProcessTable, uid: u32, home: &Path) ->
         let Some(executable) = table.executable(pid) else {
             continue;
         };
-        if !trust.trusted(table, &executable) || !drains_queue(table, uid, pid) {
+        if !trust.trusted(table, &executable) {
+            continue;
+        }
+        if !drains_queue(table, uid, pid) {
+            if let Some(server) = openidea::server(table, uid, pid) {
+                found.extend(server.threads_in_home(table, &home, sqlite_home));
+            }
             continue;
         }
         found.extend(
@@ -1732,7 +1749,10 @@ pub(crate) mod tests {
         };
         table.insert(600, server(500));
         assert!(openidea::server(&table, UID, 600).is_some());
-        assert!(drains_queue(&table, UID, 600));
+        assert!(
+            !drains_queue(&table, UID, 600),
+            "a PID alone is insufficient"
+        );
         assert!(terminal_thread_is_live(&table, UID, SESSION));
         assert!(!terminal_thread_is_live(&table, UID, OTHER));
         assert_eq!(openidea_executable(&table, UID, SESSION), Some(codex()));
@@ -1760,7 +1780,10 @@ pub(crate) mod tests {
         assert_eq!(openidea_executable(&table, UID, SESSION), None);
         table.insert(600, server(550));
         table.trusted_codex.lock().unwrap().clear();
-        assert!(!drains_queue(&table, UID, 600), "an untrusted binary");
+        assert!(
+            openidea::server(&table, UID, 600).is_none(),
+            "an untrusted binary"
+        );
         assert!(!terminal_thread_is_live(&table, UID, SESSION));
         assert_eq!(openidea_executable(&table, UID, SESSION), None);
         table.trust(codex());
@@ -1772,7 +1795,10 @@ pub(crate) mod tests {
                 ..process(1, 5)
             },
         );
-        assert!(!drains_queue(&table, UID, 600), "argv is not host proof");
+        assert!(
+            openidea::server(&table, UID, 600).is_none(),
+            "argv is not host proof"
+        );
         table.insert(
             500,
             FakeProcess {
@@ -1788,7 +1814,10 @@ pub(crate) mod tests {
                 ..codex_process(10, &["codex", "exec", "resume", SESSION])
             },
         );
-        assert!(!drains_queue(&table, UID, 600), "exec is not a chat");
+        assert!(
+            openidea::server(&table, UID, 600).is_none(),
+            "exec is not a chat"
+        );
         table.remove(600);
         assert!(!terminal_thread_is_live(&table, UID, SESSION));
     }

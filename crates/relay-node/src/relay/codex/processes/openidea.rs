@@ -7,6 +7,7 @@ use crate::relay::codex::{stop_hook::trust::live, CodexConfig};
 use crate::relay::process::{
     codex_thread_of_lock, lock_in_home, ProcessInfo, ProcessTable, MAX_ANCESTRY,
 };
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// OpenIDEA's executable on this platform, as reported by the kernel.
@@ -148,7 +149,12 @@ impl Server {
             && self.holds(fresh, config, thread)
     }
 
-    fn holds(&self, table: &dyn ProcessTable, config: &CodexConfig, thread: &str) -> bool {
+    pub(super) fn holds(
+        &self,
+        table: &dyn ProcessTable,
+        config: &CodexConfig,
+        thread: &str,
+    ) -> bool {
         let pid = self.process.pid;
         let Ok(home) = config.home.canonicalize() else {
             return false;
@@ -161,10 +167,44 @@ impl Server {
         });
         locks.next().is_some_and(|path| lock_in_home(path, &home))
             && locks.all(|path| lock_in_home(path, &home))
-            && table.environment_readable(pid)
-            && live::sqlite_home(table, pid, &home).is_ok_and(|sqlite| {
-                config.sqlite_home.canonicalize().as_ref().ok() == Some(&sqlite)
-            })
+            && self.matches_profile(table, &home, &config.sqlite_home)
+    }
+
+    /// Check the whole profile in one complete file scan per task. A
+    /// duplicate outside the selected home disqualifies just that thread.
+    pub(super) fn threads_in_home(
+        &self,
+        table: &dyn ProcessTable,
+        home: &Path,
+        sqlite_home: &Path,
+    ) -> BTreeSet<String> {
+        let mut held = BTreeSet::new();
+        let mut outside = BTreeSet::new();
+        let Ok(files) = table.scan_open_files(self.process.pid) else {
+            return held;
+        };
+        for path in files {
+            let Some(thread) = codex_thread_of_lock(&path) else {
+                continue;
+            };
+            if lock_in_home(&path, home) {
+                held.insert(thread);
+            } else {
+                outside.insert(thread);
+            }
+        }
+        held.retain(|thread| !outside.contains(thread));
+        if !held.is_empty() && !self.matches_profile(table, home, sqlite_home) {
+            held.clear();
+        }
+        held
+    }
+
+    fn matches_profile(&self, table: &dyn ProcessTable, home: &Path, sqlite_home: &Path) -> bool {
+        let pid = self.process.pid;
+        table.environment_readable(pid)
+            && live::sqlite_home(table, pid, home)
+                .is_ok_and(|sqlite| sqlite_home.canonicalize().as_ref().ok() == Some(&sqlite))
             && table.uncached().unwrap_or(table).process(pid) == Some(self.process)
     }
 }
@@ -281,7 +321,7 @@ mod checks {
     use super::super::tests::{
         codex_process, process, trusted_table, writer as lock_file, SESSION, UID,
     };
-    use super::super::{queue_host, terminal_live};
+    use super::super::{queue_drained_in_profile, queue_host, terminal_live};
     use super::*;
     use crate::relay::codex::threads::tests::config;
     use crate::relay::process::{FakeProcess, FakeProcesses, OpenFilesError};
@@ -391,7 +431,11 @@ mod checks {
         let other = tempfile::tempdir().unwrap();
         let (table, mut task) = task(home.path());
         let config = config(other.path());
+        let listed = |sqlite_home: &Path| {
+            queue_drained_in_profile(&table, UID, &config.home, sqlite_home).contains(SESSION)
+        };
         let refused = || {
+            assert!(!listed(&config.sqlite_home));
             assert!(!terminal_live(&table, UID, SESSION, Some(&config)));
             assert!(queue_host(&table, UID, SESSION, &config).is_none());
         };
@@ -406,8 +450,10 @@ mod checks {
         );
         table.insert(600, task.clone());
         refused();
+        assert!(listed(home.path()), "the explicitly selected SQLite store");
         task.environment.clear();
         table.insert(600, task);
+        assert!(listed(&config.sqlite_home));
         assert!(queue_host(&table, UID, SESSION, &config).is_some());
         table
             .open_files_errors
@@ -415,6 +461,62 @@ mod checks {
             .unwrap()
             .insert(600, OpenFilesError::TimedOut);
         refused();
+    }
+
+    #[test]
+    fn a_reused_pid_cannot_supply_the_previous_writer() {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        let (table, task) = task(home.path());
+        let mut session = CodexProcessSession {
+            thread: SESSION.into(),
+            pid: 600,
+            start: task.start,
+            authorizes_callers: false,
+        };
+        assert!(writer(&table, UID, &session, Some(&config)).is_some());
+        session.start -= 1;
+        assert!(writer(&table, UID, &session, Some(&config)).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_openidea_requires_the_same_profile_even_with_a_caller_tag() {
+        use super::super::QueueHost;
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (table, mut task) = task(home.path());
+        let bundled = PathBuf::from("/Applications/OpenIDEA.app/Contents/Resources/codex");
+        table.trust(&bundled);
+        task.executable = Some(bundled);
+        table.insert(
+            500,
+            FakeProcess {
+                executable: Some("/Applications/OpenIDEA.app/Contents/MacOS/openidea".into()),
+                ..process(1, 5)
+            },
+        );
+        for tagged in [false, true] {
+            if tagged {
+                task.environment
+                    .insert("CODEX_THREAD_ID".into(), SESSION.into());
+            }
+            table.insert(600, task.clone());
+            for wrong in [
+                config(other.path()),
+                CodexConfig {
+                    sqlite_home: other.path().into(),
+                    ..config(home.path())
+                },
+            ] {
+                assert!(!terminal_live(&table, UID, SESSION, Some(&wrong)));
+                assert!(queue_host(&table, UID, SESSION, &wrong).is_none());
+            }
+            assert!(matches!(
+                queue_host(&table, UID, SESSION, &config(home.path())),
+                Some(QueueHost::OpenIdea(_))
+            ));
+        }
     }
 
     #[test]

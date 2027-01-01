@@ -2,17 +2,24 @@
 
 use super::{collect_pid_sessions, openidea, CodexProcessSession, Trust};
 use crate::relay::codex::CodexConfig;
-use crate::relay::process::{is_codex_tui, ProcessTable};
+use crate::relay::process::{is_codex_tui, CodexRuntimeProof, ProcessTable};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Whether `pid` is a trusted Codex that runs queued messages for the
 /// threads it holds: the TUI, a Conductor or Paseo session's app-server, an
 /// Orca native Chat's app-server (macOS and Windows), or the Codex desktop
-/// app's own app-server, or an OpenIDEA task. The caller has already
-/// established the writer in the right home.
+/// app's own app-server. OpenIDEA needs a specific writer and profile,
+/// so a PID alone cannot qualify it.
 pub fn drains_queue(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
-    standard_host(table, uid, pid) || openidea::server(table, uid, pid).is_some()
+    is_terminal_codex(table, pid)
+        || is_conductor_codex(table, uid, pid)
+        || is_paseo_codex(table, uid, pid)
+        || (cfg!(target_os = "macos") && is_orca_codex(table, uid, pid))
+        || (cfg!(windows)
+            && windows_local_app_data()
+                .is_some_and(|local| is_windows_orca_codex(table, uid, pid, &local)))
+        || is_codex_app_codex(table, uid, pid)
 }
 
 /// A session can also be a caller or a legacy resume. Neither is a
@@ -23,19 +30,21 @@ pub(in crate::relay::codex) fn session_drains_queue(
     session: &CodexProcessSession,
     config: Option<&CodexConfig>,
 ) -> bool {
-    standard_host(table, uid, session.pid)
-        || openidea::writer(table, uid, session, config).is_some()
+    drains_queue(table, uid, session.pid) || openidea::writer(table, uid, session, config).is_some()
 }
 
-fn standard_host(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
-    is_terminal_codex(table, pid)
-        || is_conductor_codex(table, uid, pid)
-        || is_paseo_codex(table, uid, pid)
-        || (cfg!(target_os = "macos") && is_orca_codex(table, uid, pid))
-        || (cfg!(windows)
-            && windows_local_app_data()
-                .is_some_and(|local| is_windows_orca_codex(table, uid, pid, &local)))
-        || is_codex_app_codex(table, uid, pid)
+/// A runtime proof binds a rollout to its writer. An alternate home's
+/// OpenIDEA task must also be draining that home's SQLite queue.
+pub(crate) fn runtime_drains_queue(
+    table: &dyn ProcessTable,
+    uid: u32,
+    proof: &CodexRuntimeProof,
+    config: &CodexConfig,
+) -> bool {
+    let pid = proof.process_id();
+    drains_queue(table, uid, pid)
+        || openidea::server(table, uid, pid)
+            .is_some_and(|server| server.holds(table, config, proof.thread()))
 }
 
 /// `process_sessions` among this user's trusted Codex processes alone. A
@@ -217,7 +226,13 @@ pub fn is_codex_app_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool 
     let Some(executable) = table.executable(pid) else {
         return false;
     };
-    let bundle = outer_app_bundle(&executable);
+    // OpenIDEA can ship a trusted Codex inside its own bundle. Its task
+    // still needs the profile check and writer revalidation after probing.
+    let bundle = outer_app_bundle(&executable).filter(|_| {
+        !executable
+            .components()
+            .any(|part| part.as_os_str() == "OpenIDEA.app")
+    });
     let windows_package = windows_codex_app_package(&executable);
     if bundle.is_none() && windows_package.is_none() {
         return false;

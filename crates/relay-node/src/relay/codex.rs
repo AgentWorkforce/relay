@@ -394,7 +394,7 @@ fn session(thread: CodexThread, live: bool, host: Option<String>) -> DiscoveredS
 /// home's database cannot be read. Its threads are reached only through the
 /// queue, so a thread is live only while a trusted Codex of this user that
 /// runs queued messages holds its writer lock under this home's
-/// `thread-writer-locks/` (`processes::queue_drained_in_home`). The app's
+/// `thread-writer-locks/` (`processes::queue_drained_in_profile`). The app's
 /// window router, the shared app-server and the command watcher stay the
 /// default home's.
 pub fn try_discover_other_home(
@@ -403,7 +403,7 @@ pub fn try_discover_other_home(
     uid: u32,
 ) -> Option<Vec<DiscoveredSession>> {
     let threads = threads::read_recent(config, DISCOVERY_LIMIT)?;
-    let live = processes::queue_drained_in_home(table, uid, &config.home);
+    let live = processes::queue_drained_in_profile(table, uid, &config.home, &config.sqlite_home);
     Some(
         threads
             .into_iter()

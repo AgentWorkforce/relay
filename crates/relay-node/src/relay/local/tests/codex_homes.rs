@@ -1428,6 +1428,64 @@ fn a_codex_candidate_is_not_admitted_once_its_home_is_turned_off() {
 }
 
 #[test]
+fn openidea_checks_the_shared_sqlite_home_for_catalog_and_runtime_candidates() {
+    let world = world();
+    let (_, second, _) = homes(&world);
+    seed_catalog(&second, &[THREAD]);
+    let sessions = LocalSessions::new(with_choices(&world), world.table.clone());
+    world.table.insert(
+        500,
+        FakeProcess {
+            executable: Some(codex::processes::openidea_app()),
+            ..process(1, 5)
+        },
+    );
+    terminal_in(&world, 600, &second, THREAD);
+    let mut task = world.table.processes.lock().unwrap()[&600].clone();
+    task.parent = 500;
+    task.has_terminal = false;
+    task.arguments.push("app-server".into());
+    for runtime in [false, true] {
+        if runtime {
+            rusqlite::Connection::open(second.join("state_5.sqlite"))
+                .unwrap()
+                .execute_batch("alter table threads add column has_user_event integer default 1")
+                .unwrap();
+            let rollout = second.join(format!("rollout-test-{THREAD}.jsonl"));
+            let header = serde_json::json!({"type":"session_meta","payload":{"id":THREAD,"thread_source":"user"}});
+            std::fs::write(&rollout, format!("{header}\n")).unwrap();
+            task.open_files.push(rollout);
+        }
+        task.environment.clear();
+        world.table.insert(600, task.clone());
+        assert_eq!(listed(&sessions).get(THREAD), Some(&true));
+        let candidate = sessions
+            .automatic_candidates()
+            .into_iter()
+            .find(|c| c.session.target.id == THREAD)
+            .unwrap();
+        assert_eq!(candidate.runtime.is_some(), runtime);
+        assert!(sessions.automatic_candidate_current(&candidate));
+
+        task.environment.insert(
+            "CODEX_SQLITE_HOME".into(),
+            world._temp.path().display().to_string(),
+        );
+        world.table.insert(600, task.clone());
+        assert_eq!(
+            listed(&sessions).get(THREAD),
+            Some(&false),
+            "runtime={runtime}"
+        );
+        assert!(!sessions.automatic_candidate_current(&candidate));
+        assert!(!sessions
+            .automatic_candidates()
+            .iter()
+            .any(|c| c.session.target.id == THREAD));
+    }
+}
+
+#[test]
 fn a_second_home_candidate_is_not_admitted_once_its_terminal_exits() {
     let world = world();
     let (_, second, _) = homes(&world);

@@ -301,9 +301,12 @@ impl LocalSessions {
         for (mut session, proof) in self.codex_runtime_sessions_in(config) {
             // Another home has no hook yet: its runtime-only chats are
             // live only while their runtime drains the queue.
-            session.live =
-                codex::processes::drains_queue(&*self.table, self.config.uid, proof.process_id())
-                    && proof.current(&*self.table, self.config.uid, &config.home);
+            session.live = codex::processes::runtime_drains_queue(
+                &*self.table,
+                self.config.uid,
+                &proof,
+                config,
+            ) && proof.current(&*self.table, self.config.uid, &config.home);
             if let Some(row) = rows.iter_mut().find(|row| row.target == session.target) {
                 row.live |= session.live;
             } else {
@@ -336,10 +339,11 @@ impl LocalSessions {
             // that does not drain it (a T3 app-server, say) cannot be sent
             // to, so it is no candidate.
             HomeProof::Home(_, config)
-                if codex::processes::drains_queue(
+                if codex::processes::runtime_drains_queue(
                     &*self.table,
                     self.config.uid,
-                    proof.process_id(),
+                    proof,
+                    &config,
                 ) =>
             {
                 config
@@ -353,16 +357,19 @@ impl LocalSessions {
     /// now: proven in the default home while it is shared (whose liveness
     /// is checked as before), or in one other shared home while a trusted
     /// Codex of this user that drains the queue still holds its writer
-    /// lock there (`codex::processes::queue_drained_in_home`).
+    /// lock there (`codex::processes::queue_drained_in_profile`).
     pub(in crate::relay::local) fn codex_candidate_current(&self, thread: &str) -> bool {
         let homes = HomeSet::read(&self.config);
         match homes.prove(&self.codex_home_index, thread) {
             HomeProof::Default => homes.default_shared,
-            HomeProof::Home(_, config) => {
-                codex::processes::queue_drained_in_home(&*self.table, self.config.uid, &config.home)
-                    .iter()
-                    .any(|held| held.eq_ignore_ascii_case(thread))
-            }
+            HomeProof::Home(_, config) => codex::processes::queue_drained_in_profile(
+                &*self.table,
+                self.config.uid,
+                &config.home,
+                &config.sqlite_home,
+            )
+            .iter()
+            .any(|held| held.eq_ignore_ascii_case(thread)),
             HomeProof::Unavailable(_) | HomeProof::Refused(_) => false,
         }
     }

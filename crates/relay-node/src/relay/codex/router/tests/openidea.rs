@@ -138,10 +138,17 @@ fn a_writer_lost_during_the_probe_never_receives_the_message() {
             ..process(1, 5)
         },
     );
+    let binary = if cfg!(target_os = "macos") {
+        PathBuf::from("/Applications/OpenIDEA.app/Contents/Resources/codex")
+    } else {
+        codex()
+    };
+    table.trust(&binary);
     table.insert(
         600,
         FakeProcess {
             parent: 500,
+            executable: Some(binary),
             open_files: vec![writer(home.path(), THREAD)],
             ..codex_process(10, &["codex", "app-server"])
         },
