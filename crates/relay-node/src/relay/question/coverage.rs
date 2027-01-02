@@ -19,7 +19,7 @@ use QuestionCoverageState::{Covered, NotApplicable, NotCovered, Partial};
 const TERMINAL_EXTENSION: QuestionCoverageState = if cfg!(windows) { NotCovered } else { Covered };
 
 /// Every kind of session, in the order the table lists them.
-pub const KINDS: [SessionKind; 18] = [
+pub const KINDS: [SessionKind; 19] = [
     SessionKind::ClaudeTerminal,
     SessionKind::ClaudeCloud,
     SessionKind::Codex,
@@ -38,6 +38,7 @@ pub const KINDS: [SessionKind; 18] = [
     SessionKind::Hermes,
     SessionKind::Antigravity,
     SessionKind::Aside,
+    SessionKind::T3,
 ];
 
 /// One kind's row: its name as people know it, its state and why.
@@ -173,6 +174,12 @@ for the person, and OpenClaw sends no question Agent Relay can see.",
             "Agent Relay reaches Hermes through sessions of each sender's own, with no dialog \
 for the person, and Hermes's runs have no waiting-for-input state.",
         ),
+        SessionKind::T3 => row(
+            "T3 Code",
+            NotCovered,
+            "A T3 Code thread asks in T3 Code. Agent Relay does not answer T3 Code's pending \
+requests yet, and T3 Code's MCP server cannot approve permission requests.",
+        ),
     }
 }
 
@@ -256,6 +263,7 @@ mod tests {
             SessionKind::Hermes => 15,
             SessionKind::Antigravity => 16,
             SessionKind::Aside => 17,
+            SessionKind::T3 => 18,
         }
     }
 

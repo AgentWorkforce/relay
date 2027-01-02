@@ -39,6 +39,7 @@ pub(crate) mod reports;
 pub(crate) mod runtime;
 pub mod sessions;
 pub mod surface;
+pub mod t3;
 
 use crate::relay::claude::AgentEnvironment;
 use crate::relay::contract::transcript::{LocalTranscriptCursor, LocalTranscriptPage};
@@ -97,6 +98,7 @@ impl Registration {
 /// Spawn order is declaration order. The final column gives the directory,
 /// sessions.list and transport orders. Ordering never establishes authority.
 static BUILTINS: &[Registration] = &[
+    Registration::new(&t3::ui::SESSIONS, None, [0, 17, 15]),
     Registration::new(codex::SESSIONS, Some(codex::BUILTIN), [1, 1, 2])
         .surface(surface::Surfaces::Built(surface::codex::facet)),
     Registration::new(claude::SESSIONS, Some(claude::BUILTIN), [2, 2, 1])
@@ -237,6 +239,9 @@ pub struct HarnessContext {
     /// `systemd-run`, where a systemd user manager runs this user's
     /// services (`spawn::launch::systemd_run`).
     pub systemd_run: Option<PathBuf>,
+    /// The T3 Code access a build of the core installed (`t3::install`):
+    /// with it, and only with it, local discovery and delivery use T3 MCP.
+    pub t3_code: Option<Arc<dyn t3::T3CodeAccess>>,
     /// The core's Antigravity hook inbox, which a spawned `agy` claims each
     /// message from before writing it to its input (`agy`). `None` when
     /// this context was not given the inbox (`HarnessContext::system` gives
@@ -266,6 +271,7 @@ impl HarnessContext {
             uid: crate::relay::peer::current_uid(),
             environment: None,
             systemd_run: crate::relay::spawn::launch::systemd_run(&lookup, &|path| path.exists()),
+            t3_code: t3::installed(),
             antigravity: None,
             opencode_owner_socket: None,
             codex: None,

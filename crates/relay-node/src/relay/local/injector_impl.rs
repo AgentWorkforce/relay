@@ -253,6 +253,29 @@ impl Injector for LocalInjector {
         )
     }
 
+    fn inject_routed_checked(
+        &self,
+        registration: &crate::relay::store::Registration,
+        route: &crate::relay::inject::DeliveryRoute<'_>,
+        text: &str,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> InjectOutcome {
+        if let Some(t3) = self
+            .t3
+            .as_ref()
+            .filter(|_| registration.target.kind == SessionKind::T3)
+        {
+            let payload =
+                crate::relay::harness::messaging::MessagePayload::new(route.message_id, text)
+                    .with_route(registration.clone(), route);
+            return t3.deliver_ui_checked(&registration.target, &payload, admit);
+        }
+        if let Err(outcome) = admit.check() {
+            return outcome;
+        }
+        self.inject_routed(registration, route, text)
+    }
+
     fn inject_connect(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
         self.connect_inject(target, message_id, text)
     }

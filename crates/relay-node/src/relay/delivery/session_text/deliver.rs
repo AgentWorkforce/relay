@@ -53,19 +53,6 @@ fn execute_registered_delivery(
     if let Some(waiting) = core.hand_over_held(&held, &routed) {
         return waiting;
     }
-    // Only a verdict current at the hand-over reaches the session.
-    // A lapsed one goes no further, as a hold does: the retry formats
-    // the message again, with a fresh verdict or as a peer's, so the
-    // text handed over is always the one its receipt recorded. When
-    // the session already holds the message from an earlier pass,
-    // that refusal before sending keeps it the provider's: it stays
-    // handed over (and its reply allowed), and the retry observes it.
-    if source == InputSource::Peer && core.owner_delegate_lapsed(&routed.id, &text) {
-        return owner_delegate_lapsed_outcome(
-            core.peer_handoff_selected(&routed)
-                || injector.codex_recorded(&held.target, &MessageRef::of(&routed.message_id)),
-        );
-    }
     // A teammate's turn that lost its plugin between classification
     // and delivery goes the peer way, as its text already says.
     let native = matches!(
@@ -77,14 +64,33 @@ fn execute_registered_delivery(
     } else {
         DeliveryRoute::of(&routed).native(native)
     };
-    let outcome = if let Some(authority) = &authority {
-        let admit = CheckedAdmission(|| {
+    let admit = CheckedAdmission(|| {
+        if let Some(waiting) = core.hand_over_held(&held, &routed) {
+            return Err(waiting);
+        }
+        // MCP preflight can outlive a delegate verdict as well as a hold.
+        if source == InputSource::Peer && core.owner_delegate_lapsed(&routed.id, &text) {
+            return Err(owner_delegate_lapsed_outcome(
+                core.peer_handoff_selected(&routed)
+                    || injector.codex_recorded(&held.target, &MessageRef::of(&routed.message_id)),
+            ));
+        }
+        if let Some(authority) = &authority {
             authority
                 .check(&core, &held)
-                .map_err(|failure| failure.outcome())
-        });
+                .map_err(|failure| failure.outcome())?;
+        }
+        Ok(())
+    });
+    let outcome = if authority.is_some() || registered.target.kind == SessionKind::T3 {
         spawner.deliver_registered_checked(&*injector, &registered, &route, &text, &admit)
     } else {
+        // Existing peer spawn routes need no native-owner capability. T3
+        // carries the guard through its slow MCP preflight; owner routes
+        // retain the guarded native path they already required.
+        if let Err(outcome) = crate::relay::inject::NativeAdmission::check(&admit) {
+            return outcome;
+        }
         spawner.deliver_registered(&*injector, &registered, &route, &text)
     };
     core.record_devin_offer(&held, &routed, &text, &outcome);
@@ -285,6 +291,14 @@ impl Core {
         let text = match source {
             InputSource::Teammate => without_leader_line(&text),
             _ => text,
+        };
+        let text = if held.target.kind == SessionKind::T3 {
+            match self.t3_ui_delivery_text(&held, &routed, text).await {
+                Ok(text) => text,
+                Err(outcome) => return outcome,
+            }
+        } else {
+            text
         };
         tokio::task::spawn_blocking(move || {
             execute_registered_delivery(core, registered, held, routed, text, source, authority)

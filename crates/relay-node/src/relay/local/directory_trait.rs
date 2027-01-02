@@ -172,7 +172,7 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn filter_presentation(&self, sessions: Vec<DiscoveredSession>) -> Vec<DiscoveredSession> {
-        self.without_unshared_codex(self.without_fleet_owned(sessions))
+        self.without_unshared_codex(self.without_fleet_owned(self.without_t3_aliases(sessions)))
     }
 
     fn find_session(&self, target: &Target) -> Option<DiscoveredSession> {
@@ -182,9 +182,14 @@ impl SessionDirectory for LocalSessions {
         }
         // Explicit registration does not trust presentation's retained rows.
         self.refresh_fleet_ownership();
-        self.without_fleet_owned(self.provider_sessions(SessionPartition::for_target(target))?)
+        let row = self
+            .without_fleet_owned(self.provider_sessions(SessionPartition::for_target(target))?)
             .into_iter()
-            .find(|row| &row.target == target)
+            .find(|row| &row.target == target)?;
+        if target.kind == SessionKind::T3 {
+            return self.t3.as_ref()?.current_ui_session(&row);
+        }
+        Some(row)
     }
 
     fn navigation(&self, target: &Target) -> crate::relay::contract::agents::SessionNavigation {
@@ -203,8 +208,11 @@ impl SessionDirectory for LocalSessions {
 
     fn auto_activation_sessions(&self) -> Vec<DiscoveredSession> {
         let eligible = self.activation_check();
-        self.fresh_sessions()
-            .into_iter()
+        let mut rows = self.fresh_sessions();
+        if let Some(t3) = &self.t3 {
+            t3.resolve_ui_directories(&mut rows);
+        }
+        rows.into_iter()
             .filter(|session| eligible(session))
             .collect()
     }
@@ -251,7 +259,24 @@ impl SessionDirectory for LocalSessions {
             .unwrap_or_else(|e| e.into_inner()) = Some(source);
     }
 
+    fn registered_targets_from(&self, source: crate::relay::sessions::RegisteredTargets) {
+        *self
+            .registered_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(source);
+    }
+
     fn auto_activates(&self, session: &DiscoveredSession) -> bool {
+        if session.target.kind == SessionKind::T3 {
+            return self
+                .t3
+                .as_ref()
+                .and_then(|t3| t3.current_ui_session(session))
+                .is_some_and(|session| {
+                    (self.activation_check())(&session)
+                        && !self.without_fleet_owned(vec![session]).is_empty()
+                });
+        }
         // As candidate discovery does: a fleet's session is never activated
         // here, so it is never promised.
         (self.activation_check())(session)
@@ -279,6 +304,33 @@ impl SessionDirectory for LocalSessions {
         sessions: &[(Target, Option<String>)],
     ) -> HashMap<Target, crate::relay::activity::SessionActivity> {
         facets::activity(self, sessions)
+    }
+
+    fn registration_alias(&self, target: &Target) -> Result<Option<Target>, String> {
+        if self.t3.is_none()
+            || !matches!(target.kind, SessionKind::T3 | SessionKind::ClaudeTerminal)
+        {
+            return Ok(None);
+        }
+        let aliases = self.read_t3_claude_aliases(Some(target))?;
+        if target.kind == SessionKind::ClaudeTerminal {
+            let canonical = aliases.get(target).cloned();
+            if let Some(canonical) = &canonical {
+                if self.read_t3_claude_aliases(Some(canonical))?.len() > 1 {
+                    return Err("More than one Claude session claims this T3 thread; wait for its runtime transition to finish.".into());
+                }
+            }
+            return Ok(canonical);
+        }
+        if aliases.len() > 1 {
+            return Err("More than one Claude session claims this T3 thread; wait for its runtime transition to finish.".into());
+        }
+        let registered = self.registered_targets();
+        Ok(aliases
+            .keys()
+            .find(|target| registered.contains(*target))
+            .or_else(|| aliases.keys().next())
+            .cloned())
     }
 
     fn archived(&self, targets: &[Target]) -> HashSet<Target> {

@@ -4244,10 +4244,12 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
     /// (`relay::aside`). It joins only when the person turns it on: a
     /// message there acts with the chat's signed-in browser.
     case aside
+    /// An existing UI-created thread in a paired T3 Code environment.
+    case t3
     /// A value this build does not know, as the core sent it.
     case unknown(String)
 
-    public static let allCases: [SessionKind] = [.external, .droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity, .aside]
+    public static let allCases: [SessionKind] = [.external, .droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity, .aside, .t3]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -4270,6 +4272,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case "hermes": self = .hermes
         case "antigravity": self = .antigravity
         case "aside": self = .aside
+        case "t3": self = .t3
         default: self = .unknown(rawValue)
         }
     }
@@ -4295,6 +4298,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case .hermes: return "hermes"
         case .antigravity: return "antigravity"
         case .aside: return "aside"
+        case .t3: return "t3"
         case .unknown(let value): return value
         }
     }

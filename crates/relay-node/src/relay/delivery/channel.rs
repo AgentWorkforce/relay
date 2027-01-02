@@ -111,7 +111,10 @@ impl Core {
         for delivery in deliveries.iter().filter(|d| d.is_pending()) {
             // Sent under either of the session's names: acknowledged, not injected.
             let own = self.sent_by_itself(delivery, registration);
-            let post = !own
+            // T3 checks each sender and final admission independently. Keep its
+            // channel posts on that same checked path, without batch pins.
+            let post = registration.target.kind != crate::relay::store::SessionKind::T3
+                && !own
                 && batched(delivery, webhook, integration)
                 && !self.native_input_selected(registration, delivery);
             match delivery.channel_id.as_deref().filter(|_| post) {

@@ -7,6 +7,7 @@ use crate::relay::local::codex_homes::RuntimeCheck;
 /// A caller's title when its session's own state names none.
 fn fallback_title(kind: SessionKind) -> &'static str {
     match kind {
+        SessionKind::T3 => "T3 Code thread",
         SessionKind::External => "External session",
         SessionKind::Droid => "Factory Droid session",
         SessionKind::Codex => "Codex session",
@@ -65,7 +66,8 @@ impl LocalSessions {
             | SessionKind::ClaudeCloud
             | SessionKind::OpenCode
             | SessionKind::OpenClaw
-            | SessionKind::Hermes => None,
+            | SessionKind::Hermes
+            | SessionKind::T3 => None,
         };
         found
             .map(|s| DiscoveredSession { live: true, ..s })
@@ -329,6 +331,7 @@ impl LocalSessions {
             // with that chat's signed-in browser, so only the person
             // puts one on the relay (`relay::aside`).
             | SessionKind::Aside => false,
+            SessionKind::T3 => true,
         }
     }
 
