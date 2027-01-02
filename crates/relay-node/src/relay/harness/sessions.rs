@@ -226,6 +226,7 @@ mod tests {
         assert_eq!(
             partitions,
             [
+                T3,
                 Codex,
                 Claude,
                 Grok,
@@ -260,6 +261,7 @@ mod tests {
                 Droid,
                 Antigravity,
                 Aside,
+                T3,
             ]
         );
     }

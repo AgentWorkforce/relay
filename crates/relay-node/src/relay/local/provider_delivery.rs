@@ -167,7 +167,7 @@ impl LocalInjector {
             }
             // OpenClaw's tools never run under this core's socket: its
             // answer is read back from the Gateway (`final_answer`).
-            SessionKind::OpenClaw | SessionKind::Hermes => false,
+            SessionKind::OpenClaw | SessionKind::Hermes | SessionKind::T3 => false,
         }
     }
 

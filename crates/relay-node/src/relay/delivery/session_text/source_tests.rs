@@ -377,6 +377,37 @@ async fn person_started_antigravity_takes_the_owner_dm_on_its_hook_inbox() {
 }
 
 #[tokio::test]
+async fn paired_t3_takes_the_verified_owner_dm_on_its_peer_inbox() {
+    let mut f = fixture(SessionKind::T3, true).await;
+    f.registration.spawn = None;
+    f.registration.target.id = "env-1/owner-chat".into();
+
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.owner, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert!(!f.core.native_input_selected(&f.registration, &f.owner));
+    assert_eq!(
+        f.core
+            .deliver_session_text(&f.registration, &f.owner, text, source)
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(f.routes.peer.lock().unwrap().len(), 1);
+    assert!(f.routes.owner.lock().unwrap().is_empty());
+
+    // An older native choice never falls back to the inbox.
+    let pinned = again(&f.owner, "previous-native");
+    assert!(f.core.pin_native_input(&f.registration, &pinned));
+    let (_, _, source) = f
+        .core
+        .session_text(&f.registration, (&pinned, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+}
+
+#[tokio::test]
 async fn accepted_codex_inbox_handoff_stays_peer_on_retry() {
     let mut f = fixture(SessionKind::Codex, true).await;
     f.sessions.codex_app_host.store(true, Ordering::SeqCst);

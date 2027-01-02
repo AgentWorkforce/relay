@@ -105,6 +105,24 @@ pub(crate) fn attach_plugins(core: &Arc<Core>) {
             })
         })
     }));
+    let reader = Arc::downgrade(core);
+    core.plugins
+        .sessions
+        .registered_targets_from(Arc::new(move || {
+            reader
+                .upgrade()
+                .map(|core| {
+                    core.store.read(|store| {
+                        store
+                            .registrations
+                            .iter()
+                            .filter(|registration| registration.archived_at.is_none())
+                            .map(|registration| registration.target.clone())
+                            .collect()
+                    })
+                })
+                .unwrap_or_default()
+        }));
     core.sync_organization_hold();
     core.refresh_mobile_claude_plugin();
     if let Some(account) = &core.plugins.account {

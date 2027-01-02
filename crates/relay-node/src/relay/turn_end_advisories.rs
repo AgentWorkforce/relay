@@ -149,12 +149,15 @@ pub fn reach(kind: SessionKind) -> Reach {
         SessionKind::Droid => Unavailable(
             "Factory Droid sessions are Relay-owned JSON-RPC sessions with no turn-end hook",
         ),
+        SessionKind::T3 => Unavailable(
+            "T3 Code threads are reached through T3 Code's server, with no turn-end hook",
+        ),
     }
 }
 
 /// Every session kind, for [`reach_report`]. [`reach`] matches each one by
 /// name, so a new kind cannot be added without deciding its reach.
-pub const KINDS: [SessionKind; 19] = [
+pub const KINDS: [SessionKind; 20] = [
     SessionKind::ClaudeTerminal,
     SessionKind::ClaudeCloud,
     SessionKind::Codex,
@@ -173,6 +176,7 @@ pub const KINDS: [SessionKind; 19] = [
     SessionKind::Droid,
     SessionKind::Antigravity,
     SessionKind::Aside,
+    SessionKind::T3,
     SessionKind::External,
 ];
 

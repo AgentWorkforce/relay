@@ -113,8 +113,11 @@ impl LocalSessions {
     ) -> Vec<crate::relay::sessions::AutomaticCandidate> {
         use crate::relay::sessions::AutomaticCandidate;
         let admitted = self.admission_check();
-        let mut found: HashMap<Target, AutomaticCandidate> = self
-            .fresh_sessions()
+        let mut rows = self.fresh_sessions();
+        if let Some(t3) = &self.t3 {
+            t3.resolve_ui_directories(&mut rows);
+        }
+        let mut found: HashMap<Target, AutomaticCandidate> = rows
             .into_iter()
             .filter_map(|session| {
                 let source_admitted = admitted(&session)?;
@@ -149,6 +152,16 @@ impl LocalSessions {
         let admission = self.config.sources.remote.admission(&candidate.session);
         if admission == Some(false) || (candidate.source_admitted && admission != Some(true)) {
             return false;
+        }
+        if candidate.session.target.kind == SessionKind::T3 {
+            return self
+                .t3
+                .as_ref()
+                .and_then(|t3| t3.current_ui_session(&candidate.session))
+                .is_some_and(|session| {
+                    session.directory == candidate.session.directory
+                        && self.runtime_admitted(&session)
+                });
         }
         let Some(proof) = candidate.runtime.as_ref() else {
             // A Codex row's home may have been turned off since it was
@@ -245,6 +258,11 @@ impl LocalSessions {
         let opencode = of_kind(&[SessionKind::OpenCode, SessionKind::OpenCodeOpen]);
         let opencode = crate::relay::opencode::archived_ids(&self.config.opencode, opencode);
         let aside = self.aside_archived(targets);
+        let t3 = self
+            .t3
+            .as_ref()
+            .map(|t3| t3.archived_ui_targets(targets))
+            .unwrap_or_default();
         // A Claude app session's archive is learned from the send it
         // refuses; the other kinds have no archive.
         targets
@@ -253,6 +271,7 @@ impl LocalSessions {
                 SessionKind::Codex => codex.contains(&target.id),
                 SessionKind::OpenCode | SessionKind::OpenCodeOpen => opencode.contains(&target.id),
                 SessionKind::Aside => aside.contains(target.id.as_str()),
+                SessionKind::T3 => t3.contains(target),
                 _ => false,
             })
             .cloned()

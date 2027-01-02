@@ -23,6 +23,24 @@ fn check_open_session_live(session: &DiscoveredSession) -> Result<(), RpcError> 
     Ok(())
 }
 
+async fn lock_registration_routes<'a>(
+    target: &Target,
+    lock: &'a tokio::sync::Mutex<()>,
+    other: Option<(&Target, &'a tokio::sync::Mutex<()>)>,
+) -> (
+    tokio::sync::MutexGuard<'a, ()>,
+    Option<tokio::sync::MutexGuard<'a, ()>>,
+) {
+    match other {
+        Some((other, other_lock)) if other < target => {
+            let other = other_lock.lock().await;
+            (lock.lock().await, Some(other))
+        }
+        Some((_, other_lock)) => (lock.lock().await, Some(other_lock.lock().await)),
+        None => (lock.lock().await, None),
+    }
+}
+
 struct RegistrationAttempt<'a> {
     session: &'a DiscoveredSession,
     raw_name: Option<&'a str>,
@@ -254,6 +272,45 @@ impl Core {
         }
     }
 
+    async fn session_registration_alias(&self, target: &Target) -> Result<Option<Target>, String> {
+        if self.spawning_targets().contains(target) {
+            return Ok(None);
+        }
+        if matches!(target.kind, SessionKind::T3 | SessionKind::ClaudeTerminal) {
+            let directory = self.plugins.sessions.clone();
+            let wanted = target.clone();
+            tokio::task::spawn_blocking(move || directory.registration_alias(&wanted))
+                .await
+                .unwrap_or_else(|_| {
+                    Err("Could not check the session's other registration routes.".into())
+                })
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn recheck_session_alias(
+        &self,
+        target: &Target,
+        alias: &Result<Option<Target>, String>,
+    ) -> Result<(), RpcError> {
+        let expected = alias
+            .as_ref()
+            .map_err(|reason| RpcError::new(ErrorKind::Busy, reason))?;
+        let current = self
+            .session_registration_alias(target)
+            .await
+            .map_err(|reason| RpcError::new(ErrorKind::Busy, reason))?;
+        if &current == expected {
+            Ok(())
+        } else {
+            Err(RpcError::new(
+                ErrorKind::Busy,
+                "The session's registration route changed; try again.",
+            ))
+        }
+    }
+
     pub(super) async fn register_session_authorized(
         &self,
         session: &DiscoveredSession,
@@ -264,8 +321,19 @@ impl Core {
         candidate: Option<&AutomaticCandidate>,
     ) -> Result<Registered, RpcError> {
         let target = &session.target;
+        let alias = self.session_registration_alias(target).await;
+        let other_target = alias
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .filter(|other| *other != target);
+        // An already-open T3 chat can also have a Claude target. Take
+        // both target locks in a stable order so neither route can claim
+        // an address while the other is registering the same chat.
         let lock = self.target_locks.get(&target.key());
-        let _changing = lock.lock().await;
+        let other_lock = other_target.map(|target| self.target_locks.get(&target.key()));
+        let (_changing, mut alias_changing) =
+            lock_registration_routes(target, &lock, other_target.zip(other_lock.as_deref())).await;
         // An existing managed registration is answered only after the live
         // authority check; a new one is checked once its binding exists.
         if let Some(existing) = self.store.read(|s| s.registration_for(target).cloned()) {
@@ -273,13 +341,34 @@ impl Core {
                 self.verify_managed_registration_authority(target).await?;
             }
             self.recover_desktop_owner_soon(&existing);
+            drop(alias_changing);
             return self.answer_registered(existing, raw_name, _changing).await;
+        }
+        // A runtime replacement may change the alias while these locks
+        // are being acquired. Retry under the new pair instead of using
+        // stale evidence or acquiring a third lock out of order.
+        self.recheck_session_alias(target, &alias).await?;
+        let existing_alias = other_target.and_then(|other| {
+            self.store.read(|store| {
+                store
+                    .registration_for(other)
+                    .filter(|row| row.archived_at.is_none())
+                    .cloned()
+            })
+        });
+        if let Some((existing, changing)) = existing_alias
+            .and_then(|existing| alias_changing.take().map(|changing| (existing, changing)))
+        {
+            self.recover_desktop_owner_soon(&existing);
+            drop(_changing);
+            return self.answer_registered(existing, raw_name, changing).await;
         }
         // A session a spawn here has started is that spawn's agent: its own
         // connection (its SessionStart hook, an activation pass, its own
         // registration request) binds to the spawn's registration once the
         // spawn saves it, and never gets a second identity.
         if self.spawning_targets().contains(target) {
+            drop(alias_changing);
             return match self.saved_spawn_registration(target).await {
                 Some(existing) => self.answer_registered(existing, raw_name, _changing).await,
                 None => Err(spawned_session()),

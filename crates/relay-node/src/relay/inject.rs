@@ -318,6 +318,21 @@ pub trait Injector: Send + Sync + 'static {
         self.inject_registered(registration, route.delivery_id, route.message_id, text)
     }
 
+    /// Recheck admission at submission; transports with a slow preflight
+    /// override this to check after that preflight and before their write.
+    fn inject_routed_checked(
+        &self,
+        registration: &Registration,
+        route: &DeliveryRoute<'_>,
+        text: &str,
+        admit: &(dyn NativeAdmission + Send + Sync),
+    ) -> InjectOutcome {
+        if let Err(outcome) = admit.check() {
+            return outcome;
+        }
+        self.inject_routed(registration, route, text)
+    }
+
     /// The messages (by id) the queue of agent `source`, one of the agent
     /// ids whose queues feed `target` (`queues`), still holds for it, as the
     /// delivery runtime just read them; `None` when the read did not return
@@ -365,6 +380,8 @@ pub trait Injector: Send + Sync + 'static {
                     InjectOutcome::Waiting(
                         "Waiting for the original native owner input route.".into(),
                     )
+                } else if let Some(admit) = admit {
+                    self.inject_routed_checked(registration, route, text, admit)
                 } else {
                     self.inject_routed(registration, route, text)
                 }

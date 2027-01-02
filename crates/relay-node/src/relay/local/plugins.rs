@@ -257,6 +257,7 @@ fn assemble_plugins(
             table.clone(),
         )
     };
+    let t3 = crate::relay::harness::t3::T3Adapter::for_context(&harnesses);
     let spawner = Arc::new(crate::relay::spawn::launch::RegistrySpawner(
         crate::relay::harness::Registry::builtin(&harnesses),
     ));
@@ -309,14 +310,16 @@ fn assemble_plugins(
             .with_codex_home_index(codex_home_index.clone())
             .with_codex_home_hooks(home_hooks.clone())
             .with_managed(managed.clone())
-            .with_agent_environment(agent_environment),
+            .with_agent_environment(agent_environment)
+            .with_t3(t3.clone()),
         ),
         sessions: Arc::new(
             LocalSessions::new(local, table)
                 .with_codex_home_index(codex_home_index)
                 .with_scans(scans.clone())
                 .with_codex_hook(stop_hook_inbox.clone())
-                .with_managed(managed),
+                .with_managed(managed)
+                .with_t3(t3),
         ),
         settings: extensions,
         trusted: Some(trusted),

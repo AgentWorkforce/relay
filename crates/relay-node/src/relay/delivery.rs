@@ -356,6 +356,7 @@ pub struct DeliveryState {
     /// Deliveries tried and not yet settled, by delivery id. Dropped once
     /// a delivery settles, leaves its queue, or its agent is removed.
     retries: HashMap<String, Retry>,
+    t3_peer_turns: session_text::T3PeerTurns,
     /// Deliveries a session's own queue acknowledged that have not settled,
     /// by delivery id (`DeliveryState::acknowledge`). Dropped once the
     /// delivery settles, or after `ACKNOWLEDGED_FOR`.
@@ -871,6 +872,14 @@ impl Core {
     ) {
         self.handle(delivery, registration, true).await;
         self.retry_native_settlements().await;
+    }
+
+    pub(crate) async fn handle_pending_fixture(
+        self: &Arc<Self>,
+        deliveries: &[Delivery],
+        registration: &Registration,
+    ) {
+        self.handle_pending(deliveries, registration, true).await;
     }
 
     pub(crate) async fn drain_native_fixture(self: &Arc<Self>, registration: &Registration) {

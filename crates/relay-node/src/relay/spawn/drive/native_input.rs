@@ -85,8 +85,13 @@ impl Core {
         // An Antigravity conversation the person opened themselves (not one
         // Relay spawned through `agy`) never has an owner route: Antigravity
         // owns its input, and Relay reaches it only through its lifecycle
-        // hooks' inbox. Refusing would lose the owner's message for good.
-        if registration.target.kind == SessionKind::Antigravity && registration.spawn.is_none() {
+        // hooks' inbox. Paired T3 UI threads likewise own their input; MCP
+        // queues peer-framed messages without native owner authority. Refusing would lose the owner's message for good.
+        if matches!(
+            registration.target.kind,
+            SessionKind::Antigravity | SessionKind::T3
+        ) && registration.spawn.is_none()
+        {
             return true;
         }
         if registration.target.kind == SessionKind::Codex && registration.spawn.is_none() {

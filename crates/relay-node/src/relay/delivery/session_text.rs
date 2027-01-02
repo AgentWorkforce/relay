@@ -13,13 +13,106 @@ use super::{DeliveryOutcome, DeliveryState};
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::daemon::Core;
 use crate::relay::spawn::drive::OwnerReply;
-use crate::relay::store::Registration;
+use crate::relay::store::{Registration, SessionKind};
 use crate::relay::workspace::Secret;
 #[cfg(test)]
 use format::requester_native_input;
+use std::collections::VecDeque;
 use std::sync::{Arc, MutexGuard, PoisonError};
-#[cfg(test)]
 use std::time::{Duration, Instant};
+
+const T3_PAIR_WINDOW: Duration = Duration::from_secs(10 * 60);
+const T3_PAIR_TURNS: usize = 20;
+const T3_RECENT_TURNS: usize = 4096;
+
+struct T3PeerTurn {
+    pair: (String, String),
+    message_id: String,
+    at: Instant,
+}
+
+/// Bound agent-peer wakes into T3 at the receiving core, including peers
+/// that omit or change their location hints. Human input bypasses it.
+#[derive(Default)]
+pub(super) struct T3PeerTurns(VecDeque<T3PeerTurn>);
+
+impl T3PeerTurns {
+    fn allow(&mut self, a: &str, b: &str, message_id: &str, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|turn| now.duration_since(turn.at) >= T3_PAIR_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        let mut recent = 0;
+        for turn in self
+            .0
+            .iter()
+            .filter(|turn| (turn.pair.0.as_str(), turn.pair.1.as_str()) == pair)
+        {
+            if turn.message_id == message_id {
+                return true;
+            }
+            recent += 1;
+        }
+        if recent >= T3_PAIR_TURNS || self.0.len() >= T3_RECENT_TURNS {
+            return false;
+        }
+        self.0.push_back(T3PeerTurn {
+            pair: (pair.0.into(), pair.1.into()),
+            message_id: message_id.into(),
+            at: now,
+        });
+        true
+    }
+}
+
+struct T3Sender {
+    reported_location: Option<String>,
+    counts_as_peer: bool,
+}
+
+fn t3_sender_target<'a>(agent: &'a serde_json::Value, sender_id: &str) -> Option<&'a str> {
+    let metadata = &agent["metadata"];
+    if agent["id"].as_str() != Some(sender_id)
+        || metadata["source"].as_str() != Some("relay-desktop")
+        || metadata["session_kind"].as_str() != Some(SessionKind::T3.as_str())
+    {
+        return None;
+    }
+    metadata["session_id"]
+        .as_str()
+        .filter(|id| crate::relay::harness::t3::is_target_id(id))
+}
+
+fn t3_self_delivery() -> crate::relay::inject::InjectOutcome {
+    crate::relay::inject::InjectOutcome::Refused(
+        "A Relay message cannot be handed back to its originating T3 Code thread.".into(),
+    )
+}
+
+fn t3_message_text(
+    sender: Option<&str>,
+    delivery: &Delivery,
+    text: String,
+) -> Result<String, crate::relay::inject::InjectOutcome> {
+    let mut metadata = serde_json::json!({
+        "creationSource": "mcp",
+        "relayMessageId": delivery.message_id,
+    });
+    if let Some((environment, thread)) = sender.and_then(crate::relay::harness::t3::split_target) {
+        metadata["senderReportedT3"] = serde_json::json!({
+            "threadId": thread, "environmentId": environment, "provenance": "unverified"
+        });
+    }
+    metadata["relaySenderId"] = serde_json::json!(delivery.sender_id);
+    if let Some(address) = &delivery.sender_address {
+        metadata["senderAddress"] = serde_json::json!(address);
+    }
+    Ok(format!("{text}\n\n[Agent Relay delivery {metadata}]"))
+}
 
 /// What became of a delivery that may be a Relay Connect seat notice
 /// (`Core::took_connect_notice`).
@@ -69,6 +162,114 @@ impl InputSource {
 }
 
 impl Core {
+    /// Bind roster hints to the immutable Relay sender. Agent-supplied T3
+    /// location metadata is descriptive, never verified T3 provenance.
+    async fn t3_sender(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Result<T3Sender, ()> {
+        let name = delivery.sender.as_deref().ok_or(())?;
+        let sender_id = delivery.sender_id.as_deref().ok_or(())?;
+        let agent = if registration.gate.is_some() {
+            let token = self
+                .store
+                .read(|store| store.token(&registration.name))
+                .ok_or(())?;
+            let http =
+                crate::relay::sdk_gaps::http(&registration.base_url, &token).map_err(|_| ())?;
+            crate::relay::sdk_gaps::list_agents(&http, "all")
+                .await
+                .map_err(|_| ())?
+                .into_iter()
+                .find(|agent| agent["id"].as_str() == Some(sender_id))
+                .ok_or(())?
+        } else {
+            let key = self.key_for(registration).ok_or(())?;
+            let workspace = crate::relay::workspace::workspace_route(
+                &registration.base_url,
+                &key,
+                registration.control_url.as_deref(),
+            );
+            let http = crate::relay::sdk_gaps::route_http(&workspace).map_err(|_| ())?;
+            crate::relay::sdk_gaps::get_agent(&http, name)
+                .await
+                .map_err(|_| ())?
+                .ok_or(())?
+        };
+        if agent["id"].as_str() != Some(sender_id) {
+            return Err(());
+        }
+        Ok(T3Sender {
+            reported_location: t3_sender_target(&agent, sender_id).map(str::to_owned),
+            counts_as_peer: agent["type"].as_str() != Some("human"),
+        })
+    }
+
+    async fn t3_ui_delivery_text(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        text: String,
+    ) -> Result<String, crate::relay::inject::InjectOutcome> {
+        if delivery.sender_id.as_deref() == Some(&registration.agent_id) {
+            return Err(t3_self_delivery());
+        }
+        let sender = if matches!(
+            delivery.reason.as_deref(),
+            Some("dm" | "mention" | "thread-reply" | "message")
+        ) {
+            if delivery.sender_id.is_none() {
+                return Err(crate::relay::inject::InjectOutcome::Refused(
+                    "The Relay delivery has no immutable sender identity.".into(),
+                ));
+            }
+            Some(
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.t3_sender(registration, delivery),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                // The authenticated queue still proves the Relay sender ID.
+                // Without a roster result, omit location hints and apply the
+                // agent-peer cap conservatively; never bypass it or block the
+                // ordered inbox merely to read optional location metadata.
+                .unwrap_or(T3Sender {
+                    reported_location: None,
+                    counts_as_peer: true,
+                }),
+            )
+        } else {
+            None
+        };
+        let location = sender
+            .as_ref()
+            .and_then(|sender| sender.reported_location.as_deref());
+        let text = t3_message_text(location, delivery, text)?;
+        if let Some(sender_id) = delivery
+            .sender_id
+            .as_deref()
+            .filter(|_| sender.as_ref().is_some_and(|sender| sender.counts_as_peer))
+        {
+            // Count by immutable Relay identity. Changing a claimed T3 thread
+            // cannot reset a peer's budget or impersonate another peer's budget.
+            if !self.receipt_state().t3_peer_turns.allow(
+                &registration.target.id,
+                sender_id,
+                &delivery.message_id,
+                Instant::now(),
+            ) {
+                return Err(crate::relay::inject::InjectOutcome::Refused(
+                    "This Relay peer has sent too many messages to the T3 Code thread recently."
+                        .into(),
+                ));
+            }
+        }
+        Ok(text)
+    }
+
     /// The hand-over gate: `Waiting` when an organization hold that began
     /// after this delivery was admitted now holds it, so it stays queued and
     /// the next pass holds it for the person's approval like any held
@@ -281,6 +482,19 @@ mod tests {
     use crate::relay::inject::InjectOutcome;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn t3_peer_turns_count_both_directions_once_and_expire() {
+        let mut turns = T3PeerTurns::default();
+        let now = Instant::now();
+        for index in 0..T3_PAIR_TURNS {
+            assert!(turns.allow("env-a/thread", "env-b/thread", &index.to_string(), now));
+        }
+        assert!(turns.allow("env-b/thread", "env-a/thread", "0", now));
+        assert!(!turns.allow("env-b/thread", "env-a/thread", "new", now));
+        assert!(turns.allow("env-a/thread", "env-c/thread", "new", now));
+        assert!(turns.allow("env-b/thread", "env-a/thread", "new", now + T3_PAIR_WINDOW));
+    }
 
     // #2290 review: a delivery the session's own queue settled is read again
     // at once and is the session's: never held behind an earlier message,

@@ -52,7 +52,8 @@ fn supported(kind: SessionKind) -> bool {
         | SessionKind::CursorCli
         | SessionKind::Copilot
         | SessionKind::Antigravity
-        | SessionKind::Aside => true,
+        | SessionKind::Aside
+        | SessionKind::T3 => true,
     }
 }
 

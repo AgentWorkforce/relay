@@ -102,6 +102,9 @@ pub enum SessionKind {
     /// message there acts with the chat's signed-in browser.
     #[serde(rename = "aside")]
     Aside,
+    /// An existing UI-created thread in a paired T3 Code environment.
+    #[serde(rename = "t3")]
+    T3,
 }
 
 impl SessionKind {
@@ -126,6 +129,7 @@ impl SessionKind {
         SessionKind::Hermes,
         SessionKind::Antigravity,
         SessionKind::Aside,
+        SessionKind::T3,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -149,6 +153,7 @@ impl SessionKind {
             SessionKind::Omp => "omp",
             SessionKind::Antigravity => "antigravity",
             SessionKind::Aside => "aside",
+            SessionKind::T3 => "t3",
         }
     }
 
@@ -190,6 +195,7 @@ impl Target {
             }
             SessionKind::CursorCli => crate::relay::cursor_cli::is_session_id(&self.id),
             SessionKind::Aside => crate::relay::aside::is_session_id(&self.id),
+            SessionKind::T3 => crate::relay::harness::t3::is_target_id(&self.id),
             SessionKind::OpenClaw => crate::relay::openclaw::is_agent_id(&self.id),
             SessionKind::Hermes => crate::relay::hermes::is_profile(&self.id),
         }
@@ -204,7 +210,11 @@ impl Target {
     pub fn upload_key(&self) -> Option<String> {
         match self.kind {
             SessionKind::ClaudeCloud | SessionKind::OpenClaw | SessionKind::Hermes => None,
-            SessionKind::External | SessionKind::Pi | SessionKind::Omp | SessionKind::Aside => None,
+            SessionKind::External
+            | SessionKind::Pi
+            | SessionKind::Omp
+            | SessionKind::Aside
+            | SessionKind::T3 => None,
             kind => Some(format!("{}:{}", kind.source(), self.id)),
         }
     }
@@ -238,13 +248,14 @@ mod all_tests {
                 | SessionKind::OpenClaw
                 | SessionKind::Hermes
                 | SessionKind::Antigravity
-                | SessionKind::Aside => SessionKind::ALL.contains(&kind),
+                | SessionKind::Aside
+                | SessionKind::T3 => SessionKind::ALL.contains(&kind),
             }
         }
         let names: std::collections::HashSet<_> =
             SessionKind::ALL.iter().map(|k| k.as_str()).collect();
         assert_eq!(names.len(), SessionKind::ALL.len());
-        assert_eq!(SessionKind::ALL.len(), 19);
+        assert_eq!(SessionKind::ALL.len(), 20);
         assert!(SessionKind::ALL.iter().all(|k| listed(*k)));
     }
 }
