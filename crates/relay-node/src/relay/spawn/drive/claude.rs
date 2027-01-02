@@ -192,7 +192,7 @@ impl Core {
         };
         let requester = notice
             .approvable
-            .then(|| self.approving_requester(registration))
+            .then(|| self.requester_to_notify(registration))
             .flatten();
         let text = self.approval_plan(
             registration,

@@ -99,7 +99,7 @@ impl Core {
         };
         let requester = notice
             .approvable
-            .then(|| self.approving_requester(registration))
+            .then(|| self.requester_to_notify(registration))
             .flatten();
         let text = self.approval_plan(
             registration,
@@ -194,6 +194,11 @@ impl Core {
     /// - a request that is not approvable (a choice, form, input or local
     ///   verification), which the spawning agent may never answer.
     ///
+    /// While the organization holds messages from senders who are not its
+    /// admins and does not count the spawning agent's name among them, the
+    /// spawning agent may not answer either (`requester_to_notify`, read
+    /// again here just before the send), so the owner is sent it.
+    ///
     /// A failed lookup or send leaves it pending for a retry and eventual
     /// expiry.
     pub(crate) async fn send_approval(
@@ -216,7 +221,12 @@ impl Core {
                     .holds_name(registration, &requester.name, &requester.agent_id)
                     .await
                 {
-                    Some(true) => Some((requester.name, requester.agent_id)),
+                    Some(true) if self.organization_names_admin(&requester.name) => {
+                        Some((requester.name, requester.agent_id))
+                    }
+                    // An organization hold begun since keeps the spawning
+                    // agent from answering: no one else could.
+                    Some(true) => self.verified_owner(registration).await,
                     // Not asked yet: send it again later.
                     None => return false,
                     // The spawning agent is gone: no one else could answer.

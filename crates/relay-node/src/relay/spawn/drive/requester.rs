@@ -223,7 +223,11 @@ impl Core {
     /// session's requests: the machine owner's native-input and requester-
     /// approval settings permit it, the explicit profile does not restrict
     /// it to the owner, the session is not taken over, and its requester's
-    /// immutable id is known. Teammates and other agents never may.
+    /// immutable id is known. Teammates and other agents never may. While
+    /// the organization holds messages, its answer is taken only when the
+    /// delivery policy would deliver that reply (`approver`), and it is
+    /// named in and sent approval DMs only when the organization counts its
+    /// name among its admins (`requester_to_notify`).
     pub(crate) fn approving_requester(
         &self,
         registration: &Registration,
@@ -240,6 +244,26 @@ impl Core {
             return None;
         }
         permission_requester(registration).cloned()
+    }
+
+    /// The spawning agent an approval DM about a request of `registration`
+    /// names and is sent to: [`Self::approving_requester`], and, while the
+    /// organization holds messages from senders who are not its admins,
+    /// only when the organization counts its name among them (as
+    /// `leader_try` treats a leader). Read again at each try: the text is
+    /// fixed by the first (`approval_plan`), the copy follows the hold.
+    pub(crate) fn requester_to_notify(
+        &self,
+        registration: &Registration,
+    ) -> Option<SpawnRequester> {
+        self.approving_requester(registration)
+            .filter(|requester| self.organization_names_admin(&requester.name))
+    }
+
+    /// Whether the organization's hold, while there is one, counts `name`
+    /// among its admins. Without a hold, always.
+    pub(super) fn organization_names_admin(&self, name: &str) -> bool {
+        self.claude_delivery.organization_admin_name(name) != Some(false)
     }
 
     /// Whether an agent that spawned a session here may answer its

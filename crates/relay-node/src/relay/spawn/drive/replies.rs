@@ -52,11 +52,14 @@ impl Core {
     /// Who may answer `reference` with `delivery`: the verified owner's
     /// direct message; a workspace leader's, when leaders may answer and the
     /// reference is an open request that may be approved
-    /// (`approving_leader`); or the spawning agent's when it may answer and
-    /// the reference is an open request that may be approved. A leader's or
-    /// requester's reply to anything else (an answered, expired or ended
-    /// request, or one a leader may not answer) is an ordinary message, so a
-    /// session that ended still says so.
+    /// (`approving_leader`); or the spawning agent's when it may answer
+    /// (`approving_requester`), the reference is an open request that may be
+    /// approved, and the organization's hold, while there is one, would
+    /// deliver the message (`organization_admits`, checked before and after
+    /// the request is read). A leader's or requester's reply to anything
+    /// else (an answered, expired or ended request, one a leader may not
+    /// answer, or one the hold keeps) is an ordinary message, so a session
+    /// that ended still says so and the hold keeps it for the person.
     async fn approver(
         &self,
         registration: &Registration,
@@ -79,8 +82,15 @@ impl Core {
             return Some(Approver::Delegate(delegate));
         }
         let requester = self.approving_requester(registration)?;
+        if !direct_from(delivery, Some(&requester.agent_id))
+            || !self.organization_admits(registration, delivery)
+        {
+            return None;
+        }
         let open = self.open_request(registration, reference).await == Some(true);
-        (open && direct_from(delivery, Some(&requester.agent_id)))
+        // Reading the request can take a while: an organization hold begun
+        // meanwhile makes no approver.
+        (open && self.organization_admits(registration, delivery))
             .then_some(Approver::Requester(requester))
     }
 
