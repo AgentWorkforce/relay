@@ -31,7 +31,10 @@ export interface SessionWorkStatus {
   observed_at_ms: number | null;
   /** The evidence is old: show the state as uncertain. */
   stale: boolean;
-  /** A question to its person is open. */
+  /**
+   * A question to its person is open. With `idle`, its agent ended its turn
+   * and waits for a reply. Absent when none is open or Relay cannot tell.
+   */
   has_pending_question?: boolean;
   revision: number;
 }

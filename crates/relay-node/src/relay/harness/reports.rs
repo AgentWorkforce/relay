@@ -85,10 +85,7 @@ impl Reports {
                     target.clone(),
                     (
                         at,
-                        WorkObservation {
-                            state: row.state,
-                            source: SessionWorkSource::External,
-                        },
+                        WorkObservation::new(row.state, SessionWorkSource::External),
                     ),
                 );
                 rows.push(DiscoveredSession {

@@ -4888,8 +4888,10 @@ public enum SessionWorkState: String, Codable, CaseIterable, Hashable, Sendable 
 }
 
 public struct SessionWorkStatus: Codable, Equatable, Hashable, Sendable {
-    /// An open escalation may outlive its tool call. Only blocking requests
-    /// also change state. Omitted when no question is waiting.
+    /// A question to the session's person is open: an escalation, which may
+    /// outlive its tool call, or one its agent ended a turn with, where
+    /// Relay can tell. Only blocking requests also change state. Omitted
+    /// when no question is known to be waiting.
     public let hasPendingQuestion: Bool?
     /// Last successful verification, not the time of the last user message.
     public let observedAtMs: Int64?

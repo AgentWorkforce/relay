@@ -354,6 +354,7 @@ mod tests {
     mod codex_homes;
     mod pi_caller;
     mod retired_threads;
+    mod turn_end_questions;
 
     mod spawned_delivery;
     use super::*;

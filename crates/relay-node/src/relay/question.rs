@@ -60,11 +60,13 @@ pub mod owner_inbox;
 pub mod settings;
 pub mod text;
 
+mod ended;
 mod harnesses;
 mod opencode;
 mod records;
 mod reply;
 
+pub(crate) use ended::ends_with_question;
 pub use records::{escalated, input_hash, reason, Via, CODEX_LIMIT, ROUTE_LIMIT, TTL};
 pub(crate) use records::{pending_for_status, PendingQuestion};
 

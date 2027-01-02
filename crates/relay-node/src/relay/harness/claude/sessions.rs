@@ -6,6 +6,7 @@ use crate::relay::{
         sessions::{ActivityRow, SessionFacet},
     },
     local::{LocalInjector, LocalSessions},
+    process::ProcessTable,
     session_status::{Requests, SessionWorkState as State, WorkObservation},
     sessions::DiscoveredSession,
     store::Target,
@@ -71,6 +72,29 @@ fn remembered(
     Some(path)
 }
 
+/// The transcript of `target`, which `session` runs when it is open.
+fn transcript(
+    config: &claude::ClaudeConfig,
+    table: &dyn ProcessTable,
+    target: &Target,
+    session: Option<&claude::TerminalSession>,
+) -> Option<PathBuf> {
+    remembered(login(config, session), target, || {
+        claude::transcript::path(config, table, &target.id).map(|(path, _)| path)
+    })
+}
+
+/// The Claude home `session` is signed in to.
+fn login<'a>(
+    config: &'a claude::ClaudeConfig,
+    session: Option<&'a claude::TerminalSession>,
+) -> &'a Path {
+    session
+        .and_then(|s| s.registry.as_deref())
+        .and_then(Path::parent)
+        .unwrap_or(&config.home)
+}
+
 pub(super) fn registry(status: Option<&str>) -> State {
     match status {
         Some("busy" | "working") => State::Working,
@@ -129,9 +153,14 @@ impl SessionFacet for Sessions {
         }
         for &target in targets {
             if target.kind == SessionKind::ClaudeTerminal {
-                if let Some(sample) = statuses.get(&target.id) {
-                    result.insert(target.clone(), *sample);
-                }
+                let Some(sample) = statuses.get(&target.id) else {
+                    continue;
+                };
+                let session = records.sessions.iter().find(|s| s.session_id == target.id);
+                let asked = sample.state != State::Unknown
+                    && transcript(&config.claude, table, target, session)
+                        .is_some_and(|path| claude::turn_end::has_open_question(&path));
+                result.insert(target.clone(), sample.asking(asked));
             }
         }
         result
@@ -163,16 +192,10 @@ impl SessionFacet for Sessions {
                 _ if s.is_idle() => Some(AgentTurn::Idle),
                 _ => None,
             });
-            let home = session
-                .and_then(|s| s.registry.as_deref())
-                .and_then(Path::parent)
-                .unwrap_or(&config.home);
+            let home = login(config, session);
             row.activity.task = activity::claude_task(&home.join("tasks").join(&target.id))
                 .or_else(|| {
-                    let path = remembered(home, target, || {
-                        claude::transcript::path(config, local.processes(), &target.id)
-                            .map(|(path, _)| path)
-                    })?;
+                    let path = transcript(config, local.processes(), target, session)?;
                     activity::transcript_task(&path)
                 })
                 .flatten();

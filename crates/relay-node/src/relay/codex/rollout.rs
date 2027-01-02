@@ -14,6 +14,7 @@ pub(crate) use input_receipt::consumed_input;
 
 use super::CodexConfig;
 use crate::relay::delivery::policy::MessageRef;
+use crate::relay::question::ends_with_question;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -56,11 +57,21 @@ pub struct RolloutSummary {
     /// after that is the person steering a turn already under way, not the
     /// message that started it.
     active_under_way: bool,
+    /// A turn ended with a question to the person, who has not written since
+    /// (`question::ended`).
+    asked: bool,
+    /// The person wrote in the latest turn.
+    person_wrote: bool,
+    /// The latest turn's last message so far ends on a question.
+    said_question: bool,
+    /// Another thread's agent runs this one and reads its final messages.
+    subagent: bool,
 }
 
 /// Lines that can matter; most lines are model output and are skipped
 /// without parsing JSON.
-const MARKERS: [&[u8]; 5] = [
+const MARKERS: [&[u8]; 6] = [
+    b"\"session_meta\"",
     b"\"task_started\"",
     b"\"task_complete\"",
     b"\"turn_aborted\"",
@@ -203,6 +214,20 @@ impl RolloutSummary {
             .and_then(|turn| self.outcomes.get(turn))
     }
 
+    /// Whether the thread's person has a question to answer from a turn that
+    /// ended. A turn the person did not write in does not answer it.
+    pub(crate) fn has_open_question(&self) -> bool {
+        self.asked && !self.subagent
+    }
+
+    /// Whether the final message of `turn`, the latest, is for the person. In
+    /// a turn only relayed messages went into it answers their sender.
+    fn speaks_to_person(&self, turn: &str) -> bool {
+        self.person_wrote
+            || !(self.relay_turns.contains(turn)
+                || self.turn_by_message_ref.values().any(|t| t == turn))
+    }
+
     pub fn is_idle(&self) -> bool {
         self.active_turn.is_none()
     }
@@ -233,6 +258,10 @@ impl RolloutSummary {
         let Ok(row) = serde_json::from_slice::<Value>(line) else {
             return;
         };
+        if row["type"] == "session_meta" {
+            self.subagent |= row["payload"]["source"].get("subagent").is_some();
+            return;
+        }
         if row["type"] == "response_item" {
             self.consume_history_item(&row["payload"]);
             return;
@@ -250,6 +279,8 @@ impl RolloutSummary {
                 self.active_turn = Some(turn.clone());
                 self.active_shows_message = false;
                 self.active_under_way = false;
+                self.person_wrote = false;
+                self.said_question = false;
                 self.provisional.clear();
                 for reference in std::mem::take(&mut self.hidden_refs) {
                     self.tie_hidden(reference, &turn);
@@ -276,11 +307,28 @@ impl RolloutSummary {
                     .filter_map(|fragment| fragment["text"].as_str())
                     .find_map(MessageRef::in_text);
                 if let Some(reference) = reference {
+                    // What follows answers that message, not the question
+                    // the turn was about to end on.
+                    if self.latest_turn.as_deref() == Some(turn.as_str()) {
+                        self.asked |= self.said_question && self.speaks_to_person(&turn);
+                        self.person_wrote = false;
+                    }
                     self.turn_by_message_ref.insert(reference, turn);
                 }
             }
             // Anything else the turn completed: it is under way.
             Some("item_completed") => {
+                if payload["item"]["type"] == "AgentMessage"
+                    && self.latest_turn.as_deref() == Some(turn.as_str())
+                {
+                    let said: String = payload["item"]["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|content| content["text"].as_str())
+                        .collect();
+                    self.said_question = ends_with_question(&said);
+                }
                 if self.active_turn.as_deref() == Some(turn.as_str()) {
                     self.active_under_way = true;
                 }
@@ -306,6 +354,12 @@ impl RolloutSummary {
         if self.active_turn.as_deref() == Some(turn.as_str()) && !self.active_under_way {
             self.active_shows_message = true;
             self.give_back_hidden(&turn, reference.as_deref());
+        }
+        if reference.is_none() {
+            self.asked = false;
+            if self.latest_turn.as_deref() == Some(turn.as_str()) {
+                self.person_wrote = true;
+            }
         }
         if let Some(reference) = reference {
             // Its history item came first: a message steered into a
@@ -408,6 +462,13 @@ impl RolloutSummary {
             self.active_turn = None;
             self.provisional.clear();
             self.active_shows_message = false;
+        }
+        // A late finish of an older turn is not how the thread stands.
+        if self.latest_turn.as_deref() == Some(turn.as_str()) {
+            if let TurnOutcome::Completed { reply } = &outcome {
+                self.asked |= reply.as_deref().is_some_and(ends_with_question)
+                    && self.speaks_to_person(&turn);
+            }
         }
         self.outcomes.insert(turn, outcome);
     }
@@ -1257,5 +1318,105 @@ mod tests {
             .unwrap()
             .get(&path)
             .is_some_and(|c| c.offset == 0));
+    }
+
+    /// A turn of `id`, started by `prompt` and ended with `reply`.
+    fn asked_turn(id: &str, prompt: &str, reply: &str) -> String {
+        [
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":id,
+                "item":{"type":"UserMessage","content":[{"type":"text","text":prompt}]}}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,
+                "last_agent_message":reply}}),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect()
+    }
+
+    fn asks(rollout: &str) -> bool {
+        RolloutSummary::parse(rollout.as_bytes()).has_open_question()
+    }
+
+    #[test]
+    fn a_question_that_ended_a_turn_stays_open_until_the_person_writes() {
+        let relayed =
+            format!("[via Agent Relay — from @alice to @codex · message m · ref {REF}]\nhi");
+        let open = asked_turn("a", "Fix it", "Fixed.\n\nShould I push it?");
+        assert!(asks(&open));
+        assert!(!asks(&asked_turn("a", "Fix it", "Fixed.")));
+        assert!(!asks(&(open.clone() + &asked_turn("b", "Yes", "Pushed."))));
+        assert!(asks(&(open.clone() + &asked_turn("b", &relayed, "Noted."))));
+        let started: String = asked_turn("b", "Yes", "")
+            .lines()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!asks(&(open.clone() + &started)), "answered as it starts");
+        let stopped = started
+            + "\n"
+            + r#"{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"b"}}"#;
+        assert!(!asks(&(open.clone() + &stopped)));
+        // Nobody answered: the turn the person did not write in stopped, or
+        // showed no message at all.
+        let begun = |lines: String| lines.lines().take(2).collect::<Vec<_>>().join("\n");
+        let aborted = r#"{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"b"}}"#;
+        let relayed_stop = begun(asked_turn("b", &relayed, "")) + "\n" + aborted;
+        assert!(asks(&(open.clone() + &relayed_stop)));
+        let silent: Vec<String> = asked_turn("b", "", "Checked.")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(asks(&format!("{open}{}\n{}\n", silent[0], silent[2])));
+    }
+
+    #[test]
+    fn a_question_to_another_agent_is_not_the_persons() {
+        let relayed =
+            format!("[via Agent Relay — from @alice to @codex · message m · ref {REF}]\nhi");
+        assert!(!asks(&asked_turn("a", &relayed, "Which one?")));
+    }
+
+    #[test]
+    fn a_message_the_stop_hook_hands_over_leaves_the_question_open() {
+        let item = |item: Value| {
+            serde_json::json!({"type":"event_msg","payload":{"type":"item_completed",
+                "turn_id":"a","item":item}})
+            .to_string()
+        };
+        let turn = |said: &str, reply: &str| {
+            let text = asked_turn("a", "Fix it", reply);
+            let lines: Vec<&str> = text.lines().collect();
+            let said = item(serde_json::json!({"type":"AgentMessage",
+                "content":[{"type":"Text","text":said}]}));
+            let hook = item(serde_json::json!({"type":"HookPrompt","fragments":[{"text":
+                format!("[via Agent Relay — from @alice to @codex · message m · ref {REF}]\nhi")}]}));
+            [lines[0], lines[1], &said, &hook, lines[2]].join("\n") + "\n"
+        };
+        assert!(asks(&turn("Should I push it?", "Noted.")));
+        assert!(!asks(&turn("Fixed.", "Which one do you mean?")));
+    }
+
+    #[test]
+    fn an_older_turn_that_finishes_late_asks_nothing() {
+        let old = asked_turn("a", "Fix it", "Should I push it?");
+        let old: Vec<&str> = old.lines().collect();
+        let new = asked_turn("b", "Never mind", "Fine.");
+        assert!(!asks(
+            &([old[0], old[1]].join("\n") + "\n" + &new + old[2] + "\n")
+        ));
+    }
+
+    #[test]
+    fn a_subagents_question_is_not_for_the_person() {
+        let meta = |source: Value| {
+            serde_json::json!({"type":"session_meta","payload":{"source":source}}).to_string()
+                + "\n"
+        };
+        let turn = asked_turn("a", "Check it", "Should I go on?");
+        assert!(asks(&(meta("vscode".into()) + &turn)));
+        assert!(!asks(
+            &(meta(serde_json::json!({"subagent":"review"})) + &turn)
+        ));
     }
 }

@@ -211,10 +211,10 @@ async fn session_status_reaches_the_existing_wire_without_registration_or_provid
                 .map(|target| {
                     (
                         target.clone(),
-                        WorkObservation {
-                            state: SessionWorkState::Working,
-                            source: SessionWorkSource::ClaudeRegistry,
-                        },
+                        WorkObservation::new(
+                            SessionWorkState::Working,
+                            SessionWorkSource::ClaudeRegistry,
+                        ),
                     )
                 })
                 .collect()

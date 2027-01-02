@@ -63,10 +63,7 @@ fn journal_tail(path: &Path) -> Option<(Vec<u8>, i64)> {
 }
 
 fn observed(state: State) -> WorkObservation {
-    WorkObservation {
-        state,
-        source: SessionWorkSource::Harness,
-    }
+    WorkObservation::new(state, SessionWorkSource::Harness)
 }
 
 pub(crate) static GROK: KindSessions<grok_status::Evidence> = KindSessions {
