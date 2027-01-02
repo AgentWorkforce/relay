@@ -156,11 +156,6 @@ fn query(socket: &DiagSocket, inode: u32) -> Result<Option<UnixSocket>, ()> {
 }
 
 fn decode(reply: &[u8], inode: u32) -> Result<Option<UnixSocket>, ()> {
-    let word = |bytes: Option<&[u8]>| -> Result<u32, ()> {
-        Ok(u32::from_ne_bytes(
-            bytes.ok_or(())?.try_into().map_err(|_| ())?,
-        ))
-    };
     let length = word(reply.get(..4))? as usize;
     let reply = reply.get(..length).ok_or(())?;
     if word(reply.get(8..12))? != inode {
@@ -168,19 +163,7 @@ fn decode(reply: &[u8], inode: u32) -> Result<Option<UnixSocket>, ()> {
     }
     let kind = u16::from_ne_bytes(reply.get(4..6).ok_or(())?.try_into().map_err(|_| ())?);
     if kind == NLMSG_ERROR {
-        // SOCK_DIAG returns ENOENT for an inode outside AF_UNIX (e.g. TCP)
-        // or a socket closed since enumeration. Other errors are not absence.
-        let error = word(reply.get(16..20))? as i32;
-        return if error == -libc::ENOENT
-            && reply.get(20..36).is_some()
-            && word(reply.get(20..24))? == 40
-            && reply.get(24..26) == Some(SOCK_DIAG_BY_FAMILY.to_ne_bytes().as_slice())
-            && word(reply.get(28..32))? == inode
-        {
-            Ok(None)
-        } else {
-            Err(())
-        };
+        return decode_error(reply, inode);
     }
     if kind != SOCK_DIAG_BY_FAMILY
         || reply.get(16) != Some(&(libc::AF_UNIX as u8))
@@ -194,6 +177,28 @@ fn decode(reply: &[u8], inode: u32) -> Result<Option<UnixSocket>, ()> {
     };
     decode_attributes(reply.get(32..).ok_or(())?, &mut socket).ok_or(())?;
     Ok((reply[17] == libc::SOCK_STREAM as u8).then_some(socket))
+}
+
+fn word(bytes: Option<&[u8]>) -> Result<u32, ()> {
+    Ok(u32::from_ne_bytes(
+        bytes.ok_or(())?.try_into().map_err(|_| ())?,
+    ))
+}
+
+fn decode_error(reply: &[u8], inode: u32) -> Result<Option<UnixSocket>, ()> {
+    // SOCK_DIAG returns ENOENT for an inode outside AF_UNIX (e.g. TCP)
+    // or a socket closed since enumeration. Other errors are not absence.
+    let error = word(reply.get(16..20))? as i32;
+    if error == -libc::ENOENT
+        && reply.get(20..36).is_some()
+        && word(reply.get(20..24))? == 40
+        && reply.get(24..26) == Some(SOCK_DIAG_BY_FAMILY.to_ne_bytes().as_slice())
+        && word(reply.get(28..32))? == inode
+    {
+        Ok(None)
+    } else {
+        Err(())
+    }
 }
 
 fn decode_attributes(mut attrs: &[u8], socket: &mut UnixSocket) -> Option<()> {
