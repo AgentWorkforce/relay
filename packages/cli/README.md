@@ -115,6 +115,21 @@ machine-global active workspace, use:
 agent-relay workspace rebind default
 ```
 
+## Resuming hosted TypeScript workflows
+
+A paused workflow needs the exact `@relayflows/surface` version it started
+with. The worker records that version before restoring its link and checks
+the installed version before switching. A mismatched installation leaves the
+link intact. Repair the worker's cached package before retrying.
+
+For older runs with a worker link but no recorded version, the worker restores
+2.0.66. On a cache miss npm installs that version outside the CLI lockfile.
+Its `@relayfile/relay-helpers` peer can bring in older HTML parsing dependencies
+with known advisories (see [#2633](https://github.com/AgentWorkforce/relay/issues/2633)).
+A clean CLI lockfile audit does not cover this install. Where possible, finish
+paused runs before upgrading. The fallback only applies while resuming those
+legacy runs. New runs record their own version.
+
 ## Cloud worker enrollment
 
 `agent-relay cloud worker register` accepts exactly one token source. To read
