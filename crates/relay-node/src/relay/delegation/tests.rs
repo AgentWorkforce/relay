@@ -307,6 +307,144 @@ fn the_delegate_line_reads_as_the_design_shows_it() {
     assert!(line.contains("@assi)stant"), "{line}");
 }
 
+// 2026-12-31: an approval decided 13:42:19Z expires 14:42:19Z, and Cloud
+// redeems it until then. Its attestation, signed 13:44:54Z, lives five
+// minutes: the line said "valid until 13:49:54 UTC", and the recipient took
+// the approval for one that had run out. The line states the approval's
+// own window whenever the signer gives it.
+#[test]
+fn the_delegate_line_states_the_approvals_window_not_the_attestations() {
+    let at = |rfc3339: &str| {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .timestamp()
+    };
+    let mut claims: Claims = serde_json::from_value(claims()).unwrap();
+    claims.approval_id = "apv_7Q2".into();
+    claims.iat = at("2026-12-31T13:44:54Z");
+    claims.exp = at("2026-12-31T13:49:54Z");
+    claims.approval_exp = Some(at("2026-12-31T14:42:19Z"));
+    let line = delegate_line("assistant", &claims);
+    assert!(
+        line.contains("valid until 2026-12-31 14:42:19 UTC; redeem before acting"),
+        "{line}"
+    );
+    assert!(!line.contains("13:49:54"), "{line}");
+    // A signer that predates the claim: the attestation's own expiry, as before.
+    claims.approval_exp = None;
+    assert!(delegate_line("assistant", &claims)
+        .contains("valid until 2026-12-31 13:49:54 UTC; redeem before acting"));
+}
+
+#[test]
+fn a_signed_approval_window_verifies_only_within_an_approvals_lifetime() {
+    let signer = Signer::new();
+    let keys = keys(&signer);
+    let now = now();
+    let verified = |claims: Value| verify(&signer.sign(KID, &claims), &keys, expected(now));
+    // A full hour: accepted, and kept for the delegate line.
+    let hour = verified(with(claims(), "approval_exp", json!(now + 3600))).unwrap();
+    assert_eq!(hour.approval_exp, Some(now + 3600));
+    assert_eq!(hour.redeemable_until(), now + 3600);
+    // Absent: the claim reads as None, and the window is the attestation's.
+    let absent = verified(claims()).unwrap();
+    assert_eq!(absent.approval_exp, None);
+    assert_eq!(absent.redeemable_until(), absent.exp);
+    // Ending before the attestation does, or past any approval's 24 hours.
+    assert_eq!(
+        verified(with(claims(), "approval_exp", json!(now + 299))),
+        Err(Refusal::Lifetime)
+    );
+    assert_eq!(
+        verified(with(claims(), "approval_exp", json!(now + 25 * 3600))),
+        Err(Refusal::Lifetime)
+    );
+    assert_eq!(
+        verified(with(claims(), "approval_exp", json!(i64::MIN))),
+        Err(Refusal::Lifetime)
+    );
+}
+
+// The window's contract across the three repositories: Cloud and Control sign
+// approval_exp at most iat + 24 hours (an approval's longest life), clamping a
+// window that starts at a send time ahead of their clock; this core accepts up
+// to that plus SKEW_SECS. Before the clamp a send time five minutes ahead
+// signed iat + 86700 and this core refused the whole attestation.
+#[test]
+fn an_approval_window_is_accepted_up_to_24_hours_and_skew_after_iat() {
+    let signer = Signer::new();
+    let keys = keys(&signer);
+    let now = now();
+    let verified = |claims: Value| verify(&signer.sign(KID, &claims), &keys, expected(now));
+    let at = |iat: i64, approval_exp: i64| {
+        with(
+            with(with(claims(), "iat", json!(iat)), "exp", json!(iat + 300)),
+            "approval_exp",
+            json!(approval_exp),
+        )
+    };
+    assert!(verified(at(now, now + 86_400)).is_ok());
+    assert!(verified(at(now, now + 86_400 + SKEW_SECS)).is_ok());
+    assert_eq!(
+        verified(at(now, now + 86_400 + SKEW_SECS + 1)),
+        Err(Refusal::Lifetime)
+    );
+    // What a send time five minutes ahead signed before the signers clamped.
+    assert_eq!(verified(at(now, now + 86_700)), Err(Refusal::Lifetime));
+}
+
+// Attestations signed by the real signers (Control's attest route and Cloud's
+// attestDelegation, with their test keys) for a message sent five minutes
+// ahead of their clock with a 24-hour window: each must verify here, and its
+// line state the signed approval_exp. Regenerate with
+// WRITE_RELAY_NODE_SEAM_FIXTURE=<path> on the tests each fixture's `source` names.
+#[test]
+fn attestations_signed_by_cloud_and_control_at_the_window_edge_verify() {
+    for (name, fixture) in [
+        (
+            "control",
+            include_str!("fixtures/control-approval-exp-24h.json"),
+        ),
+        (
+            "cloud",
+            include_str!("fixtures/cloud-approval-exp-24h.json"),
+        ),
+    ] {
+        let fixture: Value = serde_json::from_str(fixture).unwrap();
+        let signed = &fixture["claims"];
+        let text = |key: &str| signed[key].as_str().unwrap().to_string();
+        let (ws, message, recipient, delegate) = (
+            text("ws"),
+            text("message_id"),
+            text("recipient_agent_id"),
+            text("delegate_agent_id"),
+        );
+        let iat = signed["iat"].as_i64().unwrap();
+        let claims = verify(
+            fixture["jws"].as_str().unwrap(),
+            &KeySet::parse(&fixture["jwks"]),
+            Expected {
+                workspace_id: &ws,
+                message_id: &message,
+                recipient_agent_id: &recipient,
+                sender_id: Some(&delegate),
+                now: iat,
+            },
+        )
+        .unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
+        assert_eq!(claims.approval_exp, Some(iat + 86_400), "{name}");
+        assert_eq!(claims.exp, iat + 300, "{name}");
+        let until = chrono::DateTime::from_timestamp(iat + 86_400, 0)
+            .unwrap()
+            .format("%Y-%m-%d %H:%M:%S UTC")
+            .to_string();
+        assert!(
+            delegate_line("assistant", &claims).contains(&format!("valid until {until};")),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn conditions_and_standing_are_checked() {
     let signer = Signer::new();

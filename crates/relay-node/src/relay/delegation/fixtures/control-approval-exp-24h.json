@@ -1,0 +1,41 @@
+{
+  "source": "relay-control test/owner-delegates.test.ts: approval_exp never lies more than 24 hours after iat",
+  "jws": "eyJhbGciOiJFZERTQSIsInR5cCI6InJlbGF5LWRlbGVnYXRpb24randzIiwia2lkIjoiZGxnLTIwMjZxNCJ9.eyJ2IjoxLCJ3cyI6IjMxYmZjMTgxLWY3ZWUtNDQ0MS04NDNlLWY2NTE2NmU1ZWNlZiIsIm93bmVyX2lkIjoiZGVjOTA2YTMtYzc4OC00OTdlLTg2ODktZTQ4ZGFiMjgyMTc5Iiwib3duZXJfZGlzcGxheSI6Ik93bmVyIiwiZGVsZWdhdGVfYWdlbnRfaWQiOiJhZ18xMDAzIiwiZ3JhbnRfaWQiOiJncnRfMnRnVUtYSGpvSmcwSHdmUUxMQVNnRiIsIm1lc3NhZ2VfaWQiOiIxMDA2IiwicmVjaXBpZW50X2FnZW50X2lkIjoiYWdfMTAwMSIsImFwcHJvdmFsX2lkIjoiYXB2XzFWQkFLYXhGRkNmeWlaNWh3VFFxOEIiLCJ0aWVyIjoiRCIsImFjdGlvbnMiOlt7ImNsYXNzIjoibWVyZ2UiLCJ0YXJnZXQiOiJBZ2VudFdvcmtmb3JjZS9yZWxheSMyMjkwIn1dLCJzdGFuZGluZyI6Im93bl9vd25lciIsInNpbmdsZV91c2UiOmZhbHNlLCJxdW90ZSI6InllcyBtZXJnZSAyMjUwIHdoZW4gZ3JlZW4iLCJpYXQiOjE3OTg3OTU5MDAsImV4cCI6MTc5ODc5NjIwMCwiYXBwcm92YWxfZXhwIjoxNzk4ODgyMzAwLCJqdGkiOiI4NTViY2YzNy1iNDNlLTQ1NDgtODUzZS1hM2M0ZDViMTViMmUifQ.8nKpGzrkgAeBRP9WaZU53lUvd-_0QSUESffZYCrf3ozW45LY_dyVGlSQUVOZRm0ZXcUwhI0Ne56VS5NO8Is4Cw",
+  "jwks": {
+    "keys": [
+      {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "t3ZiDboCvfkATzPeC1QcjZMAP5ZVBSx3lBu05i1y-e4",
+        "kid": "dlg-2026q4",
+        "alg": "EdDSA",
+        "use": "sig"
+      }
+    ]
+  },
+  "claims": {
+    "v": 1,
+    "ws": "31bfc181-f7ee-4441-843e-f65166e5ecef",
+    "owner_id": "dec906a3-c788-497e-8689-e48dab282179",
+    "owner_display": "Owner",
+    "delegate_agent_id": "ag_1003",
+    "grant_id": "grt_2tgUKXHjoJg0HwfQLLASgF",
+    "message_id": "1006",
+    "recipient_agent_id": "ag_1001",
+    "approval_id": "apv_1VBAKaxFFCfyiZ5hwTQq8B",
+    "tier": "D",
+    "actions": [
+      {
+        "class": "merge",
+        "target": "AgentWorkforce/relay#2290"
+      }
+    ],
+    "standing": "own_owner",
+    "single_use": false,
+    "quote": "yes merge 2250 when green",
+    "iat": 1798795900,
+    "exp": 1798796200,
+    "approval_exp": 1798882300,
+    "jti": "855bcf37-b43e-4548-853e-a3c4d5b15b2e"
+  }
+}

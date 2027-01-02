@@ -143,6 +143,12 @@ pub const MAX_LIFETIME_SECS: i64 = 300 + 60;
 /// Clock skew allowed on `iat`.
 const SKEW_SECS: i64 = 60;
 
+/// The longest an approval may live (Cloud's `APPROVAL_MAX_MS`, 24 hours),
+/// with [`SKEW_SECS`]: a signed `approval_exp` beyond it is refused. The
+/// signers (Cloud and Control) clamp `approval_exp` to `iat` + 24 hours, so
+/// a window that starts at a send time ahead of their clock stays inside it.
+pub const MAX_APPROVAL_SECS: i64 = 24 * 60 * 60 + SKEW_SECS;
+
 /// How long a read of the keys may take.
 const KEYS_TIMEOUT: Duration = Duration::from_secs(10);
 

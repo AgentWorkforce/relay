@@ -1,0 +1,41 @@
+{
+  "source": "cloud packages/web/lib/delegation/attest.test.ts: never signs an approval_exp more than 24 hours after iat",
+  "jws": "eyJhbGciOiJFZERTQSIsInR5cCI6InJlbGF5LWRlbGVnYXRpb24randzIiwia2lkIjoia2hzY3hvME5HSWhHLXhERTJRVV9sa3ZaWjExT2psUExiM2pRMEJpcXc2byJ9.eyJ2IjoxLCJ3cyI6IndzLTEiLCJvd25lcl9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsIm93bmVyX2Rpc3BsYXkiOiJBZGEgT3duZXIiLCJkZWxlZ2F0ZV9hZ2VudF9pZCI6ImFzc2lzdGFudC0xIiwiZ3JhbnRfaWQiOiJncnRfYWJjZGVmZ2gxIiwibWVzc2FnZV9pZCI6Im1lc3NhZ2UtMSIsInJlY2lwaWVudF9hZ2VudF9pZCI6InJlY2lwaWVudC0xIiwiYXBwcm92YWxfaWQiOiJhcHZfNU1iMVgwZzRVcHF5ZDNlSFowQ2NMTiIsInRpZXIiOiJEIiwiYWN0aW9ucyI6W3siY2xhc3MiOiJtZXJnZSIsInRhcmdldCI6IkFnZW50V29ya2ZvcmNlL3JlbGF5IzIyNTAifV0sInN0YW5kaW5nIjoib3duX293bmVyIiwic2luZ2xlX3VzZSI6ZmFsc2UsInF1b3RlIjoieWVzIG1lcmdlIDIyNTAgd2hlbiBncmVlbiIsImlhdCI6MTc5NTQyMDgwMCwiZXhwIjoxNzk1NDIxMTAwLCJhcHByb3ZhbF9leHAiOjE3OTU1MDcyMDAsImp0aSI6IjBlYTE2NmU1LWRjMTItNDg3Ny05YjNiLTg0YmFhMjc5ZGE2MiJ9.6Nv-iEDo55HagLAT7P5mzhv6avlWtM-vrghrmwEvM1_FmANFH4AeHhWVn4ANN19J9V4WxRjw5xCRxBhdm96cBw",
+  "jwks": {
+    "keys": [
+      {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "BrWxjuX7RWElE4hIWZMOEXJ08y0LXmDx9ildX9yxBNE",
+        "kid": "khscxo0NGIhG-xDE2QU_lkvZZ11OjlPLb3jQ0Biqw6o",
+        "alg": "EdDSA",
+        "use": "sig"
+      }
+    ]
+  },
+  "claims": {
+    "v": 1,
+    "ws": "ws-1",
+    "owner_id": "00000000-0000-4000-8000-000000000001",
+    "owner_display": "Ada Owner",
+    "delegate_agent_id": "assistant-1",
+    "grant_id": "grt_abcdefgh1",
+    "message_id": "message-1",
+    "recipient_agent_id": "recipient-1",
+    "approval_id": "apv_5Mb1X0g4Upqyd3eHZ0CcLN",
+    "tier": "D",
+    "actions": [
+      {
+        "class": "merge",
+        "target": "AgentWorkforce/relay#2250"
+      }
+    ],
+    "standing": "own_owner",
+    "single_use": false,
+    "quote": "yes merge 2250 when green",
+    "iat": 1795420800,
+    "exp": 1795421100,
+    "approval_exp": 1795507200,
+    "jti": "0ea166e5-dc12-4877-9b3b-84baa279da62"
+  }
+}

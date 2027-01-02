@@ -264,7 +264,14 @@ pub struct Claims {
     #[serde(default)]
     pub quote: Option<String>,
     pub iat: i64,
+    /// When this attestation expires: a few minutes after `iat`, so a
+    /// delivery is verified fresh. It is not how long the approval lasts.
     pub exp: i64,
+    /// When the approval itself expires, as Cloud checks it at redeem: the
+    /// window the delegate line states. `None` from a signer that predates
+    /// it, when the line falls back to `exp`.
+    #[serde(default)]
+    pub approval_exp: Option<i64>,
     pub jti: String,
 }
 
@@ -283,6 +290,12 @@ impl Claims {
     /// Whether the owner's standing is as a code owner of the target.
     pub fn code_owner(&self) -> bool {
         self.standing == "code_owner"
+    }
+
+    /// Until when the approval may be redeemed, for the delegate line: the
+    /// signed `approval_exp`, else this attestation's own `exp`.
+    pub fn redeemable_until(&self) -> i64 {
+        self.approval_exp.unwrap_or(self.exp)
     }
 }
 
