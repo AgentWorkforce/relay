@@ -301,6 +301,54 @@ fn invisible_characters_are_written_out() {
 }
 
 #[test]
+fn every_default_ignorable_annotation_overlay_and_odd_space_is_visible() {
+    let ranges = [
+        0x00AD..=0x00AD,
+        0x034F..=0x034F,
+        0x061C..=0x061C,
+        0x115F..=0x1160,
+        0x17B4..=0x17B5,
+        0x180B..=0x180F,
+        0x200B..=0x200F,
+        0x202A..=0x202E,
+        0x2060..=0x206F,
+        0x3164..=0x3164,
+        0xFE00..=0xFE0F,
+        0xFEFF..=0xFEFF,
+        0xFFA0..=0xFFA0,
+        0xFFF0..=0xFFF8,
+        0x1BCA0..=0x1BCA3,
+        0x1D173..=0x1D17A,
+        0xE0000..=0xE0FFF,
+        0xFFF9..=0xFFFB,
+        0x0334..=0x0338,
+        0x1CD4..=0x1CD4,
+        0x1CE2..=0x1CE8,
+        0x20D2..=0x20D3,
+        0x20D8..=0x20DA,
+        0x20E5..=0x20E6,
+        0x20EA..=0x20EB,
+        0x10A39..=0x10A39,
+        0x16AF0..=0x16AF4,
+        0x1BC9E..=0x1BC9E,
+        0x1D167..=0x1D169,
+        0x00A0..=0x00A0,
+        0x1680..=0x1680,
+        0x2000..=0x200A,
+        0x202F..=0x202F,
+        0x205F..=0x205F,
+        0x3000..=0x3000,
+        0x2800..=0x2800,
+    ];
+    for c in ranges.into_iter().flatten().filter_map(char::from_u32) {
+        assert_eq!(
+            preview(&format!("ls{c}-la")).text,
+            format!("ls\\u{{{:x}}}-la", c as u32)
+        );
+    }
+}
+
+#[test]
 fn soft_hyphens_separators_and_tags_are_visible_in_commands() {
     for c in [
         '\u{00ad}',
