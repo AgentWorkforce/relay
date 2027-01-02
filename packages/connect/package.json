@@ -1,6 +1,6 @@
 {
   "name": "@agent-relay/connect",
-  "version": "18.28.1",
+  "version": "18.28.2",
   "description": "Accountless Relay Connect hand-over for Claude Code and Codex",
   "type": "module",
   "bin": {
