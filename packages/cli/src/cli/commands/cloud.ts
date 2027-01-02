@@ -100,6 +100,13 @@ function parseCloudApiUrl(value: string): string {
   }
 }
 
+interface CloudSyncOptions {
+  apiUrl?: string;
+  dir?: string;
+  dryRun?: boolean;
+  allowExecutableRemoval?: boolean;
+}
+
 export interface CloudDependencies {
   log: (...args: unknown[]) => void;
   warn: (...args: unknown[]) => void;
@@ -1356,7 +1363,8 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--dir <path>', 'Local directory to apply the patch to', '.')
     .option('--dry-run', 'Download and display the patch without applying', false)
-    .action(async (runId: string, options: { apiUrl?: string; dir?: string; dryRun?: boolean }) => {
+    .option('--allow-executable-removal', 'Allow a patch to clear the executable bit on scripts', false)
+    .action(async (runId: string, options: CloudSyncOptions) => {
       const targetDir = path.resolve(options.dir ?? '.');
       deps.log(`Fetching patch for run ${runId}...`);
 
@@ -1413,12 +1421,23 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
       try {
         const args = ['apply', ...buildCloudSyncPatchExcludeArgs()];
         const gitOptions = { cwd: targetDir, encoding: 'utf-8', stdio: 'pipe' } as const;
-        const stat = execFileSync('git', [...args, '--stat', '--', tmpPatch], gitOptions);
+        // Ask Git for mode changes after applying the same exclusions as the
+        // real apply. A diffstat alone shows zero lines for a mode-only change.
+        const stat = execFileSync('git', [...args, '--stat', '--summary', '--', tmpPatch], {
+          ...gitOptions,
+          env: { ...process.env, LC_ALL: 'C' },
+        });
         if (stat.trim()) {
           deps.log('\nFiles changed by agent:');
           deps.log(stat);
         }
 
+        if (!options.allowExecutableRemoval && /^ mode change 100755 => 100644 /m.test(stat)) {
+          throw new Error(
+            'This patch would remove executable permissions. No files were changed. ' +
+              'Review the mode changes above and rerun with --allow-executable-removal if intentional.'
+          );
+        }
         execFileSync('git', [...args, '--', tmpPatch], gitOptions);
         deps.log('Patch applied successfully.');
       } catch (err: unknown) {

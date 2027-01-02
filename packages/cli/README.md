@@ -115,6 +115,13 @@ machine-global active workspace, use:
 agent-relay workspace rebind default
 ```
 
+## Syncing Cloud changes
+
+`agent-relay cloud sync <runId>` shows Git's mode changes alongside the diffstat.
+If the patch changes a regular file from 100755 to 100644, sync stops before
+applying any files. Review the patch with `--dry-run`. If removing the executable
+bit is intentional, rerun with `--allow-executable-removal`.
+
 ## Cloud worker enrollment
 
 `agent-relay cloud worker register` accepts exactly one token source. To read

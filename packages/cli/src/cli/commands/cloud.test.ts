@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1472,6 +1473,59 @@ describe('registerCloudCommands', () => {
     expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('No changes to sync'));
   });
 
+  it.skipIf(process.platform === 'win32').each([false, true])(
+    'cloud sync protects executable scripts before applying any files (allow removal=%s)',
+    async (allow) => {
+      const { program, deps } = createHarness();
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-mode-'));
+      const script = path.join(dir, 'run job.sh');
+      try {
+        fs.writeFileSync(script, 'before\n', { mode: 0o755 });
+        cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
+          hasChanges: true,
+          patch:
+            'diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+hello\n' +
+            'diff --git a/run job.sh b/run job.sh\nold mode 100755\nnew mode 100644\n' +
+            '--- a/run job.sh\n+++ b/run job.sh\n@@ -1 +1 @@\n-before\n+after\n',
+        });
+        const args = ['cloud', 'sync', 'run-42', '--dir', dir];
+        if (allow) {
+          await program.parseAsync([...args, '--allow-executable-removal'], { from: 'user' });
+        } else {
+          await expect(program.parseAsync(args, { from: 'user' })).rejects.toThrow('exit:1');
+          expect(deps.error).toHaveBeenCalledWith(expect.stringContaining('--allow-executable-removal'));
+          expect(deps.log).toHaveBeenCalledWith(expect.stringContaining('100755 => 100644 run job.sh'));
+        }
+        expect(fs.existsSync(path.join(dir, 'x'))).toBe(allow);
+        expect(fs.readFileSync(script, 'utf8')).toBe(allow ? 'after\n' : 'before\n');
+        expect(Boolean(fs.statSync(script).mode & 0o100)).toBe(!allow);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.skipIf(process.platform === 'win32')('cloud sync protects mode-only changes', async () => {
+    const { program, deps } = createHarness();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-mode-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: dir });
+      const script = path.join(dir, 'run.sh');
+      fs.writeFileSync(script, 'hello\n', { mode: 0o755 });
+      cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
+        hasChanges: true,
+        patch: 'diff --git a/run.sh b/run.sh\nold mode 100755\nnew mode 100644\n',
+      });
+      await expect(
+        program.parseAsync(['cloud', 'sync', 'run-42', '--dir', dir], { from: 'user' })
+      ).rejects.toThrow('exit:1');
+      expect(deps.error).toHaveBeenCalledWith(expect.stringContaining('--allow-executable-removal'));
+      expect(fs.statSync(script).mode & 0o100).toBeTruthy();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('cloud sync applies a legacy patch with a literal temporary path', async () => {
     const { program, deps } = createHarness();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync $HOME-'));
@@ -1481,6 +1535,7 @@ describe('registerCloudCommands', () => {
         hasChanges: true,
         patch:
           'diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+hello\n' +
+          'diff --git a/.trajectories/run.sh b/.trajectories/run.sh\nold mode 100755\nnew mode 100644\n' +
           'diff --git a/.relayfile.acl b/.relayfile.acl\nnew file mode 100644\n' +
           '--- /dev/null\n+++ b/.relayfile.acl\n@@ -0,0 +1 @@\n+ignored\n',
       });
