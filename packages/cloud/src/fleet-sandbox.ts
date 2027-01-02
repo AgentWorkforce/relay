@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { claimPreparation } from './workspace-store.js';
 import { authorizedApiFetch, ensureCloudSession } from './auth.js';
 import { redactCredentialValues } from './redact.js';
 import { CloudAuthError, defaultApiUrl } from './types.js';
@@ -42,6 +44,10 @@ export type CloudFleetSandboxRequestOptions = {
   /** Receives safe durable phase changes while an async-v1 sandbox is prepared. */
   onPreparationProgress?: (progress: CloudFleetSandboxPreparationProgress) => void;
   preparationPollIntervalMs?: number;
+  /** Opt in to local recovery for matching async CLI requests. */
+  preparationKey?: string;
+  explicitPreparationId?: boolean;
+  onPreparationIdentity?: (sandboxId: string, resumed: boolean) => void;
 };
 
 export type CloudFleetSandboxPreparationProgress = {
@@ -1198,12 +1204,6 @@ export async function ensureCloudFleetSandbox(
   if (asyncPreparation && sandboxIdentity.sandboxId === undefined) {
     throw new Error('Async Cloud fleet preparation requires a caller-declared sandboxId.');
   }
-  // Cloud routes an unpinned async-v1 request to Agent37 itself, so the wire
-  // carries only the caller's provider: pinning the implied default would turn
-  // capability routing into the strict explicit-provider path. Once Cloud has
-  // confirmed a durable async record, attribute it to Agent37 so a malformed
-  // ready result can never lose the provider needed for exact cleanup.
-  const asyncProviderId = asyncPreparation ? (input.providerId ?? 'agent37') : input.providerId;
   const preparationPollIntervalMs = normalizeTimerMs(
     options.preparationPollIntervalMs ?? DEFAULT_ASYNC_PREPARATION_POLL_INTERVAL_MS,
     false,
@@ -1212,10 +1212,75 @@ export async function ensureCloudFleetSandbox(
 
   const session = await ensureCloudSession({
     apiUrl: options.apiUrl || defaultApiUrl(),
+    signal: options.signal,
     interactive: false,
   });
   const resolutionSignal = boundedSignal(options, DEFAULT_RESOLUTION_TIMEOUT_MS);
   const resolved = await resolveCloudWorkspaceId(workspaceId, session.auth, resolutionSignal);
+  options.signal?.throwIfAborted();
+  const run = (request: EnsureCloudFleetSandboxInput, resume: boolean) =>
+    ensureResolvedSandbox(request, options, resolved, preparationPollIntervalMs, repoRevisions, resume);
+  if (!asyncPreparation || !options.preparationKey || !sandboxIdentity.sandboxId) return run(input, false);
+
+  // The generated ID and derived name change on a plain retry. The resolved
+  // Cloud workspace ID already scopes the record, regardless of its input alias.
+  // Keep task text, routes and credentials out of the journal.
+  const fingerprint = createHash('sha256')
+    .update(
+      JSON.stringify([
+        resolved.auth.apiUrl,
+        resolved.cloudWorkspaceId,
+        options.preparationKey,
+        { ...input, workspaceId: undefined, sandboxId: undefined, name: undefined },
+      ])
+    )
+    .digest('hex');
+  const claim = claimPreparation(
+    fingerprint,
+    resolved.cloudWorkspaceId,
+    sandboxIdentity.sandboxId,
+    options.explicitPreparationId === true
+  );
+  if (!claim) return run(input, false);
+  let finished = false;
+  try {
+    const { sandboxId, resume } = claim;
+    if (!CLOUD_SANDBOX_ID_PATTERN.test(sandboxId)) throw new Error('Invalid stored sandbox identity.');
+    options.onPreparationIdentity?.(sandboxId, resume);
+    const request = { ...input, sandboxId, name: `fleet-sandbox-${sandboxId.slice('sbx_'.length)}` };
+    const result = await run(request, resume);
+    options.signal?.throwIfAborted();
+    finished = true;
+    return result;
+  } catch (error) {
+    finished =
+      error instanceof CloudFleetSandboxProvisionError &&
+      (error.sandboxAbsent ||
+        error.noSandboxCreated ||
+        (!claim.resume && !options.signal?.aborted && error.confirmedProvisioned));
+    throw error;
+  } finally {
+    claim.release(finished);
+  }
+}
+
+async function ensureResolvedSandbox(
+  input: EnsureCloudFleetSandboxInput,
+  options: CloudFleetSandboxRequestOptions,
+  resolved: Awaited<ReturnType<typeof resolveCloudWorkspaceId>>,
+  preparationPollIntervalMs: number,
+  repoRevisions: ReturnType<typeof validateRepoRevisions>,
+  resume: boolean
+): Promise<EnsureCloudFleetSandboxResult> {
+  const sandboxIdentity = validateSandboxIdentity(input);
+  const requiredCapability = input.requiredCapability.trim();
+  const asyncPreparation = input.preparationMode === 'async-v1';
+  // Cloud routes an unpinned async-v1 request to Agent37 itself, so the wire
+  // carries only the caller's provider: pinning the implied default would turn
+  // capability routing into the strict explicit-provider path. Once Cloud has
+  // confirmed a durable async record, attribute it to Agent37 so a malformed
+  // ready result can never lose the provider needed for exact cleanup.
+  const asyncProviderId = asyncPreparation ? (input.providerId ?? 'agent37') : input.providerId;
   const signal = boundedSignal(
     options,
     asyncPreparation ? DEFAULT_ASYNC_PREPARATION_TIMEOUT_MS : DEFAULT_ENSURE_TIMEOUT_MS
@@ -1332,19 +1397,19 @@ export async function ensureCloudFleetSandbox(
     return null;
   };
 
-  const pollPreparation = async (
-    initialPayload?: unknown,
-    initialDelayMs: number | null = null
-  ): Promise<EnsureCloudFleetSandboxResult> => {
+  async function pollPreparation(initialDelayMs?: number | null): Promise<EnsureCloudFleetSandboxResult>;
+  async function pollPreparation(
+    initialDelayMs: number,
+    beforeEnsure: true
+  ): Promise<EnsureCloudFleetSandboxResult | null>;
+  async function pollPreparation(
+    initialDelayMs: number | null = null,
+    beforeEnsure = false
+  ): Promise<EnsureCloudFleetSandboxResult | null> {
     const unconfirmedDeadline = Date.now() + ASYNC_PREPARATION_REQUEST_TIMEOUT_MS;
-    let payload = initialPayload;
-    let method: 'GET' | 'POST' = initialPayload === undefined ? 'GET' : 'POST';
+    let method: 'GET' | 'POST' = 'GET';
     let nextPollDelayMs: number | null = initialDelayMs;
     for (;;) {
-      if (payload !== undefined) {
-        const ready = consumePreparation(payload);
-        if (ready) return ready;
-      }
       if (!sawAcceptedPreparation && Date.now() >= unconfirmedDeadline) {
         throw new Error('Cloud fleet sandbox preparation was not accepted before the status deadline.');
       }
@@ -1397,10 +1462,9 @@ export async function ensureCloudFleetSandbox(
         // A lost advance response is not replayed. Read durable status first;
         // only a confirmed pending record permits a later advance.
         method = 'GET';
-        payload = undefined;
         continue;
       }
-      payload = await readJson(pollResponse);
+      const payload = await readJson(pollResponse);
       let envelope: AsyncPreparationEnvelope | null;
       try {
         envelope = readAsyncPreparationEnvelope(payload, sandboxIdentity.sandboxId!);
@@ -1418,7 +1482,6 @@ export async function ensureCloudFleetSandbox(
         method = envelope.state === 'cleanup_pending' ? 'GET' : 'POST';
         // Each advance goes through Cloud's ensure limiter; pace by its hint.
         nextPollDelayMs = retryAfterDelayMs(pollResponse);
-        payload = undefined;
         continue;
       }
       if (
@@ -1427,7 +1490,9 @@ export async function ensureCloudFleetSandbox(
         !sawAcceptedPreparation &&
         Date.now() < unconfirmedDeadline
       ) {
-        payload = undefined;
+        // A crash between persisting the ID and the first POST can leave
+        // no Cloud record. After a POST, a 404 may only be a visibility lag.
+        if (beforeEnsure) return null;
         continue;
       }
       if (!pollResponse.ok) {
@@ -1439,7 +1504,6 @@ export async function ensureCloudFleetSandbox(
             nextPollDelayMs = retryAfterDelayMs(pollResponse) ?? preparationPollIntervalMs;
           }
           method = 'GET';
-          payload = undefined;
           continue;
         }
         throw endpointError('read fleet sandbox preparation status', pollResponse, payload);
@@ -1449,9 +1513,13 @@ export async function ensureCloudFleetSandbox(
       // also covers Cloud's bare `{ state }` fallback body (no `mode`/`version`),
       // returned when it cannot re-read the record after a failed tick.
       method = 'GET';
-      payload = undefined;
     }
-  };
+  }
+
+  if (resume) {
+    const ready = await pollPreparation(0, true);
+    if (ready) return ready;
+  }
 
   let response: Response;
   try {
@@ -1569,7 +1637,7 @@ export async function ensureCloudFleetSandbox(
       const ready = consumePreparation(payload);
       if (ready) return ready;
       try {
-        return await pollPreparation(undefined, retryAfterDelayMs(response));
+        return await pollPreparation(retryAfterDelayMs(response));
       } catch (pollError) {
         if (pollError instanceof CloudFleetSandboxProvisionError) throw pollError;
         if (pollError instanceof CloudAuthError) throw pollError;

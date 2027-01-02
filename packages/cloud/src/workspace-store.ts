@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
@@ -112,7 +113,7 @@ export function writeRelaycastCredential(
     }
     store.credentials ??= {};
     store.credentials[ref] = credential;
-    writeRelaycastCredentialAtomically(file, store);
+    writePrivateStateAtomically(file, store);
   });
 }
 
@@ -322,9 +323,9 @@ function inspectRelaycastCredentialLock(lock: string): {
   return { entries, ownerIsAlive: sawLiveOwner };
 }
 
-function writeRelaycastCredentialAtomically(
+function writePrivateStateAtomically(
   file: string,
-  store: { credentials: Record<string, RelaycastCredential> }
+  store: { credentials: Record<string, RelaycastCredential> } | PreparationRecord
 ): void {
   const temporary = `${file}.tmp.${process.pid}.${randomUUID()}`;
   let descriptor: number | undefined;
@@ -447,3 +448,126 @@ export function resolveActiveWorkspaceKey(env: NodeJS.ProcessEnv = process.env):
 }
 
 export const activeWorkspaceKey = resolveActiveWorkspaceKey;
+
+interface PreparationRecord {
+  fingerprint: string;
+  cloudWorkspaceId: string;
+  sandboxId: string;
+  pid?: number;
+  ownerStart?: string;
+}
+
+// A PID can be recycled after a hard kill. Compare the process start marker
+// when available, retaining the liveness check if the OS denies inspection.
+function preparationOwnerStart(pid: number): string | undefined {
+  try {
+    if (process.platform === 'linux') {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      // Field 22 counts ticks since boot. The command in field 2 may contain ')'.
+      const ticks = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      if (!ticks) return undefined;
+      const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      return createHash('sha256').update(`${boot}:${ticks}`).digest('hex');
+    }
+    if (process.platform === 'win32') {
+      const shell = path.join(
+        process.env.SystemRoot || 'C:\\Windows',
+        'System32',
+        'WindowsPowerShell',
+        'v1.0',
+        'powershell.exe'
+      );
+      return (
+        execFileSync(
+          shell,
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            '[System.Diagnostics.Process]::GetProcessById([int][Console]::ReadLine()).StartTime.ToUniversalTime().Ticks',
+          ],
+          { input: String(pid), encoding: 'utf8', windowsHide: true, timeout: 2500, stdio: 'pipe' }
+        ).trim() || undefined
+      );
+    }
+    return (
+      execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+        encoding: 'utf8',
+        env: { LC_ALL: 'C', TZ: 'UTC' },
+        timeout: 1000,
+        stdio: 'pipe',
+      }).trim() || undefined
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/** Serialize journal updates only. Never hold the filesystem lock during a network request. */
+export function claimPreparation(
+  fingerprint: string,
+  cloudWorkspaceId: string,
+  proposed: string,
+  explicit: boolean
+) {
+  const file = path.join(path.dirname(workspaceStorePath()), `sandbox-preparation-${fingerprint}.json`);
+  return withRelaycastCredentialLock(file, () => {
+    let previous: PreparationRecord | undefined;
+    try {
+      if (!fs.lstatSync(file).isFile()) throw new Error('Invalid sandbox preparation record.');
+      previous = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (
+        !previous ||
+        previous.fingerprint !== fingerprint ||
+        previous.cloudWorkspaceId !== cloudWorkspaceId ||
+        typeof previous.sandboxId !== 'string'
+      )
+        throw new Error('Invalid sandbox preparation record.');
+    } catch (error) {
+      if (!isNodeError(error) || error.code !== 'ENOENT') throw error;
+    }
+    // An unrelated, explicitly named sandbox never adopts or replaces a pending ID.
+    if (explicit && previous?.sandboxId !== proposed) return;
+    if (previous?.pid !== undefined) {
+      if (!Number.isSafeInteger(previous.pid) || previous.pid <= 0)
+        throw new Error('Invalid preparation owner.');
+      let ownerExists = true;
+      try {
+        process.kill(previous.pid, 0);
+      } catch (error) {
+        if (!isNodeError(error)) throw error;
+        if (error.code === 'ESRCH') ownerExists = false;
+        // EPERM means the PID exists, but may now belong to another user.
+        // Check the start marker instead of assuming it is the saved owner.
+        else if (error.code !== 'EPERM') throw error;
+      }
+      if (ownerExists) {
+        const start = preparationOwnerStart(previous.pid);
+        if (
+          typeof previous.ownerStart !== 'string' ||
+          !previous.ownerStart ||
+          !start ||
+          start === previous.ownerStart
+        )
+          throw new Error(`A matching sandbox preparation is still running (record: ${file}).`);
+      }
+    }
+    const sandboxId = previous?.sandboxId ?? proposed;
+    const record = { fingerprint, cloudWorkspaceId, sandboxId };
+    writePrivateStateAtomically(file, {
+      ...record,
+      pid: process.pid,
+      ownerStart: preparationOwnerStart(process.pid),
+    });
+    return {
+      sandboxId,
+      resume: previous !== undefined,
+      release(finished: boolean) {
+        withRelaycastCredentialLock(file, () => {
+          if (finished) fs.unlinkSync(file);
+          else writePrivateStateAtomically(file, record);
+        });
+      },
+    };
+  });
+}

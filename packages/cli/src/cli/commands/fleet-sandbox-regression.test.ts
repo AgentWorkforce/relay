@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { CloudFleetSandboxProvisionError } from '@agent-relay/cloud';
 import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -39,6 +40,9 @@ function registerSandboxCommand(overrides: {
   resolveSandboxRepository: typeof resolveSandboxRepository;
   materializeCloudRelayfileRepository?: ReturnType<typeof vi.fn>;
   ensureCloudFleetSandbox: ReturnType<typeof vi.fn>;
+  warn?: ReturnType<typeof vi.fn>;
+  error?: ReturnType<typeof vi.fn>;
+  remove?: ReturnType<typeof vi.fn>;
   placement?: ReturnType<typeof vi.fn>;
   attachCloudFleetSandboxRelayfile?: ReturnType<typeof vi.fn>;
 }): Command {
@@ -81,20 +85,20 @@ function registerSandboxCommand(overrides: {
       workspaceId: TARGET.workspaceId,
     }),
     persistWorkspaceRelaycastTarget: () => true,
-    deleteCloudFleetSandbox: vi.fn(async () => undefined),
+    deleteCloudFleetSandbox: (overrides.remove ?? vi.fn(async () => undefined)) as never,
     sdk: {
       createAgentRelay: vi.fn(() => ({ messaging: { placement: { spawn: placement } } })) as never,
       createWorkspaceRelay: createWorkspaceRelay as never,
       createWorkspace: vi.fn() as never,
       log: vi.fn(),
-      error: vi.fn(),
+      error: overrides.error ?? vi.fn(),
       exit: vi.fn(() => {
         throw new Error('__exit__');
       }) as never,
     },
     createFleetWorkspaceClient: vi.fn() as never,
     log: vi.fn(),
-    warn: vi.fn(),
+    warn: overrides.warn ?? vi.fn(),
     error: vi.fn(),
   });
   return program;
@@ -113,6 +117,89 @@ function materialization(revision: string) {
 }
 
 describe('fleet sandbox command regressions', () => {
+  it('never deletes a recovered sandbox on a subsequent verification failure', async () => {
+    const remove = vi.fn();
+    const ensure = vi.fn(async (_input, options) => {
+      options.onPreparationIdentity(REPLAY_SANDBOX_ID, true);
+      throw new CloudFleetSandboxProvisionError('verification failed', {
+        confirmedProvisioned: true,
+        cloudWorkspaceId: 'workspace',
+        sandboxId: REPLAY_SANDBOX_ID,
+      });
+    });
+    const program = registerSandboxCommand({
+      projectRoot: temporaryDirectory('relay-resume-'),
+      resolveSandboxRepository: vi.fn(),
+      ensureCloudFleetSandbox: ensure,
+      remove,
+    });
+    await expect(
+      program.parseAsync(
+        [
+          'fleet',
+          'spawn',
+          'codex',
+          '--sandbox',
+          '--no-sandbox-relayfile',
+          '--name',
+          'helper',
+          '--task',
+          'do the work',
+        ],
+        { from: 'user' }
+      )
+    ).rejects.toThrow('__exit__');
+    expect(ensure).toHaveBeenCalledOnce();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it.each(['SIGINT', 'SIGTERM'] as const)(
+    'aborts preparation with the restored identity on %s',
+    async (signal) => {
+      const projectRoot = temporaryDirectory('relay-resume-');
+      const before = process.listeners(signal);
+      const warn = vi.fn();
+      const error = vi.fn();
+      const ensure = vi.fn(async (_input, options) => {
+        options.onPreparationIdentity(REPLAY_SANDBOX_ID, true);
+        const handler = process.listeners(signal).find((listener) => !before.includes(listener));
+        expect(handler).toBeDefined();
+        handler?.(signal);
+        expect(process.listeners(signal)).toEqual(before);
+        throw new Error('The operation was aborted');
+      });
+      const program = registerSandboxCommand({
+        projectRoot,
+        resolveSandboxRepository: vi.fn(),
+        ensureCloudFleetSandbox: ensure,
+        warn,
+        error,
+      });
+      await expect(
+        program.parseAsync(
+          [
+            'fleet',
+            'spawn',
+            'codex',
+            '--sandbox',
+            '--no-sandbox-relayfile',
+            '--name',
+            'helper',
+            '--task',
+            'do the work',
+          ],
+          { from: 'user' }
+        )
+      ).rejects.toThrow('__exit__');
+      expect(ensure).toHaveBeenCalledOnce();
+      expect(ensure.mock.calls[0][1].signal.aborted).toBe(true);
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('--sandbox-id'));
+      expect(error).toHaveBeenCalledOnce();
+      expect(error).toHaveBeenCalledWith(expect.stringContaining(`--sandbox-id ${REPLAY_SANDBOX_ID}`));
+      expect(process.listeners(signal)).toEqual(before);
+    }
+  );
+
   it.each([{ extra: [] }, { extra: ['--checkout'] }])(
     'starts an exact repository checkout without waiting for Relayfile (%j)',
     async ({ extra }) => {

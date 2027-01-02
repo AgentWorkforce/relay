@@ -1,5 +1,5 @@
 import { readTaskInput, validateTaskSize } from '../lib/task-input.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import { InvalidArgumentError, type Command } from 'commander';
@@ -644,7 +644,7 @@ export function registerFleetCommands(
       // An explicit sandbox identity is a retained/replayable resource. Never
       // delete it as collateral when a later verification or dispatch step
       // fails; only clean up sandboxes whose identity this invocation minted.
-      const shouldCleanupSandbox = sandboxIdOption === undefined;
+      let shouldCleanupSandbox = sandboxIdOption === undefined;
       const explicitWorkspaceId = optionalText(options.workspaceId, 'Workspace ID');
       if (sandboxIdOption !== undefined && !CLOUD_SANDBOX_ID_PATTERN.test(sandboxIdOption)) {
         throw new Error('--sandbox-id must match lowercase sbx_<UUID> using an RFC 4122 UUID.');
@@ -915,7 +915,7 @@ export function registerFleetCommands(
             revision: sandboxRepository.revision,
           });
         }
-        const sandboxId = sandboxIdOption ?? (sandboxName === undefined ? `sbx_${randomUUID()}` : undefined);
+        let sandboxId = sandboxIdOption ?? (sandboxName === undefined ? `sbx_${randomUUID()}` : undefined);
         const deterministicSandboxName =
           sandboxId === undefined ? undefined : `fleet-sandbox-${sandboxId.slice('sbx_'.length)}`;
         if (
@@ -927,7 +927,7 @@ export function registerFleetCommands(
             `--sandbox-name must be '${deterministicSandboxName}' when --sandbox-id is supplied; custom names cannot preserve the one-to-one sandbox identity.`
           );
         }
-        const effectiveSandboxName = deterministicSandboxName ?? sandboxName;
+        let effectiveSandboxName = deterministicSandboxName ?? sandboxName;
         // The unpinned/Agent37 path deliberately carries the measured heavy
         // 8 CPU / 16 GiB / 20 GiB profile. Daytona and E2B cannot satisfy that
         // shape, so an explicit legacy-provider selection must request the
@@ -939,13 +939,6 @@ export function registerFleetCommands(
             : 'standard-long-running-agent';
         const useAsyncPreparation =
           sandboxId !== undefined && (sandboxProvider === undefined || sandboxProvider === 'agent37');
-        if (useAsyncPreparation && sandboxIdOption === undefined) {
-          // The generated identity is not persisted. Print it before Cloud work
-          // starts so an interrupted run can be resumed instead of duplicated.
-          deps.warn(
-            `Cloud sandbox identity: ${sandboxId}. If this command is interrupted, re-run it with --sandbox-id ${sandboxId} to resume the same sandbox instead of creating another.`
-          );
-        }
         try {
           const ensureInput: EnsureCloudFleetSandboxInput = {
             workspaceId: relayWorkspaceId,
@@ -965,15 +958,75 @@ export function registerFleetCommands(
               ? { repoRevisions: { [sandboxRepository.repository]: sandboxRepository.revision } }
               : {}),
           };
-          sandbox = useAsyncPreparation
-            ? await deps.ensureCloudFleetSandbox(ensureInput, {
+          if (useAsyncPreparation) {
+            const controller = new AbortController();
+            let resumeId = sandboxIdOption;
+            const interrupt = () => {
+              // Restore normal signal handling immediately so a second
+              // interrupt can terminate even if shutdown stalls.
+              process.off('SIGINT', interrupt);
+              process.off('SIGTERM', interrupt);
+              const message = resumeId
+                ? `Sandbox preparation interrupted. Resume this command with --sandbox-id ${resumeId}.`
+                : 'Sandbox preparation interrupted before allocation. Re-run the same command to resume.';
+              shouldCleanupSandbox = false;
+              controller.abort(new Error(message));
+            };
+            process.on('SIGINT', interrupt);
+            process.on('SIGTERM', interrupt);
+            try {
+              sandbox = await deps.ensureCloudFleetSandbox(ensureInput, {
+                signal: controller.signal,
+                preparationKey: createHash('sha256')
+                  .update(
+                    JSON.stringify([
+                      workspaceProjectRoot,
+                      name,
+                      task,
+                      requestedCwd,
+                      model,
+                      sessionRef,
+                      channel,
+                      registrationMetadata,
+                      sandboxRepository?.repository,
+                      sandboxRepository?.revision,
+                    ])
+                  )
+                  .digest('hex'),
+                explicitPreparationId: sandboxIdOption !== undefined,
+                onPreparationIdentity: (id, resumed) => {
+                  resumeId = id;
+                  sandboxId = id;
+                  effectiveSandboxName = `fleet-sandbox-${id.slice('sbx_'.length)}`;
+                  if (resumed) {
+                    // Like --sandbox-id, a recovered ID belongs to an earlier invocation.
+                    shouldCleanupSandbox = false;
+                    deps.warn(`Resuming Cloud sandbox preparation: ${id}.`);
+                  } else {
+                    deps.warn(
+                      `Cloud sandbox identity: ${id}. If this command is interrupted, re-run it with --sandbox-id ${id} to resume the same sandbox instead of creating another.`
+                    );
+                  }
+                },
                 onPreparationProgress: (progress) => {
                   deps.warn(
                     `Cloud sandbox preparation: ${progress.phase} (${progress.state}, generation ${progress.generation}).`
                   );
                 },
-              })
-            : await deps.ensureCloudFleetSandbox(ensureInput);
+              });
+            } catch (error) {
+              // The SDK command wrapper prints the error once. Preserve the
+              // resume ID even when the transport throws a generic AbortError.
+              controller.signal.throwIfAborted();
+              throw error;
+            } finally {
+              process.off('SIGINT', interrupt);
+              process.off('SIGTERM', interrupt);
+            }
+            controller.signal.throwIfAborted();
+          } else {
+            sandbox = await deps.ensureCloudFleetSandbox(ensureInput);
+          }
           assertSandboxRepositoryRevision(sandbox, checkoutRepository ? sandboxRepository : undefined);
         } catch (error) {
           if (error instanceof CloudFleetSandboxProvisionError && error.sandboxAbsent) {
