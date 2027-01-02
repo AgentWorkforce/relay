@@ -42,18 +42,23 @@
 //! submitting a prompt and Cursor running its `beforeSubmitPrompt` hooks is
 //! Cursor's own and cannot be closed from a hook.
 
+mod state;
+
 use super::inbox::{drain, pending, unclaim};
 use super::{editor, payload_session, CursorConfig};
 use crate::relay::daemon::TurnEndAdvisory;
-use crate::relay::existing_session::platform;
 use crate::relay::process::ProcessTable;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use state::{current_turn, generation, locked, nonce, read, store, waiter_file, Waiter};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
+
+pub(crate) use state::activity;
+#[cfg(test)]
+use state::{activity_path, read_turn, turn_file, TURN_VERSION};
+pub(super) use state::{continued, observe, stale_stop};
+pub use state::{stop_seen, turn_seen};
 
 /// The flag Agent Relay's `stop` entry runs its hook with.
 pub const WAIT_FLAG: &str = "--wait";
@@ -72,241 +77,6 @@ pub const POLL: Duration = Duration::from_secs(1);
 /// How many polls apart it reads `hooks.json` again.
 const SETTINGS_EVERY: u32 = 15;
 
-const WAITING_DIR: &str = "waiting";
-
-/// The newest waiting hook of a conversation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Waiter {
-    pid: i32,
-    /// Unique to that run of the hook.
-    nonce: String,
-    /// The turn it waits after: its `stop` payload's `generation_id`.
-    generation: String,
-}
-
-fn dir(config: &CursorConfig) -> PathBuf {
-    config.inbox().join(WAITING_DIR)
-}
-
-fn waiter_file(config: &CursorConfig, session: &str) -> PathBuf {
-    dir(config).join(format!("{session}.wait"))
-}
-
-fn generation(payload: &Value) -> Option<&str> {
-    payload["generation_id"]
-        .as_str()
-        .map(str::trim)
-        .filter(|generation| !generation.is_empty())
-}
-
-/// Runs `run` holding the conversation's waiting lock; `None` when the
-/// lock cannot be taken.
-fn locked<T>(config: &CursorConfig, session: &str, run: impl FnOnce() -> T) -> Option<T> {
-    let dir = dir(config);
-    let _ = crate::platform::fs::create_private_dir_all(&dir);
-    let _ = platform::set_mode(&config.inbox(), 0o700);
-    let _ = platform::set_mode(&dir, 0o700);
-    let _lock = crate::platform::fs::lock_exclusive(&dir.join(format!(".{session}.lock"))).ok()?;
-    Some(run())
-}
-
-fn read(config: &CursorConfig, session: &str) -> Option<Waiter> {
-    serde_json::from_slice(&std::fs::read(waiter_file(config, session)).ok()?).ok()
-}
-
-/// Names `waiter` the conversation's waiting hook.
-fn store(config: &CursorConfig, session: &str, waiter: &Waiter) -> bool {
-    serde_json::to_vec(waiter)
-        .is_ok_and(|bytes| replace(config, &waiter_file(config, session), &bytes))
-}
-
-/// Writes `bytes` to `path` in the waiting directory, beside it and
-/// renamed into place.
-fn replace(config: &CursorConfig, path: &Path, bytes: &[u8]) -> bool {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let staging = dir(config).join(format!(".{name}.{}.tmp", nonce(std::process::id() as i32)));
-    use platform::OpenOptionsExt;
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&staging)
-        .and_then(|mut file| file.write_all(bytes));
-    if written.is_err() || std::fs::rename(&staging, path).is_err() {
-        let _ = std::fs::remove_file(&staging);
-        return false;
-    }
-    true
-}
-
-/// The format of `<id>.turn`. A file of any other version reads as no turn.
-const TURN_VERSION: u32 = 1;
-
-/// The turn a conversation started last, as `<id>.turn` holds it.
-/// `beforeSubmitPrompt` names it: Cursor runs that before a turn's other
-/// hooks, in the editor a `stop` follow-up's turn included, but not for a
-/// turn the editor starts itself, such as the one telling the agent a
-/// background task finished, nor for a CLI follow-up's turn. Such a turn's
-/// `stop` names it (`stop_seen`).
-#[derive(Serialize, Deserialize)]
-struct CurrentTurn {
-    version: u32,
-    generation: String,
-    /// Whether its `stop` ran. Cursor starts a turn only once the one
-    /// before it ended, so a turn not named yet whose `stop` runs after
-    /// this is newer (`stop_seen`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    ended: bool,
-    /// The turns before it, oldest first (`EARLIER_TURNS`): a hook of one
-    /// is late, where a hook of an id not here may be a newer turn's.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    earlier: Vec<String>,
-}
-
-/// How many earlier turns `CurrentTurn` keeps.
-const EARLIER_TURNS: usize = 8;
-
-fn turn_file(config: &CursorConfig, session: &str) -> PathBuf {
-    dir(config).join(format!("{session}.turn"))
-}
-
-/// The conversation's current turn. `None` when its file is missing,
-/// unreadable, corrupt or of another version: then no hook waits after a
-/// turn or claims for one until the next turn starts and writes it again.
-fn current_turn(config: &CursorConfig, session: &str) -> Option<String> {
-    read_turn(config, session).map(|turn| turn.generation)
-}
-
-fn read_turn(config: &CursorConfig, session: &str) -> Option<CurrentTurn> {
-    let turn: CurrentTurn =
-        serde_json::from_slice(&std::fs::read(turn_file(config, session)).ok()?).ok()?;
-    (turn.version == TURN_VERSION).then_some(turn)
-}
-
-fn write_turn(config: &CursorConfig, session: &str, turn: &CurrentTurn) -> bool {
-    serde_json::to_vec(turn).is_ok_and(|bytes| replace(config, &turn_file(config, session), &bytes))
-}
-
-/// Names `generation`, when there is one, the turn that just started, or
-/// with `ended` the one whose `stop` just ran. When it cannot be written
-/// the current turn is forgotten instead, so an older one is never taken
-/// for the newest.
-fn start_turn(
-    config: &CursorConfig,
-    session: &str,
-    generation: Option<&str>,
-    ended: bool,
-) -> Option<String> {
-    let mut earlier = Vec::new();
-    if let Some(turn) = read_turn(config, session) {
-        earlier = turn.earlier;
-        if Some(turn.generation.as_str()) != generation {
-            earlier.push(turn.generation);
-        }
-        earlier.drain(..earlier.len().saturating_sub(EARLIER_TURNS));
-    }
-    let written = generation.filter(|generation| {
-        let turn = CurrentTurn {
-            version: TURN_VERSION,
-            generation: generation.to_string(),
-            ended,
-            earlier: earlier.clone(),
-        };
-        write_turn(config, session, &turn)
-    });
-    if written.is_none() {
-        let _ = std::fs::remove_file(turn_file(config, session));
-    }
-    written.map(str::to_string)
-}
-
-fn nonce(pid: i32) -> String {
-    static RUNS: AtomicU64 = AtomicU64::new(0);
-    let now = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("{pid}-{now}-{}", RUNS.fetch_add(1, Ordering::Relaxed))
-}
-
-/// Notes a turn starting (`beforeSubmitPrompt`) as the conversation's
-/// current one, and retires the conversation's waiting hook unless both it
-/// and `payload`'s hook belong to the current turn: Cursor would drop its
-/// follow-up once a newer turn owns the chat, and a hook of an unknown turn
-/// may be that. Only a hook of a turn recorded as earlier leaves it waiting:
-/// that one is late. Every run of Agent Relay's hook calls this first. It needs no proof of its caller: retiring and forgetting the turn
-/// only leave the conversation's messages for its next hooks.
-pub fn turn_seen(config: &CursorConfig, payload: &Value) {
-    let Some(session) = payload_session(payload) else {
-        return;
-    };
-    let starts = payload["hook_event_name"] == "beforeSubmitPrompt";
-    if !starts && !waiter_file(config, session).exists() {
-        return;
-    }
-    let generation = generation(payload);
-    locked(config, session, || {
-        let current = if starts {
-            start_turn(config, session, generation, false)
-        } else {
-            current_turn(config, session)
-        };
-        let late = generation.is_some_and(|generation| {
-            read_turn(config, session)
-                .is_some_and(|turn| turn.earlier.iter().any(|earlier| earlier == generation))
-        });
-        let retired = read(config, session).is_some_and(|waiter| {
-            Some(waiter.generation.as_str()) != current.as_deref()
-                || (!late && Some(waiter.generation.as_str()) != generation)
-        });
-        if retired {
-            let _ = std::fs::remove_file(waiter_file(config, session));
-        }
-    });
-}
-
-/// Notes that the turn whose `stop` `payload` is has ended (`CurrentTurn`).
-/// A turn `<id>.turn` knows neither as the current one nor as an earlier
-/// one ran no `beforeSubmitPrompt`: a CLI follow-up's, or one the editor
-/// started itself. It becomes the current turn once the current one has
-/// ended, as Cursor started it after that; without this its `stop` would
-/// not wait and the idle chat would take no message until its person
-/// typed. A current turn that has not ended may be newer than the one this
-/// `stop` ends (its prompt submitted before this hook ran), and one that
-/// cannot be read may be anything: either is left as it is. Only for a
-/// hook proved to run under the conversation's holder.
-pub fn stop_seen(config: &CursorConfig, payload: &Value) {
-    let (Some(session), Some(generation)) = (payload_session(payload), generation(payload)) else {
-        return;
-    };
-    if payload["hook_event_name"] != "stop" {
-        return;
-    }
-    locked(config, session, || {
-        let Some(turn) = read_turn(config, session) else {
-            return;
-        };
-        if turn.generation == generation {
-            if !turn.ended {
-                let _ = write_turn(
-                    config,
-                    session,
-                    &CurrentTurn {
-                        ended: true,
-                        ..turn
-                    },
-                );
-            }
-        } else if turn.ended && !turn.earlier.iter().any(|earlier| earlier == generation) {
-            start_turn(config, session, Some(generation), true);
-        }
-    });
-}
-
 /// Whether `payload` is a turn a hook waits after: a `stop` whose turn
 /// completed, with the turn's id.
 pub fn waits_after(payload: &Value) -> bool {
@@ -314,17 +84,6 @@ pub fn waits_after(payload: &Value) -> bool {
         && payload["status"] == "completed"
         && payload_session(payload).is_some()
         && generation(payload).is_some()
-}
-
-/// A stop naming a turn different from the recorded current one must not
-/// consume that turn's advisory. Missing generation evidence is supported.
-pub(super) fn stale_stop(config: &CursorConfig, payload: &Value) -> bool {
-    payload["hook_event_name"] == "stop"
-        && payload_session(payload)
-            .zip(generation(payload))
-            .is_some_and(|(session, generation)| {
-                current_turn(config, session).is_some_and(|current| current != generation)
-            })
 }
 
 /// What a waiting hook checks besides its conversation's inbox.
@@ -444,24 +203,7 @@ pub(super) fn wait_with_take(
     // so the older one takes nothing more, then answers what is pending now
     // at once. Past `watch.until` it takes nothing.
     let first = locked(config, waiting.session, || {
-        interrupted(watch)
-            .or_else(|| waiting.lost())
-            .or_else(|| waiting.shared())
-            .or_else(|| waiting.stale().then_some(Ended::Retired))
-            .or_else(|| {
-                (watch.claiming)(&mut || {
-                    (!store(config, waiting.session, &waiting.me))
-                        .then_some(Ended::Failed)
-                        .or_else(|| {
-                            if advisory.is_none() {
-                                *advisory = take();
-                            }
-                            // A socket take can block while shutdown or
-                            // cancellation asks this hook to stop.
-                            interrupted(watch).or_else(|| answer(config, payload, advisory, write))
-                        })
-                })
-            })
+        waiting.first_attempt(payload, watch, advisory, take, write)
     });
     let ended = match first {
         None => return Ended::Failed,
@@ -549,6 +291,34 @@ impl<'a> Waiting<'a> {
             holder,
             host,
             host_start,
+        })
+    }
+
+    fn first_attempt(
+        &self,
+        payload: &Value,
+        watch: &Watch<'_>,
+        advisory: &mut Option<TurnEndAdvisory>,
+        take: &mut dyn FnMut() -> Option<TurnEndAdvisory>,
+        write: &mut dyn FnMut(&Value) -> bool,
+    ) -> Option<Ended> {
+        if let Some(ended) = interrupted(watch)
+            .or_else(|| self.lost())
+            .or_else(|| self.shared())
+            .or_else(|| self.stale().then_some(Ended::Retired))
+        {
+            return Some(ended);
+        }
+        (watch.claiming)(&mut || {
+            if !store(self.config, self.session, &self.me) {
+                return Some(Ended::Failed);
+            }
+            if advisory.is_none() {
+                *advisory = take();
+            }
+            // A socket take can block while shutdown or cancellation asks this
+            // hook to stop.
+            interrupted(watch).or_else(|| answer(self.config, payload, advisory, write))
         })
     }
 

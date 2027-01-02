@@ -1,0 +1,307 @@
+{
+  "version": "18.28.0",
+  "startedAt": "2026-12-31T21:20:17Z",
+  "source": "8c4834db77b45ee1794266a3ccf937e5683f2f3e",
+  "pullRequests": [
+    {
+      "number": 1991,
+      "title": "fix(sdk): retain DM classification on generic message readback",
+      "author": "AyobamiH",
+      "mergedAt": "2026-12-31T20:09:31Z",
+      "mergeCommit": "b023ca43c45e433736f97ffe7d822e9fbef79dc7",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2221,
+      "title": "test(relay-node): wait for the delivery journal in the failed-delivery approval test",
+      "author": "graphide-review[bot]",
+      "mergedAt": "2026-12-31T20:05:15Z",
+      "mergeCommit": "6cceb43fdd0e8368ee54966d9d418f69ed05a636",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2452,
+      "title": "fix(relay-node): prevent integer overflow panic in OpenCode chunked HTTP parser",
+      "author": "crubn",
+      "mergedAt": "2026-12-31T17:35:56Z",
+      "mergeCommit": "4729695b77be6360e5adf33c83d03d64724e1a22",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2453,
+      "title": "fix(relay-node): preserve retry backoff count across channel batch failures",
+      "author": "crubn",
+      "mergedAt": "2026-12-31T18:43:25Z",
+      "mergeCommit": "4eefa2bff6bd0be5dfbebf8b810a32fca969f74f",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2532,
+      "title": "feat(relay-node): put Aside chats on the relay",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-30T16:41:08Z",
+      "mergeCommit": "f4b05af58c3a48b747eae6bbb36fb2e2f7a75d41",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2533,
+      "title": "fix(relay-node): show Bash execution options and reveal invisible characters in command previews",
+      "author": "Mahadevan2005",
+      "mergedAt": "2026-12-31T15:46:16Z",
+      "mergeCommit": "341c24766fc47d8158e1a35c013eceb5201605d0",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2577,
+      "title": "fix(relay-node): avoid misidentifying reused OpenCode server pids",
+      "author": "N-NeelPatel",
+      "mergedAt": "2026-12-31T16:01:47Z",
+      "mergeCommit": "5a02d96469ac55ab8ab9ebecc8f311aa07730202",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2598,
+      "title": "test(sdk): run SDK tests in root vitest suite (#1509)",
+      "author": "hallzyx",
+      "mergedAt": "2026-12-31T19:58:56Z",
+      "mergeCommit": "b2af5c2c02bff44ae5d3602c2fee6d0504ed93b1",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2600,
+      "title": "fix(sdk): preserve distinct message edits across agent streams",
+      "author": "karanmrn",
+      "mergedAt": "2026-12-31T15:20:24Z",
+      "mergeCommit": "b6693f902c66536d5f5f1d1e9b5ccaebb275db50",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2601,
+      "title": "refactor(relay-node): eliminate rust-oleum baseline exceptions",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-31T01:29:04Z",
+      "mergeCommit": "2f7c160101e9573770ac3e128e1064c211f49338",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2602,
+      "title": "test(relay-node): fix flaky native spawner input test",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-31T01:32:36Z",
+      "mergeCommit": "95851d36e04456bea576af8672ab1609beb22604",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": false
+    },
+    {
+      "number": 2603,
+      "title": "fix(relay-node): keep macOS startup responsive during Codex discovery",
+      "author": "agent-relay-code[bot]",
+      "mergedAt": "2026-12-31T15:32:41Z",
+      "mergeCommit": "8dd188cd9ae844aa7d38326ba5ff35bb51acdd5c",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2605,
+      "title": "test(relay-node): fix flaky idle Connect inbox test",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-30T11:33:06Z",
+      "mergeCommit": "9e275780e032318a20b6100dcd2dfb86480133cd",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2606,
+      "title": "fix(relay-node): preserve OpenCode 2 successful retries",
+      "author": "N-NeelPatel",
+      "mergedAt": "2026-12-30T17:43:25Z",
+      "mergeCommit": "05de49197f2d7f7ee0a864a4163b4d74fa27e691",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2607,
+      "title": "test(relay-node): run the Antigravity live checks on Linux",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-30T11:32:48Z",
+      "mergeCommit": "feb28b4a609983d1481e295b699bc92e4d8d25c1",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2608,
+      "title": "test(relay-node): catch a send that does not wake the Connect inbox",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-31T19:08:39Z",
+      "mergeCommit": "73ede427427aa3f8e708e46f77530a2d0d810b56",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2610,
+      "title": "fix: dispatch verified native text through existing session authority",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-30T14:30:37Z",
+      "mergeCommit": "a533a365c3eb29a84bd43c870fd714121898b10a",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2613,
+      "title": "test(relay-node): cover verified native send rechecks",
+      "author": "saswattulo",
+      "mergedAt": "2026-12-31T18:56:09Z",
+      "mergeCommit": "e3677f15fe49944fad5c154cca4d0c33729d6416",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2614,
+      "title": "fix(deps): upgrade to flows 3.1 and ai-hist 0.67, and drop every npm override",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-31T14:39:15Z",
+      "mergeCommit": "1043c0ae28e9240629ca00b9dfe145f968610a4e",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2615,
+      "title": "ci(relay-node): run unit and integration tests as parallel jobs to finish under 10 minutes",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-31T01:46:31Z",
+      "mergeCommit": "da601107ed9b0dc5302c4e752b84e95f7f12bc8f",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2617,
+      "title": "fix(relay-node): retain pending Gate cleanups when a retry pass is cancelled",
+      "author": "N-NeelPatel",
+      "mergedAt": "2026-12-31T17:32:51Z",
+      "mergeCommit": "b6dc0ead458829d114f5853f3421a2f637f8a2e6",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2618,
+      "title": "fix(relay-node): stop re-verifying the Antigravity app's signature on every discovery pass",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-31T01:27:46Z",
+      "mergeCommit": "bcd31ef4c7d2b03416b159a3846f038a10b59e2a",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2619,
+      "title": "fix(core): restore managed Claude Chat MCP startup",
+      "author": "kjgbot",
+      "mergedAt": "2026-12-31T08:25:18Z",
+      "mergeCommit": "fe2050640db5cdc4a86abc6fbab7352a12f41e9f",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2620,
+      "title": "feat(relay-node): show where each session can be reached in its own harness",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-31T19:59:36Z",
+      "mergeCommit": "34905332b4af8ad58ca37994db14d8d663caa6aa",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2621,
+      "title": "fix(relay-node): bind socket registration and credential lookup to one target",
+      "author": "Rythamo8055",
+      "mergedAt": "2026-12-31T01:47:53Z",
+      "mergeCommit": "8fa52d01ef0263f708d5abad545b290afaf52808",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2622,
+      "title": "feat(relay-node): name a webhook and its event in a relayed message's header",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-31T17:58:28Z",
+      "mergeCommit": "63c76c5e16475622c9a6525ceb5a99423b9292d9",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2625,
+      "title": "test(relay-node): scope codex_stop escalation-off counter to its own turn",
+      "author": "Rythamo8055",
+      "mergedAt": "2026-12-31T14:37:32Z",
+      "mergeCommit": "6d61feec2f674f4c4a2dcacb3fea09fd5df03912",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2626,
+      "title": "fix(relay-node): stop reading every process's environment in Codex host checks",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-31T14:34:49Z",
+      "mergeCommit": "58097c54864f75de12c5d854e241110332148744",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2629,
+      "title": "fix(core): confirm refusal settlement per delivery",
+      "author": "kjgbot",
+      "mergedAt": "2026-12-31T09:26:00Z",
+      "mergeCommit": "150014baf7a4d95b1867fe74e6dd341ed885a6d9",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2635,
+      "title": "fix(relay-node): keep OpenCode and Grok startup tied to the launched process",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-31T17:26:25Z",
+      "mergeCommit": "244ed0929bfae518596a5f75dbf1520b8ada2e83",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    }
+  ]
+}

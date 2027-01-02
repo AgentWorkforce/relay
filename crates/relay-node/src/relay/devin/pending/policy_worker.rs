@@ -36,7 +36,9 @@ impl ClaimWorker {
                         if !acquired && first {
                             first = false;
                             let _ = waiting.send(());
-                            resume.recv_timeout(WAIT).unwrap();
+                            resume
+                                .recv_timeout(WAIT)
+                                .expect("the owner releases or drops the worker within WAIT");
                         }
                     });
                 }
@@ -44,7 +46,9 @@ impl ClaimWorker {
                 Boundary::ClaimResult => inbox::test_sync::set_io_event(move |event| {
                     if event == "claim-result" {
                         let _ = waiting.send(());
-                        resume.recv_timeout(WAIT).unwrap();
+                        resume
+                            .recv_timeout(WAIT)
+                            .expect("the owner releases or drops the worker within WAIT");
                     }
                     Ok(())
                 }),
@@ -69,16 +73,20 @@ impl ClaimWorker {
     }
     pub(super) fn finish(mut self) -> std::io::Result<Option<inbox::Claim>> {
         self.release();
+        let handle = self
+            .handle
+            .take()
+            .expect("spawn sets the handle and only this consuming call takes it");
         let deadline = Instant::now() + WAIT;
-        while !self.handle.as_ref().unwrap().is_finished() && Instant::now() < deadline {
+        while !handle.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
         // Never turn a failed readiness bound into an unbounded join.
         assert!(
-            self.handle.as_ref().unwrap().is_finished(),
+            handle.is_finished(),
             "owned claim worker did not finish after release"
         );
-        self.handle.take().unwrap().join().unwrap()
+        handle.join().expect("the owned claim worker panicked")
     }
     fn release(&mut self) {
         if let Some(release) = self.release.take() {
@@ -89,12 +97,8 @@ impl ClaimWorker {
 impl Drop for ClaimWorker {
     fn drop(&mut self) {
         self.release();
-        if self
-            .handle
-            .as_ref()
-            .is_some_and(thread::JoinHandle::is_finished)
-        {
-            let _ = self.handle.take().unwrap().join();
+        if let Some(handle) = self.handle.take_if(|handle| handle.is_finished()) {
+            let _ = handle.join();
         }
         // An unfinished worker is detached after its release signal rather
         // than hanging the test process in an unconditional join.
@@ -123,7 +127,7 @@ fn an_early_claim_exit_disconnects_readiness_and_the_owned_worker_is_joined() {
 }
 
 fn assert_drop_before_boundary_does_not_panic(boundary: Boundary) {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().expect("the system temp folder is writable");
     let core = fixture(root.path());
     let r = registration();
     register(&core, &r);
@@ -131,7 +135,7 @@ fn assert_drop_before_boundary_does_not_panic(boundary: Boundary) {
     // reserve_origin takes this mutex before either actual boundary. Holding
     // it guarantees owner cancellation precedes notification, independently
     // of whether the new thread has started running yet.
-    let blocked = core.delivery.lock().unwrap();
+    let blocked = core.delivery.lock().expect("no worker holds it yet");
     let mut worker = ClaimWorker::spawn(
         core.clone(),
         r,
@@ -139,7 +143,7 @@ fn assert_drop_before_boundary_does_not_panic(boundary: Boundary) {
         test_consumer("own"),
         boundary,
     );
-    let owned = worker.handle.take().unwrap();
+    let owned = worker.handle.take().expect("spawn just set the handle");
     drop(worker); // Drops readiness receiver and queues the release signal.
     drop(blocked);
     let deadline = Instant::now() + WAIT;
@@ -150,9 +154,12 @@ fn assert_drop_before_boundary_does_not_panic(boundary: Boundary) {
     let claim = owned
         .join()
         .expect("owner cancellation must not panic the worker")
-        .unwrap()
-        .unwrap();
-    assert_eq!(claim.text, "original body");
+        .expect("the claim's files in the temp folder are usable")
+        .expect("the offer's own body is claimable");
+    assert_eq!(
+        claim.text, "original body",
+        "the claim must carry the offered body"
+    );
 }
 
 #[test]

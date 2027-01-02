@@ -1,0 +1,10 @@
+{
+  "number": 2598,
+  "title": "test(sdk): run SDK tests in root vitest suite (#1509)",
+  "author": "hallzyx",
+  "mergedAt": "2026-12-31T19:58:56Z",
+  "mergeCommit": "b2af5c2c02bff44ae5d3602c2fee6d0504ed93b1",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

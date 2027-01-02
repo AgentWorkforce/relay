@@ -8,16 +8,16 @@
 use crate::relay::claude::AgentEnvironment;
 use crate::relay::opencode::{managed::spawned, OpenCodeConfig};
 use crate::relay::opencode_existing::{
-    inspect_session, route_authorization, Binding, Failure, HttpResponse, HttpTransport,
-    OpenCodeInjector, Outcome, Request, SystemClock,
+    inspect_session, prove_route_authorization, route_authorization, transport, Api, Binding,
+    Failure, HttpResponse, HttpTransport, OpenCodeInjector, Outcome, Request, RouteProofFailure,
+    SystemClock,
 };
 use crate::relay::opencode_serve::{self, Serve, Served};
 use crate::relay::process::{ProcessInfo, ProcessTable};
-use crate::relay::spawn::launch::{
-    scope_unit, start_scoped_or_plain, stop_process, SpawnedProcess,
-};
+use crate::relay::spawn::launch::{scope_unit, start_scoped_or_plain, SpawnedProcess};
 use crate::relay::store::random_uuid;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -50,6 +50,13 @@ pub struct ServerStart {
     pub title: String,
     /// The session's permission rules (`harness::opencode::permission_rules`).
     pub rules: Value,
+    /// The server `executable` runs: OpenCode 1's, or OpenCode 2's.
+    pub api: Api,
+    /// OpenCode 2's model and reasoning effort for the session, as
+    /// `{providerID, modelID, variant?}`: OpenCode 2 takes them on the
+    /// session, not on each prompt (`opencode_existing::V2Http`). `None` on
+    /// OpenCode 1, whose prompts carry them, and when no model was asked for.
+    pub model: Option<Value>,
 }
 
 /// What OpenCode's server does for a spawn.
@@ -100,7 +107,7 @@ impl SystemServer {
     /// server's configuration (`opencode::managed::spawned`), so a shell of the
     /// session can reply over the relay-send socket. A server that cannot
     /// load it still starts; its agent replies through MCP only.
-    pub(super) fn environment(&self) -> BTreeMap<String, String> {
+    pub(super) fn environment(&self, api: Api) -> BTreeMap<String, String> {
         let base: BTreeMap<String, String> = std::env::vars().collect();
         let mut environment =
             crate::relay::workspace::without_workspace_key_env(match &self.environment {
@@ -110,7 +117,7 @@ impl SystemServer {
         let uid = crate::relay::peer::current_uid();
         environment.remove("AGENT_RELAY_OPENCODE_OWNER_PROBE");
         environment.remove("AGENT_RELAY_OPENCODE_OWNER_SOCKET");
-        if spawned::load_plugin(&self.opencode, uid, &mut environment).is_ok() {
+        if spawned::load_plugin_for(&self.opencode, uid, &mut environment, api).is_ok() {
             if let (Some(socket), Ok(probe)) = (&self.owner_socket, std::env::current_exe()) {
                 if let (Some(socket), Some(probe)) = (socket.to_str(), probe.to_str()) {
                     environment.insert("AGENT_RELAY_OPENCODE_OWNER_PROBE".into(), probe.into());
@@ -122,7 +129,7 @@ impl SystemServer {
     }
 
     /// Starts `opencode` detached, in a scope of its own where a systemd
-    /// user manager runs, and records it as pending.
+    /// user manager runs. The shared startup watch makes the first PID read.
     fn launch(
         &self,
         start: &ServerStart,
@@ -134,49 +141,56 @@ impl SystemServer {
             let (executable, directory) = (&start.executable, &start.directory);
             crate::relay::detach::start(scope, executable, arguments, log, directory, environment)
         };
-        let pid = match &self.systemd_run {
+        match &self.systemd_run {
             Some(systemd_run) => {
                 start_scoped_or_plain(systemd_run, &scope_unit(&random_uuid()), run)
             }
             None => run(None),
         }
-        .map_err(|_| ())?;
-        if let Some(process) = self.table.process(pid) {
-            let record = serde_json::to_vec(&SpawnedProcess::of(process)).unwrap_or_default();
-            let _ = std::fs::write(pending_path(&self.logs, &start.spawn_id), record);
-        }
-        Ok(pid)
+        .map_err(|_| ())
     }
 
     /// Ready once the session exists on the proved server and reads back.
     /// Each server is asked to create it once, after it answers a read: a
     /// create whose answer is lost may still have made a session, so it is
     /// never sent again and the start fails instead. A server that replaced
-    /// one that ended gets a session of its own.
+    /// one that ended gets a session of its own. `Err` says which step has
+    /// not passed yet, so a server that never gets there names it.
     pub(super) fn ready(
         &self,
         served: &Served,
         start: &ServerStart,
         created: &mut Option<(ProcessInfo, String)>,
-    ) -> Option<Result<Binding, String>> {
+    ) -> Result<Result<Binding, String>, NotReady> {
         let authority = (SPAWN_AUTHORITY, start.spawn_id.as_str());
-        let candidate =
-            |id: &str| served.binding(authority, id, &start.executable, &start.directory);
+        let candidate = |id: &str| Binding {
+            api: start.api,
+            ..served.binding(authority, id, &start.executable, &start.directory)
+        };
         let on_this_server = created
             .as_ref()
-            .filter(|(process, _)| *process == served.process)
+            .filter(|(process, _)| process.same_identity(served.process))
             .map(|(_, id)| id.clone());
         let id = match on_this_server {
             Some(id) => id,
             None => {
                 let probe = candidate("ses_pending");
-                let authorization = route_authorization(&*self.table, &probe).ok()?;
+                let authorize = || {
+                    prove_route_authorization(&*self.table, &probe)
+                        .map_err(|failure| NotReady::Unproved(Self::unproved(&probe, failure)))
+                };
+                let authorization = authorize()?;
                 let status = format!("{}/session/status", probe.endpoint);
-                let serving = self.request("GET", &status, &authorization, start, None)?;
-                (serving.status == 200).then_some(())?;
+                let serving = self
+                    .request(&probe, "GET", &status, &authorization, start, None)
+                    .ok_or(NotReady::StatusUnanswered)?;
+                if serving.status != 200 {
+                    return Err(NotReady::StatusRefused(serving.status));
+                }
+                let authorization = authorize()?;
                 let id = match self.create(&probe, &authorization, start) {
                     Ok(id) => id,
-                    Err(reason) => return Some(Err(reason)),
+                    Err(reason) => return Ok(Err(reason)),
                 };
                 *created = Some((served.process, id.clone()));
                 id
@@ -185,14 +199,29 @@ impl SystemServer {
         let candidate = candidate(&id);
         let timeout = Duration::from_secs(3);
         let (project_id, opencode_workspace_id) =
-            inspect_session(&*self.table, &*self.http, &candidate, timeout).ok()?;
-        Some(Ok(Binding {
+            inspect_session(&*self.table, &*self.http, &candidate, timeout)
+                .map_err(NotReady::Unread)?;
+        Ok(Ok(Binding {
             project_id,
             opencode_workspace_id,
             ..candidate
         }))
     }
 
+    /// Describe the failure observed by the route proof.
+    fn unproved(probe: &Binding, failure: RouteProofFailure) -> String {
+        match failure {
+            RouteProofFailure::Refused(failure) => format!("{failure:?}"),
+            RouteProofFailure::ExecutableMismatch { running } => format!(
+                "its process runs {} where {} was pinned",
+                running.display(),
+                probe.executable.display()
+            ),
+            RouteProofFailure::ListenerMissing => {
+                "its process does not hold its port's listener".into()
+            }
+        }
+    }
     /// `POST /session`, once, with the spawn's title and permission rules.
     fn create(
         &self,
@@ -200,10 +229,21 @@ impl SystemServer {
         authorization: &str,
         start: &ServerStart,
     ) -> Result<String, String> {
-        let body = json!({"title": start.title, "permission": start.rules}).to_string();
+        let mut body = json!({"title": start.title, "permission": start.rules});
+        if let Some(model) = &start.model {
+            body["model"] = model.clone();
+        }
+        let body = body.to_string();
         let url = format!("{}/session", server.endpoint);
         let response = self
-            .request("POST", &url, authorization, start, Some(body.as_bytes()))
+            .request(
+                server,
+                "POST",
+                &url,
+                authorization,
+                start,
+                Some(body.as_bytes()),
+            )
             .ok_or("OpenCode did not answer the request to create its session")?;
         if response.status != 200 {
             return Err(format!(
@@ -214,8 +254,10 @@ impl SystemServer {
         created_session(&response.body, &start.rules)
     }
 
+    /// A request to `server`'s process, in its server's own routes.
     fn request(
         &self,
+        server: &Binding,
         method: &str,
         url: &str,
         authorization: &str,
@@ -223,8 +265,42 @@ impl SystemServer {
         body: Option<&[u8]>,
     ) -> Option<HttpResponse> {
         let directory = &start.directory;
-        self.http
-            .request(method, url, authorization, directory, body, REQUEST_TIMEOUT)
+        transport(&*self.http, server).request(
+            method,
+            url,
+            authorization,
+            directory,
+            body,
+            REQUEST_TIMEOUT,
+        )
+    }
+
+    /// The first model response as OpenCode 2's server says it: OpenCode 2
+    /// keeps its transcript in tables of its own (`startup::read` reads
+    /// OpenCode 1's), so its first assistant message is read over HTTP.
+    fn startup_v2(&self, binding: &Binding) -> Result<bool, String> {
+        let Ok(authorization) = route_authorization(&*self.table, binding) else {
+            return Ok(false);
+        };
+        let url = format!(
+            "{}/session/{}/message",
+            binding.endpoint.trim_end_matches('/'),
+            binding.session_id
+        );
+        let Some(response) = transport(&*self.http, binding).request(
+            "GET",
+            &url,
+            &authorization,
+            &binding.directory,
+            None,
+            REQUEST_TIMEOUT,
+        ) else {
+            return Ok(false);
+        };
+        if response.status != 200 {
+            return Ok(false);
+        }
+        first_response(&response.body)
     }
 }
 
@@ -233,31 +309,49 @@ impl OpenCodeServer for SystemServer {
         std::fs::create_dir_all(&self.logs)
             .map_err(|error| format!("could not make the spawn log folder: {error}"))?;
         let log = self.logs.join(format!("{}.log", start.spawn_id));
-        let argv = std::sync::Mutex::new(Vec::new());
+        let argv = RefCell::new(Vec::new());
+        let waiting = RefCell::new(None);
         let launch = |arguments: &[OsString], environment: &BTreeMap<String, String>| {
-            *argv.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = arguments
+            waiting.take();
+            *argv.borrow_mut() = arguments
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
             self.launch(start, &log, arguments, environment)
         };
         let terminate = |process: ProcessInfo| {
-            stop_process(&*self.table, process.pid, Some(process.start));
+            if process.is_current(&*self.table) {
+                crate::platform::process::terminate(process.pid as u32);
+            }
         };
         let serve = Serve {
             table: &*self.table,
             owner_uid: crate::relay::peer::current_uid(),
-            environment: self.environment(),
+            environment: self.environment(start.api),
             timeout: START_TIMEOUT,
             start: &launch,
             terminate: &terminate,
         };
         let mut created = None;
-        let mut last = None;
+        let mut last: Option<ProcessInfo> = None;
         let result = opencode_serve::serve(&serve, &mut |served| {
-            last = Some(served.process);
-            self.ready(served, start, &mut created)
+            if !last.is_some_and(|last| last.same_identity(served.process)) {
+                // Persist the identity the watch proved, never a separate PID read.
+                let record =
+                    serde_json::to_vec(&SpawnedProcess::of(served.process)).unwrap_or_default();
+                let _ = std::fs::write(pending_path(&self.logs, &start.spawn_id), record);
+                last = Some(served.process);
+            }
+            match self.ready(served, start, &mut created) {
+                Ok(ready) => Some(ready),
+                Err(reason) => {
+                    waiting.replace(Some(reason));
+                    None
+                }
+            }
         });
+        let argv = argv.into_inner();
+        let waiting = waiting.into_inner();
         match result {
             Ok(Ok(binding)) => Ok(binding),
             Ok(Err(reason)) => {
@@ -267,14 +361,14 @@ impl OpenCodeServer for SystemServer {
                 Err(super::super::diagnostics::launch_failure(
                     &reason,
                     &start.executable,
-                    &argv.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    &argv,
                     &log,
                 ))
             }
             Err(_) => Err(super::super::diagnostics::launch_failure(
-                "its server did not come up with a session",
+                &not_up(waiting.as_ref()),
                 &start.executable,
-                &argv.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                &argv,
                 &log,
             )),
         }
@@ -300,13 +394,16 @@ impl OpenCodeServer for SystemServer {
     }
 
     fn startup(&self, binding: &Binding) -> Result<bool, String> {
-        super::startup::read(&self.opencode, &binding.session_id)
+        match binding.api {
+            Api::V1 => super::startup::read(&self.opencode, &binding.session_id),
+            Api::V2 => self.startup_v2(binding),
+        }
     }
 
     fn status(&self, binding: &Binding) -> Option<String> {
         let authorization = route_authorization(&*self.table, binding).ok()?;
         let url = format!("{}/session/status", binding.endpoint.trim_end_matches('/'));
-        let response = self.http.request(
+        let response = transport(&*self.http, binding).request(
             "GET",
             &url,
             &authorization,
@@ -316,6 +413,47 @@ impl OpenCodeServer for SystemServer {
         )?;
         (response.status == 200).then_some(())?;
         session_status(&response.body, &binding.session_id)
+    }
+}
+
+/// The step of `SystemServer::ready` a server has not passed yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NotReady {
+    /// Its process, listener and credentials could not be proved
+    /// (`route_authorization`).
+    Unproved(String),
+    /// `GET /session/status` got no answer.
+    StatusUnanswered,
+    /// `GET /session/status` answered with another status than 200.
+    StatusRefused(u16),
+    /// The created session could not be read back (`inspect_session`).
+    Unread(Failure),
+}
+
+impl std::fmt::Display for NotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotReady::Unproved(why) => write!(f, "its server could not be proved: {why}"),
+            NotReady::StatusUnanswered => f.write_str("its server did not answer /session/status"),
+            NotReady::StatusRefused(status) => {
+                write!(f, "its server answered /session/status with HTTP {status}")
+            }
+            NotReady::Unread(failure) => {
+                write!(f, "its created session could not be read back: {failure:?}")
+            }
+        }
+    }
+}
+
+/// The launch failure of a server that never came up with a session,
+/// naming the last step it did not pass.
+pub(super) fn not_up(waiting: Option<&NotReady>) -> String {
+    match waiting {
+        Some(step) => format!("its server did not come up with a session; last step: {step}"),
+        None => {
+            "its server did not come up with a session; its launched process could not be verified"
+                .into()
+        }
     }
 }
 
@@ -349,4 +487,31 @@ pub fn session_status(body: &[u8], session_id: &str) -> Option<String> {
         .get(session_id)
         .and_then(|status| status["type"].as_str());
     Some(status.unwrap_or("idle").to_string())
+}
+
+/// Whether a transcript in OpenCode 1's message shape shows the first model
+/// response completed (`true`), not yet (`false`), or failed: its error's
+/// message, redacted.
+pub fn first_response(body: &[u8]) -> Result<bool, String> {
+    let Ok(messages) = serde_json::from_slice::<Vec<Value>>(body) else {
+        return Ok(false);
+    };
+    let Some(info) = messages
+        .iter()
+        .map(|message| &message["info"])
+        .find(|info| info["role"] == "assistant")
+    else {
+        return Ok(false);
+    };
+    if let Some(error) = info.get("error").filter(|error| !error.is_null()) {
+        let reason = error
+            .pointer("/data/message")
+            .or_else(|| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("OpenCode's first model call failed");
+        return Err(super::super::diagnostics::redact(reason));
+    }
+    Ok(info
+        .pointer("/time/completed")
+        .is_some_and(Value::is_number))
 }

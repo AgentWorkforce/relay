@@ -1,0 +1,10 @@
+{
+  "number": 2406,
+  "title": "chore(relay-node): reqwest 0.13, tokio-tungstenite 0.30 and the SDK's aws-lc-rs TLS",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-28T20:18:50Z",
+  "mergeCommit": "759b16dceb207463be5ad677f5cb04e20fc1229d",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

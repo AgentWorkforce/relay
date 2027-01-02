@@ -1,0 +1,10 @@
+{
+  "number": 2629,
+  "title": "fix(core): confirm refusal settlement per delivery",
+  "author": "kjgbot",
+  "mergedAt": "2026-12-31T09:26:00Z",
+  "mergeCommit": "150014baf7a4d95b1867fe74e6dd341ed885a6d9",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

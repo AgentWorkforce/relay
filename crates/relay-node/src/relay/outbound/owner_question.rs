@@ -114,6 +114,54 @@ fn input(request: &Request) -> Result<Value, OutboundError> {
     }
 }
 
+fn bool_flag(value: &Value, name: &str) -> Result<bool, OutboundError> {
+    match &value[name] {
+        Value::Null => Ok(false),
+        Value::Bool(flag) => Ok(*flag),
+        _ => Err(invalid(&format!("Set {name} to true or false."))),
+    }
+}
+
+fn checked_expiry(value: &Value) -> Result<Option<u64>, OutboundError> {
+    match &value["expires_in_minutes"] {
+        Value::Null => Ok(None),
+        minutes => match minutes.as_u64() {
+            Some(minutes @ 1..=MAX_EXPIRES_IN_MINUTES) => Ok(Some(minutes)),
+            _ => Err(invalid(
+                "Set expires_in_minutes to a whole number of minutes from 1 to 1440.",
+            )),
+        },
+    }
+}
+
+fn apply_choice_options(
+    body: &mut Value,
+    choices: Option<Value>,
+    yes_no: bool,
+    multi_select: bool,
+    allow_other: bool,
+) -> Result<(), OutboundError> {
+    let Some(choices) = choices else {
+        if multi_select || allow_other {
+            return Err(invalid(
+                "multi_select and allow_other need choices or yes_no.",
+            ));
+        }
+        return Ok(());
+    };
+    body["choices"] = choices;
+    if multi_select {
+        if yes_no {
+            return Err(invalid("A yes/no question takes one answer."));
+        }
+        body["multi_select"] = json!(true);
+    }
+    if allow_other {
+        body["allow_other"] = json!(true);
+    }
+    Ok(())
+}
+
 /// The inbox's body for an `ask_owner_question` object: its question,
 /// severity and key, with its structured choices checked and `yes_no`
 /// expanded to Yes and No. Every other field is refused, so a caller can
@@ -144,13 +192,11 @@ pub(crate) fn ask_object(value: &Value) -> Result<Value, OutboundError> {
     if !text_field(question, MAX_QUESTION) {
         return Err(invalid("Send a question of 1–4000 UTF-16 code units."));
     }
-    let flag = |name: &str| match &value[name] {
-        Value::Null => Ok(false),
-        Value::Bool(flag) => Ok(*flag),
-        _ => Err(invalid(&format!("Set {name} to true or false."))),
-    };
-    let (yes_no, multi_select, allow_other) =
-        (flag("yes_no")?, flag("multi_select")?, flag("allow_other")?);
+    let (yes_no, multi_select, allow_other) = (
+        bool_flag(value, "yes_no")?,
+        bool_flag(value, "multi_select")?,
+        bool_flag(value, "allow_other")?,
+    );
     let choices = match (&value["choices"], yes_no) {
         (Value::Null, false) => None,
         (Value::Null, true) => Some(yes_no_choices()),
@@ -158,39 +204,10 @@ pub(crate) fn ask_object(value: &Value) -> Result<Value, OutboundError> {
         (choices, false) => Some(checked_choices(choices)?),
     };
     let mut body = json!({"question": question, "severity": severity, "idempotency_key": key});
-    match &value["expires_in_minutes"] {
-        Value::Null => {}
-        minutes => match minutes.as_u64() {
-            Some(minutes @ 1..=MAX_EXPIRES_IN_MINUTES) => {
-                body["expires_in_minutes"] = json!(minutes)
-            }
-            _ => {
-                return Err(invalid(
-                    "Set expires_in_minutes to a whole number of minutes from 1 to 1440.",
-                ))
-            }
-        },
+    if let Some(minutes) = checked_expiry(value)? {
+        body["expires_in_minutes"] = json!(minutes);
     }
-    match choices {
-        Some(choices) => {
-            body["choices"] = choices;
-            if multi_select {
-                if yes_no {
-                    return Err(invalid("A yes/no question takes one answer."));
-                }
-                body["multi_select"] = json!(true);
-            }
-            if allow_other {
-                body["allow_other"] = json!(true);
-            }
-        }
-        None if multi_select || allow_other => {
-            return Err(invalid(
-                "multi_select and allow_other need choices or yes_no.",
-            ))
-        }
-        None => {}
-    }
+    apply_choice_options(&mut body, choices, yes_no, multi_select, allow_other)?;
     Ok(body)
 }
 
@@ -395,7 +412,7 @@ impl Outbound {
         let workspace = self
             .core
             .workspace()
-            .ok_or_else(OutboundError::not_registered)?;
+            .ok_or_else(|| OutboundError::not_registered())?;
         let (registration, token) = self
             .core
             .store
@@ -409,7 +426,7 @@ impl Outbound {
                             && self.core.key_for(registered).as_ref() == Some(&workspace.key)
                     })
             })
-            .ok_or_else(OutboundError::not_registered)?;
+            .ok_or_else(|| OutboundError::not_registered())?;
         self.workspace_owner_question(registration, token, body)
             .await
     }
@@ -439,13 +456,15 @@ impl Outbound {
                     && !workspace.key.expose().is_empty()
                     && key.as_ref() == Some(&workspace.key)
                     && registration.gate.is_none()
-            }) && store
-                .agent_owners
-                .get(&registration.agent_id)
-                .is_none_or(|owner| {
-                    account.user_id.as_ref() == Some(&owner.user_id)
-                        && owner.workspace_id.as_deref() == Some(account.workspace_id.as_str())
-                })
+            }) && store.owner_of(&registration.agent_id).is_none_or(|owner| {
+                // An owner saved before a Cloud workspace was attached
+                // names none; the key and origin above tie it to this one.
+                account.user_id.as_ref() == Some(&owner.user_id)
+                    && owner
+                        .workspace_id
+                        .as_deref()
+                        .is_none_or(|id| id == account.workspace_id)
+            })
         });
         if !matches_workspace {
             return Err(OutboundError::new(

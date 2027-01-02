@@ -133,6 +133,31 @@ describe('package=main publish dependency chain', () => {
     expect(cargoJobs).toEqual(['build-node']);
   });
 
+  it('never interpolates workflow expressions into a shell script', () => {
+    const interpolated = Object.entries(loadPublishWorkflow().jobs).flatMap(([job, { steps }]) =>
+      (steps ?? []).filter((step) => step.run?.includes('${{')).map((step) => `${job}: ${step.name}`)
+    );
+    expect(interpolated).toEqual([]);
+  });
+
+  // `.npmrc` turns install scripts off, and `bun build` fails to resolve
+  // cpu-features (an ssh2 dependency) until its addon is compiled.
+  it.each(['publish.yml', 'fast-path.yml', 'package-validation.yml'])(
+    'compiles native addons before every bun build in %s',
+    (file) => {
+      const workflow = parse(readFileSync(repoPath(`.github/workflows/${file}`), 'utf8')) as PublishWorkflow;
+      const bunJobs = Object.values(workflow.jobs)
+        .map((job) => (job.steps ?? []).map((step) => step.run ?? ''))
+        .filter((runs) => runs.some((run) => run.includes('bun build ')));
+      expect(bunJobs.length).toBeGreaterThan(0);
+      for (const runs of bunJobs) {
+        const rebuild = runs.indexOf('npm run rebuild:native');
+        expect(rebuild).toBeGreaterThan(runs.indexOf('npm ci'));
+        expect(rebuild).toBeLessThan(runs.findIndex((run) => run.includes('bun build ')));
+      }
+    }
+  );
+
   it('passes the untrusted npm tag to publish commands through a quoted environment variable', () => {
     const workflow = loadPublishWorkflow();
     expect(workflow.env?.NPM_TAG).toBe('${{ github.event.inputs.tag }}');
@@ -159,15 +184,13 @@ describe('package=main publish dependency chain', () => {
     expect(waitStep?.run).toContain('if [ "$attempt" -lt 60 ]');
   });
 
-  it('pins @relayflows/sdk optional @agent-relay peers during version bump', () => {
+  it('bumps internal @agent-relay ranges without writing npm overrides', () => {
     const versionStep = loadPublishWorkflow().jobs.build?.steps?.find(
       (step) => step.name === 'Version all packages'
     );
     const run = versionStep?.run ?? '';
 
-    expect(run).toContain("rootPkg.overrides['@relayflows/sdk']");
-    expect(run).toContain("'@agent-relay/sdk': version");
-    expect(run).not.toContain("'@agent-relay/harness-driver': version");
+    expect(run).not.toContain('overrides');
     expect(run).toContain("dep === '@agent-relay/harness-driver' || dep.startsWith('@agent-relay/broker-')");
     expect(run).toContain('!isFrozenRelease(dep)');
 

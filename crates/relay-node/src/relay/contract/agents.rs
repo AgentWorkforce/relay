@@ -23,6 +23,13 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LocalSessions {
     pub sessions: Vec<LocalSession>,
+    /// True until every provider was looked at once since this core started,
+    /// or 15 seconds have passed: a session missing meanwhile may only not
+    /// have been found yet, and a slower provider's can still follow. A
+    /// `sessions` invalidation follows when it ends. Absent otherwise, and
+    /// in older cores.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discovering: bool,
 }
 
 /// What holds a Claude Code session's transcript now. Claude Desktop
@@ -72,6 +79,9 @@ pub struct LocalSession {
     /// provider's own: `conductor` or `paseo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Local presentation only. Missing on older cores and rows without a current observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_status: Option<crate::relay::session_status::SessionWorkStatus>,
     pub registration: Option<SessionRegistration>,
     /// The name `agents.register` uses without one.
     pub suggested_name: String,
@@ -354,6 +364,62 @@ pub struct ActivityLog {
     pub activity: Vec<DeliveryActivity>,
 }
 
+/// Request a fresh focus target. No client-supplied path, pid or URL.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionNavigationParams {
+    pub target: Target,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(extend("x-fallback" = "unavailable"))]
+pub enum SessionNavigationAction {
+    Unavailable,
+    FocusTerminal,
+    OpenLink,
+}
+
+/// A point-in-time hint for the native client, never a launch instruction.
+/// Recheck the process incarnation and unique pane before focusing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionNavigation {
+    pub action: SessionNavigationAction,
+    pub runtime: Option<String>,
+    pub pid: Option<i32>,
+    pub process_start: Option<u64>,
+    pub tty: Option<String>,
+    pub url: Option<String>,
+}
+
+impl SessionNavigation {
+    pub fn unavailable() -> Self {
+        Self {
+            action: SessionNavigationAction::Unavailable,
+            runtime: None,
+            pid: None,
+            process_start: None,
+            tty: None,
+            url: None,
+        }
+    }
+    pub(crate) fn terminal(p: &crate::relay::process::ProcessInfo) -> Self {
+        Self {
+            action: SessionNavigationAction::FocusTerminal,
+            pid: Some(p.pid),
+            process_start: Some(p.start),
+            ..Self::unavailable()
+        }
+    }
+    pub(crate) fn link(p: &crate::relay::process::ProcessInfo, url: String) -> Self {
+        Self {
+            action: SessionNavigationAction::OpenLink,
+            url: Some(url),
+            ..Self::terminal(p)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,4 +481,10 @@ mod tests {
 mod session_titles;
 pub use session_titles::{
     SessionTitleCapability, SessionTitleIdentity, SessionTitleSetParams, SessionTitleUpdated,
+};
+
+mod session_surface;
+pub use session_surface::{
+    SessionSurfaceKind, SessionSurface, SessionSurfaces, SessionSurfacesParams, SessionSurfaceReason,
+    SessionResumeCommand,
 };

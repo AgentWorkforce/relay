@@ -1,0 +1,10 @@
+{
+  "number": 2643,
+  "title": "perf(relay-node): recheck a sealed Antigravity bundle without opening its folders",
+  "author": "willwashburn",
+  "mergedAt": "2027-01-01T04:06:51Z",
+  "mergeCommit": "aea77de16ffd065b36b43eb25428ac0016626c2a",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

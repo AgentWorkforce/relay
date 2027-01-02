@@ -15,7 +15,7 @@ pub(super) mod pins;
 mod prompt;
 mod settle;
 
-use super::channel_text::{batch_delivery_id, batch_key, coalesced_text, fitting, thread_target};
+use super::channel_text::{batch_delivery_id, batch_key, fitting, thread_target};
 use super::policy::{decide_for_agent, is_channel_post, Decision, Delivery};
 use super::DeliveryState;
 use crate::relay::claude_delivery_policy::Decision as ClaudeConsent;
@@ -237,7 +237,7 @@ impl Core {
         if self.batch_held(registration, &batch) {
             return batch;
         }
-        let original = batch.clone();
+        let mut original = batch.clone();
         let channel_id = batch
             .first()
             .and_then(|p| p.channel_id.clone())
@@ -251,16 +251,19 @@ impl Core {
             return Vec::new();
         };
         let posts = self.with_files(batch, registration, token).await;
-        let lines = self
-            .channel_prompt_lines(registration, &channel, &posts)
-            .await;
+        let (posts, text) = self.fitted_prompt(registration, &channel, posts).await;
+        if posts.len() < original.len() {
+            // The others are still queued, for the next pass.
+            original.truncate(posts.len());
+            self.request_drain(&registration.name);
+        }
         let routes = self.new_routes(registration, &channel, &posts);
         let pin = Pin {
             agent_id: registration.agent_id.clone(),
             delivery_id: batch_delivery_id(&posts),
             key: batch_key(&posts),
             members: posts.iter().map(|p| p.id.clone()).collect(),
-            text: coalesced_text(&posts, &registration.name, &channel, &lines),
+            text,
             routes,
             reply_post: settle::automatic_answer_post(registration, &posts, true)
                 .map(pins::ReplyPost::from),
@@ -512,6 +515,64 @@ mod tests {
         (home, core, registration)
     }
 
+    /// The reply lines a packaged profile build gives its Codex chats name
+    /// that profile's own MCP entry, in channel posts and DMs alike; other
+    /// sessions keep the stock entry.
+    #[tokio::test]
+    async fn a_profile_builds_codex_replies_name_its_own_mcp_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(
+                home.path().join("core.com.agentrelay.desktop.alpha.sock"),
+            )
+            .unwrap(),
+            home: home.path().into(),
+            app_data_dir: home.path().join("com.agentrelay.desktop.alpha"),
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "channel-test".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        let (core, _) = Core::with_plugins(config, crate::relay::daemon::Plugins::default());
+        let registration = |name: &str, kind: &str, id: &str| -> Registration {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "agentID": format!("agent-{name}"),
+                "target": {"kind": kind, "id": id}, "title": "API",
+                "baseURL": "http://127.0.0.1:1", "registeredAt": "2026-11-17T00:00:00Z",
+                "mcp": crate::relay::hosted_mcp::SERVER_NAME,
+            }))
+            .unwrap()
+        };
+        let codex = registration("codex-api", "codex", "thread-1");
+        let claude = registration("claude-api", "claude-terminal", "claude-1");
+        for row in [&codex, &claude] {
+            assert!(core
+                .store
+                .update(|store| store.add(row.clone(), Secret::new("token")))
+                .unwrap());
+        }
+        let dm = Delivery {
+            id: "d-1".into(),
+            message_id: "m-1".into(),
+            sender: Some("alice".into()),
+            ..Delivery::default()
+        };
+        for (row, server) in [(&codex, "agent-relay-alpha"), (&claude, "agent-relay")] {
+            let channel = core
+                .channel_prompt_lines(row, "swarm", &[post("1", "alice")])
+                .await;
+            let dm = core.dm_reply_lines(row, &dm).await.unwrap();
+            for lines in [channel, dm] {
+                assert!(lines.contains(&format!("({server} MCP")), "{lines}");
+                if server != "agent-relay" {
+                    assert!(!lines.contains("agent-relay MCP"), "{lines}");
+                }
+            }
+        }
+    }
+
     fn post(id: &str, sender: &str) -> Delivery {
         Delivery {
             id: id.into(),
@@ -614,6 +675,44 @@ mod tests {
     #[test]
     fn the_budget_leaves_room_below_the_prompt_limit() {
         const { assert!(PROMPT_BUDGET + 8 * 1024 < 65_536) };
+    }
+
+    #[tokio::test]
+    async fn repeated_channel_batch_failures_increment_retry_backoff() {
+        let (_home, core, registration) = channel_core();
+        let token = Secret::new("token");
+        let workspace =
+            crate::relay::backoff::WorkspaceScope::id("http://127.0.0.1:1", "rw_test", "test");
+        let posts = [post("d-1", "alice")];
+        let settle = Settle::new(&registration, &token, &workspace, &posts);
+
+        core.posts_failed(&settle, "busy".into());
+        let first = core.delivery_state().retries.get("d-1").unwrap().failures;
+        assert_eq!(first, 1);
+
+        core.posts_failed(&settle, "still busy".into());
+        let second = core.delivery_state().retries.get("d-1").unwrap().failures;
+        assert_eq!(second, 2);
+    }
+
+    #[tokio::test]
+    async fn a_mixed_batch_wakes_each_retry_delay_once() {
+        let (_home, core, registration) = channel_core();
+        let token = Secret::new("token");
+        let workspace =
+            crate::relay::backoff::WorkspaceScope::id("http://127.0.0.1:1", "rw_test", "test");
+        let posts = [post("d-1", "alice")];
+        let settle = Settle::new(&registration, &token, &workspace, &posts);
+
+        core.posts_failed(&settle, "busy".into());
+        let first = core.delivery_state().retries.get("d-1").unwrap().failures;
+        assert_eq!(first, 1);
+
+        let mixed = [post("d-1", "alice"), post("d-2", "bob"), post("d-3", "bob")];
+        let settle = Settle::new(&registration, &token, &workspace, &mixed);
+        let mut delays = core.channel_retry_delays(&settle);
+        delays.sort_by(f64::total_cmp);
+        assert_eq!(delays, [3.0, 6.0]);
     }
 }
 

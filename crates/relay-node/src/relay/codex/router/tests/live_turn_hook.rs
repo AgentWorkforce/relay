@@ -128,6 +128,7 @@ fn a_live_codex_turn_takes_a_message_at_its_next_tool_call() {
     let config = CodexConfig {
         home: home.clone(),
         sqlite_home: home.clone(),
+        startup_executable: None,
         executable: Some(codex.clone()),
         ipc_socket: scratch.path().join("ipc.sock"),
     };

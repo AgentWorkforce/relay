@@ -46,6 +46,8 @@ impl std::fmt::Display for LoginError {
     }
 }
 
+impl std::error::Error for LoginError {}
+
 /// The name Cloud shows for this computer's device sign-in.
 pub fn client_name() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -317,6 +319,61 @@ impl DeviceLogin {
         }
     }
 
+    fn session_from_token(&self, api: &str, value: &Value) -> Result<CloudSession, LoginError> {
+        let access = text(value, "access_token").ok_or_else(|| {
+            LoginError::error("Agent Relay Cloud did not return a sign-in session.")
+        })?;
+        if value["api_url"]
+            .as_str()
+            .is_some_and(|url| url.trim_end_matches('/') != api)
+        {
+            return Err(LoginError::error(
+                "Agent Relay Cloud changed origin during sign-in.",
+            ));
+        }
+        let expires_at = text(value, "access_token_expires_at").or_else(|| {
+            value["expires_in"]
+                .as_f64()
+                .map(|seconds| iso(crate::relay::state::now_ms() + (seconds * 1000.0) as i64))
+        });
+        Ok(CloudSession {
+            access_token: Secret::new(access),
+            access_token_expires_at: expires_at,
+            refresh_token: text(value, "refresh_token").map(Secret::new),
+            refresh_token_expires_at: text(value, "refresh_token_expires_at"),
+            site_url: self.site_url.clone(),
+        })
+    }
+
+    fn interpret_poll_answer(
+        &self,
+        api: &str,
+        status: u16,
+        body: &Value,
+        delay: &mut u64,
+    ) -> Option<Result<CloudSession, LoginError>> {
+        let value = inner(body);
+        if status == 200 {
+            return Some(self.session_from_token(api, value));
+        }
+        let code = value["error"].as_str();
+        if status == 429 || code == Some("slow_down") {
+            *delay = (*delay + 5).min(60);
+            return None;
+        }
+        if status >= 500 || code == Some("authorization_pending") {
+            return None;
+        }
+        Some(Err(LoginError {
+            state: if code == Some("access_denied") {
+                "denied"
+            } else {
+                "expired"
+            },
+            message: "Device sign-in was declined or expired. Start sign-in again.".into(),
+        }))
+    }
+
     /// Waits for the approval. Dropping the future cancels it.
     pub async fn poll(&self) -> Result<CloudSession, LoginError> {
         let mut delay = self.interval;
@@ -350,48 +407,11 @@ impl DeviceLogin {
                     None => continue,
                 },
             };
-            let value = inner(&answer.body);
-            if answer.status == 200 {
-                let access = text(value, "access_token").ok_or_else(|| {
-                    LoginError::error("Agent Relay Cloud did not return a sign-in session.")
-                })?;
-                if value["api_url"]
-                    .as_str()
-                    .is_some_and(|url| url.trim_end_matches('/') != api)
-                {
-                    return Err(LoginError::error(
-                        "Agent Relay Cloud changed origin during sign-in.",
-                    ));
-                }
-                let expires_at = text(value, "access_token_expires_at").or_else(|| {
-                    value["expires_in"].as_f64().map(|seconds| {
-                        iso(crate::relay::state::now_ms() + (seconds * 1000.0) as i64)
-                    })
-                });
-                return Ok(CloudSession {
-                    access_token: Secret::new(access),
-                    access_token_expires_at: expires_at,
-                    refresh_token: text(value, "refresh_token").map(Secret::new),
-                    refresh_token_expires_at: text(value, "refresh_token_expires_at"),
-                    site_url: self.site_url.clone(),
-                });
+            if let Some(outcome) =
+                self.interpret_poll_answer(&api, answer.status, &answer.body, &mut delay)
+            {
+                return outcome;
             }
-            let code = value["error"].as_str();
-            if answer.status == 429 || code == Some("slow_down") {
-                delay = (delay + 5).min(60);
-                continue;
-            }
-            if answer.status >= 500 || code == Some("authorization_pending") {
-                continue;
-            }
-            return Err(LoginError {
-                state: if code == Some("access_denied") {
-                    "denied"
-                } else {
-                    "expired"
-                },
-                message: "Device sign-in was declined or expired. Start sign-in again.".into(),
-            });
         }
         Err(LoginError {
             state: "expired",

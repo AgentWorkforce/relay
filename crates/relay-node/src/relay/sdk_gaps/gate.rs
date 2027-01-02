@@ -319,7 +319,7 @@ async fn call(
                 .request(method.clone(), &url)
                 .bearer_auth(credential.expose())
                 .header("X-Relaycast-Origin-Client", "relay-desktop")
-                .header("X-Relaycast-Origin-Version", crate::VERSION);
+                .header("X-Relaycast-Origin-Version", crate::version());
             if let Some(body) = &body {
                 request = request.json(body);
             }
@@ -344,6 +344,7 @@ async fn call(
                 return Ok(Value::Null);
             }
             crate::relay::node_credential::broker_data(status, &bytes, request_id, retry_after_ms)
+                .map_err(|error| *error)
         },
     )
     .await;

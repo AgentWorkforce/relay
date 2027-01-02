@@ -7,7 +7,8 @@
 //! command, says when it happened.
 
 use super::{terminal_sessions, transcript, ClaudeConfig, TerminalSession};
-use crate::relay::process::{ProcessInfo, ProcessTable, StartClock};
+pub(crate) use crate::relay::process::start_epoch_ms;
+use crate::relay::process::{ProcessInfo, ProcessTable};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -103,36 +104,4 @@ pub fn started_before_clear(
     transcript::path(config, table, &session.session_id)
         .and_then(|(path, _)| transcript::cleared_at(&path))
         .is_some_and(|cleared| started < cleared)
-}
-
-/// When `process` started, in milliseconds since the epoch. Linux counts
-/// clock ticks since boot, read against the boot time in `/proc/stat`;
-/// `None` where that cannot be read.
-pub(crate) fn start_epoch_ms(clock: StartClock, process: &ProcessInfo) -> Option<i64> {
-    match clock {
-        StartClock::Micros | StartClock::Windows => i64::try_from(process.start / 1_000).ok(),
-        StartClock::Ticks => linux_boot_ms_and_tick_rate().and_then(|(boot_ms, ticks)| {
-            let since_boot = i64::try_from(process.start.checked_mul(1_000)? / ticks).ok()?;
-            boot_ms.checked_add(since_boot)
-        }),
-    }
-}
-
-/// The boot time in milliseconds since the epoch, on Linux. Its process
-/// start times count `USER_HZ` ticks, which Linux fixes at 100 a second.
-#[cfg(target_os = "linux")]
-fn linux_boot_ms_and_tick_rate() -> Option<(i64, u64)> {
-    let stat = std::fs::read_to_string("/proc/stat").ok()?;
-    let boot: i64 = stat
-        .lines()
-        .find_map(|line| line.strip_prefix("btime "))?
-        .trim()
-        .parse()
-        .ok()?;
-    Some((boot.saturating_mul(1_000), 100))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn linux_boot_ms_and_tick_rate() -> Option<(i64, u64)> {
-    None
 }

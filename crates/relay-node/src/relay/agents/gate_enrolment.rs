@@ -32,7 +32,11 @@ use crate::relay::sdk_gaps::{
 use crate::relay::store::{AgentAlias, GateEnrolment};
 use std::time::{Duration, Instant};
 
+mod cleanup;
 mod launched;
+mod publish;
+#[cfg(test)]
+use publish::keep_later;
 
 /// How long a failed renewal waits when the gate named no `Retry-After`.
 const RENEW_RETRY: Duration = Duration::from_secs(30);
@@ -83,23 +87,23 @@ pub(crate) enum Renewal {
 /// A gate agent that could not be saved here and whose `DELETE /v1/agent`
 /// failed: tried again on later passes while this run lasts.
 pub(crate) struct GateCleanup {
-    base_url: String,
-    token: Secret,
-    name: String,
-    agent_id: String,
+    pub(super) base_url: String,
+    pub(super) token: Secret,
+    pub(super) name: String,
+    pub(super) agent_id: String,
     /// An alias's recovery proof: a refused token is replaced by
     /// registering the name again with it, then the delete is repeated.
-    recovery: Option<Secret>,
+    pub(super) recovery: Option<Secret>,
     /// The gate refused `token` already: registered again before the
     /// next delete.
-    refused: bool,
-    not_before: Instant,
+    pub(super) refused: bool,
+    pub(super) not_before: Instant,
 }
 
 impl GateCleanup {
     /// Waits for the gate's `Retry-After` when `error` named one, else
     /// [`RENEW_RETRY`].
-    fn wait_after(&mut self, error: &GateError) {
+    pub(super) fn wait_after(&mut self, error: &GateError) {
         self.not_before = match error {
             GateError::RateLimited {
                 retry_after: Some(wait),
@@ -115,22 +119,43 @@ impl GateCleanup {
 impl Core {
     /// Enrols `name` at `gate_url` for a new registration: a fresh recovery
     /// proof, the device token as the bearer. Nothing is sent for a `ctl:`
-    /// name (relaygate's reserved control names) or when signed out.
+    /// name (relaygate's reserved control names) or when signed out. An
+    /// attributed registration must match the person relaygate authenticated.
     pub(crate) async fn enrol_at_gate(
         &self,
         gate_url: &str,
         name: &str,
+        expected_user_id: Option<&str>,
     ) -> Result<(crate::relay::sdk_gaps::GateRegistration, GateEnrolment), RpcError> {
         if name.starts_with("ctl:") {
             return Err(RpcError::invalid_params(format!(
                 "@{name} is reserved: names starting with ctl: cannot be registered."
             )));
         }
+        let generation = self.plugins.cloud.identity_sync_generation();
         let device = self.device_token().await?;
+        let owner_changed = || {
+            RpcError::new(
+                ErrorKind::NotSignedIn,
+                "Sign in as this agent's registered owner to enrol it through relaygate.",
+            )
+        };
+        if expected_user_id.is_some_and(|user_id| {
+            self.agent_owner()
+                .is_none_or(|owner| owner.user_id != user_id)
+                || self.plugins.cloud.identity_sync_generation() != generation
+        }) {
+            return Err(owner_changed());
+        }
         let recovery = self.gate_recovery_for(gate_url, name)?;
         let issued = gate_register(gate_url, &device, name, recovery.expose())
             .await
             .map_err(|error| gate_rpc_error(&error, name))?;
+        if expected_user_id.is_some_and(|user_id| issued.user_id != user_id) {
+            self.undo_gate_enrolment(gate_url, &issued.token, name, &issued.agent_id)
+                .await;
+            return Err(owner_changed());
+        }
         let enrolment = GateEnrolment::issued(recovery, chrono::Utc::now(), issued.expires_at);
         Ok((issued, enrolment))
     }
@@ -178,43 +203,6 @@ impl Core {
             })
     }
 
-    /// Takes a gate agent down with its own token (`DELETE /v1/agent`)
-    /// after it could not be kept here (its save failed, or the name was
-    /// taken here meanwhile). Never when a registration here holds the same
-    /// agent: the gate has one agent per name. A delete that fails on an
-    /// outage is tried again on later passes ([`Core::retry_gate_cleanups`]);
-    /// one the gate refuses has nothing left to delete with.
-    pub(super) async fn undo_gate_enrolment(
-        &self,
-        base_url: &str,
-        token: &Secret,
-        name: &str,
-        agent_id: &str,
-    ) {
-        if self.gate_agent_held(agent_id) {
-            return;
-        }
-        if let Err(error) = gate_delete_self(base_url, token).await {
-            if gate_delete_retryable(&error) {
-                let mut cleanup = GateCleanup {
-                    base_url: base_url.to_owned(),
-                    token: token.clone(),
-                    name: name.to_owned(),
-                    agent_id: agent_id.to_owned(),
-                    recovery: None,
-                    refused: false,
-                    not_before: Instant::now(),
-                };
-                cleanup.wait_after(&error);
-                self.gate_cleanups.lock().unwrap().push(cleanup);
-            }
-            self.hub.activity(
-                Level::Warning,
-                format!("@{name} could not be removed from relaygate yet: {error}."),
-            );
-        }
-    }
-
     /// Enrols `alias` at relaygate for gate agent `registration`'s session
     /// (a rename): an agent of its own there, with its own recovery proof.
     pub(super) async fn enrol_gate_alias(
@@ -222,7 +210,14 @@ impl Core {
         registration: &Registration,
         alias: &str,
     ) -> Result<AgentAlias, RpcError> {
-        let (issued, enrolment) = self.enrol_at_gate(&registration.base_url, alias).await?;
+        let owner = self.registered_owner(registration);
+        let (issued, enrolment) = self
+            .enrol_at_gate(
+                &registration.base_url,
+                alias,
+                owner.as_ref().map(|owner| owner.user_id.as_str()),
+            )
+            .await?;
         Ok(AgentAlias {
             owner_input_generation: None,
             name: alias.to_owned(),
@@ -233,254 +228,20 @@ impl Core {
         })
     }
 
-    /// Deletes `alias`, an alias of a gate agent this computer no longer
-    /// holds, at relaygate with its own token (`DELETE /v1/agent`). A token
-    /// the gate refused (it expired) is replaced first by registering the
-    /// alias again with its recovery proof, which reaches the same agent,
-    /// and the delete is sent once more with the new one. An outage, at
-    /// either step, is tried again on later passes from where it stopped
-    /// ([`Core::retry_gate_cleanups`]); a gate that still refuses leaves an
-    /// agent that expires with its token.
-    pub(super) async fn delete_gate_alias(&self, base_url: &str, alias: &AgentAlias) {
-        let recovery = self
-            .store
-            .read(|s| s.gate_recovery(base_url, &alias.name))
-            .or_else(|| alias.gate.as_ref().and_then(|gate| gate.recovery.clone()));
-        self.run_gate_cleanup(GateCleanup {
-            base_url: base_url.to_owned(),
-            token: alias.token.clone(),
-            name: alias.name.clone(),
-            agent_id: alias.agent_id.clone(),
-            recovery,
-            refused: false,
-            not_before: Instant::now(),
-        })
-        .await;
-        if !self.gate_name_held(base_url, &alias.name, &alias.agent_id) {
-            self.forget_gate_renewal(&alias.name);
-        }
-    }
-
-    /// Deletes `cleanup`'s agent at relaygate, or queues it again on an
-    /// outage with what it still needs (a new token first, when the gate
-    /// refused its own).
-    ///
-    /// The name is claimed for the whole removal, as every enrolment here
-    /// claims it until its registration is saved: one in flight is waited
-    /// out (the cleanup is queued), and none starts meanwhile. A name
-    /// enrolled here again reaches the same agent (same recovery proof),
-    /// so a registration that holds it keeps it and nothing is deleted.
-    async fn run_gate_cleanup(&self, mut cleanup: GateCleanup) {
-        let name = cleanup.name.clone();
-        if self.claim_name(&name).is_err() {
-            cleanup.not_before = Instant::now() + RENEW_RETRY;
-            self.gate_cleanups.lock().unwrap().push(cleanup);
-            return;
-        }
-        let failed = {
-            let lock = self.gate_locks.get(&name);
-            let _removing = lock.lock().await;
-            self.gate_cleanup_step(&mut cleanup).await
-        };
-        self.release_name(&name);
-        if let Some(error) = failed {
-            cleanup.wait_after(&error);
-            self.gate_cleanups.lock().unwrap().push(cleanup);
-            self.hub.activity(
-                Level::Warning,
-                format!("@{name} could not be removed from relaygate yet: {error}."),
-            );
-        }
-    }
-
-    /// One attempt at `cleanup`, under its name's claim and gate lock: the
-    /// error to wait out and try again after, if any.
-    async fn gate_cleanup_step(&self, cleanup: &mut GateCleanup) -> Option<GateError> {
-        let name = cleanup.name.clone();
-        let mut renewed = false;
-        loop {
-            if self.gate_name_held(&cleanup.base_url, &name, &cleanup.agent_id) {
-                return None;
-            }
-            if cleanup.refused {
-                let Some(recovery) = cleanup.recovery.clone() else {
-                    self.gate_left_behind(&name, &GateError::Unauthenticated);
-                    return None;
-                };
-                match self
-                    .register_gate_name_again(&cleanup.base_url, &name, &recovery)
-                    .await
-                {
-                    Ok(token) => {
-                        cleanup.token = token;
-                        cleanup.refused = false;
-                        renewed = true;
-                    }
-                    Err(error) if gate_delete_retryable(&error) => return Some(error),
-                    Err(error) => {
-                        self.gate_left_behind(&name, &error);
-                        return None;
-                    }
-                }
-            }
-            match gate_delete_self(&cleanup.base_url, &cleanup.token).await {
-                Ok(()) => return None,
-                Err(GateError::Unauthenticated) if !renewed && cleanup.recovery.is_some() => {
-                    cleanup.refused = true;
-                }
-                Err(error) if gate_delete_retryable(&error) => return Some(error),
-                Err(error) => {
-                    self.gate_left_behind(&name, &error);
-                    return None;
-                }
-            }
-        }
-    }
-
-    /// A new token for gate agent `name`, whose own was refused: registered
-    /// again with `recovery`, the proof kept for its name.
-    async fn register_gate_name_again(
-        &self,
-        base_url: &str,
-        name: &str,
-        recovery: &Secret,
-    ) -> Result<Secret, GateError> {
-        let device = self
-            .device_token()
-            .await
-            .map_err(|_| GateError::Unauthenticated)?;
-        let issued = gate_register(base_url, &device, name, recovery.expose()).await?;
-        Ok(issued.token)
-    }
-
-    fn gate_agent_held(&self, agent_id: &str) -> bool {
-        self.store
-            .read(|s| s.registrations.iter().any(|r| r.agent_id == agent_id))
-    }
-
-    /// Whether a registration here holds gate agent `agent_id` or the name
-    /// `name` at `base_url`, as any of its names.
-    fn gate_name_held(&self, base_url: &str, name: &str, agent_id: &str) -> bool {
-        self.store.read(|s| {
-            s.registrations
-                .iter()
-                .any(|r| r.agent_id == agent_id || (r.base_url == base_url && r.answers_to(name)))
-        })
-    }
-
-    /// Tries again each gate agent a removal could not delete yet, once its
-    /// wait is over, from where it stopped. Nothing is kept for an install
-    /// without a gate, so this does nothing there.
-    pub(crate) async fn retry_gate_cleanups(&self) {
-        let due: Vec<GateCleanup> = {
-            let mut cleanups = self.gate_cleanups.lock().unwrap();
-            if cleanups.is_empty() {
-                return;
-            }
-            let now = Instant::now();
-            let (due, waiting) = std::mem::take(&mut *cleanups)
-                .into_iter()
-                .partition(|c| c.not_before <= now);
-            *cleanups = waiting;
-            due
-        };
-        for cleanup in due {
-            self.run_gate_cleanup(cleanup).await;
-        }
-    }
-
-    /// Deletes gate agent `name` at relaygate with its own token, before
-    /// its registration is dropped. A refused token is renewed once and
-    /// the delete repeated. A gate that still refuses (the token cannot be
-    /// renewed, the name is no longer this person's) leaves nothing this
-    /// computer could remove: the agent goes, and what is left expires
-    /// with its token. An outage keeps the registration, so removal can be
-    /// retried.
-    ///
-    /// The caller holds `name`'s entry in [`Core::gate_locks`] from before
-    /// this until the registration is dropped.
-    pub(super) async fn remove_at_gate(
-        &self,
-        registration: &Registration,
-        name: &str,
-    ) -> Result<(), RpcError> {
-        let token = || self.store.read(|s| s.tokens.get(name).cloned());
-        let Some(mut current) = token() else {
-            return Ok(());
-        };
-        let mut renewed = false;
-        loop {
-            match gate_delete_self(&registration.base_url, &current).await {
-                Ok(()) => return Ok(()),
-                Err(GateError::Unauthenticated) if !renewed => {
-                    renewed = true;
-                    match self.renew_gate_locked(name, Some(&current)).await {
-                        Renewal::Renewed => match token() {
-                            Some(next) => {
-                                current = next;
-                                continue;
-                            }
-                            None => return Ok(()),
-                        },
-                        Renewal::Stopped => {
-                            self.gate_left_behind(name, &GateError::Unauthenticated);
-                            return Ok(());
-                        }
-                        // Signed out, an outage, a wait: the agent may still
-                        // be there, and its recovery proof is what reaches
-                        // it again. The registration is kept.
-                        Renewal::NotRenewed => {
-                            let kind = match self.device_token().await {
-                                Ok(_) => ErrorKind::RelaycastUnreachable,
-                                Err(_) => ErrorKind::NotSignedIn,
-                            };
-                            let why = self.gate_error(name).unwrap_or_else(|| {
-                                format!("@{name}: its relaygate token was refused and could not be renewed yet.")
-                            });
-                            return Err(RpcError::new(
-                                kind,
-                                format!("Could not remove @{name} from relaygate. {why} The registration was kept; retry when the connection is working."),
-                            ));
-                        }
-                    }
-                }
-                Err(
-                    error @ (GateError::Unauthenticated
-                    | GateError::Refused { .. }
-                    | GateError::NameTaken
-                    | GateError::Invalid(_)),
-                ) => {
-                    self.gate_left_behind(name, &error);
-                    return Ok(());
-                }
-                Err(error) => {
-                    let mut mapped = gate_rpc_error(&error, name);
-                    mapped.message = format!(
-                        "Could not remove @{name} from relaygate. {} The registration was kept; retry when the connection is working.",
-                        mapped.message,
-                    );
-                    return Err(mapped);
-                }
-            }
-        }
-    }
-
-    fn gate_left_behind(&self, name: &str, error: &GateError) {
-        self.hub.activity(
-            Level::Warning,
-            format!("@{name} could not be removed from relaygate: {error}. It was removed from this computer and expires at relaygate with its token."),
-        );
-    }
-
     /// Why `name`'s last renewal failed, if it did.
     pub(crate) fn gate_error(&self, name: &str) -> Option<String> {
-        self.gate_renewals.lock().unwrap().errors.get(name).cloned()
+        self.gate_renewals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .errors
+            .get(name)
+            .cloned()
     }
 
     /// Forgets a gate agent's renewal state: it was registered anew or
     /// removed.
     pub(crate) fn forget_gate_renewal(&self, name: &str) {
-        let mut renewals = self.gate_renewals.lock().unwrap();
+        let mut renewals = self.gate_renewals.lock().unwrap_or_else(|e| e.into_inner());
         renewals.not_before.remove(name);
         renewals.stopped.remove(name);
         renewals.errors.remove(name);
@@ -539,7 +300,7 @@ impl Core {
     /// and why it failed. Foreground enrolments honour it as well as the
     /// background renewal.
     pub(crate) fn person_renewal_wait(&self, channel: &str) -> Option<(Duration, Option<String>)> {
-        let renewals = self.gate_renewals.lock().unwrap();
+        let renewals = self.gate_renewals.lock().unwrap_or_else(|e| e.into_inner());
         let wait = renewals
             .not_before
             .get(channel)?
@@ -558,7 +319,7 @@ impl Core {
             .retry_after_secs
             .map(Duration::from_secs)
             .unwrap_or(RENEW_RETRY);
-        let mut renewals = self.gate_renewals.lock().unwrap();
+        let mut renewals = self.gate_renewals.lock().unwrap_or_else(|e| e.into_inner());
         renewals.not_before.insert(channel.into(), wait_until(wait));
         if stop {
             renewals.stopped.insert(channel.into());
@@ -595,7 +356,7 @@ impl Core {
     }
 
     fn may_renew(&self, name: &str) -> bool {
-        let renewals = self.gate_renewals.lock().unwrap();
+        let renewals = self.gate_renewals.lock().unwrap_or_else(|e| e.into_inner());
         !renewals.stopped.contains(name)
             && renewals
                 .not_before
@@ -618,91 +379,79 @@ impl Core {
         self.renew_gate_locked(name, failed).await
     }
 
-    /// [`Core::renew_gate_registration`] for a caller that holds `name`'s
-    /// entry in [`Core::gate_locks`] already (removal, a send). `name` may
-    /// be an alias: it renews with its own recovery proof.
-    pub(crate) async fn renew_gate_locked(&self, name: &str, failed: Option<&Secret>) -> Renewal {
+    fn prepare_gate_renewal(
+        &self,
+        name: &str,
+        failed: Option<&Secret>,
+    ) -> Result<(Registration, Secret, GateEnrolment), Renewal> {
         let Some((registration, token, alias)) = self.store.read(|s| {
             let (registration, token) = s.credential_named(name)?;
             Some((registration, token, s.registration_named(name).is_none()))
         }) else {
-            return Renewal::NotRenewed;
+            return Err(Renewal::NotRenewed);
         };
         let Some(mut gate) = registration.gate.clone() else {
-            return Renewal::NotRenewed;
+            return Err(Renewal::NotRenewed);
         };
         if alias {
             // Its own proof, never the agent's it is an alias of.
-            match self
+            let Some(recovery) = self
                 .store
                 .read(|s| s.gate_recovery(&registration.base_url, name))
-            {
-                Some(recovery) => gate.recovery = Some(recovery),
-                None => return Renewal::NotRenewed,
-            }
+            else {
+                return Err(Renewal::NotRenewed);
+            };
+            gate.recovery = Some(recovery);
         }
         match failed {
-            Some(failed) if *failed != token => return Renewal::Renewed,
-            None if !gate.due(chrono::Utc::now()) => return Renewal::NotRenewed,
+            Some(failed) if *failed != token => return Err(Renewal::Renewed),
+            None if !gate.due(chrono::Utc::now()) => return Err(Renewal::NotRenewed),
             _ => {}
         }
-        if self.gate_renewals.lock().unwrap().stopped.contains(name) {
-            return Renewal::Stopped;
+        if self
+            .gate_renewals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped
+            .contains(name)
+        {
+            return Err(Renewal::Stopped);
         }
         if !self.may_renew(name) {
-            return Renewal::NotRenewed;
+            return Err(Renewal::NotRenewed);
         }
         self.gate_renewals
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .not_before
             .insert(name.into(), Instant::now() + RENEW_SPACING);
-        // A launched agent's registration has no recovery proof: it is
-        // refreshed with its own token instead.
-        let Some(recovery) = gate.recovery.clone() else {
-            return self
-                .refresh_launch_gate(name, &registration.base_url, &token, &gate)
-                .await;
-        };
-        let device = match self.device_token().await {
-            Ok(device) => device,
-            Err(error) => {
-                self.renewal_failed(name, error.message, Some(RENEW_RETRY), false);
-                return Renewal::NotRenewed;
+        Ok((registration, token, gate))
+    }
+
+    fn record_gate_register_error(&self, name: &str, error: &GateError) -> Renewal {
+        let message = gate_rpc_error(error, name).message;
+        let (wait, stop) = match error {
+            GateError::Refused { .. } | GateError::NameTaken => (None, true),
+            GateError::RateLimited { retry_after } | GateError::Unavailable { retry_after } => {
+                (Some(retry_after.unwrap_or(RENEW_RETRY)), false)
             }
+            _ => (Some(RENEW_RETRY), false),
         };
-        let result = gate_register(&registration.base_url, &device, name, recovery.expose()).await;
-        let issued = match result {
-            Ok(issued) => issued,
-            Err(error) => {
-                let message = gate_rpc_error(&error, name).message;
-                let (wait, stop) = match &error {
-                    GateError::Refused { .. } | GateError::NameTaken => (None, true),
-                    GateError::RateLimited { retry_after }
-                    | GateError::Unavailable { retry_after } => {
-                        (Some(retry_after.unwrap_or(RENEW_RETRY)), false)
-                    }
-                    _ => (Some(RENEW_RETRY), false),
-                };
-                self.renewal_failed(name, message, wait, stop);
-                return if stop {
-                    Renewal::Stopped
-                } else {
-                    Renewal::NotRenewed
-                };
-            }
-        };
-        if issued.agent_id != registration.agent_id {
-            // The same name and recovery always answer the same agent; a
-            // different one is not this agent, and its token is not kept.
-            self.renewal_failed(
-                name,
-                format!("@{name}: relaygate answered the re-registration with another agent, so the old one was kept."),
-                None,
-                true,
-            );
-            return Renewal::Stopped;
+        self.renewal_failed(name, message, wait, stop);
+        if stop {
+            Renewal::Stopped
+        } else {
+            Renewal::NotRenewed
         }
+    }
+
+    async fn save_renewed_gate(
+        &self,
+        registration: &Registration,
+        name: &str,
+        issued: crate::relay::sdk_gaps::GateRegistration,
+        recovery: Secret,
+    ) -> Renewal {
         let enrolment = GateEnrolment::issued(recovery, chrono::Utc::now(), issued.expires_at);
         let saved = self.store.update(|store| {
             if let Some(current) = store
@@ -760,127 +509,63 @@ impl Core {
                 return Renewal::NotRenewed;
             }
         }
-        {
-            let mut renewals = self.gate_renewals.lock().unwrap();
-            renewals.errors.remove(name);
-        }
+        self.gate_renewals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .errors
+            .remove(name);
         // The push channel restarts with the new token.
         self.sync_agents().await;
         self.hub.invalidated(Listing::Agents);
         Renewal::Renewed
     }
 
-    /// Tells relaygate what gate agent `registration` is (`PATCH
-    /// /v1/agent` with its own token): the session metadata a workspace-key
-    /// install sends with its register, plus `extra` and its status. Each
-    /// of its names patches itself (relaygate lets an agent change itself
-    /// only): an alias with its own token, naming the agent it is an alias
-    /// of. A name it does not hold answers `Ok` with nothing sent. A token
-    /// the gate refused is renewed once, unless a renewal or removal holds
-    /// the name, and the patch sent again.
-    pub(super) async fn publish_at_gate(
-        &self,
-        registration: &Registration,
-        name: &str,
-        description: Option<&str>,
-        extra: Option<Map<String, Value>>,
-        status: &str,
-    ) -> relaycast::Result<()> {
-        let held_token = || {
-            self.store.read(|s| {
-                s.credential_named(name)
-                    .filter(|(held, _)| held.target == registration.target)
-                    .map(|(_, token)| token)
-            })
+    /// [`Core::renew_gate_registration`] for a caller that holds `name`'s
+    /// entry in [`Core::gate_locks`] already (removal, a send). `name` may
+    /// be an alias: it renews with its own recovery proof.
+    pub(crate) async fn renew_gate_locked(&self, name: &str, failed: Option<&Secret>) -> Renewal {
+        let (registration, token, gate) = match self.prepare_gate_renewal(name, failed) {
+            Ok(ready) => ready,
+            Err(outcome) => return outcome,
         };
-        let Some(token) = held_token() else {
-            return Ok(());
+        // A launched agent's registration has no recovery proof: it is
+        // refreshed with its own token instead.
+        let Some(recovery) = gate.recovery.clone() else {
+            return self
+                .refresh_launch_gate(name, &registration.base_url, &token, &gate)
+                .await;
         };
-        let base = &registration.base_url;
-        let waiting = self
-            .gate_renewals
-            .lock()
-            .unwrap()
-            .patch_not_before
-            .get(base)
-            .is_some_and(|at| *at > Instant::now());
-        if waiting {
-            // Stays pending: the gate asked to wait.
-            return Err(relaycast::RelayError::InvalidResponse(
-                "relaygate asked to wait before the next update".into(),
-            ));
-        }
-        let owner = self.agent_owner();
-        let mut metadata = self.metadata(
-            &registration.target,
-            &registration.title,
-            description,
-            owner.as_ref(),
-        );
-        if name != registration.name {
-            metadata.insert("alias_of".into(), Value::String(registration.name.clone()));
-        }
-        metadata.extend(extra.unwrap_or_default());
-        let patch = GateSelfPatch {
-            status: Some(status.to_owned()),
-            metadata: Some(metadata),
-            ..GateSelfPatch::default()
-        };
-        let mut result = gate_patch_self(base, &token, &patch).await;
-        if matches!(result, Err(GateError::Unauthenticated)) {
-            // Never waits on a renewal or removal of the name in progress:
-            // the patch stays pending and is sent on a later pass.
-            let lock = self.gate_locks.get(name);
-            if let Ok(_renewing) = lock.clone().try_lock_owned() {
-                if self.renew_gate_locked(name, Some(&token)).await == Renewal::Renewed {
-                    if let Some(next) = held_token() {
-                        result = gate_patch_self(base, &next, &patch).await;
-                    }
-                }
+        let device = match self.device_token().await {
+            Ok(device) => device,
+            Err(error) => {
+                self.renewal_failed(name, error.message, Some(RENEW_RETRY), false);
+                return Renewal::NotRenewed;
             }
+        };
+        let issued =
+            match gate_register(&registration.base_url, &device, name, recovery.expose()).await {
+                Ok(issued) => issued,
+                Err(error) => return self.record_gate_register_error(name, &error),
+            };
+        if issued.agent_id != registration.agent_id {
+            // The same name and recovery always answer the same agent; a
+            // different one is not this agent, and its token is not kept.
+            self.renewal_failed(
+                name,
+                format!("@{name}: relaygate answered the re-registration with another agent, so the old one was kept."),
+                None,
+                true,
+            );
+            return Renewal::Stopped;
         }
-        if let Err(
-            GateError::RateLimited { retry_after } | GateError::Unavailable { retry_after },
-        ) = &result
-        {
-            // Worked out before the lock is taken; an earlier wait still
-            // running is never shortened by a later, shorter answer.
-            let until = wait_until(retry_after.unwrap_or(RENEW_RETRY));
-            let mut renewals = self.gate_renewals.lock().unwrap();
-            keep_later(&mut renewals.patch_not_before, base, until);
-        }
-        result.map(drop).map_err(|error| match error {
-            GateError::Other(inner) => *inner,
-            other => relaycast::RelayError::InvalidResponse(other.to_string()),
-        })
-    }
-
-    /// Publishes a new gate agent's session metadata. One that fails is
-    /// queued with the name markers, which publish it again.
-    pub(super) async fn publish_gate_registration(
-        &self,
-        registration: &Registration,
-        description: Option<&str>,
-    ) {
-        let name = registration.name.clone();
-        let status = self.roster_status(registration, &name);
-        let published = self
-            .publish_at_gate(registration, &name, description, None, status)
-            .await;
-        if published.is_err() {
-            let _ = self.store.remember(|s| {
-                let pending = s.pending_name_markers.get_or_insert_with(Vec::new);
-                if !pending.contains(&name) {
-                    pending.push(name.clone());
-                }
-            });
-        }
+        self.save_renewed_gate(&registration, name, issued, recovery)
+            .await
     }
 
     fn renewal_failed(&self, name: &str, message: String, wait: Option<Duration>, stop: bool) {
         {
             let until = wait.map(wait_until);
-            let mut renewals = self.gate_renewals.lock().unwrap();
+            let mut renewals = self.gate_renewals.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(until) = until {
                 renewals.not_before.insert(name.into(), until);
             }
@@ -893,15 +578,6 @@ impl Core {
             .update(|status| status.agents.delivery_error = Some(message));
         self.hub.invalidated(Listing::Agents);
     }
-}
-
-/// Whether a failed `DELETE /v1/agent` may succeed later with the same
-/// token: an outage or a rate limit, not a refusal.
-fn gate_delete_retryable(error: &GateError) -> bool {
-    matches!(
-        error,
-        GateError::RateLimited { .. } | GateError::Unavailable { .. } | GateError::Other(_)
-    )
 }
 
 /// `error` from a gate registration of `name`, as the person reads it.
@@ -932,12 +608,6 @@ pub(super) fn gate_rpc_error(error: &GateError, name: &str) -> RpcError {
             relaycast_error(inner, format!("Could not register @{name} at relaygate."))
         }
     }
-}
-
-/// Records `until` for `key` unless a later deadline is kept already.
-fn keep_later(deadlines: &mut HashMap<String, Instant>, key: &str, until: Instant) {
-    let kept = deadlines.entry(key.to_owned()).or_insert(until);
-    *kept = (*kept).max(until);
 }
 
 #[cfg(test)]
@@ -976,3 +646,6 @@ mod wait_tests {
         assert!(wait_until(Duration::ZERO) >= before + RENEW_SPACING);
     }
 }
+
+#[cfg(test)]
+mod cleanup_tests;

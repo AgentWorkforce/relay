@@ -24,57 +24,58 @@
 //! only wakes the agent's delivery: messages are read and acknowledged over
 //! HTTP with the agent's own token, as every other agent's are.
 
+mod connection;
 mod control_retry;
 mod enroll;
 mod enrollment;
+mod handshake;
 pub(crate) use control_retry::Asked;
 pub(crate) use control_retry::Results;
 pub(crate) use control_retry::KEEP as RESULT_KEEP;
-#[cfg(test)]
-use enroll::ALTERNATES;
 pub(crate) use enroll::GATE_ONLY_UNAVAILABLE;
+#[cfg(test)]
 use enroll::{
-    enroll, enroll_named, node_scoped, rename, replay_rename, rotate, saved, wanted_name, Refused,
+    enroll_named, rename, replay_rename, rotate, saved, wanted_name, Refused, ALTERNATES,
     RENAME_UNAVAILABLE,
 };
 #[cfg(test)]
-use enrollment::{alternate, fingerprint, pending, read, save_pending, Pending};
+use enrollment::{
+    alternate, fingerprint, forget, load, node_file, pending, pending_file, read, save,
+    save_pending, Enrollment, Pending,
+};
 pub(crate) use enrollment::{enrolled_name, node_token};
-use enrollment::{forget, load, node_file, pending_file, save, Enrollment};
+#[cfg(test)]
+use handshake::settle_name;
 
-use super::wire::{self, Advertisement, HarnessId, InventoryAgent, Invoke, NodeIdentity};
-use crate::relay::contract::plan::PlanLimitExceeded;
-use crate::relay::push::{backoff, random_jitter};
-use crate::relay::sdk_gaps;
-use crate::relay::state::{SpawnState, SpawnStatus};
-use crate::relay::store::random_uuid;
+use super::wire::{self, Advertisement, HarnessId, InventoryAgent, Invoke};
+#[cfg(test)]
+use crate::relay::state::SpawnState;
+use crate::relay::state::SpawnStatus;
 use crate::relay::workspace::Secret;
 use futures_util::future::BoxFuture;
+#[cfg(test)]
 use futures_util::SinkExt;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(test)]
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, Message};
+#[cfg(test)]
+use tokio_tungstenite::tungstenite::{self, Message};
 
 pub const NODE_FILE: &str = "spawn-node.json";
 /// The node being enrolled, until it is (`enrollment::Pending`).
 pub const PENDING_FILE: &str = "spawn-node.pending.json";
 
-/// Relaycast calls a node live within 45 s of its last heartbeat.
-const HEARTBEAT: Duration = Duration::from_secs(12);
-/// An agent missing from an inventory is marked offline.
-const INVENTORY: Duration = Duration::from_secs(60);
-const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// How often the node's claim is checked (`NodeHost::claim`).
-const CLAIM_CHECK: Duration = Duration::from_secs(60);
 /// How many rotations in a row Relaycast refuses the node's token as proof
 /// of before the token is taken as dead and the node given up.
 const TOKEN_REFUSALS: u32 = 3;
+/// Why a bridged node stopped: Control answered its socket with `401`, the
+/// install's relay-node credential refused.
+const BRIDGE_CREDENTIAL_REFUSED: &str = "Spawning is unavailable on this computer: Agent Relay's Control refused this install's relay-node credential.";
 
 /// What a node is started with; a change starts a new one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,6 +185,28 @@ impl Drop for EndsWaits {
 }
 
 impl NodeLink {
+    /// Creates a link paired with its outgoing frame receiver.
+    fn channel(
+        node: NodeInfo,
+        error_details: bool,
+        results: Arc<Mutex<Results>>,
+    ) -> (NodeLink, mpsc::UnboundedReceiver<Value>) {
+        let (outgoing, queued) = mpsc::unbounded_channel();
+        let link = NodeLink {
+            node,
+            error_details,
+            outgoing,
+            pending: Arc::default(),
+            results,
+        };
+        (link, queued)
+    }
+
+    /// Ends any pending requests waiting on this link when dropped.
+    fn ends_waits(&self) -> EndsWaits {
+        EndsWaits(self.pending.clone())
+    }
+
     /// The requests waiting for their answer. A lock poisoned by a panic
     /// elsewhere still gives them: each change to them is whole.
     fn pending(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<Value>>> {
@@ -228,7 +251,8 @@ pub struct SpawnNode {
 }
 
 impl SpawnNode {
-    pub fn start(config: NodeConfig, host: Arc<dyn NodeHost>) -> SpawnNode {
+    #[cfg(test)]
+    pub(crate) fn start(config: NodeConfig, host: Arc<dyn NodeHost>) -> SpawnNode {
         SpawnNode::start_with(config, host, Arc::default())
     }
 
@@ -240,7 +264,7 @@ impl SpawnNode {
         results: Arc<Mutex<Results>>,
     ) -> SpawnNode {
         let (stop, stopped) = watch::channel(false);
-        let task = tokio::spawn(run(config.clone(), host, stopped, results));
+        let task = tokio::spawn(connection::run(config.clone(), host, stopped, results));
         SpawnNode { config, stop, task }
     }
 
@@ -251,577 +275,6 @@ impl SpawnNode {
     pub async fn stop(self) {
         let _ = self.stop.send(true);
         let _ = self.task.await;
-    }
-}
-
-enum Ended {
-    Stopped,
-    Closed(String),
-    /// Trying again cannot help: the node stops and says why.
-    GaveUp(String),
-    /// Control refused the install's relay-node credential (`401` on its
-    /// bridge): the node stops, says why ([`BRIDGE_CREDENTIAL_REFUSED`])
-    /// and marks it, so the desktop can mint another.
-    CredentialRefused,
-    /// Relaycast refused the node's token as proof of it on a rotation
-    /// (`node_token_proof_required` with the token sent; never a 401, which
-    /// is the workspace key refused and waited out): the enrollment is
-    /// tried again after the backoff, unless this is the `TOKEN_REFUSALS`th
-    /// time in a row.
-    TokenRefused(String),
-    /// Agent Relay refused to enroll this computer: the plan's device cap.
-    Refused(PlanLimitExceeded),
-}
-
-async fn run(
-    config: NodeConfig,
-    host: Arc<dyn NodeHost>,
-    mut stopped: watch::Receiver<bool>,
-    results: Arc<Mutex<Results>>,
-) {
-    // The name the node is enrolled under, once it is: an alternate of the
-    // configured one when another node holds that.
-    let status = |state: SpawnState,
-                  error: Option<String>,
-                  plan_limit: Option<PlanLimitExceeded>| SpawnStatus {
-        state,
-        node_name: Some(load(&config).map_or_else(|| config.node_name.clone(), |e| e.node_name)),
-        harnesses: config
-            .harnesses
-            .iter()
-            .map(|h| h.name().to_string())
-            .collect(),
-        error,
-        slots: None,
-        // The host adds what it knows of every harness.
-        harness_descriptors: None,
-        claim: None,
-        plan_limit,
-        credential_refused: None,
-        name_note: None,
-    };
-    let mut attempt = 0u32;
-    let mut token_refusals = 0u32;
-    loop {
-        host.state(status(SpawnState::Connecting, None, None));
-        let ended = match connect_once(
-            &config,
-            host.as_ref(),
-            &mut stopped,
-            &mut attempt,
-            results.clone(),
-        )
-        .await
-        {
-            Ended::TokenRefused(reason) => {
-                token_refusals += 1;
-                if token_refusals < TOKEN_REFUSALS {
-                    Ended::Closed(reason)
-                } else {
-                    Ended::GaveUp(dead_token(&config))
-                }
-            }
-            ended => {
-                token_refusals = 0;
-                ended
-            }
-        };
-        let (reason, plan_limit) = match ended {
-            Ended::Stopped => break,
-            // A refusal is counted above; one short of the last is a close.
-            Ended::Closed(reason) | Ended::TokenRefused(reason) => (reason, None),
-            Ended::Refused(limit) => (limit.message(), Some(limit)),
-            Ended::GaveUp(reason) => {
-                host.state(status(SpawnState::Off, Some(reason), None));
-                let _ = stopped.changed().await;
-                break;
-            }
-            Ended::CredentialRefused => {
-                host.state(SpawnStatus {
-                    credential_refused: Some(true),
-                    ..status(
-                        SpawnState::Off,
-                        Some(BRIDGE_CREDENTIAL_REFUSED.into()),
-                        None,
-                    )
-                });
-                let _ = stopped.changed().await;
-                break;
-            }
-        };
-        if *stopped.borrow() {
-            break;
-        }
-        attempt += 1;
-        let delay = Duration::from_secs_f64(backoff(attempt, random_jitter()));
-        host.state(status(SpawnState::Waiting, Some(reason), plan_limit));
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = stopped.changed() => break,
-        }
-    }
-    host.state(SpawnStatus::default());
-}
-
-/// The node's token is dead: Relaycast refused it as proof `TOKEN_REFUSALS`
-/// times in a row, so the enrollment is forgotten (the next start enrolls a
-/// new node) and the node stops, saying how to start it again.
-fn dead_token(config: &NodeConfig) -> String {
-    let again =
-        "Turn Accept spawns from Agent Relay off and on, or sign in again, to enroll it again.";
-    let _ = forget(&pending_file(config));
-    match forget(&node_file(config)) {
-        Ok(()) => format!(
-            "Agent Relay no longer accepts this computer's node token. {again}"
-        ),
-        Err(error) => format!(
-            "Agent Relay no longer accepts this computer's node token, and the node could not be forgotten: {error}. {again}"
-        ),
-    }
-}
-
-/// Where the node's socket is opened, and with what credential: Relaycast's
-/// `/v1/node/ws` with the node token, or, for a node bridged through
-/// Control on a gate-only install, Control's `/relay-node/v1/ws` with the
-/// node's relay-node credential. Either goes in the `Authorization`
-/// header, never in the URL.
-fn socket_target<'a>(config: &'a NodeConfig, enrollment: &'a Enrollment) -> (String, &'a Secret) {
-    match config.control_url.as_deref() {
-        Some(control_url) if enrollment.bridged => (
-            sdk_gaps::control_node_socket_url(control_url, &config.version),
-            &config.workspace_key,
-        ),
-        _ => (
-            sdk_gaps::broker_node_socket_url(&config.base_url, &config.version),
-            &enrollment.token,
-        ),
-    }
-}
-
-async fn open(
-    config: &NodeConfig,
-    enrollment: &Enrollment,
-) -> Result<sdk_gaps::NodeSocket, tungstenite::Error> {
-    let (url, credential) = socket_target(config, enrollment);
-    let mut request = url.into_client_request()?;
-    let bearer = format!("Bearer {}", credential.expose())
-        .parse()
-        .map_err(|_| tungstenite::Error::Url(tungstenite::error::UrlError::NoHostName))?;
-    request.headers_mut().insert("Authorization", bearer);
-    let connect = crate::relay::websocket_tls::connect(request, None);
-    match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
-        Ok(connected) => connected.map(|(socket, _)| socket),
-        Err(_) => Err(tungstenite::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "no answer in time",
-        ))),
-    }
-}
-
-fn rejected(error: &tungstenite::Error) -> bool {
-    matches!(refusal(error), Some(401 | 403))
-}
-
-/// The status of an upgrade Agent Relay refused with a plain HTTP answer.
-fn refusal(error: &tungstenite::Error) -> Option<u16> {
-    match error {
-        tungstenite::Error::Http(response) => Some(response.status().as_u16()),
-        _ => None,
-    }
-}
-
-/// Control refused to bridge a node's socket (`status`, no body). Never a
-/// rotation: the bridged node holds no token.
-///
-/// - `401`: Control refused the install's relay-node credential
-///   (`token_invalid`). Enrolling again cannot change that, so the node
-///   stops and says why ([`BRIDGE_CREDENTIAL_REFUSED`]); the saved node is
-///   kept.
-/// - `403`: Control has no usable node token for it (never enrolled
-///   through it, or unreadable under its keyring), so the node is enrolled
-///   again under its own id and name.
-/// - `404`: the install is no longer gate-only (or this is not Control's
-///   bridge), so the saved node is forgotten and the next attempt enrols as
-///   the install now asks.
-/// - `429` and `503`: Control is at a limit or shutting down. The same
-///   enrolment is tried again after the backoff, neither enrolled again
-///   nor forgotten.
-/// - Anything else is backed off and tried again likewise.
-async fn bridge_refused(config: &NodeConfig, enrollment: &Enrollment, status: u16) -> Ended {
-    let refused = "Agent Relay's Control bridge refused this computer's spawn node.";
-    match status {
-        401 => Ended::CredentialRefused,
-        403 => match enroll(config, &enrollment.node_id, &enrollment.node_name, None).await {
-            Ok(_) => Ended::Closed(refused.into()),
-            Err(Refused::PlanLimit(limit)) => Ended::Refused(limit),
-            Err(Refused::CredentialRejected) => Ended::CredentialRefused,
-            Err(Refused::IdTaken) => {
-                let _ = forget(&node_file(config));
-                Ended::Closed(refused.into())
-            }
-            Err(reason) => Ended::Closed(format!("{refused} {}", reason.reason())),
-        },
-        404 => {
-            let _ = forget(&node_file(config));
-            Ended::Closed(refused.into())
-        }
-        429 | 503 => Ended::Closed(
-            "Agent Relay's Control bridge is busy or restarting; the spawn node will try again."
-                .into(),
-        ),
-        _ => Ended::Closed(refused.into()),
-    }
-}
-
-/// Why a bridged node stopped: Control answered its socket with `401`, the
-/// install's relay-node credential refused.
-const BRIDGE_CREDENTIAL_REFUSED: &str = "Spawning is unavailable on this computer: Agent Relay's Control refused this install's relay-node credential.";
-
-/// What a refused rotation or rename ends the connection with.
-fn ended_by(host: &dyn NodeHost, refused: Refused) -> Ended {
-    match refused {
-        Refused::PlanLimit(limit) => Ended::Refused(limit),
-        Refused::NoName(reason) => Ended::GaveUp(reason),
-        Refused::NodeMismatch(reason) => {
-            host.refused(reason.clone());
-            Ended::GaveUp(reason)
-        }
-        Refused::ProofRefused(reason) => Ended::TokenRefused(reason),
-        Refused::CredentialRejected => Ended::CredentialRefused,
-        refused => Ended::Closed(refused.reason()),
-    }
-}
-
-/// Brings the saved node to the name it should go by before it registers,
-/// under its own id, and says why when it cannot (`SpawnStatus::name_note`).
-/// A rename whose answer was lost is replayed first, as it was sent; a
-/// refusal of it leaves the node under the name it had, with a note, and
-/// nothing more is asked this time. A pending rotation of the token is
-/// replayed before a rename, so a rename never goes out with a token
-/// Relaycast may have replaced. Then the node is renamed to the name chosen
-/// in Settings, or back to the computer's own once that is cleared. A
-/// chosen name another node holds leaves the node under its name, with a
-/// note; a rename not known to have happened ends the connection, to be
-/// replayed after the backoff.
-async fn settle_name(
-    config: &NodeConfig,
-    host: &dyn NodeHost,
-    mut enrollment: Enrollment,
-) -> Result<(Enrollment, Option<String>), Ended> {
-    if enrollment.renamed_from.is_some() && enrollment.rotation_key.is_some() {
-        match replay_rename(config, &enrollment).await {
-            Ok(renamed) => enrollment = renamed,
-            Err(Refused::NameTaken(reason)) => {
-                return Ok((enrollment.before_rename(), Some(reason)));
-            }
-            Err(refused) => return Err(ended_by(host, refused)),
-        }
-    }
-    // The name chosen is the one the node already has (an alternate it
-    // took, say): recorded as chosen, so clearing the setting renames it
-    // back.
-    if !enrollment.chosen && config.chosen_name.as_deref() == Some(enrollment.node_name.as_str()) {
-        enrollment.chosen = true;
-        save(&node_file(config), &enrollment).map_err(|error| {
-            Ended::Closed(format!(
-                "Could not save this computer's spawn node: {error}"
-            ))
-        })?;
-    }
-    let Some(name) = wanted_name(config, &enrollment) else {
-        return Ok((enrollment, None));
-    };
-    if enrollment.bridged || node_scoped(config) {
-        return Ok((enrollment, Some(RENAME_UNAVAILABLE.into())));
-    }
-    if enrollment.rotation_key.is_some() {
-        enrollment = rotate(config, &enrollment)
-            .await
-            .map_err(|refused| ended_by(host, refused))?;
-    }
-    match rename(config, &enrollment, &name).await {
-        Ok(renamed) => Ok((renamed, None)),
-        Err(Refused::NameTaken(reason) | Refused::NoName(reason)) => Ok((enrollment, Some(reason))),
-        Err(refused) => Err(ended_by(host, refused)),
-    }
-}
-
-async fn connect_once(
-    config: &NodeConfig,
-    host: &dyn NodeHost,
-    stopped: &mut watch::Receiver<bool>,
-    attempt: &mut u32,
-    results: Arc<Mutex<Results>>,
-) -> Ended {
-    let enrollment = match saved(config).await {
-        Ok(Some(enrollment)) => enrollment,
-        Ok(None) => match enroll_named(config, None).await {
-            Ok(enrollment) => enrollment,
-            Err(Refused::PlanLimit(limit)) => return Ended::Refused(limit),
-            Err(Refused::NoName(reason)) => return Ended::GaveUp(reason),
-            Err(Refused::NodeMismatch(reason)) => {
-                host.refused(reason.clone());
-                return Ended::GaveUp(reason);
-            }
-            Err(Refused::CredentialRejected) => return Ended::CredentialRefused,
-            Err(refused) => return Ended::Closed(refused.reason()),
-        },
-        // The saved node's credential is bound to another name: stopped,
-        // as for a new enrollment.
-        Err(Refused::NodeMismatch(reason)) => {
-            host.refused(reason.clone());
-            return Ended::GaveUp(reason);
-        }
-        Err(Refused::CredentialRejected) => return Ended::CredentialRefused,
-        Err(refused) => return Ended::Closed(refused.reason()),
-    };
-    let (enrollment, name_note) = match settle_name(config, host, enrollment).await {
-        Ok(settled) => settled,
-        Err(ended) => return ended,
-    };
-    let mut socket = match open(config, &enrollment).await {
-        Ok(socket) => socket,
-        Err(error) if enrollment.bridged && refusal(&error).is_some() => {
-            let status = refusal(&error).unwrap_or_default();
-            return bridge_refused(config, &enrollment, status).await;
-        }
-        Err(error) if rejected(&error) => {
-            let refused = "Agent Relay refused this computer's spawn node.";
-            return match rotate(config, &enrollment).await {
-                Ok(_) => Ended::Closed(refused.into()),
-                Err(Refused::PlanLimit(limit)) => Ended::Refused(limit),
-                Err(Refused::NoName(reason)) => Ended::GaveUp(format!("{refused} {reason}")),
-                Err(Refused::NodeMismatch(reason)) => {
-                    host.refused(reason.clone());
-                    Ended::GaveUp(reason)
-                }
-                Err(Refused::ProofRefused(reason)) => {
-                    Ended::TokenRefused(format!("{refused} {reason}"))
-                }
-                Err(Refused::CredentialRejected) => Ended::CredentialRefused,
-                Err(reason) => Ended::Closed(format!("{refused} {}", reason.reason())),
-            };
-        }
-        Err(error) => return Ended::Closed(format!("Could not reach Agent Relay: {error}")),
-    };
-    let node = NodeInfo {
-        node_id: enrollment.node_id.clone(),
-        node_name: enrollment.node_name.clone(),
-    };
-    // Before the registration's capabilities: a node another account owns
-    // never advertises spawns, even for a moment after a restart.
-    host.claim(&node, &enrollment.token);
-    let identity = NodeIdentity {
-        node_id: enrollment.node_id.clone(),
-        name: enrollment.node_name.clone(),
-        instance_id: format!("broker_{}", random_uuid()),
-        version: config.version.clone(),
-    };
-    let advertise = || host.advertisement(&config.harnesses, &config.repositories);
-    host.prepare_advertisement();
-    let register_id = format!("node_register_{}", random_uuid());
-    if sdk_gaps::send_frame(&mut socket, &identity.register(&register_id, &advertise()))
-        .await
-        .is_err()
-    {
-        return Ended::Closed("Agent Relay closed the spawn node's connection.".into());
-    }
-    let registered = tokio::time::timeout(REGISTER_TIMEOUT, async {
-        loop {
-            match sdk_gaps::next_frame(&mut socket).await {
-                Some(Ok(frame)) => {
-                    if let Some(answer) = wire::reply_to(&frame, &register_id) {
-                        return answer
-                            .map(wire::error_details_agreed)
-                            .map_err(|refusal| refusal.message);
-                    }
-                }
-                _ => return Err("Agent Relay closed the spawn node's connection.".to_string()),
-            }
-        }
-    });
-    let error_details = tokio::select! {
-        result = registered => match result {
-            Ok(Ok(error_details)) => error_details,
-            Ok(Err(reason)) => return Ended::Closed(reason),
-            Err(_) => return Ended::Closed("Agent Relay did not accept the spawn node in time.".into()),
-        },
-        _ = stopped.changed() => return Ended::Stopped,
-    };
-    *attempt = 0;
-    host.state(SpawnStatus {
-        state: SpawnState::Live,
-        node_name: Some(node.node_name.clone()),
-        harnesses: config
-            .harnesses
-            .iter()
-            .map(|h| h.name().to_string())
-            .collect(),
-        error: None,
-        slots: None,
-        harness_descriptors: None,
-        claim: None,
-        plan_limit: None,
-        credential_refused: None,
-        name_note,
-    });
-    let (outgoing, mut queued) = mpsc::unbounded_channel();
-    let link = NodeLink {
-        node: node.clone(),
-        error_details,
-        outgoing,
-        pending: Arc::default(),
-        results,
-    };
-    let _ends_waits = EndsWaits(link.pending.clone());
-    // What the last connection did not see Relaycast take.
-    let retained = link.retained_results();
-    note_refusals(host, &link);
-    for frame in retained {
-        if sdk_gaps::send_frame(&mut socket, &frame).await.is_err() {
-            return Ended::Closed(
-                "Agent Relay closed the spawn node while settling results.".into(),
-            );
-        }
-        link.result_resent(&frame);
-        host.sent(&frame);
-    }
-    // Recovery can take a minute (a Muse or Devin launch it waits for), past
-    // the node's liveness window: the connection is serviced meanwhile
-    // (heartbeats, replies to its requests), while actions and deliveries
-    // wait for it, as they did unread before, and the first inventory
-    // follows it, complete.
-    let mut recovery = host.connected(link.clone());
-    let mut recovered = false;
-    let mut held: Vec<Value> = Vec::new();
-    let inventory = |host: &dyn NodeHost| {
-        wire::inventory_sync(
-            &format!("inventory_sync_{}", random_uuid()),
-            &host.inventory(&node),
-        )
-    };
-    let mut beats = tokio::time::interval(HEARTBEAT);
-    beats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut inventories = tokio::time::interval(INVENTORY);
-    inventories.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    inventories.tick().await;
-    let mut claims = tokio::time::interval(CLAIM_CHECK);
-    claims.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    claims.tick().await;
-    let closed = || Ended::Closed("Agent Relay closed the spawn node's connection.".into());
-    let changed = host.changed();
-    let mut result_retries = tokio::time::interval(Duration::from_millis(100));
-    result_retries.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let claim_now = host.claim_now();
-    loop {
-        tokio::select! {
-            _ = stopped.changed() => {
-                let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
-                return Ended::Stopped;
-            }
-            _ = beats.tick() => {
-                host.prepare_advertisement();
-                let heartbeat = identity.heartbeat(&advertise());
-                if sdk_gaps::send_frame(&mut socket, &heartbeat).await.is_err()
-                    || socket.send(Message::Ping(Vec::new())).await.is_err()
-                {
-                    return closed();
-                }
-                host.heartbeat_sent();
-            }
-            _ = &mut recovery, if !recovered => {
-                recovered = true;
-                if sdk_gaps::send_frame(&mut socket, &inventory(host)).await.is_err() {
-                    return closed();
-                }
-                for frame in held.drain(..) {
-                    dispatch(host, &link, frame);
-                }
-            }
-            _ = changed.notified() => {
-                host.prepare_advertisement();
-                // Places changed: Relaycast learns at once, not at the next
-                // tick (once recovery has sent the first inventory).
-                if (recovered
-                    && sdk_gaps::send_frame(&mut socket, &inventory(host)).await.is_err())
-                    || sdk_gaps::send_frame(&mut socket, &identity.heartbeat(&advertise()))
-                        .await
-                        .is_err()
-                {
-                    return closed();
-                }
-                host.heartbeat_sent();
-            }
-            _ = claims.tick() => host.claim(&node, &enrollment.token),
-            _ = claim_now.notified() => host.claim(&node, &enrollment.token),
-            _ = inventories.tick(), if recovered => {
-                if sdk_gaps::send_frame(&mut socket, &inventory(host)).await.is_err() {
-                    return closed();
-                }
-            }
-            _ = result_retries.tick() => {
-                for frame in link.due_results() {
-                    if sdk_gaps::send_frame(&mut socket, &frame).await.is_err() { return closed(); }
-                    link.result_resent(&frame);
-                    host.sent(&frame);
-                }
-            }
-            Some(frame) = queued.recv() => {
-                if sdk_gaps::send_frame(&mut socket, &frame).await.is_err() {
-                    return closed();
-                }
-                host.sent(&frame);
-            }
-            frame = sdk_gaps::next_frame(&mut socket) => {
-                let Some(Ok(frame)) = frame else {
-                    return closed();
-                };
-                if link.answer(&frame) {
-                    continue;
-                }
-                if link.result_reply(&frame) {
-                    note_refusals(host, &link);
-                    continue;
-                }
-                if recovered {
-                    dispatch(host, &link, frame);
-                } else {
-                    held.push(frame);
-                }
-            }
-        }
-    }
-}
-
-/// Notes in the activity log what Relaycast refused.
-fn note_refusals(host: &dyn NodeHost, link: &NodeLink) {
-    for note in link.result_notes() {
-        host.refused(note);
-    }
-}
-
-/// Hands one frame Relaycast sent to the core: a delivery to its agent, an
-/// action to answer on the link.
-fn dispatch(host: &dyn NodeHost, link: &NodeLink, frame: Value) {
-    if let Some(agent) = wire::delivery_agent(&frame) {
-        host.deliver(agent, frame.clone());
-        return;
-    }
-    match wire::invoke(&frame) {
-        Some(Ok(Invoke::Other { invocation_id })) => {
-            link.send(wire::action_error(&invocation_id, "handler_unavailable"));
-        }
-        Some(Ok(invoke)) => {
-            let answer = host.invoke(link.clone(), invoke);
-            let link = link.clone();
-            tokio::spawn(async move {
-                link.send(answer.await);
-            });
-        }
-        Some(Err((invocation_id, error))) => {
-            link.send(wire::action_error(&invocation_id, &error));
-        }
-        None => {}
     }
 }
 

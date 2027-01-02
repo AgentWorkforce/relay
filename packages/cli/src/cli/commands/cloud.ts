@@ -625,6 +625,46 @@ function renderPatchPushResults(patches: unknown, log: (...args: unknown[]) => v
   }
 }
 
+// Bound structured failure fields before printing them to the terminal.
+const FAILURE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const FAILURE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const FAILURE_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+// Worker tokens (including enrollment) and provider credentials outside the shared Cloud redactor.
+const EXTRA_CREDENTIAL_RE = /(?:ocl_wrk_|sk_live_|sk_test_|(?:^|[_.:-])sk-|github_pat_|gh[pousr]_)/i;
+
+function isValidFailureTimestamp(value: string): boolean {
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 19) === value.slice(0, 19);
+}
+
+function renderRunFailure(failure: unknown, log: (...args: unknown[]) => void): void {
+  if (!isObject(failure)) return;
+
+  const lines: string[] = [];
+  const add = (label: string, value: unknown, pattern: RegExp, timestamp = false) => {
+    if (
+      typeof value === 'string' &&
+      pattern.test(value) &&
+      !looksLikeCredential(value) &&
+      !EXTRA_CREDENTIAL_RE.test(value) &&
+      (!timestamp || isValidFailureTimestamp(value))
+    ) {
+      lines.push(`  ${label}: ${value}`);
+    }
+  };
+
+  add('Phase', failure.phase, FAILURE_TOKEN_RE);
+  add('Code', failure.code, FAILURE_TOKEN_RE);
+  add('Dispatch', failure.dispatchType, FAILURE_TOKEN_RE);
+  add('Occurred', failure.occurredAt, FAILURE_TIMESTAMP_RE, true);
+  add('Sandbox', failure.sandboxId, FAILURE_ID_RE);
+
+  if (lines.length > 0) {
+    log('Failure:');
+    for (const line of lines) log(line);
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -1251,6 +1291,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
       if (typeof result.updatedAt === 'string') {
         deps.log(`Updated: ${result.updatedAt}`);
       }
+      renderRunFailure(result.failure, deps.log);
       renderPatchPushResults(result.patches, deps.log);
     });
 

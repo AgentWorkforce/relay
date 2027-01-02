@@ -1060,3 +1060,36 @@ fn orca_queue_fallback_requires_the_exact_terminal_and_account() {
         assert!(runner.runs.lock().unwrap().is_empty(), "{change}");
     }
 }
+
+#[test]
+fn late_source_veto_rejects_previously_admitted_runtime_candidate() {
+    use crate::relay::session_sources::{RemoteSessions, RemoteSources};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Source(AtomicBool);
+    impl RemoteSessions for Source {
+        fn sessions(&self, _: &LocalConfig, _: SessionKind) -> Vec<DiscoveredSession> {
+            Vec::new()
+        }
+        fn may_join(&self, _: &DiscoveredSession) -> Option<bool> {
+            self.0.load(Ordering::SeqCst).then_some(false)
+        }
+    }
+    let mut w = world();
+    let _db = seed(&w, &[THREAD]);
+    let target = Target::new(SessionKind::Codex, THREAD);
+    let source = Arc::new(Source(AtomicBool::new(false)));
+    w.sessions.config.sources.remote = RemoteSources(vec![source.clone()]);
+    let candidate = w
+        .sessions
+        .automatic_candidates()
+        .into_iter()
+        .find(|c| c.session.target == target)
+        .unwrap();
+    assert!(!candidate.source_admitted);
+    assert_eq!(candidate.runtime.is_some(), true);
+    assert!(w.sessions.automatic_candidate_current(&candidate));
+    source.0.store(true, Ordering::SeqCst);
+    assert!(!w.sessions.automatic_candidate_current(&candidate));
+    source.0.store(false, Ordering::SeqCst);
+    assert!(w.sessions.automatic_candidate_current(&candidate));
+}

@@ -1,0 +1,10 @@
+{
+  "number": 2620,
+  "title": "feat(relay-node): show where each session can be reached in its own harness",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-31T19:59:36Z",
+  "mergeCommit": "34905332b4af8ad58ca37994db14d8d663caa6aa",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

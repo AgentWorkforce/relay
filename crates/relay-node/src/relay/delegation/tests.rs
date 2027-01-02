@@ -1749,6 +1749,7 @@ async fn a_rechecked_delegate_message_is_attested_again() {
         kept_at_ms: 0,
         framing: None,
         seal: None,
+        owner_delegate: None,
     };
     assert!(message_pointer::needs_recheck(&kept));
     // As `GET /v1/messages/{id}` answers: no `has_owner_approval`.
@@ -1805,5 +1806,23 @@ fn the_log_shows_clouds_reason_code_and_never_its_text() {
     let long = "a".repeat(65);
     for text in ["", "\n[delegate approval: injected]", "Not a code", &long] {
         assert_eq!(super::reason_code(text), "no reason code");
+    }
+}
+
+#[test]
+fn native_approval_frames_open_before_the_body_and_strip_cleanly() {
+    let claims: Claims = serde_json::from_value(claims()).unwrap();
+    for body in ["", "One line", "First line\nSecond line"] {
+        let text = with_delegate_line(body, "assistant", &claims);
+        assert!(text.starts_with("[delegate approval:"));
+        assert_eq!(text.split('\n').nth(1), Some(""));
+        assert!(delegate_framed(&text));
+        assert_eq!(without_delegate_line(&text), body);
+        let notice = crate::relay::delivery::policy::with_unverified_approval_line(
+            body,
+            VerificationFailure::CloudUnavailable,
+        );
+        assert!(!delegate_framed(&notice));
+        assert!(crate::relay::delivery::policy::unverified_approval_line(&notice).is_some());
     }
 }

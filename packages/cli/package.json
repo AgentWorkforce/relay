@@ -1,6 +1,6 @@
 {
   "name": "agent-relay",
-  "version": "18.25.0",
+  "version": "18.28.1",
   "description": "Real-time agent-to-agent communication system",
   "type": "module",
   "main": "dist/index.cjs",
@@ -33,36 +33,37 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc && npm run postbuild",
-    "postbuild": "chmod +x dist/cli/bootstrap.js dist/cli/index.js && npm run build:cjs",
+    "build": "tsc && chmod +x dist/cli/bootstrap.js dist/cli/index.js && npm run build:cjs",
     "build:cjs": "node ./scripts/build-cjs.mjs",
     "prepack": "if [ -d ../../node_modules ]; then npm --prefix ../.. run build:cli; else echo 'node_modules not found, skipping prepack build'; fi",
     "start": "node dist/cli/index.js",
     "lint": "eslint src",
     "audit:deps": "echo 'No bundled dependency audit is required for the simplified CLI package.'",
-    "pack:validate": "npm pack --dry-run"
+    "pack:validate": "npm --prefix ../.. run build:cli && npm pack --dry-run --ignore-scripts"
   },
   "dependencies": {
-    "@agent-relay/cli-surface": "18.25.0",
-    "@agent-relay/cloud": "18.25.0",
-    "@agent-relay/config": "18.25.0",
-    "@agent-relay/core-bridge": "18.25.0",
-    "@agent-relay/sdk": "18.25.0",
-    "@agent-relay/session": "18.25.0",
-    "@agent-relay/utils": "18.25.0",
+    "@agent-relay/cli-surface": "18.28.1",
+    "@agent-relay/cloud": "18.28.1",
+    "@agent-relay/config": "18.28.1",
+    "@agent-relay/core-bridge": "18.28.1",
+    "@agent-relay/sdk": "18.28.1",
+    "@agent-relay/session": "18.28.1",
+    "@agent-relay/utils": "18.28.1",
     "@clack/prompts": "^1.8.1",
-    "@modelcontextprotocol/sdk": "^1.23.0",
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "@relayfile/client": "^0.10.27",
-    "@relayfile/sdk": "^0.10.77",
-    "@relayflows/sdk": "2.0.66",
-    "ai-hist": "^0.18.1",
+    "@relayfile/sdk": "^0.10.80",
+    "@relayflows/sdk": "3.1.0",
+    "ai-hist": "^0.67.0",
     "commander": "^12.1.0",
     "dotenv": "^17.2.3",
     "posthog-node": "^5.29.2",
+    "tar": "^8.2.0",
     "ws": "^8.18.3",
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@relaycast/sdk": "^8.0.7",
     "esbuild": "^0.28.1"
   },
   "engines": {

@@ -3,6 +3,7 @@
 //! Gateway can do): their extension is given a way to publish a Settings
 //! invalidation, so the apps read `settings.get` again.
 use crate::relay::daemon::Core;
+use crate::relay::store::{SessionKind, Target};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
@@ -81,6 +82,7 @@ pub type SettingsChanged = Arc<dyn Fn() + Send + Sync>;
 /// settings extension, given its [`SettingsChanged`].
 pub(crate) fn attach_plugins(core: &Arc<Core>) {
     watch_store_errors(core);
+    core.plugins.spawner.attach(core);
     // The session directory reads the organization's forced repositories
     // from the core on every check.
     let reader = Arc::downgrade(core);
@@ -92,6 +94,17 @@ pub(crate) fn attach_plugins(core: &Arc<Core>) {
                 .map(|core| core.forced_repositories())
                 .unwrap_or_default()
         }));
+    // A waiting message may open Aside only for a chat on the relay, and only
+    // while the person allows it on this computer.
+    let reader = Arc::downgrade(core);
+    core.plugins.sessions.aside_opens_for(Arc::new(move |id| {
+        let target = Target::new(SessionKind::Aside, id);
+        reader.upgrade().is_some_and(|core| {
+            core.store.read(|store| {
+                store.opens_aside_to_deliver() && store.registration_for(&target).is_some()
+            })
+        })
+    }));
     core.sync_organization_hold();
     core.refresh_mobile_claude_plugin();
     if let Some(account) = &core.plugins.account {

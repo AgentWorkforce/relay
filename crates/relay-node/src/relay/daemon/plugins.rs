@@ -290,11 +290,7 @@ impl Permit {
 
     /// The plugin's own value, or the permit back when it is another type.
     pub fn downcast<T: std::any::Any>(self) -> Result<Box<T>, Permit> {
-        if self.0.is::<T>() {
-            Ok(self.0.downcast::<T>().unwrap_or_else(|_| unreachable!()))
-        } else {
-            Err(self)
-        }
+        self.0.downcast::<T>().map_err(Permit)
     }
 }
 
@@ -303,6 +299,14 @@ impl std::fmt::Debug for Permit {
         f.write_str("Permit(..)")
     }
 }
+
+impl std::fmt::Display for Permit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("plugin permit type mismatch")
+    }
+}
+
+impl std::error::Error for Permit {}
 
 /// What the bridge knows about the client a method call came from. The
 /// core's own calls (`server::call`) carry the default: no peer.

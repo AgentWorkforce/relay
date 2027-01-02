@@ -276,7 +276,7 @@ impl CodexRoutes for SystemCodexRoutes {
     }
 
     fn terminal_live(&self, thread: &str) -> bool {
-        processes::terminal_thread_is_live(self.table.as_ref(), self.uid, thread)
+        processes::terminal_live(self.table.as_ref(), self.uid, thread, Some(&self.config))
     }
 
     fn thread_live(&self, thread: &str) -> bool {
@@ -291,22 +291,11 @@ impl CodexRoutes for SystemCodexRoutes {
         if !queue::is_thread_id(thread) {
             return Err(QueueError::Failed("not a Codex thread id".into()));
         }
-        // A Conductor session's thread is queued with Conductor's own Codex,
-        // and a Codex app chat's with the app's: the one draining it, which
-        // may be the only Codex installed.
-        let table = self.table.as_ref();
-        let host = processes::conductor_executable(table, self.uid, thread)
-            .or_else(|| processes::codex_app_executable(table, self.uid, thread));
-        let executable = host
-            .iter()
-            .chain(self.config.executable.iter())
-            .find(|path| self.supports_queue(path))
-            .cloned()
-            .or_else(|| self.terminal_queue_executable(thread))
-            .ok_or(QueueError::NotInstalled)?;
+        let arguments = queue::arguments(&self.spelled(thread), text);
+        let executable = self.queue_executable(thread)?;
         match self.runner.run_in_home(
             &executable,
-            &queue::arguments(&self.spelled(thread), text),
+            &arguments,
             QUEUE_TIMEOUT,
             &self.config.home,
             &self.config.sqlite_home,
@@ -330,6 +319,31 @@ impl CodexRoutes for SystemCodexRoutes {
 }
 
 impl SystemCodexRoutes {
+    fn queue_executable(&self, thread: &str) -> Result<PathBuf, QueueError> {
+        use processes::QueueHost;
+        let table = self.table.as_ref();
+        let host = processes::queue_host(table, self.uid, thread, &self.config);
+        let hosted = host.as_ref().map(|host| match host {
+            QueueHost::Bundled(path) => path,
+            QueueHost::OpenIdea(server) => &server.executable,
+        });
+        let executable = hosted
+            .map(PathBuf::as_path)
+            .into_iter()
+            .chain(self.config.executable())
+            .find(|path| self.supports_queue(path))
+            .map(Path::to_path_buf)
+            .or_else(|| self.terminal_queue_executable(thread))
+            .ok_or(QueueError::NotInstalled)?;
+        // Both the host and the fallback CLI may need a slow support probe.
+        if let Some(QueueHost::OpenIdea(server)) = host {
+            if !server.current(table, &self.config, thread) {
+                return Err(QueueError::Failed("OpenIDEA's Codex writer changed".into()));
+            }
+        }
+        Ok(executable)
+    }
+
     /// Orca can launch a Codex that the background core cannot find on PATH.
     /// Borrow only the verified terminal's binary, never its environment or
     /// its launch flags. In particular, `codex queue` rejects `--no-daemon`.
@@ -350,8 +364,7 @@ impl SystemCodexRoutes {
             return None;
         }
         let executable = proof.terminal_executable(table, self.uid, &home)?;
-        if self.config.executable.as_deref() == Some(executable) || !self.supports_queue(executable)
-        {
+        if self.config.executable() == Some(executable) || !self.supports_queue(executable) {
             return None;
         }
         // The support probe may have taken seconds.

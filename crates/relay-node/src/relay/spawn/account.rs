@@ -302,22 +302,24 @@ impl Lookups {
             in_flight.entry(key).or_default().clone()
         };
         let pool = self.pool.clone();
-        tokio::time::timeout(timeout, async move {
+        let result = tokio::time::timeout(timeout, async move {
             let one = same.lock_owned().await;
-            let place = pool
-                .acquire_owned()
-                .await
-                .expect("the pool is never closed");
+            let Ok(place) = pool.acquire_owned().await else {
+                return Err(None);
+            };
             tokio::task::spawn_blocking(move || {
                 // Held until the check returns, however long it stalls.
                 let _held = (one, place);
                 check()
             })
             .await
+            .map_err(Some)
         })
-        .await
-        .map_err(|_| None)?
-        .map_err(Some)
+        .await;
+        match result {
+            Ok(inner) => inner,
+            Err(_) => Err(None),
+        }
     }
 }
 

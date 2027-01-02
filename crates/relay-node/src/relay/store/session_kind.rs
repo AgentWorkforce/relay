@@ -1,6 +1,6 @@
 //! The kinds of local session an agent can stand for, and the stable
 //! provider identifiers shared by metadata, adapters and history.
-use super::Target;
+use super::{is_claude_session_id, is_uuid, Target};
 use serde::{Deserialize, Serialize};
 
 /// Which kind of local session an agent stands for, and so which route a
@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
     schemars::JsonSchema,
 )]
 pub enum SessionKind {
+    /// Namespaced session from a linked extension or a read-only status report.
+    #[serde(rename = "external")]
+    External,
     /// A persistent Relay-owned Factory Droid JSON-RPC session.
     #[serde(rename = "droid")]
     Droid,
@@ -93,11 +96,41 @@ pub enum SessionKind {
     /// `~/.gemini/config/hooks.json` (`relay::antigravity`).
     #[serde(rename = "antigravity")]
     Antigravity,
+    /// A chat a person started in the Aside browser, held by Aside's local
+    /// daemon and reached through its CLI's `session queue`
+    /// (`relay::aside`). It joins only when the person turns it on: a
+    /// message there acts with the chat's signed-in browser.
+    #[serde(rename = "aside")]
+    Aside,
 }
 
 impl SessionKind {
-    pub fn as_str(self) -> &'static str {
+    /// Every kind, in declaration order.
+    pub const ALL: &'static [SessionKind] = &[
+        SessionKind::External,
+        SessionKind::Droid,
+        SessionKind::Pi,
+        SessionKind::Omp,
+        SessionKind::Codex,
+        SessionKind::ClaudeTerminal,
+        SessionKind::ClaudeCloud,
+        SessionKind::Grok,
+        SessionKind::GrokOpen,
+        SessionKind::OpenCode,
+        SessionKind::MuseOpen,
+        SessionKind::OpenCodeOpen,
+        SessionKind::Devin,
+        SessionKind::CursorCli,
+        SessionKind::Copilot,
+        SessionKind::OpenClaw,
+        SessionKind::Hermes,
+        SessionKind::Antigravity,
+        SessionKind::Aside,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
         match self {
+            SessionKind::External => "external",
             SessionKind::Droid => "droid",
             SessionKind::Codex => "codex",
             SessionKind::ClaudeTerminal => "claude-terminal",
@@ -115,6 +148,7 @@ impl SessionKind {
             SessionKind::Pi => "pi",
             SessionKind::Omp => "omp",
             SessionKind::Antigravity => "antigravity",
+            SessionKind::Aside => "aside",
         }
     }
 
@@ -132,17 +166,85 @@ impl SessionKind {
 }
 
 impl Target {
+    /// Whether `id` has the exact shape its kind uses: a UUID for Codex and
+    /// Claude Code, a tagged `session_…`/`cse_…` id for the Claude app.
+    pub fn is_valid(&self) -> bool {
+        match self.kind {
+            // Only an installed, trusted extension can own a routable external target.
+            SessionKind::External => crate::relay::harness::extension::owner(self).is_some(),
+            SessionKind::Pi
+            | SessionKind::Omp
+            | SessionKind::Codex
+            | SessionKind::ClaudeTerminal => is_uuid(&self.id),
+            SessionKind::ClaudeCloud => is_claude_session_id(&self.id),
+            SessionKind::Grok | SessionKind::GrokOpen | SessionKind::MuseOpen => is_uuid(&self.id),
+            SessionKind::OpenCode | SessionKind::OpenCodeOpen => {
+                self.id.strip_prefix("ses_").is_some_and(|body| {
+                    (4..=128).contains(&body.len())
+                        && body.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+            }
+            SessionKind::Devin => crate::relay::devin::is_session_id(&self.id),
+            SessionKind::Copilot | SessionKind::Droid | SessionKind::Antigravity => {
+                is_uuid(&self.id)
+            }
+            SessionKind::CursorCli => crate::relay::cursor_cli::is_session_id(&self.id),
+            SessionKind::Aside => crate::relay::aside::is_session_id(&self.id),
+            SessionKind::OpenClaw => crate::relay::openclaw::is_agent_id(&self.id),
+            SessionKind::Hermes => crate::relay::hermes::is_profile(&self.id),
+        }
+    }
+
     /// The `SOURCE:ID` key the uploader lists this session under: each route
     /// names a session by its harness's own id. A Claude app session's
     /// transcript lives in Anthropic's cloud, OpenClaw and Hermes target an
-    /// agent or profile, and Pi and omp are not matched yet, so they have none.
+    /// agent or profile, and Pi, omp and Aside are not matched yet, so they have none.
     /// A host-specific discovered session uses `LocalSession::upload_key`
     /// instead.
     pub fn upload_key(&self) -> Option<String> {
         match self.kind {
             SessionKind::ClaudeCloud | SessionKind::OpenClaw | SessionKind::Hermes => None,
-            SessionKind::Pi | SessionKind::Omp => None,
+            SessionKind::External | SessionKind::Pi | SessionKind::Omp | SessionKind::Aside => None,
             kind => Some(format!("{}:{}", kind.source(), self.id)),
         }
+    }
+}
+
+#[cfg(test)]
+mod all_tests {
+    use super::SessionKind;
+
+    /// `ALL` holds each kind once. The match makes adding a kind without
+    /// listing it here fail to compile.
+    #[test]
+    fn all_lists_every_kind_once() {
+        fn listed(kind: SessionKind) -> bool {
+            match kind {
+                SessionKind::External
+                | SessionKind::Droid
+                | SessionKind::Pi
+                | SessionKind::Omp
+                | SessionKind::Codex
+                | SessionKind::ClaudeTerminal
+                | SessionKind::ClaudeCloud
+                | SessionKind::Grok
+                | SessionKind::GrokOpen
+                | SessionKind::OpenCode
+                | SessionKind::MuseOpen
+                | SessionKind::OpenCodeOpen
+                | SessionKind::Devin
+                | SessionKind::CursorCli
+                | SessionKind::Copilot
+                | SessionKind::OpenClaw
+                | SessionKind::Hermes
+                | SessionKind::Antigravity
+                | SessionKind::Aside => SessionKind::ALL.contains(&kind),
+            }
+        }
+        let names: std::collections::HashSet<_> =
+            SessionKind::ALL.iter().map(|k| k.as_str()).collect();
+        assert_eq!(names.len(), SessionKind::ALL.len());
+        assert_eq!(SessionKind::ALL.len(), 19);
+        assert!(SessionKind::ALL.iter().all(|k| listed(*k)));
     }
 }

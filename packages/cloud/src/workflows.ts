@@ -1133,9 +1133,7 @@ async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.e
       { gzip: true, cwd: absoluteRoot, portable: true, noDirRecurse: true },
       files.length ? files.map((file) => `./${file}`) : ['.']
     );
-    const chunks: Buffer[] = [];
-    for await (const chunk of tarStream) chunks.push(Buffer.from(chunk as Uint8Array));
-    return Buffer.concat(chunks);
+    return readTarStream(tarStream);
   }
 
   const isMandatoryCredentialExcluded = await buildCredentialExcluder(
@@ -1158,12 +1156,12 @@ async function createTarball(rootDir: string, env: NodeJS.ProcessEnv = process.e
     ['.']
   );
 
-  const chunks: Buffer[] = [];
-  for await (const chunk of tarStream) {
-    chunks.push(Buffer.from(chunk as Uint8Array));
-  }
+  return readTarStream(tarStream);
+}
 
-  return Buffer.concat(chunks);
+// tar 8 returns a web ReadableStream, which not every TypeScript lib types as async-iterable.
+async function readTarStream(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
+  return Buffer.from(await new Response(stream).arrayBuffer());
 }
 
 async function buildRepoIgnoreMatcher(rootDir: string): Promise<ignore.Ignore> {

@@ -1,0 +1,10 @@
+{
+  "number": 2613,
+  "title": "test(relay-node): cover verified native send rechecks",
+  "author": "saswattulo",
+  "mergedAt": "2026-12-31T18:56:09Z",
+  "mergeCommit": "e3677f15fe49944fad5c154cca4d0c33729d6416",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}
