@@ -276,3 +276,20 @@ Droid 0.148.1 accepted initialization but rejected inference with the same
 valid API key, so that older CLI error does not establish a bad credential.
 This is provider compatibility evidence, not a live Relay MCP roundtrip.
 Relay does not upgrade Droid or change its global settings.
+
+## Verified Desktop owner recovery
+
+For installations with independent synced identity history, set
+`RELAY_DESKTOP_OWNER_RECOVERY=service` on the daemon after deploying the
+matching Control or Cloud verifier and Relaycast owner binding revision 1.
+The daemon retains its local historical owner, account, registration, machine
+and session checks. It sends the installation ID, immutable agent ID, address,
+name, original native session, Relaycast workspace ID and current credential
+digest to the account-bound Desktop identity endpoint. The backend derives
+the principal from the authenticated account.
+
+An unknown source, missing history or conflicting registration blocks
+recovery. A service outage leaves the attempt pending. The daemon never falls
+back to workspace-key repair during a service attempt. Leave the setting unset
+for older installations. To roll back, restart with the setting unset or
+`legacy`. A completed binding and its audit receipt remain intact.

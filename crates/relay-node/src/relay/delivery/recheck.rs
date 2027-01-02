@@ -8,7 +8,7 @@
 //! (`Core::session_text`). Any failure or mismatch reads as a peer's.
 
 use crate::relay::daemon::Core;
-use crate::relay::delivery::policy::Delivery;
+use crate::relay::delivery::policy::{has_owner_approval, Delivery};
 use crate::relay::message_pointer::{self, Kept};
 use crate::relay::store::Registration;
 use crate::relay::workspace::Secret;
@@ -73,15 +73,16 @@ impl Core {
                 .await
                 .ok()?;
             let mut delivery = delivery_of(kept, &server)?;
-            // Relaycast's single-message read carries no `has_owner_approval`.
-            // While the delivery is still pending, its by-message proof does
-            // (`owner_approval`); once it is acknowledged it reads 404, and a
-            // delegate's message then reads as a peer's.
+            // Older history responses omit both hints. A pending proof may
+            // request a fresh attestation. Its contents grant no authority.
             if !delivery.has_owner_approval {
                 delivery.has_owner_approval =
                     crate::relay::sdk_gaps::delivery_by_message(&http, &kept.message_id)
                         .await
-                        .is_ok_and(|proof| proof["owner_approval"].is_object());
+                        .is_ok_and(|proof| {
+                            proof["owner_approval"].is_object()
+                                || proof["private_evidence"].is_object()
+                        });
             }
             // The files it carried come back with the commands that fetch
             // them, as a delivery whose files were not saved in time shows
@@ -154,7 +155,7 @@ fn delivery_of(kept: &Kept, server: &Value) -> Option<Delivery> {
         text: server["text"].as_str().map(str::to_string),
         thread_id,
         attachments: crate::relay::delivery::policy::Attachment::list(&[server]),
-        has_owner_approval: server["has_owner_approval"].as_bool() == Some(true),
+        has_owner_approval: has_owner_approval(&[server]),
         ..Delivery::default()
     })
 }

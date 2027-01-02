@@ -1,8 +1,8 @@
 //! Owner-named trusted delegates: a message from an agent an owner named in
 //! Agent Relay Cloud to relay their approval for named actions.
 //!
-//! Relaycast marks such a delivery `has_owner_approval` and nothing more;
-//! the core never reads the approval from Relaycast. Before the delivery is
+//! Relaycast marks deliveries `has_owner_approval` or `has_private_evidence`.
+//! Both only request a lookup. Before the delivery is
 //! handed over (and so before it is acknowledged), the core asks Cloud,
 //! with the desktop's own signed-in session and the recipient agent's
 //! token, to attest it (`POST /workspaces/{ws}/messaging/delegation`). Cloud
