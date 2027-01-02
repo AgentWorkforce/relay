@@ -2,11 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ActionAuditEvent, AgentRelayActions } from '@agent-relay/sdk/actions';
 import { z } from 'zod';
 
-import {
-  actionInvocationInput,
-  actionToolInputSchema,
-  serializableActionDescriptor,
-} from './action-schema.js';
+import { actionInvocationInput, actionToolInput, serializableActionDescriptor } from './action-schema.js';
 import { describeError } from '../lib/describe-error.js';
 import { jsonContent, jsonResult } from './tool-results.js';
 import type { AgentClientLike, SessionState } from './types.js';
@@ -137,7 +133,7 @@ export function registerAgentRelayActionTools(
           {
             title: descriptor.name,
             description: descriptor.description,
-            inputSchema: actionToolInputSchema(descriptor.inputSchema),
+            inputSchema: actionToolInput(descriptor.inputSchema),
             outputSchema: jsonResult,
             annotations: {
               readOnlyHint: false,
