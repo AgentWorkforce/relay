@@ -11,6 +11,7 @@ impl Core {
         &self,
         registration: &Registration,
         asked: &Asked<'_>,
+        source_tool: Option<&str>,
         token: &Secret,
         base_key: &str,
         input_hash: &str,
@@ -63,7 +64,8 @@ impl Core {
             Err(escalation) => return Some(escalation),
         };
         let _sending = Sending(reference.clone());
-        let bodies = build_inbox_bodies(registration, asked, token, &asker, &key, total);
+        let bodies =
+            build_inbox_bodies(registration, asked, source_tool, token, &asker, &key, total);
         let (sent, outcome) = tokio::sync::oneshot::channel::<Vec<Filed>>();
         let (keep, kept) = tokio::sync::oneshot::channel::<()>();
         // Filed together, apart from this call. The filing keeps what it
@@ -244,6 +246,7 @@ message",
 fn build_inbox_bodies(
     registration: &Registration,
     asked: &Asked<'_>,
+    source_tool: Option<&str>,
     token: &Secret,
     asker: &str,
     base_key: &str,
@@ -270,7 +273,9 @@ fn build_inbox_bodies(
     let source = Source {
         harness: owner_inbox::harness(registration.target.kind).to_string(),
         session_id: registration.target.id.clone(),
-        tool: tool(registration.target.kind, &asked.via).to_string(),
+        tool: source_tool
+            .unwrap_or_else(|| tool(registration.target.kind, &asked.via))
+            .to_string(),
         place: place(asked.cwd),
     };
     asked

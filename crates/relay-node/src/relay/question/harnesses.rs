@@ -79,7 +79,7 @@ impl Core {
         }
     }
 
-    /// Codex's question hook: `input` is `request_user_input`'s arguments,
+    /// Codex's question hook: `input` is the named question tool's arguments,
     /// from `registration`'s session. The reason its tool call is refused
     /// with when the question went to the inbox; `None` when it did not, and
     /// Codex shows it as it would without escalation. A spawned Codex's
@@ -88,10 +88,11 @@ impl Core {
     pub(crate) async fn escalate_codex_hook_question(
         &self,
         registration: &Registration,
+        tool: &str,
         input: &Value,
         cwd: &str,
     ) -> Option<String> {
-        self.escalate_codex_hook_question_within(registration, input, cwd, ROUTE_LIMIT)
+        self.escalate_codex_hook_question_within(registration, tool, input, cwd, ROUTE_LIMIT)
             .await
     }
 
@@ -99,19 +100,22 @@ impl Core {
     pub(crate) async fn escalate_codex_hook_question_within(
         &self,
         registration: &Registration,
+        tool: &str,
         input: &Value,
         cwd: &str,
         limit: Duration,
     ) -> Option<String> {
-        let questions = text::codex_tool_questions(input)?;
+        let questions = text::codex_tool_questions(tool, input)?;
         let asked = Asked {
             questions: questions.clone(),
             input,
             cwd,
             via: Via::Session,
         };
+        // Both hook tools answer through the session. Keep the validated
+        // tool name for the inbox without changing the delivery route.
         match self
-            .escalate_question_within(registration, asked, limit)
+            .escalate_question_within_as(registration, None, asked, Some(tool), limit)
             .await
         {
             Escalation::Sent { reference, inbox } => Some(reason(&inbox, &reference)),

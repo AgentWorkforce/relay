@@ -417,13 +417,13 @@ impl Outbound {
         arrived: std::time::Instant,
     ) -> Result<Value, OutboundError> {
         use crate::relay::codex::stop_hook::QUESTION_TOOLS;
-        if !fields
+        let Some(tool) = fields
             .get("tool_name")
             .and_then(Value::as_str)
-            .is_some_and(|tool| QUESTION_TOOLS.contains(&tool))
-        {
+            .filter(|tool| QUESTION_TOOLS.contains(tool))
+        else {
             return Ok(json!({}));
-        }
+        };
         let Some(input) = fields.get("tool_input").filter(|input| input.is_object()) else {
             return Ok(json!({}));
         };
@@ -467,7 +467,7 @@ impl Outbound {
             .unwrap_or_default();
         let reason = self
             .core
-            .escalate_codex_hook_question(&registration, input, cwd)
+            .escalate_codex_hook_question(&registration, tool, input, cwd)
             .await;
         Ok(question_hook_answer(reason.as_deref()))
     }
