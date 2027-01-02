@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const NLM_F_REQUEST: u16 = 1;
+const NLMSG_ERROR: u16 = 2;
 const UDIAG_SHOW_NAME_AND_PEER: u32 = 1 | (1 << 2);
 const UNIX_DIAG_NAME: u16 = 0;
 const UNIX_DIAG_PEER: u16 = 2;
@@ -30,33 +31,53 @@ pub(super) fn socket_paths(fd_dir: &Path) -> UnixSocketPaths {
     let Some(inodes) = socket_inodes(fd_dir) else {
         return UnixSocketPaths::default();
     };
-    let mut paths = UnixSocketPaths::default();
     if inodes.is_empty() {
-        return paths;
+        return UnixSocketPaths::default();
     }
     let Some(socket) = diag_socket() else {
-        return paths;
+        return UnixSocketPaths::default();
     };
-    let mut peers = HashMap::new();
     let deadline = Instant::now() + Duration::from_millis(100);
-    for inode in inodes {
+    collect_paths(inodes, |inode| {
         if Instant::now() >= deadline {
-            return UnixSocketPaths::default();
+            return Err(());
         }
-        let Some(info) = query(&socket, inode) else {
+        let info = query(&socket, inode)?;
+        if Instant::now() >= deadline {
+            return Err(());
+        }
+        Ok(info)
+    })
+    .unwrap_or_default()
+}
+
+// Only a complete scan can prove that a daemon route is unique. An irrelevant
+// socket is a successful query with no stream; unavailable observations abort
+// the scan, including peer lookups after an earlier route was already found.
+fn collect_paths(
+    inodes: BTreeSet<u32>,
+    mut query: impl FnMut(u32) -> Result<Option<UnixSocket>, ()>,
+) -> Result<UnixSocketPaths, ()> {
+    let mut paths = UnixSocketPaths::default();
+    let mut peers = HashMap::new();
+    for inode in inodes {
+        let Some(info) = query(inode)? else {
             continue;
         };
         if info.listening {
             paths.listening.extend(info.address);
         }
         if let Some(peer) = info.peer {
-            let path = peers
-                .entry(peer)
-                .or_insert_with(|| query(&socket, peer).and_then(|info| info.address));
+            let path = match peers.entry(peer) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(query(peer)?.and_then(|info| info.address))
+                }
+            };
             paths.connected_to.extend(path.clone());
         }
     }
-    paths
+    Ok(paths)
 }
 
 // A partial descriptor list cannot prove that a route is unique. A closed
@@ -110,7 +131,7 @@ fn diag_socket() -> Option<DiagSocket> {
     Some(socket)
 }
 
-fn query(socket: &DiagSocket, inode: u32) -> Option<UnixSocket> {
+fn query(socket: &DiagSocket, inode: u32) -> Result<Option<UnixSocket>, ()> {
     // nlmsghdr (16 bytes), then unix_diag_req (24 bytes).
     let mut request = [0u8; 40];
     request[..4].copy_from_slice(&40u32.to_ne_bytes());
@@ -122,35 +143,57 @@ fn query(socket: &DiagSocket, inode: u32) -> Option<UnixSocket> {
     request[24..28].copy_from_slice(&inode.to_ne_bytes());
     request[28..32].copy_from_slice(&UDIAG_SHOW_NAME_AND_PEER.to_ne_bytes());
     request[32..].fill(0xff);
-    let sent = socket::send(socket.0, &request, MsgFlags::empty()).ok()?;
+    let sent = socket::send(socket.0, &request, MsgFlags::empty()).map_err(|_| ())?;
     if sent != request.len() {
-        return None;
+        return Err(());
     }
     let mut reply = [0u8; 1024];
-    let (read, sender) = socket::recvfrom::<NetlinkAddr>(socket.0, &mut reply).ok()?;
-    if sender?.pid() != 0 {
-        return None;
+    let (read, sender) = socket::recvfrom::<NetlinkAddr>(socket.0, &mut reply).map_err(|_| ())?;
+    if sender.ok_or(())?.pid() != 0 {
+        return Err(());
     }
-    decode(reply.get(..read)?, inode)
+    decode(reply.get(..read).ok_or(())?, inode)
 }
 
-fn decode(reply: &[u8], inode: u32) -> Option<UnixSocket> {
-    let length = u32::from_ne_bytes(reply.get(..4)?.try_into().ok()?) as usize;
-    let reply = reply.get(..length)?;
-    if u16::from_ne_bytes(reply.get(4..6)?.try_into().ok()?) != SOCK_DIAG_BY_FAMILY
-        || u32::from_ne_bytes(reply.get(8..12)?.try_into().ok()?) != inode
-        || reply.get(16..18)? != [libc::AF_UNIX as u8, libc::SOCK_STREAM as u8]
-        || u32::from_ne_bytes(reply.get(20..24)?.try_into().ok()?) != inode
-    {
-        return None;
+fn decode(reply: &[u8], inode: u32) -> Result<Option<UnixSocket>, ()> {
+    let word = |bytes: Option<&[u8]>| -> Result<u32, ()> {
+        Ok(u32::from_ne_bytes(
+            bytes.ok_or(())?.try_into().map_err(|_| ())?,
+        ))
+    };
+    let length = word(reply.get(..4))? as usize;
+    let reply = reply.get(..length).ok_or(())?;
+    if word(reply.get(8..12))? != inode {
+        return Err(());
     }
-
+    let kind = u16::from_ne_bytes(reply.get(4..6).ok_or(())?.try_into().map_err(|_| ())?);
+    if kind == NLMSG_ERROR {
+        // SOCK_DIAG returns ENOENT for an inode outside AF_UNIX (e.g. TCP)
+        // or a socket closed since enumeration. Other errors are not absence.
+        let error = word(reply.get(16..20))? as i32;
+        return if error == -libc::ENOENT
+            && reply.get(20..36).is_some()
+            && word(reply.get(20..24))? == 40
+            && reply.get(24..26) == Some(SOCK_DIAG_BY_FAMILY.to_ne_bytes().as_slice())
+            && word(reply.get(28..32))? == inode
+        {
+            Ok(None)
+        } else {
+            Err(())
+        };
+    }
+    if kind != SOCK_DIAG_BY_FAMILY
+        || reply.get(16) != Some(&(libc::AF_UNIX as u8))
+        || word(reply.get(20..24))? != inode
+    {
+        return Err(());
+    }
     let mut socket = UnixSocket {
-        listening: *reply.get(18)? == TCP_LISTEN,
+        listening: *reply.get(18).ok_or(())? == TCP_LISTEN,
         ..UnixSocket::default()
     };
-    decode_attributes(reply.get(32..)?, &mut socket)?;
-    Some(socket)
+    decode_attributes(reply.get(32..).ok_or(())?, &mut socket).ok_or(())?;
+    Ok((reply[17] == libc::SOCK_STREAM as u8).then_some(socket))
 }
 
 fn decode_attributes(mut attrs: &[u8], socket: &mut UnixSocket) -> Option<()> {
@@ -172,17 +215,4 @@ fn decode_attributes(mut attrs: &[u8], socket: &mut UnixSocket) -> Option<()> {
 }
 
 #[cfg(test)]
-#[test]
-fn unix_socket_paths_discard_a_partial_descriptor_scan() {
-    use std::os::unix::fs::symlink;
-    let dir = tempfile::tempdir().unwrap();
-    symlink("socket:[123]", dir.path().join("1")).unwrap();
-    symlink("/some/regular-file", dir.path().join("2")).unwrap();
-    assert_eq!(socket_inodes(dir.path()), Some(BTreeSet::from([123])));
-    // A descriptor whose link cannot be read must not leave a seemingly
-    // unique socket from the rest of the list.
-    fs::write(dir.path().join("3"), b"unreadable as a descriptor link").unwrap();
-    assert_eq!(socket_inodes(dir.path()), None);
-    let paths = socket_paths(dir.path());
-    assert!(paths.listening.is_empty() && paths.connected_to.is_empty());
-}
+mod tests;
