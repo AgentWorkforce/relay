@@ -131,7 +131,6 @@ export const HARNESS_ONBOARDING: Record<string, OnboardingVariant> = {
 // ── Role-fit map (from eval data 2026-06-12/13) ───────────────────────────────
 // Maps each harness to which roles it can reliably fill in swarm patterns.
 // opencode model results from Phase 1 batch eval (s01–s04, repeat=3).
-// See specs/auto-routing.md §5 for the full role-fit table and what s07+ will add.
 export const HARNESS_ROLE_MAP: HarnessRoleMap[] = [
   {
     harness: 'codex',

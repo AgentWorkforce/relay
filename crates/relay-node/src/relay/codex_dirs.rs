@@ -1,7 +1,6 @@
 //! Every Codex home (`CODEX_HOME`) this person signs in to, so someone with
 //! several Codex subscriptions (`~/.codex`, `~/.codex-2`, `~/.codex-work`)
-//! can have each home's sessions found as the default home's are
-//! (`docs/design/codex-multiple-homes.md`).
+//! can have each home's sessions found as the default home's are.
 //!
 //! A home is watched for one of these reasons (`Origin`):
 //! - the desktop's own: `CODEX_HOME`, else `~/.codex`

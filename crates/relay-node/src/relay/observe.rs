@@ -4,7 +4,8 @@
 //! It holds the logic every such tool would otherwise repeat: which core to
 //! read from, starting an observer (`relay::observer`) when none will do,
 //! waiting out a first discovery pass, reconnecting, and moving to the core
-//! that owns messaging once one runs. The protocol is in `docs/observe.md`.
+//! that owns messaging once one runs. The protocol is in
+//! <https://github.com/AgentWorkforce/relay/blob/53e9e38122da6e99bdbd7f8c9147a7d806079581/crates/relay-node/docs/observe.md>.
 //!
 //! It never starts, stops or changes a core that owns messaging.
 

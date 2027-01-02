@@ -91,8 +91,7 @@ impl LocalSessions {
         move |thread| homes.hinted(&self.codex_home_index, thread)
     }
 
-    /// One discovery pass over every shared Codex home
-    /// (`docs/design/codex-multiple-homes.md`, section 2), given the
+    /// One discovery pass over every shared Codex home, given the
     /// default home's rows as `codex::try_discover` read them (`None` when
     /// its catalog cannot be read, as before other homes).
     ///

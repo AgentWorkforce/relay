@@ -55,7 +55,7 @@ done; until then the watcher keeps the process running.
   program restarts; one that could not be saved is, after 10 minutes.
 
 Other languages can run `agent-relay-node observe` directly: it prints JSON lines.
-See `crates/relay-node/docs/observe.md` in the repository.
+See [the observe protocol](https://github.com/AgentWorkforce/relay/blob/53e9e38122da6e99bdbd7f8c9147a7d806079581/crates/relay-node/docs/observe.md).
 
 ## Connecting
 

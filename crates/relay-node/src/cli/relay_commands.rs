@@ -74,7 +74,8 @@ pub enum RelayCommands {
     /// Reads from the core already running here when it reports session
     /// states, else from a shared read-only observer, and moves to such a
     /// core once one starts. Requests are read from stdin; it stops when
-    /// stdin closes. See docs/observe.md.
+    /// stdin closes. See
+    /// <https://github.com/AgentWorkforce/relay/blob/53e9e38122da6e99bdbd7f8c9147a7d806079581/crates/relay-node/docs/observe.md>.
     Observe {
         /// `auto`; `existing` never starts anything; `private` starts an
         /// observer only this command uses.

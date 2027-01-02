@@ -1,5 +1,4 @@
-//! Delivery into, and reading from, Codex threads in any shared Codex home
-//! (`docs/design/codex-multiple-homes.md`, section 3).
+//! Delivery into, and reading from, Codex threads in any shared Codex home.
 //!
 //! A thread's home is proven by catalog membership: it must hold an
 //! unarchived row (`threads::contains_unarchived`) in exactly one shared

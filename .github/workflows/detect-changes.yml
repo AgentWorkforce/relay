@@ -101,7 +101,6 @@ jobs:
             const isInert = (file) =>
               file.startsWith('web/') ||
               file.startsWith('docs/') ||
-              file.startsWith('specs/') ||
               file.startsWith('.claude/') ||
               (file.startsWith('.agentworkforce/') && !isAgentRuntime(file)) ||
               file.startsWith('.agents/') ||

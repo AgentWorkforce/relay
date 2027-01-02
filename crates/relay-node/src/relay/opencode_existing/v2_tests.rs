@@ -803,8 +803,9 @@ fn an_opencode_1_binding_reads_and_writes_exactly_as_before() {
 }
 
 /// Against a real OpenCode 2 server whose question tool is waiting on a
-/// form (see docs/harnesses/opencode.md): lists the form as OpenCode 1's
-/// question and answers each question (its first option, or words), through the real HTTP
+/// form (see
+/// <https://github.com/AgentWorkforce/relay/blob/41428e99e4a4cc6cd4a5f445ab7a14117d9e0d80/docs/harnesses/opencode.md>):
+/// lists the form as OpenCode 1's question and answers each question (its first option, or words), through the real HTTP
 /// transport.
 #[test]
 #[ignore = "needs a live OpenCode 2 server"]

@@ -11,7 +11,6 @@ on:
     paths-ignore:
       - '.agentworkforce/trajectories/**'
       - 'docs/**'
-      - 'specs/**'
       - 'web/**'
       - '**/*.md'
       - 'CHANGELOG.md'
