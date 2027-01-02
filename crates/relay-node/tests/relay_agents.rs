@@ -1852,6 +1852,59 @@ async fn a_message_sent_after_a_waiting_one_does_not_go_in_first() {
     h.stop().await;
 }
 
+// A spawned worker's harness answers `WaitingForTurn` for a busy thread it
+// wrote nothing to. Treated as handed over, that let a later direct message
+// take the next turn: a spawned Codex got a 14:00 DM before the 13:58 DM it
+// referred to, and the 13:58 one minutes later. It waits behind the first.
+#[tokio::test]
+async fn a_message_sent_after_one_a_busy_spawned_thread_did_not_take_waits() {
+    for busy in [
+        "Codex is finishing its current turn",
+        "Claude is finishing its current turn",
+        "Claude is waiting for an answer to its request",
+    ] {
+        let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+        let mut client = h.client().await;
+        h.register(&mut client, "codex", CODEX, Some("codex-api"))
+            .await;
+        h.fake.seed_agent("alice", "agent", json!({}));
+        h.injector.then(InjectOutcome::WaitingForTurn(busy.into()));
+        let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+        eventually("the first waits", || attempts(&h).len() == 1).await;
+        let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+        eventually("both acked", || {
+            delivered(&h.fake, &first).as_deref() == Some("acked")
+                && delivered(&h.fake, &second).as_deref() == Some("acked")
+        })
+        .await;
+        assert_eq!(attempts(&h), [m1.clone(), m1, m2], "{busy}");
+        h.stop().await;
+    }
+}
+
+// A provider that did take the message (its own queue holds it for the next
+// turn) orders it from there: a later message is not held behind it.
+#[tokio::test]
+async fn a_message_sent_after_one_queued_for_the_turn_is_not_held() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector.then(InjectOutcome::WaitingForTurn(
+        "Waiting — queued behind the session's active turn".into(),
+    ));
+    let (_first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first is queued", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("the later one acked", || {
+        delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(attempts(&h)[..2], [m1, m2]);
+    h.stop().await;
+}
+
 // The hold ends with the earlier message: refused, it no longer keeps the
 // later one out.
 #[tokio::test]

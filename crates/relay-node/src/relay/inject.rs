@@ -34,6 +34,17 @@ impl InputStore {
     }
 }
 
+/// `WaitingForTurn` reasons from a spawned session's own harness when it did
+/// not take the message: the Codex thread or Claude session was busy, so the
+/// harness wrote nothing and the message is still only in Relaycast's queue.
+/// Nothing on the provider side orders it yet, so a later direct message
+/// must wait behind it (`delivery::turn_wait_taken`) instead of taking the
+/// next turn first.
+pub(crate) const SPAWNED_CODEX_BUSY: &str = "Codex is finishing its current turn";
+pub(crate) const SPAWNED_CLAUDE_BUSY: &str = "Claude is finishing its current turn";
+pub(crate) const SPAWNED_CLAUDE_REQUEST_OPEN: &str =
+    "Claude is waiting for an answer to its request";
+
 /// What happened to one injection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InjectOutcome {

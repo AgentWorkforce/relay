@@ -555,7 +555,7 @@ impl Outbound {
         };
         match identity {
             Some(identity) if self.core.is_spawned(target) => {
-                codex_spawned_preamble(identity, commands)
+                codex_spawned_preamble(server, identity, commands)
             }
             Some(identity) if self.core.relay_mcp_access(target) == McpAccess::SocketOnly => {
                 codex_socket_only_preamble(identity, commands)

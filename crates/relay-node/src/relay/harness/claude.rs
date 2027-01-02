@@ -445,12 +445,12 @@ pub(crate) fn deliver_native_checked(
     }
     if requests::waiting(session) {
         return InjectOutcome::WaitingForTurn(
-            "Claude is waiting for an answer to its request".into(),
+            crate::relay::inject::SPAWNED_CLAUDE_REQUEST_OPEN.into(),
         );
     }
     if channel::starting(logs, session) || session_log_state(logs, session) != Some(WorkState::Idle)
     {
-        return InjectOutcome::WaitingForTurn("Claude is finishing its current turn".into());
+        return InjectOutcome::WaitingForTurn(crate::relay::inject::SPAWNED_CLAUDE_BUSY.into());
     }
     match channel::submit_checked(logs, session, text, message_id, admit) {
         Ok(()) => InjectOutcome::Delivered,
