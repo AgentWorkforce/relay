@@ -130,6 +130,9 @@ pub struct Installed {
     pub source: String,
 }
 
+/// A bundled helper whose build cannot be identified is not a loose probe.
+struct UnidentifiedBundle;
+
 impl Lookup<'_> {
     /// Steps 3 to 5.
     pub fn socket(&self) -> Result<PathBuf> {
@@ -229,22 +232,30 @@ impl Lookup<'_> {
 
     /// Step 4: the build that installed this probe, if its place tells.
     pub fn installed(&self) -> Option<Installed> {
-        let run_as = self.executable.as_deref()?;
+        // Bare session commands retain their alias fallback.
+        self.discover_installation()
+            .unwrap_or_else(|_| alias(self.executable.as_deref()?))
+    }
+
+    fn discover_installation(&self) -> Result<Option<Installed>, UnidentifiedBundle> {
+        let Some(run_as) = self.executable.as_deref() else {
+            return Ok(None);
+        };
         let resolved = std::fs::canonicalize(run_as).ok();
         let places: Vec<&Path> = std::iter::once(run_as)
             .chain(resolved.as_deref().filter(|path| *path != run_as))
             .collect();
-        for place in &places {
-            if let Some(found) = self.sidecar(place) {
-                return Some(found);
-            }
+        if let Some(found) = places.iter().find_map(|place| self.sidecar(place)) {
+            return Ok(Some(found));
         }
-        for place in &places {
-            if let Some(found) = self.bundle(place) {
-                return Some(found);
-            }
+        let mut bundles = places.into_iter().filter_map(app_bundle).peekable();
+        if bundles.peek().is_none() {
+            return Ok(alias(run_as));
         }
-        alias(run_as)
+        bundles
+            .find_map(|app| self.bundle(app))
+            .map(Some)
+            .ok_or(UnidentifiedBundle)
     }
 
     /// `<name>.install.json` beside `probe`.
@@ -263,14 +274,8 @@ impl Lookup<'_> {
         })
     }
 
-    /// The app bundle `probe` sits in, named by its `CFBundleIdentifier`.
-    fn bundle(&self, probe: &Path) -> Option<Installed> {
-        let app = probe.ancestors().skip(1).find(|ancestor| {
-            ancestor
-                .extension()
-                .is_some_and(|extension| extension == "app")
-                && probe.starts_with(ancestor.join("Contents"))
-        })?;
+    /// The build named by an app's `CFBundleIdentifier`.
+    fn bundle(&self, app: &Path) -> Option<Installed> {
         let plist = std::fs::read_to_string(app.join("Contents/Info.plist")).ok()?;
         let identifier = bundle_identifier(&plist)?;
         let data = app_store::default_data_dir(self.env, self.home);
@@ -281,6 +286,15 @@ impl Lookup<'_> {
             source: format!("installed from {} ({identifier})", app.display()),
         })
     }
+}
+
+fn app_bundle(probe: &Path) -> Option<&Path> {
+    probe.ancestors().skip(1).find(|ancestor| {
+        ancestor
+            .extension()
+            .is_some_and(|extension| extension == "app")
+            && probe.starts_with(ancestor.join("Contents"))
+    })
 }
 
 /// The build a probe alias's name names: `agent-relay-probe-dev` or

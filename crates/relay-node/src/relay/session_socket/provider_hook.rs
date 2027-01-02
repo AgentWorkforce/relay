@@ -67,7 +67,9 @@ pub(super) fn provider_hook_target_at(
             executable: probe.map(Path::to_path_buf),
             uid: crate::relay::peer::current_uid(),
         };
-        let (build, known) = match lookup.installed() {
+        // Only a loose helper may default to production. Release the hook
+        // if a bundle is present but its metadata cannot identify a build.
+        let (build, known) = match lookup.discover_installation().ok()? {
             Some(installed) => (installed.build, installed.app_data_dir),
             None => (Build::Production, None),
         };
