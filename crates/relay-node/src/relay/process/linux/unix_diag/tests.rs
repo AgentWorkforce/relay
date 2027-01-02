@@ -224,7 +224,9 @@ fn unix_socket_paths_only_skip_a_zero_inode_peer_when_fully_shut_down() {
 #[test]
 fn unix_diag_decodes_shutdown_and_rejects_a_malformed_shutdown_attribute() {
     let mut reply = stream_reply(7);
-    reply.extend_from_slice(&[5, 0, UNIX_DIAG_SHUTDOWN as u8, 0, FULL_SHUTDOWN, 0, 0, 0]);
+    reply.extend_from_slice(&5u16.to_ne_bytes());
+    reply.extend_from_slice(&UNIX_DIAG_SHUTDOWN.to_ne_bytes());
+    reply.extend_from_slice(&[FULL_SHUTDOWN, 0, 0, 0]);
     reply[..4].copy_from_slice(&40u32.to_ne_bytes());
     assert_eq!(
         decode(&reply, 7).unwrap().unwrap().shutdown,
