@@ -8,7 +8,7 @@ impl OpenCodeInjector {
         }
         let authorization = route_authorization(&*self.table, binding).ok()?;
         let base = binding.endpoint.trim_end_matches('/');
-        let session = self.http.request(
+        let session = self.http_for(binding).request(
             "GET",
             &format!("{base}/session/{}", binding.session_id),
             &authorization,
@@ -19,7 +19,7 @@ impl OpenCodeInjector {
         if session.status != 200 || !session_matches(&session.body, binding) {
             return None;
         }
-        let response = self.http.request(
+        let response = self.http_for(binding).request(
             "GET",
             &format!("{base}/session/{}/message", binding.session_id),
             &authorization,

@@ -68,7 +68,7 @@ pub fn capability(
     }
     match source {
         "codex" => {
-            if config.codex.executable.is_none() {
+            if config.codex.executable().is_none() {
                 return unsupported("Install Codex to edit this session title.");
             }
             // In the one shared Codex home that holds the thread.
@@ -98,35 +98,48 @@ pub fn set(
     validate_identity(source, id).map_err(|e| e.message)?;
     let title = validate_title(title).map_err(|e| e.message)?;
     match source {
-        "codex" => {
-            use crate::relay::codex::{
-                app_server,
-                runner::{CodexRunner, SystemRunner},
-            };
-            let status = capability(config, codex_homes, table, source, id);
-            if !status.supported {
-                return Err(status.reason.unwrap_or_default());
-            }
-            let executable = config
-                .codex
-                .executable
-                .as_ref()
-                .ok_or("Codex is not installed.")?;
-            let codex = crate::relay::local::proven_codex_config(config, codex_homes, id)
-                .ok_or("This Codex thread is unavailable or archived.")?;
-            let mut stream = SystemRunner
-                .proxy_in_home(executable, &codex.home, &codex.sqlite_home)
-                .map_err(|_| "Could not connect to Codex. Open Codex and try again.".to_string())?;
-            app_server::set_thread_name(stream.as_mut(), id, &title, app_server::SEND_TIMEOUT)?;
-            Ok(title)
-        }
+        "codex" => set_codex(
+            config,
+            codex_homes,
+            table,
+            id,
+            &title,
+            &crate::relay::codex::runner::SystemRunner,
+        ),
         "claude" => claude::set(&config.claude, id, &title),
         "opencode" => opencode::set(config, table, id, &title),
         _ => extra::set(config, table, source, id, &title),
     }
 }
 
-pub async fn set_native_title(
+fn set_codex(
+    config: &LocalConfig,
+    codex_homes: &crate::relay::local::CodexHomeIndex,
+    table: &dyn ProcessTable,
+    id: &str,
+    title: &str,
+    runner: &dyn crate::relay::codex::runner::CodexRunner,
+) -> Result<String, String> {
+    let status = capability(config, codex_homes, table, "codex", id);
+    if !status.supported {
+        return Err(status.reason.unwrap_or_default());
+    }
+    let executable = config.codex.executable().ok_or("Codex is not installed.")?;
+    let codex = crate::relay::local::proven_codex_config(config, codex_homes, id)
+        .ok_or("This Codex thread is unavailable or archived.")?;
+    let mut stream = runner
+        .proxy_in_home(executable, &codex.home, &codex.sqlite_home)
+        .map_err(|_| "Could not connect to Codex. Open Codex and try again.".to_string())?;
+    crate::relay::codex::app_server::set_thread_name(
+        stream.as_mut(),
+        id,
+        title,
+        crate::relay::codex::app_server::SEND_TIMEOUT,
+    )?;
+    Ok(title.to_owned())
+}
+
+pub(crate) async fn set_native_title(
     core: &Arc<Core>,
     params: SessionTitleSetParams,
 ) -> Result<SessionTitleUpdated, RpcError> {
@@ -213,6 +226,65 @@ fn patch_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn a_deferred_codex_executable_can_rename_the_proven_thread() {
+        use crate::relay::codex::threads::tests::{config as codex_config, seed, THREAD};
+        use crate::relay::local::CodexHomeIndex;
+        use crate::relay::process::FakeProcesses;
+        use std::sync::{Arc, OnceLock};
+
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = home.path().join(".codex");
+        std::fs::create_dir(&codex_home).unwrap();
+        let _database = seed(&codex_home, "wal");
+        let cli = home.path().join("codex-fixture");
+        std::fs::write(&cli, "fixture; never executed").unwrap();
+        crate::platform::fs::set_mode(&cli, 0o700).unwrap();
+        let mut local = LocalConfig::from_env(
+            &|key| {
+                (key == "RELAY_DESKTOP_CODEX")
+                    .then(|| home.path().join("absent").display().to_string())
+            },
+            home.path(),
+        );
+        local.codex = codex_config(&codex_home);
+        let pending = Arc::new(OnceLock::new());
+        local.codex.startup_executable = Some(pending.clone());
+        let index = CodexHomeIndex::default();
+        let processes = FakeProcesses::default();
+        use crate::relay::codex::app_server::tests::{server_frame, FakeAppServer};
+        use crate::relay::codex::runner::tests::FakeRunner;
+        let server = FakeAppServer::new(|request| {
+            (request["method"] == "thread/name/set")
+                .then(|| server_frame(&serde_json::json!({"id":31,"result":{}})))
+        });
+        let seen = server.seen.clone();
+        let runner = FakeRunner::default();
+        runner.streams.lock().unwrap().push_back(Box::new(server));
+
+        assert!(!capability(&local, &index, &processes, "codex", THREAD).supported);
+        pending.set(Some(cli.clone())).unwrap();
+        assert!(local.codex.executable.is_none());
+        assert!(capability(&local, &index, &processes, "codex", THREAD).supported);
+        assert_eq!(
+            set_codex(&local, &index, &processes, THREAD, "Renamed chat", &runner).unwrap(),
+            "Renamed chat"
+        );
+        assert_eq!(*runner.proxies.lock().unwrap(), vec![cli]);
+        assert_eq!(*runner.proxy_homes.lock().unwrap(), vec![codex_home]);
+        let seen = seen.lock().unwrap();
+        let request = seen
+            .iter()
+            .find(|request| request["method"] == "thread/name/set")
+            .unwrap();
+        assert_eq!(request["method"], "thread/name/set");
+        assert_eq!(
+            request["params"],
+            serde_json::json!({"threadId": THREAD, "name": "Renamed chat"})
+        );
+    }
+
     #[test]
     fn publication_fences_stale_discovery_and_only_changes_exact_identity() {
         use crate::relay::{

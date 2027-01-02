@@ -9,7 +9,7 @@
 //! Questions whose answer must be current, whether a process is gone or a
 //! zombie, and whether it owns a listener, always go to the kernel.
 
-use super::{CommandLine, OpenedFile, ProcessInfo, ProcessTable, StartClock};
+use super::{CommandLine, OpenFilesError, OpenedFile, ProcessInfo, ProcessTable, StartClock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,8 +38,10 @@ struct Facts {
     command_line: OnceLock<CommandLine>,
     #[cfg(windows)]
     arguments: OnceLock<Vec<String>>,
-    open_files: OnceLock<Vec<PathBuf>>,
-    opened_files: OnceLock<Vec<OpenedFile>>,
+    open_files: OnceLock<Result<Vec<PathBuf>, OpenFilesError>>,
+    opened_files: OnceLock<Result<Vec<OpenedFile>, OpenFilesError>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    partial_files: OnceLock<Vec<OpenedFile>>,
     cwd: OnceLock<Option<PathBuf>>,
     has_terminal: OnceLock<bool>,
 }
@@ -51,17 +53,17 @@ impl ProcessSnapshot {
     pub const WINDOW: Duration = Duration::from_secs(2);
 
     /// This computer's processes, shared through a snapshot.
-    pub fn system() -> Arc<dyn ProcessTable> {
+    pub(crate) fn system() -> Arc<dyn ProcessTable> {
         Arc::new(ProcessSnapshot::new(Arc::new(
             super::SystemProcesses::default(),
         )))
     }
 
-    pub fn new(inner: Arc<dyn ProcessTable>) -> ProcessSnapshot {
+    pub(crate) fn new(inner: Arc<dyn ProcessTable>) -> ProcessSnapshot {
         ProcessSnapshot::with_window(inner, ProcessSnapshot::WINDOW)
     }
 
-    pub fn with_window(inner: Arc<dyn ProcessTable>, window: Duration) -> ProcessSnapshot {
+    pub(crate) fn with_window(inner: Arc<dyn ProcessTable>, window: Duration) -> ProcessSnapshot {
         ProcessSnapshot {
             inner,
             window,
@@ -96,6 +98,38 @@ impl ProcessSnapshot {
             .entry(pid)
             .or_default()
             .clone()
+    }
+
+    fn scan_file_paths(&self, pid: i32, facts: &Facts) -> Result<Vec<PathBuf>, OpenFilesError> {
+        if let Some(opened) = facts.opened_files.get() {
+            return opened
+                .as_ref()
+                .map(|files| files.iter().map(|file| file.path.clone()).collect())
+                .map_err(|error| *error);
+        }
+        facts
+            .open_files
+            .get_or_init(|| self.inner.scan_open_files(pid))
+            .clone()
+    }
+
+    fn scan_file_details<'a>(
+        &self,
+        pid: i32,
+        facts: &'a Facts,
+    ) -> &'a Result<Vec<OpenedFile>, OpenFilesError> {
+        facts
+            .opened_files
+            .get_or_init(|| self.inner.scan_opened_files(pid))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn partial_files<'a>(&self, pid: i32, facts: &'a Facts) -> &'a [OpenedFile] {
+        // Unix can still list readable descriptors after an incomplete
+        // scan. Keep that list out of the caches used for strict proof.
+        facts
+            .partial_files
+            .get_or_init(|| self.inner.opened_files(pid))
     }
 
     /// Forgets `pid`, so the next read of it asks the kernel.
@@ -179,6 +213,9 @@ impl ProcessTable for ProcessSnapshot {
     fn is_trusted_antigravity(&self, pid: i32, executable: &Path) -> bool {
         self.inner.is_trusted_antigravity(pid, executable)
     }
+    fn is_trusted_aside_daemon(&self, pid: i32, executable: &Path) -> bool {
+        self.inner.is_trusted_aside_daemon(pid, executable)
+    }
     fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
         self.inner.is_trusted_antigravity_bundle(bundle)
     }
@@ -247,20 +284,51 @@ impl ProcessTable for ProcessSnapshot {
 
     fn open_files(&self, pid: i32) -> Vec<PathBuf> {
         let facts = self.facts(pid);
-        if let Some(opened) = facts.opened_files.get() {
-            return opened.iter().map(|file| file.path.clone()).collect();
+        match self.scan_file_paths(pid, &facts) {
+            Ok(paths) => paths,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Err(OpenFilesError::Unavailable) => self
+                .partial_files(pid, &facts)
+                .iter()
+                .map(|file| file.path.clone())
+                .collect(),
+            Err(_) => Vec::new(),
         }
-        facts
-            .open_files
-            .get_or_init(|| self.inner.open_files(pid))
-            .clone()
+    }
+
+    fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, OpenFilesError> {
+        self.scan_file_paths(pid, &self.facts(pid))
     }
 
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
+        let facts = self.facts(pid);
+        match self.scan_file_details(pid, &facts) {
+            Ok(files) => files.clone(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Err(OpenFilesError::Unavailable) => self.partial_files(pid, &facts).to_vec(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        self.scan_file_details(pid, &self.facts(pid)).clone()
+    }
+
+    fn scan_opened_files_before(
+        &self,
+        pid: i32,
+        deadline: Instant,
+    ) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        if Instant::now() >= deadline {
+            return Err(OpenFilesError::TimedOut);
+        }
+        // Reuse a completed observation. Waiting for an in-flight scan
+        // or caching a timeout from a shorter budget would affect discovery.
         self.facts(pid)
             .opened_files
-            .get_or_init(|| self.inner.opened_files(pid))
-            .clone()
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.inner.scan_opened_files_before(pid, deadline))
     }
 
     fn cwd(&self, pid: i32) -> Option<PathBuf> {
@@ -270,8 +338,16 @@ impl ProcessTable for ProcessSnapshot {
             .clone()
     }
 
+    fn unix_socket_paths(&self, pid: i32) -> super::UnixSocketPaths {
+        self.inner.unix_socket_paths(pid)
+    }
+
     fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {
         self.inner.owns_tcp_listener(pid, host, port)
+    }
+
+    fn tcp_listener(&self, host: &str, port: u16) -> Option<i32> {
+        self.inner.tcp_listener(host, port)
     }
 
     fn terminal_path(&self, pid: i32) -> Option<PathBuf> {
@@ -506,5 +582,42 @@ mod tests {
         assert!(snapshot.process(800).is_some(), "kept within the window");
         assert!(snapshot.process_gone(800));
         assert!(snapshot.process(800).is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn partial_descriptor_views_share_a_cache_and_leave_strict_errors_intact() {
+        let raw = Arc::new(FakeProcesses::default());
+        let path = PathBuf::from("/runtime/session.json");
+        raw.open_files_errors
+            .lock()
+            .unwrap()
+            .insert(600, OpenFilesError::Unavailable);
+        raw.opened_files_sequence.lock().unwrap().insert(
+            600,
+            vec![
+                vec![OpenedFile {
+                    path: path.clone(),
+                    birth_ns: Some(1),
+                }],
+                Vec::new(),
+            ],
+        );
+        let snapshot = ProcessSnapshot::with_window(raw.clone(), Duration::from_secs(3600));
+        assert_eq!(snapshot.open_files(600), [path.clone()]);
+        assert_eq!(snapshot.opened_files(600)[0].birth_ns, Some(1));
+        assert_eq!(snapshot.open_files(600), [path]);
+        assert!(
+            raw.opened_files(600).is_empty(),
+            "fixture advances on a second read"
+        );
+        assert_eq!(
+            snapshot.scan_open_files(600),
+            Err(OpenFilesError::Unavailable)
+        );
+        assert!(matches!(
+            snapshot.scan_opened_files(600),
+            Err(OpenFilesError::Unavailable)
+        ));
     }
 }

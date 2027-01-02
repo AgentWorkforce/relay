@@ -15,6 +15,8 @@ pub use settings::CopilotSettings;
 mod sessions;
 pub use sessions::{discover, hook_answer, session};
 mod receipts;
+pub(crate) use receipts::final_message;
+pub(crate) use sessions::recorded_owner;
 pub(crate) mod stop_wait;
 pub use receipts::{context_accepted, final_answer};
 mod delivery;

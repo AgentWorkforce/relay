@@ -3,9 +3,8 @@
 //! has ended. Permission requests use the shared requester and owner routing
 //! in `Core::send_approval`.
 
-use super::{direct_from, watching, who_may_answer_with, Leaders, OwnerReply, ReplyDecision};
+use super::{direct_from, watching, who_may_answer_with, Leaders, OwnerReply};
 use crate::relay::client;
-use crate::relay::codex::app_server::drive::ReplyResult;
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::{Delivery, MessageRef};
 use crate::relay::harness::claude::{self, requests};
@@ -67,36 +66,7 @@ pub(crate) fn approval_text_with(
     )
 }
 
-/// The `approve`, `deny` or `choose` reply to a spawned Claude's request
-/// from the one allowed to answer (`allowed_id`), answered.
-pub(super) fn answer(
-    session: &str,
-    (decision, reference): (ReplyDecision, &str),
-    sender: Option<&str>,
-    allowed_id: &str,
-) -> ReplyResult {
-    let owner = Some(allowed_id);
-    match decision {
-        ReplyDecision::Choose(choice) => {
-            requests::answer_choice(session, reference, sender, owner, choice)
-        }
-        decision => requests::answer(
-            session,
-            reference,
-            sender,
-            owner,
-            matches!(decision, ReplyDecision::Approve),
-        ),
-    }
-}
-
 impl Core {
-    /// A spawned Claude the desktop drives through its own input, which a
-    /// Claude spawned before that input existed has not.
-    pub(super) fn driven_claude(&self, registration: &Registration) -> bool {
-        spawned_claude(registration) && self.plugins.spawner.native_input(&registration.target)
-    }
-
     /// Whether `registration` is a spawned Claude whose recorded process
     /// ended. Without a recorded process, nothing says it did.
     pub(crate) async fn claude_ended(&self, registration: &Registration) -> bool {
@@ -151,21 +121,14 @@ impl Core {
         OwnerReply::Settled("Spawned Claude has ended; not delivered".into())
     }
 
-    /// Starts relaying `registration`'s pending requests, whatever its
-    /// harness. Idempotent; a restarted core starts again on its first look
-    /// at its spawned agents or its first delivery.
-    pub(crate) fn watch_spawned(&self, registration: &Registration) {
-        self.watch_spawned_codex(registration);
-        self.watch_spawned_claude(registration);
-    }
-
     /// Relays a spawned Claude's requests to the owner while it runs.
     pub(crate) fn watch_spawned_claude(&self, registration: &Registration) {
         let Some(core) = self.arc().filter(|_| spawned_claude(registration)) else {
             return;
         };
         let session = registration.target.id.clone();
-        if !watching().insert(session.clone()) {
+        let watched = registration.target.clone();
+        if !watching().insert(watched.clone()) {
             return;
         }
         let (agent_id, agent_name) = (registration.agent_id.clone(), registration.name.clone());
@@ -191,7 +154,7 @@ impl Core {
                 tokio::time::sleep(POLL).await;
             }
             claude::channel::close(&session);
-            watching().remove(&session);
+            watching().remove(&watched);
         });
     }
 

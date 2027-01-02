@@ -6,6 +6,7 @@ use crate::relay::codex::{
     runner::{CodexRunner, ProxyStream, RunOutcome},
 };
 use crate::relay::process::{FakeProcess, FakeProcesses};
+use serde_json::Map;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,

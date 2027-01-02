@@ -1,0 +1,10 @@
+{
+  "number": 2316,
+  "title": "Gate relay-node source changes with Rust-Oleum",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-29T20:42:28Z",
+  "mergeCommit": "a28c7972bb7058b460e6db7b1bc1736b92a0d5e4",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

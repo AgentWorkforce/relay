@@ -79,10 +79,9 @@ impl Refused {
 
 /// The client for `config`'s workspace-key calls: Relaycast for a workspace
 /// key, the Control broker for a node-scoped one.
-#[allow(clippy::result_large_err)] // relaycast::RelayError, like every SDK call here
 fn workspace_http(
     config: &NodeConfig,
-) -> relaycast::Result<crate::relay::diagnostic_http::HttpClient> {
+) -> Result<crate::relay::diagnostic_http::HttpClient, Box<relaycast::RelayError>> {
     sdk_gaps::route_http(&workspace_route(
         &config.base_url,
         &config.workspace_key,

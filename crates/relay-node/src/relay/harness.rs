@@ -1,19 +1,22 @@
-//! Harnesses: the agent command lines Agent Relay drives on this computer,
-//! one adapter module each behind `HarnessAdapter`.
+//! Built-in runtime catalogs for local sessions and gateway agents.
+//! Products Relay can launch also publish a spawn descriptor.
 //!
 //! A harness is known by a stable id (`codex`, `claude`), the one Relaycast
 //! routes spawns by (`spawn:<id>`) and the settings are keyed by
-//! (`spawn_harnesses.<id>`). Each adapter module owns everything particular
-//! to its harness: its descriptor (label, full-access wording and default,
+//! (`spawn_harnesses.<id>`). Each product owns its descriptor (label, full-access wording and default,
 //! whether billing may be stated), whether it is installed, and optional
 //! facets. Spawning is the spawn facet (`SpawnFacet`): starting an
 //! agent headless and watching it, behind the spawn module's `Spawner` and
 //! `Observe` seams (`spawn::launch::RegistrySpawner`,
 //! `spawn::observe::RegistryObserver`). Per-runtime message delivery lives
-//! behind `messaging::MessagingHarness`.
+//! behind `messaging::MessagingHarness`. Runtime catalogs bind transports,
+//! work observations, approval channels and focus plans through `runtime`.
 //!
-//! Adding a harness is one module here and one line in `BUILTINS`; nothing
-//! else names harnesses. The one exception is `HarnessContext::antigravity`:
+//! The registry pairs local session facets with optional spawn factories.
+//! Hosts can link trusted additional harnesses
+//! through `extension::install` before building their core. Snapshot reports
+//! are a separate presentation-only input.
+//! One special case is `HarnessContext::antigravity`:
 //! a spawned `agy` shares the core's Antigravity hook inbox with the
 //! Antigravity hooks, so the core hands it to the context. The apps render the per-harness settings from the
 //! descriptors the core publishes (`SpawnStatus::harness_descriptors`).
@@ -24,6 +27,7 @@ pub mod codex;
 pub mod devin;
 pub(crate) mod diagnostics;
 pub mod droid;
+pub mod extension;
 #[cfg(test)]
 pub mod fake;
 pub mod grok;
@@ -31,10 +35,15 @@ pub mod messaging;
 pub mod muse;
 pub mod opencode;
 pub mod relay_mcp;
+pub(crate) mod reports;
+pub(crate) mod runtime;
+pub mod sessions;
+pub mod surface;
 
 use crate::relay::claude::AgentEnvironment;
 use crate::relay::contract::transcript::{LocalTranscriptCursor, LocalTranscriptPage};
 use crate::relay::inject::InjectOutcome;
+use crate::relay::local::adapters;
 use crate::relay::process::{ProcessTable, SystemProcesses};
 use crate::relay::spawn::intents::Intent;
 use crate::relay::spawn::launch::{
@@ -49,32 +58,86 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Every harness this core knows, in the order the apps list them. Adding
-/// a harness adds its module's `BUILTIN` here.
-static BUILTINS: &[Builtin] = &[
-    codex::BUILTIN,
-    claude::BUILTIN,
-    opencode::BUILTIN,
-    grok::BUILTIN,
-    muse::BUILTIN,
-    devin::BUILTIN,
-    droid::BUILTIN,
-    agy::BUILTIN,
+/// One session catalog per discovery domain. Only products with a spawn
+/// factory appear in spawn settings, wire capabilities or recovery.
+struct Registration {
+    builtin: Option<Builtin>,
+    /// Where this catalog's sessions can be reached in their harness (`surface`).
+    surface: Option<surface::Surfaces>,
+    sessions: &'static dyn runtime::BuiltinSessions,
+    // Stable, independent ordering of the pre-existing public lists.
+    scan: u8,
+    display: u8,
+    messaging: u8,
+}
+
+impl Registration {
+    const fn new(
+        sessions: &'static dyn runtime::BuiltinSessions,
+        builtin: Option<Builtin>,
+        [scan, display, messaging]: [u8; 3],
+    ) -> Self {
+        Self {
+            builtin,
+            surface: None,
+            sessions,
+            scan,
+            display,
+            messaging,
+        }
+    }
+
+    /// Names where this catalog's sessions can be reached (`surface::SurfaceFacet`).
+    const fn surface(mut self, surface: surface::Surfaces) -> Self {
+        self.surface = Some(surface);
+        self
+    }
+}
+
+/// Spawn order is declaration order. The final column gives the directory,
+/// sessions.list and transport orders. Ordering never establishes authority.
+static BUILTINS: &[Registration] = &[
+    Registration::new(codex::SESSIONS, Some(codex::BUILTIN), [1, 1, 2])
+        .surface(surface::Surfaces::Built(surface::codex::facet)),
+    Registration::new(claude::SESSIONS, Some(claude::BUILTIN), [2, 2, 1])
+        .surface(surface::Surfaces::Built(surface::claude::facet)),
+    Registration::new(&adapters::OPENCODE, Some(opencode::BUILTIN), [7, 6, 11])
+        .surface(surface::Surfaces::Built(surface::opencode::facet)),
+    Registration::new(&adapters::GROK, Some(grok::BUILTIN), [4, 3, 10])
+        .surface(surface::Surfaces::Built(surface::grok::facet)),
+    Registration::new(&adapters::MUSE, Some(muse::BUILTIN), [5, 4, 12]),
+    Registration::new(&adapters::DEVIN, Some(devin::BUILTIN), [8, 7, 3])
+        .surface(surface::Surfaces::Static(&surface::devin::FACET)),
+    Registration::new(&adapters::DROID, Some(droid::BUILTIN), [9, 12, 5]),
+    Registration::new(&adapters::ANTIGRAVITY, Some(agy::BUILTIN), [12, 13, 7]),
+    Registration::new(&adapters::CURSOR, None, [10, 8, 4]),
+    Registration::new(&adapters::COPILOT, None, [11, 9, 6]),
+    Registration::new(&adapters::PI, None, [6, 5, 9]),
+    Registration::new(&adapters::ASIDE, None, [13, 14, 8]),
+    Registration::new(&adapters::OPENCLAW, None, [14, 10, 13]).surface(surface::Surfaces::Static(&surface::NoResume {
+        kinds: &[crate::relay::store::SessionKind::OpenClaw],
+        detail:
+            "OpenClaw gives each sender a session on its Gateway; there is no thread to reopen.",
+    })),
+    Registration::new(&adapters::HERMES, None, [15, 11, 14]).surface(surface::Surfaces::Static(&surface::NoResume {
+        kinds: &[crate::relay::store::SessionKind::Hermes],
+        detail: "Hermes gives each sender a session of its own; there is no thread to reopen.",
+    })),
 ];
 
+fn builtins() -> impl Iterator<Item = &'static Builtin> {
+    BUILTINS.iter().filter_map(|entry| entry.builtin.as_ref())
+}
+
 /// A harness by its stable id, as Relaycast and the settings name it: only
-/// ids of known harnesses exist, so a `HarnessId` is always one of
-/// `BUILTINS`.
+/// ids of built-ins or explicitly installed host extensions exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HarnessId(&'static str);
 
 impl HarnessId {
     /// The known harness named `name`.
     pub fn from_name(name: &str) -> Option<HarnessId> {
-        BUILTINS
-            .iter()
-            .map(|builtin| builtin.descriptor.id)
-            .find(|id| id.0 == name)
+        descriptors().map(|d| d.id).find(|id| id.0 == name)
     }
 
     pub fn name(self) -> &'static str {
@@ -88,9 +151,7 @@ impl HarnessId {
 
     /// Its descriptor.
     pub fn descriptor(self) -> &'static Descriptor {
-        BUILTINS
-            .iter()
-            .map(|builtin| builtin.descriptor)
+        descriptors()
             .find(|descriptor| descriptor.id == self)
             .unwrap_or(&UNKNOWN)
     }
@@ -101,7 +162,7 @@ impl HarnessId {
     }
 }
 
-/// Never reached: every `HarnessId` is one of `BUILTINS`.
+/// Defensive fallback for an invalid internal descriptor.
 const UNKNOWN: Descriptor = Descriptor {
     id: HarnessId("unknown"),
     label: "Unknown",
@@ -184,6 +245,8 @@ pub struct HarnessContext {
     pub antigravity: Option<crate::relay::antigravity::AntigravityConfig>,
     /// The core's session socket for OpenCode's managed owner-inbox tools.
     pub opencode_owner_socket: Option<PathBuf>,
+    /// CLI discovery shared with the core plugins.
+    pub codex: Option<crate::relay::codex::CodexConfig>,
 }
 
 impl HarnessContext {
@@ -205,6 +268,7 @@ impl HarnessContext {
             systemd_run: crate::relay::spawn::launch::systemd_run(&lookup, &|path| path.exists()),
             antigravity: None,
             opencode_owner_socket: None,
+            codex: None,
         }
     }
 
@@ -237,6 +301,9 @@ impl HarnessContext {
 /// One harness. Facets are optional: a harness without one is known (its
 /// descriptor is published) but not offered for it.
 pub trait HarnessAdapter: Send + Sync {
+    /// Connects deferred availability to the core, without waiting for discovery.
+    fn attach(&self, _core: &std::sync::Arc<crate::relay::daemon::Core>) {}
+
     fn descriptor(&self) -> &'static Descriptor;
     /// Whether it is installed and usable here. Files and `PATH` only:
     /// whether it happens to be running must not change what is offered.
@@ -396,7 +463,11 @@ pub struct Builtin {
 
 /// Every known harness's descriptor, in order.
 pub fn descriptors() -> impl Iterator<Item = &'static Descriptor> {
-    BUILTINS.iter().map(|builtin| builtin.descriptor)
+    builtins().map(|builtin| builtin.descriptor).chain(
+        extension::installed()
+            .iter()
+            .map(extension::Extension::descriptor),
+    )
 }
 
 /// Every known harness, in order.
@@ -422,6 +493,40 @@ pub fn published() -> Vec<HarnessDescriptor> {
         .collect()
 }
 
+/// Where `session` can be reached: the answer of the first harness whose surface facet
+/// (its `BUILTINS` line's `Registration::surface`, built on `cx`) handles it,
+/// with `installed` telling whether that harness is installed here; `None`
+/// when no harness claims it. Blocking: a facet reads its harness's records.
+pub fn surface_answer(
+    cx: &HarnessContext,
+    session: &surface::SurfaceSession<'_>,
+    installed: &dyn Fn(HarnessId) -> Installed,
+) -> Option<surface::Answer> {
+    BUILTINS.iter().find_map(|entry| {
+        let facet = entry.surface.as_ref()?.facet(cx);
+        if !facet.handles(session.target) {
+            return None;
+        }
+        let descriptor = entry.builtin.as_ref().map(|builtin| builtin.descriptor);
+        Some(surface::Answer {
+            descriptor,
+            installed: descriptor.map(|d| installed(d.id)),
+            plan: facet.plan(session),
+        })
+    })
+}
+
+/// Builds every harness's facet once. Blocking: building one may read the
+/// harness's install.
+pub fn surface_facets(cx: &HarnessContext) -> surface::Facets {
+    surface::Facets::new(
+        BUILTINS
+            .iter()
+            .filter_map(|entry| entry.surface.as_ref().map(|surfaces| surfaces.facet(cx)))
+            .collect(),
+    )
+}
+
 /// The adapters of a computer, in order.
 #[derive(Clone)]
 pub struct Registry {
@@ -429,12 +534,20 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Every known harness, built for `cx`.
+    /// Every built-in and linked harness, built for `cx`.
     pub fn builtin(cx: &HarnessContext) -> Registry {
         Registry::new(
-            BUILTINS
-                .iter()
+            builtins()
                 .map(|builtin| (builtin.adapter)(cx))
+                .chain(extension::installed().iter().map(|e| {
+                    let adapter = (e.build)(cx, e.descriptor());
+                    assert_eq!(
+                        adapter.descriptor(),
+                        e.descriptor(),
+                        "adapter changed its registered descriptor"
+                    );
+                    adapter
+                }))
                 .collect(),
         )
     }
@@ -462,8 +575,8 @@ impl Registry {
     /// The spawn facet that owns `target`.
     pub fn spawner_of(&self, target: &Target) -> Option<&dyn SpawnFacet> {
         self.spawners()
+            .find(|(id, facet)| id.allows(target) && facet.owns(target))
             .map(|(_, facet)| facet)
-            .find(|facet| facet.owns(target))
     }
 }
 

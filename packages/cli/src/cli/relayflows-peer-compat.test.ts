@@ -1,7 +1,7 @@
 /**
  * Keep the published CLI installable with its exact Flows SDK pin and Relay peers.
- * Optional peers participate in npm resolution, so the root development override
- * cannot substitute for a fresh consumer install without that override.
+ * Optional peers participate in npm resolution, and the workspace links its own
+ * Relay packages, so only a fresh consumer install shows what users get.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -153,7 +153,7 @@ describe('published CLI @relayflows/sdk peer compatibility', () => {
         });
 
         // Unsupported Relay majors must fail resolution instead of being accepted
-        // because a development-only override hid the published peer contract.
+        // because the workspace's own links hid the published peer contract.
         const installedSdk = JSON.parse(
           readFileSync(path.join(root, 'node_modules/@relayflows/sdk/package.json'), 'utf8')
         ) as { peerDependencies?: Record<string, string> };

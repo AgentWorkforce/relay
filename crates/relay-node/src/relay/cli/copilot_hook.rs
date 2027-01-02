@@ -1,5 +1,6 @@
 use super::socket_response;
 use crate::relay::copilot::{stop_wait, CopilotConfig};
+use crate::relay::outbound::Build;
 use anyhow::Result;
 use serde::{
     de::{DeserializeOwned, IgnoredAny},
@@ -21,6 +22,14 @@ pub fn copilot_hook(development: bool, event: &str) -> Result<()> {
         return Ok(());
     };
     let Some(socket) = target.socket.as_deref() else {
+        // Neither the build's pointer nor its default socket: it is not
+        // running. Say so once a chat, not on every tool call.
+        if let ("start", Build::Profile(id)) = (event, &target.build) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[Agent Relay] The Agent Relay app for this Copilot setup is not running, so this chat is not connected to Agent Relay. Open the app to connect this chat. (Build: {id})"
+            );
+        }
         return Ok(());
     };
     if value["relayEvent"] == "stop" && value["stopReason"] == "end_turn" {

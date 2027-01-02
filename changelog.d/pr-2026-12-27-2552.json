@@ -1,0 +1,10 @@
+{
+  "number": 2552,
+  "title": "feat(relay-node): recognize routine work handed over by an attested owner bot",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-27T12:20:54Z",
+  "mergeCommit": "2b5d8005bfead6c142118869a39c14425f548f7a",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

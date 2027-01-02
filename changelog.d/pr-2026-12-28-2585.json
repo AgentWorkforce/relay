@@ -1,0 +1,10 @@
+{
+  "number": 2585,
+  "title": "feat(core): expose live session status and navigation through runtime adapters",
+  "author": "barryollama",
+  "mergedAt": "2026-12-28T19:15:01Z",
+  "mergeCommit": "f68d295d86e110adc1007cc68cc99ddf28e18cd0",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

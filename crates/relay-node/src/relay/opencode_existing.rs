@@ -23,375 +23,60 @@
 //! user. The plugin needs no password, since only this user can reach it.
 
 mod answers;
+mod auth;
+mod http;
+mod injector;
+mod journal;
 mod metadata;
 mod native;
-pub use metadata::{inspect_session, inspect_session_metadata, SessionMetadata};
+mod types;
+mod v2;
 
-use crate::relay::existing_session;
-use crate::relay::existing_session::platform::{self, DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(test)]
+use auth::exact_process_credentials;
+pub use auth::route_authorization;
+pub(crate) use auth::{prove_route_authorization, RouteProofFailure};
+#[cfg(test)]
+use http::parse_http_response;
+pub use http::SystemHttp;
+#[cfg(unix)]
+use http::{
+    check_socket_error, classify_connect_error, classify_poll_result, ConnectAction, PollOutcome,
+};
+pub use injector::OpenCodeInjector;
+#[cfg(test)]
+use journal::Claim;
+use journal::Journal;
+pub use metadata::{inspect_session, inspect_session_metadata, SessionMetadata};
+pub(crate) use types::credential_reference;
+use types::{binding_valid, completion, printable, session_matches, MAX_BODY};
+pub use types::{
+    transport, Binding, Clock, Failure, HttpResponse, HttpTransport, Outcome, ReplyOutcome,
+    Request, SystemClock,
+};
+pub use v2::{v2_rule, Api, V2Http};
+
+use crate::relay::existing_session::platform::{self, MetadataExt};
+#[cfg(test)]
 use crate::relay::process::ProcessTable;
 use crate::relay::store::random_hex;
-use crate::relay::workspace::Secret;
-use base64::Engine;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+#[cfg(test)]
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use url::Url;
-
-const MAX_BODY: usize = 2_000_000;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Binding {
-    pub relay_workspace_id: String,
-    pub owner_id: String,
-    pub session_id: String,
-    pub endpoint: String,
-    pub server_pid: i32,
-    pub server_start: u64,
-    pub server_uid: u32,
-    pub executable: PathBuf,
-    pub directory: PathBuf,
-    pub project_id: String,
-    #[serde(
-        default,
-        skip_serializing_if = "crate::relay::spawn::wire::ModelOptions::omitted"
-    )]
-    pub model_options: crate::relay::spawn::wire::ModelOptions,
-    pub opencode_workspace_id: Option<String>,
-    /// An opaque probe-owned marker. The Basic-auth password is never stored.
-    pub credential_reference: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
-    InvalidBinding,
-    StaleServer,
-    AuthenticationUnavailable,
-    AuthenticationRefused,
-    SessionMismatch,
-    SessionBusy,
-    EndpointUnavailable,
-    ProviderRefused,
-    TimedOut,
-    CancelledBeforeSend,
-    CancelledAfterAcceptance,
-    PriorAttemptUncertain,
-    JournalUnavailable,
-}
-
-/// What answering an OpenCode question came to (`reply_question`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplyOutcome {
-    /// OpenCode took the answer.
-    Taken,
-    /// OpenCode no longer waits on it: answered or dismissed in the session.
-    NoLongerPending,
-    /// The reply went out and no full answer came back: it may have landed.
-    Unknown,
-    /// OpenCode refused it; it is still waiting in the session.
-    Refused,
-    /// Nothing was sent: the server could not be proven or reached.
-    Unavailable,
-    /// Nothing was sent: the delivery policy changed before the reply (an
-    /// organization hold may have begun), so it is decided again.
-    Held,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Completed { receipt_id: String },
-    Waiting(Failure),
-    InDoubt(Failure),
-    Refused(Failure),
-}
-
-pub struct Request<'a> {
-    pub binding: &'a Binding,
-    pub relay_workspace_id: &'a str,
-    pub delivery_id: &'a str,
-    pub message_id: &'a str,
-    pub text: &'a str,
-    pub timeout: Duration,
-    pub cancelled: &'a AtomicBool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpResponse {
-    pub status: u16,
-    pub body: Vec<u8>,
-}
-
-pub trait HttpTransport: Send + Sync {
-    /// `None` means that no complete HTTP response was observed.
-    fn request(
-        &self,
-        method: &str,
-        url: &str,
-        authorization: &str,
-        directory: &Path,
-        body: Option<&[u8]>,
-        timeout: Duration,
-    ) -> Option<HttpResponse>;
-}
-
-pub struct SystemHttp;
-
-impl HttpTransport for SystemHttp {
-    fn request(
-        &self,
-        method: &str,
-        url: &str,
-        authorization: &str,
-        directory: &Path,
-        body: Option<&[u8]>,
-        timeout: Duration,
-    ) -> Option<HttpResponse> {
-        if let Some(rest) = url.strip_prefix("unix:") {
-            return unix_request(method, rest, body, timeout);
-        }
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .try_proxy_from_env(false)
-            .timeout(timeout)
-            .timeout_connect(timeout)
-            .timeout_read(timeout)
-            .timeout_write(timeout)
-            .build();
-        let request = agent
-            .request(method, url)
-            .set("Authorization", authorization)
-            .set("Accept", "application/json")
-            .set("X-OpenCode-Directory", &directory.to_string_lossy());
-        let result = match body {
-            Some(body) => request
-                .set("Content-Type", "application/json")
-                .send_bytes(body),
-            None => request.call(),
-        };
-        let response = match result {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(_)) => return None,
-        };
-        let status = response.status();
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take((MAX_BODY + 1) as u64)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        (bytes.len() <= MAX_BODY).then_some(HttpResponse {
-            status,
-            body: bytes,
-        })
-    }
-}
-
-pub trait Clock: Send + Sync {
-    fn now(&self) -> Instant;
-    fn sleep(&self, duration: Duration);
-}
-
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-
-    fn sleep(&self, duration: Duration) {
-        std::thread::sleep(duration);
-    }
-}
-
-#[derive(Debug)]
-struct Credentials {
-    username: String,
-    password: Secret,
-}
-
-fn printable(value: &str, max: usize) -> bool {
-    (1..=max).contains(&value.len()) && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-}
-
-fn normalized(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => result.push(Path::new("/")),
-            Component::CurDir => {}
-            Component::Normal(part) => result.push(part),
-            Component::ParentDir | Component::Prefix(_) => return None,
-        }
-    }
-    Some(result)
-}
-
-fn exact_process_credentials(
-    table: &dyn ProcessTable,
-    binding: &Binding,
-) -> Result<Credentials, Failure> {
-    let process = table
-        .process(binding.server_pid)
-        .filter(|process| {
-            process.uid == binding.server_uid && process.start == binding.server_start
-        })
-        .ok_or(Failure::StaleServer)?;
-    if process.uid != crate::relay::peer::current_uid() {
-        return Err(Failure::StaleServer);
-    }
-    let executable = table
-        .executable(binding.server_pid)
-        .and_then(|path| fs::canonicalize(path).ok());
-    let expected = fs::canonicalize(&binding.executable).ok();
-    let trusted = expected.as_ref().is_some_and(|path| {
-        fs::metadata(path).is_ok_and(|metadata| {
-            (metadata.uid() == 0 || metadata.uid() == binding.server_uid)
-                && metadata.mode() & 0o022 == 0
-        })
-    });
-    if executable != expected || !trusted {
-        return Err(Failure::StaleServer);
-    }
-    let arguments = table.arguments(binding.server_pid);
-    let serves = arguments.iter().any(|value| value == "serve")
-        && arguments.iter().any(|value| value.contains("opencode"));
-    if !serves {
-        return Err(Failure::StaleServer);
-    }
-    let endpoint = Url::parse(&binding.endpoint).map_err(|_| Failure::InvalidBinding)?;
-    let host = endpoint.host_str().ok_or(Failure::InvalidBinding)?;
-    if endpoint.scheme() != "http"
-        || endpoint.username() != ""
-        || endpoint.password().is_some()
-        || endpoint.query().is_some()
-        || endpoint.fragment().is_some()
-        || endpoint.path() != "/"
-        // A hostname can be rebound through local resolver configuration;
-        // require a literal loopback address for this credentialed route.
-        || !matches!(host, "127.0.0.1" | "::1")
-    {
-        return Err(Failure::InvalidBinding);
-    }
-    let port = endpoint.port().ok_or(Failure::InvalidBinding)?;
-    let port_text = port.to_string();
-    let argument_value = |name: &str| {
-        arguments
-            .iter()
-            .position(|value| value == name)
-            .and_then(|index| arguments.get(index + 1))
-            .map(String::as_str)
-    };
-    if argument_value("--port") != Some(port_text.as_str())
-        || argument_value("--hostname") != Some(host)
-        || !table.owns_tcp_listener(binding.server_pid, host, port)
-    {
-        return Err(Failure::StaleServer);
-    }
-    let marker = table
-        .environment_var(binding.server_pid, "AGENT_RELAY_MANAGED_SESSION_MARKER")
-        .filter(|value| printable(value, 4096))
-        .ok_or(Failure::AuthenticationUnavailable)?;
-    if binding.credential_reference != credential_reference(binding, &marker) {
-        return Err(Failure::AuthenticationUnavailable);
-    }
-    let password = table
-        .environment_var(binding.server_pid, "OPENCODE_SERVER_PASSWORD")
-        .filter(|value| printable(value, 4096))
-        .ok_or(Failure::AuthenticationUnavailable)?;
-    let username = table
-        .environment_var(binding.server_pid, "OPENCODE_SERVER_USERNAME")
-        .unwrap_or_else(|| "opencode".into());
-    if !printable(&username, 256) || username.contains(':') {
-        return Err(Failure::AuthenticationUnavailable);
-    }
-    if table.process(binding.server_pid) != Some(process) {
-        return Err(Failure::StaleServer);
-    }
-    Ok(Credentials {
-        username,
-        password: Secret::new(password),
-    })
-}
-
-/// The `Authorization` header for the binding's route, once the route is
-/// proven: Basic auth for a probe-launched server, none for the plugin
-/// socket, whose private directory and peer check stand in for it.
-pub fn route_authorization(table: &dyn ProcessTable, binding: &Binding) -> Result<String, Failure> {
-    if binding.endpoint.starts_with("unix:") {
-        plugin_authority(table, binding)?;
-        return Ok(String::new());
-    }
-    exact_process_credentials(table, binding).map(|credentials| authorization(&credentials))
-}
-
-/// Proves a plugin route: the same kernel process, this user's, running
-/// the bound OpenCode executable, and its socket still the exact pinned
-/// inode in a directory only this user can enter.
-fn plugin_authority(table: &dyn ProcessTable, binding: &Binding) -> Result<(), Failure> {
-    let socket = binding
-        .endpoint
-        .strip_prefix("unix:")
-        .map(Path::new)
-        .filter(|path| normalized(path).as_deref() == Some(*path))
-        .ok_or(Failure::InvalidBinding)?;
-    if socket.file_name().and_then(|name| name.to_str())
-        != Some(format!("{}.sock", binding.server_pid).as_str())
-    {
-        return Err(Failure::InvalidBinding);
-    }
-    let process = table
-        .process(binding.server_pid)
-        .filter(|process| {
-            process.uid == binding.server_uid
-                && process.start == binding.server_start
-                && process.uid == crate::relay::peer::current_uid()
-        })
-        .ok_or(Failure::StaleServer)?;
-    let executable = table
-        .executable(binding.server_pid)
-        .and_then(|path| fs::canonicalize(path).ok());
-    let expected = fs::canonicalize(&binding.executable).ok();
-    let trusted = expected.as_ref().is_some_and(|path| {
-        fs::metadata(path).is_ok_and(|metadata| {
-            (metadata.uid() == 0 || metadata.uid() == binding.server_uid)
-                && metadata.mode() & 0o022 == 0
-        })
-    });
-    if executable != expected
-        || !trusted
-        || !crate::relay::opencode::is_opencode_process(table, binding.server_pid)
-    {
-        return Err(Failure::StaleServer);
-    }
-    let private = socket.parent().is_some_and(|directory| {
-        fs::symlink_metadata(directory).is_ok_and(|metadata| {
-            metadata.is_dir()
-                && metadata.uid() == binding.server_uid
-                && metadata.mode() & 0o077 == 0
-        })
-    });
-    let (dev, ino) = crate::relay::opencode::socket_identity(socket, binding.server_uid)
-        .filter(|_| private)
-        .ok_or(Failure::StaleServer)?;
-    let marker = crate::relay::opencode::plugin_marker(dev, ino);
-    if binding.credential_reference != credential_reference(binding, &marker) {
-        return Err(Failure::StaleServer);
-    }
-    if table.process(binding.server_pid) != Some(process) {
-        return Err(Failure::StaleServer);
-    }
-    Ok(())
-}
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 /// Connects to a Unix socket within `timeout`: a process that is alive but
 /// not accepting (a full backlog) must not hold delivery forever, and the
@@ -418,7 +103,7 @@ fn connect_unix(path: &Path, timeout: Duration) -> std::io::Result<std::os::unix
     let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
     stream.set_nonblocking(true)?;
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let needs_poll = loop {
         let status = unsafe {
             libc::connect(
                 fd,
@@ -427,1020 +112,48 @@ fn connect_unix(path: &Path, timeout: Duration) -> std::io::Result<std::os::unix
             )
         };
         if status == 0 {
-            break;
+            break false;
         }
         let error = std::io::Error::last_os_error();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        match classify_connect_error(error, remaining)? {
+            ConnectAction::Connected => break false,
+            ConnectAction::Retry => continue,
+            ConnectAction::Poll => break true,
         }
-        match error.raw_os_error() {
-            // Linux refuses at once while the backlog is full: try again.
-            Some(libc::EAGAIN) => std::thread::sleep(remaining.min(Duration::from_millis(20))),
-            // macOS (and Linux in some cases) connects in the background.
-            Some(libc::EINPROGRESS) | Some(libc::EALREADY) => {
-                // Wait for the connection, the deadline intact across a
-                // signal (a child exiting is enough to interrupt `poll`).
-                loop {
-                    let left = deadline.saturating_duration_since(std::time::Instant::now());
-                    let mut poll = libc::pollfd {
-                        fd,
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    let wait = left.as_millis().min(i32::MAX as u128) as libc::c_int;
-                    let ready = unsafe { libc::poll(&mut poll, 1, wait) };
-                    if ready > 0 {
-                        break;
-                    }
-                    if ready < 0
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-                        && !left.is_zero()
-                    {
-                        continue;
-                    }
-                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
-                }
-                let mut pending: libc::c_int = 0;
-                let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-                let read = unsafe {
-                    libc::getsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_ERROR,
-                        &mut pending as *mut libc::c_int as *mut libc::c_void,
-                        &mut size,
-                    )
-                };
-                if read != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if pending != 0 {
-                    return Err(std::io::Error::from_raw_os_error(pending));
-                }
-                break;
+    };
+    if needs_poll {
+        // Wait for the connection, the deadline intact across a signal (a
+        // child exiting is enough to interrupt `poll`).
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let mut poll = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let wait = left.as_millis().min(i32::MAX as u128) as libc::c_int;
+            let ready = unsafe { libc::poll(&mut poll, 1, wait) };
+            match classify_poll_result(ready, left)? {
+                PollOutcome::Ready => break,
+                PollOutcome::Retry => continue,
             }
-            Some(libc::EISCONN) => break,
-            Some(libc::EINTR) => {}
-            _ => return Err(error),
         }
+        let mut pending: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let read = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut pending as *mut libc::c_int as *mut libc::c_void,
+                &mut size,
+            )
+        };
+        check_socket_error(read, pending)?;
     }
     stream.set_nonblocking(false)?;
     Ok(stream)
-}
-
-/// One HTTP/1.1 request over a plugin socket, `rest` being
-/// `<socket path><request path>`. The connection is refused unless the
-/// kernel reports its peer as this user and the pid the socket is named
-/// for, so a socket another process bound in its place answers nothing.
-#[cfg(unix)]
-fn unix_request(
-    method: &str,
-    rest: &str,
-    body: Option<&[u8]>,
-    timeout: Duration,
-) -> Option<HttpResponse> {
-    let split = rest.rfind(".sock/")? + ".sock".len();
-    let (socket, path) = rest.split_at(split);
-    let pid = Path::new(socket)
-        .file_stem()?
-        .to_str()?
-        .parse::<i32>()
-        .ok()?;
-    if !path.starts_with('/') || path.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
-        return None;
-    }
-    let mut stream = connect_unix(Path::new(socket), timeout).ok()?;
-    let peer = crate::relay::peer::peer_credentials(&stream).ok()?;
-    if peer.uid != crate::relay::peer::current_uid() || peer.pid != Some(pid) {
-        return None;
-    }
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
-    let body = body.unwrap_or_default();
-    let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    if !body.is_empty() {
-        head.push_str("Content-Type: application/json\r\n");
-    }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).ok()?;
-    stream.write_all(body).ok()?;
-    let mut raw = Vec::new();
-    stream
-        .take((MAX_BODY + 65_536) as u64)
-        .read_to_end(&mut raw)
-        .ok()?;
-    parse_http_response(&raw)
-}
-
-/// No plugin socket answers on Windows, where OpenCode's plugin route is
-/// not available.
-#[cfg(windows)]
-fn unix_request(
-    _method: &str,
-    _rest: &str,
-    _body: Option<&[u8]>,
-    _timeout: Duration,
-) -> Option<HttpResponse> {
-    None
-}
-
-/// A complete HTTP/1.1 response: a status line, headers, and a body framed
-/// by `Content-Length`, chunked encoding, or the connection's close.
-#[cfg_attr(windows, allow(dead_code))]
-fn parse_http_response(raw: &[u8]) -> Option<HttpResponse> {
-    let end = raw.windows(4).position(|window| window == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&raw[..end]).ok()?;
-    let mut lines = head.split("\r\n");
-    let mut status_line = lines.next()?.splitn(3, ' ');
-    if !status_line.next()?.starts_with("HTTP/1.") {
-        return None;
-    }
-    let status = status_line.next()?.parse::<u16>().ok()?;
-    let mut length = None;
-    let mut chunked = false;
-    for line in lines {
-        let (name, value) = line.split_once(':')?;
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            length = Some(value.parse::<usize>().ok()?);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            chunked = value.eq_ignore_ascii_case("chunked");
-        }
-    }
-    let rest = &raw[end + 4..];
-    let body = if chunked {
-        let mut body = Vec::new();
-        let mut rest = rest;
-        loop {
-            let line_end = rest.windows(2).position(|window| window == b"\r\n")?;
-            let size_text = std::str::from_utf8(&rest[..line_end]).ok()?;
-            let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
-            rest = &rest[line_end + 2..];
-            if size == 0 {
-                break;
-            }
-            if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
-                return None;
-            }
-            body.extend_from_slice(&rest[..size]);
-            rest = &rest[size + 2..];
-        }
-        body
-    } else if let Some(length) = length {
-        rest.get(..length)?.to_vec()
-    } else {
-        rest.to_vec()
-    };
-    (body.len() <= MAX_BODY).then_some(HttpResponse { status, body })
-}
-
-/// A reference to the process-only marker that also authenticates every
-/// caller-independent launch field. Provider project/workspace values are
-/// authenticated separately by exact session readback.
-pub(crate) fn credential_reference(binding: &Binding, marker: &str) -> String {
-    let mut digest = Sha256::new();
-    for part in [
-        marker,
-        &binding.relay_workspace_id,
-        &binding.owner_id,
-        &binding.session_id,
-        &binding.endpoint,
-        &binding.server_pid.to_string(),
-        &binding.server_start.to_string(),
-        &binding.server_uid.to_string(),
-        binding.executable.to_string_lossy().as_ref(),
-        binding.directory.to_string_lossy().as_ref(),
-    ] {
-        digest.update(part.as_bytes());
-        digest.update([0]);
-    }
-    format!("probe:opencode:{:x}", digest.finalize())
-}
-
-fn binding_valid(binding: &Binding, relay_workspace_id: &str) -> bool {
-    binding.relay_workspace_id == relay_workspace_id
-        && binding
-            .model_options
-            .valid_for(crate::relay::harness::opencode::ID)
-        && printable(relay_workspace_id, 256)
-        && printable(&binding.owner_id, 256)
-        && printable(&binding.session_id, 256)
-        && binding.session_id.starts_with("ses_")
-        && printable(&binding.project_id, 256)
-        && binding
-            .opencode_workspace_id
-            .as_deref()
-            .is_none_or(|value| printable(value, 256))
-        && binding.server_pid > 1
-        && binding.server_start > 0
-        && normalized(&binding.executable).as_deref() == Some(binding.executable.as_path())
-        && normalized(&binding.directory).as_deref() == Some(binding.directory.as_path())
-        && binding.credential_reference.starts_with("probe:opencode:")
-        && binding.credential_reference.len() == "probe:opencode:".len() + 64
-}
-
-fn authorization(credentials: &Credentials) -> String {
-    let raw = format!("{}:{}", credentials.username, credentials.password.expose());
-    format!(
-        "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(raw)
-    )
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Claim {
-    Send,
-    Completed(String),
-    Reconcile,
-    Mismatch,
-}
-
-struct Journal {
-    directory: PathBuf,
-}
-
-impl Journal {
-    fn new(directory: &Path) -> std::io::Result<Self> {
-        match fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)
-        {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        let metadata = fs::symlink_metadata(directory)?;
-        if !metadata.is_dir()
-            || metadata.uid() != platform::getuid()
-            || metadata.mode() & 0o077 != 0
-        {
-            return Err(std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                "OpenCode journal is not private",
-            ));
-        }
-        if let Some(cutoff) =
-            std::time::SystemTime::now().checked_sub(existing_session::STALE_JOURNAL_TEMP_AGE)
-        {
-            existing_session::sweep_stale_journal_temps(directory, cutoff);
-        }
-        Ok(Self {
-            directory: directory.into(),
-        })
-    }
-
-    fn digest(parts: &[&str]) -> String {
-        let mut digest = Sha256::new();
-        for part in parts {
-            digest.update(part.as_bytes());
-            digest.update([0]);
-        }
-        format!("{:x}", digest.finalize())
-    }
-
-    fn request_hash(request: &Request<'_>) -> String {
-        let binding = request.binding;
-        let original = Self::digest(&[
-            &binding.relay_workspace_id,
-            &binding.owner_id,
-            &binding.session_id,
-            &binding.endpoint,
-            &binding.server_pid.to_string(),
-            &binding.server_start.to_string(),
-            &binding.server_uid.to_string(),
-            &binding.executable.to_string_lossy(),
-            &binding.directory.to_string_lossy(),
-            &binding.project_id,
-            binding.opencode_workspace_id.as_deref().unwrap_or(""),
-            &binding.credential_reference,
-            request.message_id,
-            request.text,
-        ]);
-        // Retain pre-upgrade delivery receipts when the prompt is unchanged.
-        if binding.model_options.omitted() {
-            original
-        } else {
-            Self::digest(&[
-                &original,
-                binding.model_options.model.as_deref().unwrap_or(""),
-                binding
-                    .model_options
-                    .reasoning_effort
-                    .as_deref()
-                    .unwrap_or(""),
-            ])
-        }
-    }
-
-    fn path(&self, delivery_id: &str) -> PathBuf {
-        self.directory
-            .join(format!("{}.receipt", Self::digest(&[delivery_id])))
-    }
-
-    fn lock_path(&self, binding: &Binding) -> PathBuf {
-        self.directory.join(format!(
-            "route-{}.lock",
-            Self::digest(&[&binding.endpoint, &binding.session_id])
-        ))
-    }
-
-    fn private_file(path: &Path, create_new: bool) -> std::io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(create_new)
-            .custom_flags(platform::O_NOFOLLOW)
-            .mode(0o600)
-            .open(path)
-    }
-
-    fn sync_dir(&self) -> std::io::Result<()> {
-        File::open(&self.directory)?.sync_all()
-    }
-
-    fn with_lock<T>(&self, binding: &Binding, run: impl FnOnce() -> T) -> std::io::Result<T> {
-        let path = self.lock_path(binding);
-        let _file = crate::platform::fs::lock_exclusive(&path)?;
-        Ok(run())
-    }
-
-    fn claim(&self, request: &Request<'_>) -> std::io::Result<Claim> {
-        let path = self.path(request.delivery_id);
-        let hash = Self::request_hash(request);
-        match Self::private_file(&path, true) {
-            Ok(mut file) => {
-                write!(file, "pending\n{hash}\n")?;
-                file.sync_all()?;
-                self.sync_dir()?;
-                Ok(Claim::Send)
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let file = Self::private_file(&path, false)?;
-                let metadata = file.metadata()?;
-                if !metadata.is_file()
-                    || metadata.uid() != platform::getuid()
-                    || metadata.mode() & 0o077 != 0
-                {
-                    return Err(std::io::Error::new(
-                        ErrorKind::PermissionDenied,
-                        "OpenCode receipt is not private",
-                    ));
-                }
-                let mut contents = String::new();
-                file.take(1024).read_to_string(&mut contents)?;
-                let mut lines = contents.lines();
-                let state = lines.next();
-                let prior = lines.next();
-                if prior != Some(hash.as_str()) {
-                    return Ok(Claim::Mismatch);
-                }
-                Ok(match state {
-                    Some("completed") => lines
-                        .next()
-                        .filter(|receipt| printable(receipt, 256))
-                        .map_or(Claim::Reconcile, |receipt| Claim::Completed(receipt.into())),
-                    Some("accepted") | Some("pending") => Claim::Reconcile,
-                    _ => Claim::Reconcile,
-                })
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn replace(
-        &self,
-        request: &Request<'_>,
-        state: &str,
-        receipt: Option<&str>,
-    ) -> std::io::Result<()> {
-        let path = self.path(request.delivery_id);
-        let temp = self.directory.join(format!(
-            ".{}-{}.tmp",
-            Self::digest(&[request.delivery_id, state, receipt.unwrap_or("")]),
-            random_hex(32)
-        ));
-        let result = (|| {
-            let mut file = Self::private_file(&temp, true)?;
-            write!(file, "{state}\n{}\n", Self::request_hash(request))?;
-            if let Some(receipt) = receipt {
-                writeln!(file, "{receipt}")?;
-            }
-            file.sync_all()?;
-            fs::rename(&temp, path)?;
-            self.sync_dir()
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
-    }
-
-    fn release(&self, request: &Request<'_>) -> std::io::Result<()> {
-        fs::remove_file(self.path(request.delivery_id))?;
-        self.sync_dir()
-    }
-}
-
-pub struct OpenCodeInjector {
-    table: Arc<dyn ProcessTable>,
-    http: Arc<dyn HttpTransport>,
-    clock: Arc<dyn Clock>,
-    journal: Journal,
-}
-
-impl OpenCodeInjector {
-    pub fn new(
-        table: Arc<dyn ProcessTable>,
-        http: Arc<dyn HttpTransport>,
-        clock: Arc<dyn Clock>,
-        journal_directory: &Path,
-    ) -> std::io::Result<Self> {
-        Ok(Self {
-            table,
-            http,
-            clock,
-            journal: Journal::new(journal_directory)?,
-        })
-    }
-
-    /// This computer's injector. On Windows, where OpenCode's served and
-    /// plugin routes are not available, an error that says so.
-    pub fn system(table: Arc<dyn ProcessTable>, journal_directory: &Path) -> std::io::Result<Self> {
-        if let Some(reason) = platform::unsupported("OpenCode") {
-            return Err(std::io::Error::new(ErrorKind::Unsupported, reason));
-        }
-        Self::new(
-            table,
-            Arc::new(SystemHttp),
-            Arc::new(SystemClock),
-            journal_directory,
-        )
-    }
-
-    pub fn message_id(request: &Request<'_>) -> String {
-        format!(
-            "msg_relay_{}",
-            &Journal::digest(&[
-                request.delivery_id,
-                request.message_id,
-                &request.binding.session_id,
-                request.text,
-            ])[..32]
-        )
-    }
-
-    /// Read-only liveness used by the managed picker. It proves the exact
-    /// process credential and exact provider session without creating a turn.
-    pub fn verify_binding(&self, binding: &Binding, timeout: Duration) -> bool {
-        let cancelled = AtomicBool::new(false);
-        let request = Request {
-            binding,
-            relay_workspace_id: &binding.relay_workspace_id,
-            delivery_id: "picker-readback",
-            message_id: "picker-readback",
-            text: "picker-readback",
-            timeout,
-            cancelled: &cancelled,
-        };
-        binding_valid(binding, &binding.relay_workspace_id) && self.session_auth(&request).is_ok()
-    }
-
-    pub fn inject(&self, request: &Request<'_>) -> Outcome {
-        if !Self::valid_request(request) {
-            return Outcome::Refused(Failure::InvalidBinding);
-        }
-        let result = self.journal.with_lock(request.binding, || {
-            self.previous_native(request)
-                .unwrap_or_else(|| self.inject_locked(request, None))
-        });
-        result.unwrap_or(Outcome::InDoubt(Failure::JournalUnavailable))
-    }
-
-    fn valid_request(request: &Request<'_>) -> bool {
-        !(!binding_valid(request.binding, request.relay_workspace_id)
-            || !printable(request.delivery_id, 256)
-            || !printable(request.message_id, 256)
-            || request.text.is_empty()
-            || request.text.len() > 65_536
-            || !(Duration::from_secs(1)..=Duration::from_secs(120)).contains(&request.timeout))
-    }
-
-    fn inject_locked(
-        &self,
-        request: &Request<'_>,
-        admit: Option<&dyn crate::relay::inject::NativeAdmission>,
-    ) -> Outcome {
-        match self.journal.claim(request) {
-            Ok(Claim::Completed(receipt_id)) => return Outcome::Completed { receipt_id },
-            Ok(Claim::Reconcile) => return self.reconcile(request),
-            Ok(Claim::Mismatch) => return Outcome::Refused(Failure::SessionMismatch),
-            Ok(Claim::Send) => {}
-            Err(_) => return Outcome::InDoubt(Failure::JournalUnavailable),
-        }
-
-        let before_send = self.preflight(request);
-        let (authorization, base) = match before_send {
-            Ok(value) => value,
-            Err(outcome) => {
-                return if self.journal.release(request).is_ok() {
-                    outcome
-                } else {
-                    Outcome::InDoubt(Failure::JournalUnavailable)
-                }
-            }
-        };
-        let user_message_id = Self::message_id(request);
-        let mut payload = json!({
-            "messageID": user_message_id,
-            "parts": [{"type": "text", "text": request.text}],
-        });
-        let options = &request.binding.model_options;
-        if let Some((provider, model)) = options.model.as_deref().and_then(|id| id.split_once('/'))
-        {
-            payload["model"] = json!({"providerID":provider,"modelID":model});
-        }
-        if let Some(variant) = &options.reasoning_effort {
-            payload["variant"] = json!(variant);
-        }
-        let body = serde_json::to_vec(&payload).unwrap();
-        let prompt = format!("{base}/session/{}/prompt_async", request.binding.session_id);
-        // All provider reads are complete. Recheck the core's current owner,
-        // scope and opt-in at the last boundary before mutating this session.
-        if let Err(outcome) = native::may_submit(request, admit) {
-            return if self.journal.release(request).is_ok() {
-                outcome
-            } else {
-                Outcome::InDoubt(Failure::JournalUnavailable)
-            };
-        }
-
-        let response = self.http.request(
-            "POST",
-            &prompt,
-            &authorization,
-            &request.binding.directory,
-            Some(&body),
-            request.timeout.min(Duration::from_secs(30)),
-        );
-        let Some(response) = response else {
-            return Outcome::InDoubt(Failure::TimedOut);
-        };
-        if response.status != 204 {
-            // A transient refusal after a non-idempotent POST cannot prove
-            // that OpenCode did not enqueue the message before failing. Keep
-            // the durable claim and never turn it into a resend.
-            if response.status == 429 || (500..=599).contains(&response.status) {
-                return Outcome::InDoubt(Failure::EndpointUnavailable);
-            }
-            let failure = match response.status {
-                401 | 403 => Failure::AuthenticationRefused,
-                404 => Failure::SessionMismatch,
-                _ => Failure::ProviderRefused,
-            };
-            let outcome = if matches!(failure, Failure::EndpointUnavailable) {
-                Outcome::Waiting(failure)
-            } else {
-                Outcome::Refused(failure)
-            };
-            return if self.journal.release(request).is_ok() {
-                outcome
-            } else {
-                Outcome::InDoubt(Failure::JournalUnavailable)
-            };
-        }
-        if self.journal.replace(request, "accepted", None).is_err() {
-            return Outcome::InDoubt(Failure::JournalUnavailable);
-        }
-        self.wait_for_acceptance(request, &authorization, &base, &user_message_id)
-    }
-
-    /// A prior pending/accepted record is never sent again. When OpenCode can
-    /// prove the deterministic user message, continue readback to a terminal
-    /// receipt; otherwise leave the record quarantined for operator action.
-    fn reconcile(&self, request: &Request<'_>) -> Outcome {
-        let (authorization, base) = match self.session_auth(request) {
-            Ok(value) => value,
-            Err(_) => return Outcome::InDoubt(Failure::PriorAttemptUncertain),
-        };
-        let user_message_id = Self::message_id(request);
-        let user_url = format!(
-            "{base}/session/{}/message/{user_message_id}",
-            request.binding.session_id
-        );
-        let Some(user) = self.http.request(
-            "GET",
-            &user_url,
-            &authorization,
-            &request.binding.directory,
-            None,
-            request.timeout.min(Duration::from_secs(10)),
-        ) else {
-            return Outcome::InDoubt(Failure::PriorAttemptUncertain);
-        };
-        if user.status != 200
-            || user_message_state(&user.body, request, &user_message_id)
-                != UserMessageState::Matched
-        {
-            return Outcome::InDoubt(Failure::PriorAttemptUncertain);
-        }
-        self.complete(request, &user_message_id)
-    }
-
-    fn session_auth(&self, request: &Request<'_>) -> Result<(String, String), Outcome> {
-        let auth = route_authorization(&*self.table, request.binding).map_err(Outcome::Refused)?;
-        let base = request.binding.endpoint.trim_end_matches('/').to_string();
-        let session_url = format!("{base}/session/{}", request.binding.session_id);
-        let response = self
-            .http
-            .request(
-                "GET",
-                &session_url,
-                &auth,
-                &request.binding.directory,
-                None,
-                request.timeout.min(Duration::from_secs(10)),
-            )
-            .ok_or(Outcome::Waiting(Failure::EndpointUnavailable))?;
-        if response.status == 401 || response.status == 403 {
-            return Err(Outcome::Refused(Failure::AuthenticationRefused));
-        }
-        if response.status != 200 || !session_matches(&response.body, request.binding) {
-            return Err(Outcome::Refused(Failure::SessionMismatch));
-        }
-        Ok((auth, base))
-    }
-
-    /// The binding's route, proven as delivery proves it (the exact server
-    /// process, its credentials, and the session's identity): its
-    /// `Authorization` header and base URL.
-    fn bound_route(&self, binding: &Binding) -> Result<(String, String), Failure> {
-        let auth = route_authorization(&*self.table, binding)?;
-        let base = binding.endpoint.trim_end_matches('/').to_string();
-        let response = self
-            .http
-            .request(
-                "GET",
-                &format!("{base}/session/{}", binding.session_id),
-                &auth,
-                &binding.directory,
-                None,
-                Duration::from_secs(5),
-            )
-            .ok_or(Failure::EndpointUnavailable)?;
-        if response.status == 401 || response.status == 403 {
-            return Err(Failure::AuthenticationRefused);
-        }
-        if response.status != 200 || !session_matches(&response.body, binding) {
-            return Err(Failure::SessionMismatch);
-        }
-        Ok((auth, base))
-    }
-
-    /// The questions OpenCode's question tool is waiting on in the bound
-    /// session (`GET /question`, OpenCode 1.18): each `{id, sessionID,
-    /// questions, tool?}`, only this session's. Only a server the binding
-    /// still proves is asked.
-    pub fn pending_questions(&self, binding: &Binding) -> Result<Vec<Value>, Failure> {
-        if binding.endpoint.starts_with("unix:") {
-            // The plugin socket answers delivery's requests only.
-            return Err(Failure::InvalidBinding);
-        }
-        let (auth, base) = self.bound_route(binding)?;
-        let response = self
-            .http
-            .request(
-                "GET",
-                &format!("{base}/question"),
-                &auth,
-                &binding.directory,
-                None,
-                Duration::from_secs(5),
-            )
-            .ok_or(Failure::EndpointUnavailable)?;
-        if response.status != 200 || response.body.len() > MAX_BODY {
-            return Err(Failure::EndpointUnavailable);
-        }
-        let listed: Value =
-            serde_json::from_slice(&response.body).map_err(|_| Failure::EndpointUnavailable)?;
-        Ok(listed
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|request| {
-                request["sessionID"].as_str() == Some(binding.session_id.as_str())
-                    && request["id"].as_str().is_some_and(|id| printable(id, 256))
-            })
-            .cloned()
-            .collect())
-    }
-
-    /// Answers the bound session's question `request_id` with `answers` (one
-    /// list of labels per question), once: `POST /question/{id}/reply`. No
-    /// outcome is retried.
-    pub fn reply_question(
-        &self,
-        binding: &Binding,
-        request_id: &str,
-        answers: &Value,
-        proceed: &(dyn Fn() -> bool + Send + Sync),
-    ) -> ReplyOutcome {
-        if binding.endpoint.starts_with("unix:")
-            || !printable(request_id, 256)
-            || !request_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            || !answers.is_array()
-        {
-            return ReplyOutcome::Unavailable;
-        }
-        let Ok((auth, base)) = self.bound_route(binding) else {
-            return ReplyOutcome::Unavailable;
-        };
-        // Only a question of this session that is still waiting is answered.
-        let Ok(pending) = self.pending_questions(binding) else {
-            return ReplyOutcome::Unavailable;
-        };
-        if !pending
-            .iter()
-            .any(|request| request["id"].as_str() == Some(request_id))
-        {
-            return ReplyOutcome::NoLongerPending;
-        }
-        let Ok(body) = serde_json::to_vec(&json!({"answers": answers})) else {
-            return ReplyOutcome::Unavailable;
-        };
-        // The checks above took time: what let the answer through must
-        // still stand right before it goes.
-        if !proceed() {
-            return ReplyOutcome::Held;
-        }
-        let response = self.http.request(
-            "POST",
-            &format!("{base}/question/{request_id}/reply"),
-            &auth,
-            &binding.directory,
-            Some(&body),
-            Duration::from_secs(10),
-        );
-        match response {
-            // No full answer to a request that went out: it may have landed.
-            None => ReplyOutcome::Unknown,
-            Some(response) if response.status == 200 => ReplyOutcome::Taken,
-            // OpenCode answers a question it no longer waits on with 404.
-            Some(response) if response.status == 404 => ReplyOutcome::NoLongerPending,
-            Some(_) => ReplyOutcome::Refused,
-        }
-    }
-
-    /// Reads the completed answer for the exact Relay message reference.
-    /// Native turns use the private index; peer turns use their text marker.
-    /// The managed-session registry has already re-verified `binding`; this
-    /// method repeats the process, listener and provider checks before using
-    /// credentials or transcript data.
-    pub fn final_answer(&self, binding: &Binding, message_ref: &str) -> Option<String> {
-        if !native::valid_reference(message_ref) {
-            return None;
-        }
-        // A known native reference never falls through to marker matching,
-        // including while its receipt is pending or unreadable.
-        if self.has_native_reference(binding, message_ref) {
-            return self.native_final_answer(binding, message_ref);
-        }
-        let messages = self.answer_messages(binding)?;
-        let user_id = messages.iter().find_map(|message| {
-            let info = message.get("info")?;
-            if info.get("role")?.as_str()? != "user"
-                || info.get("sessionID")?.as_str()? != binding.session_id
-            {
-                return None;
-            }
-            let carries_ref = message.get("parts")?.as_array()?.iter().any(|part| {
-                part.get("type").and_then(Value::as_str) == Some("text")
-                    && part
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .and_then(crate::relay::delivery::policy::MessageRef::in_text)
-                        .as_deref()
-                        == Some(message_ref)
-            });
-            carries_ref
-                .then(|| info.get("id").and_then(Value::as_str).map(str::to_owned))
-                .flatten()
-        })?;
-        Self::answer_for_user(&messages, &binding.session_id, &user_id)
-    }
-
-    fn preflight(&self, request: &Request<'_>) -> Result<(String, String), Outcome> {
-        let (auth, base) = self.session_auth(request)?;
-        let status = self
-            .http
-            .request(
-                "GET",
-                &format!("{base}/session/status"),
-                &auth,
-                &request.binding.directory,
-                None,
-                request.timeout.min(Duration::from_secs(10)),
-            )
-            .ok_or(Outcome::Waiting(Failure::EndpointUnavailable))?;
-        if status.status == 401 || status.status == 403 {
-            return Err(Outcome::Refused(Failure::AuthenticationRefused));
-        }
-        if status.status != 200 {
-            return Err(Outcome::Waiting(Failure::EndpointUnavailable));
-        }
-        let value: Value = serde_json::from_slice(&status.body)
-            .map_err(|_| Outcome::Waiting(Failure::EndpointUnavailable))?;
-        if value
-            .get(&request.binding.session_id)
-            .and_then(|status| status.get("type"))
-            .and_then(Value::as_str)
-            .is_some_and(|status| status != "idle")
-        {
-            return Err(Outcome::Waiting(Failure::SessionBusy));
-        }
-        Ok((auth, base))
-    }
-
-    /// The message is delivered once OpenCode's transcript holds the exact
-    /// user message under our deterministic id and text: the turn it starts
-    /// can run for as long as it needs, and its answer is read back later
-    /// (`final_answer`). A transient read failure keeps polling; only a
-    /// message that never appears by the deadline, or appears different,
-    /// leaves the delivery in doubt.
-    fn wait_for_acceptance(
-        &self,
-        request: &Request<'_>,
-        authorization: &str,
-        base: &str,
-        user_message_id: &str,
-    ) -> Outcome {
-        let deadline = self.clock.now() + request.timeout;
-        let user_url = format!(
-            "{base}/session/{}/message/{user_message_id}",
-            request.binding.session_id
-        );
-        loop {
-            if request.cancelled.load(Ordering::SeqCst) {
-                return Outcome::InDoubt(Failure::CancelledAfterAcceptance);
-            }
-            if self.clock.now() >= deadline {
-                return Outcome::InDoubt(Failure::TimedOut);
-            }
-            let user = self.http.request(
-                "GET",
-                &user_url,
-                authorization,
-                &request.binding.directory,
-                None,
-                Duration::from_secs(10),
-            );
-            match user.as_ref().map(|user| user.status) {
-                Some(401 | 403) => return Outcome::InDoubt(Failure::AuthenticationRefused),
-                Some(200) => {
-                    match user_message_state(&user.as_ref().unwrap().body, request, user_message_id)
-                    {
-                        UserMessageState::Matched => {
-                            return self.complete(request, user_message_id)
-                        }
-                        // OpenCode can publish the message envelope before its
-                        // parts are materialized. Keep polling the exact
-                        // deterministic id; a temporary empty envelope is neither
-                        // acceptance nor a mismatch.
-                        UserMessageState::Pending => {}
-                        UserMessageState::Mismatch => {
-                            return Outcome::InDoubt(Failure::SessionMismatch)
-                        }
-                    }
-                }
-                // Not there yet, or a transient failure: keep reading until
-                // the deadline, never sending again.
-                Some(404) | Some(429) | Some(500..=599) | None => {}
-                Some(_) => return Outcome::InDoubt(Failure::ProviderRefused),
-            }
-            self.clock.sleep(Duration::from_millis(250));
-        }
-    }
-
-    /// Records the receipt: the exact user message OpenCode holds.
-    fn complete(&self, request: &Request<'_>, user_message_id: &str) -> Outcome {
-        let receipt_id = format!("opencode:{user_message_id}");
-        if self
-            .journal
-            .replace(request, "completed", Some(&receipt_id))
-            .is_ok()
-        {
-            Outcome::Completed { receipt_id }
-        } else {
-            Outcome::InDoubt(Failure::JournalUnavailable)
-        }
-    }
-}
-
-fn session_matches(body: &[u8], binding: &Binding) -> bool {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return false;
-    };
-    value["id"].as_str() == Some(binding.session_id.as_str())
-        && value["projectID"].as_str() == Some(binding.project_id.as_str())
-        && value["directory"].as_str() == binding.directory.to_str()
-        && value.get("workspaceID").and_then(Value::as_str)
-            == binding.opencode_workspace_id.as_deref()
-        && value["time"].get("archived").is_none()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UserMessageState {
-    Pending,
-    Matched,
-    Mismatch,
-}
-
-fn user_message_state(body: &[u8], request: &Request<'_>, expected_id: &str) -> UserMessageState {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return UserMessageState::Mismatch;
-    };
-    if value["info"]["id"].as_str() != Some(expected_id)
-        || value["info"]["sessionID"].as_str() != Some(request.binding.session_id.as_str())
-        || value["info"]["role"].as_str() != Some("user")
-    {
-        return UserMessageState::Mismatch;
-    }
-    let Some(parts) = value["parts"].as_array() else {
-        return UserMessageState::Pending;
-    };
-    if parts.iter().any(|part| {
-        part["type"].as_str() == Some("text") && part["text"].as_str() == Some(request.text)
-    }) {
-        UserMessageState::Matched
-    } else if parts
-        .iter()
-        .any(|part| part["type"].as_str() == Some("text"))
-    {
-        UserMessageState::Mismatch
-    } else {
-        UserMessageState::Pending
-    }
-}
-
-fn completion(
-    body: &[u8],
-    session_id: &str,
-    user_message_id: &str,
-) -> Option<Result<String, Failure>> {
-    let values = serde_json::from_slice::<Vec<Value>>(body).ok()?;
-    values.into_iter().find_map(|value| {
-        let info = &value["info"];
-        if info["role"].as_str() != Some("assistant")
-            || info["sessionID"].as_str() != Some(session_id)
-            || info["parentID"].as_str() != Some(user_message_id)
-        {
-            return None;
-        }
-        if !info["error"].is_null() {
-            return Some(Err(Failure::ProviderRefused));
-        }
-        let receipt = info["id"].as_str()?;
-        let finish = info["finish"].as_str()?;
-        let completed = info["time"]["completed"].as_u64().is_some();
-        let terminal_part = value["parts"].as_array().is_some_and(|parts| {
-            parts.iter().any(|part| {
-                part["type"].as_str() == Some("step-finish")
-                    && part["sessionID"].as_str() == Some(session_id)
-                    && part["messageID"].as_str() == Some(receipt)
-                    && part["reason"].as_str() == Some(finish)
-            })
-        });
-        // OpenCode's run loop deliberately continues when an assistant has
-        // an executable tool part, even when a provider labels that step
-        // `finish=stop`. Match its hasToolCalls rule so a completed tool step
-        // cannot become a delivery receipt before the final assistant turn.
-        let has_tool_calls = value["parts"].as_array().is_some_and(|parts| {
-            parts.iter().any(|part| {
-                let provider_executed =
-                    part["metadata"]["providerExecuted"].as_bool() == Some(true);
-                let orphaned_interrupted = part["state"]["status"].as_str() == Some("error")
-                    && part["state"]["metadata"]["interrupted"].as_bool() == Some(true);
-                part["type"].as_str() == Some("tool") && !provider_executed && !orphaned_interrupted
-            })
-        });
-        if finish == "stop"
-            && completed
-            && terminal_part
-            && !has_tool_calls
-            && printable(receipt, 256)
-            && printable(finish, 128)
-        {
-            Some(Ok(format!("opencode:{receipt}")))
-        } else {
-            None
-        }
-    })
 }
 
 // Unix sockets, `pre_exec` and file modes throughout; the OpenCode routes
@@ -1585,6 +298,7 @@ mod tests {
             project_id: "prj_exact".into(),
             model_options: Default::default(),
             opencode_workspace_id: Some("wrk_exact".into()),
+            api: Default::default(),
             credential_reference: String::new(),
         };
         binding.credential_reference = credential_reference(&binding, "probe-marker");
@@ -2204,6 +918,7 @@ mod tests {
             directory: std::env::current_dir().unwrap(),
             project_id: "prj_exact".into(),
             model_options: Default::default(),
+            api: Default::default(),
             opencode_workspace_id: None,
             credential_reference: String::new(),
         };
@@ -2217,7 +932,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let held = listener.try_clone().unwrap();
         let (mut child, binding, table) = claimed_server(listener, false);
-        let squatted = exact_process_credentials(&table, &binding);
+        let squatted = exact_process_credentials(&table, &binding).map_err(Failure::from);
         let _ = child.kill();
         let _ = child.wait();
         drop(held);
@@ -2391,6 +1106,55 @@ mod tests {
         assert_eq!(parse_http_response(b"SSH-2.0\r\n\r\n"), None);
         assert_eq!(
             parse_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nabc"),
+            None
+        );
+    }
+
+    #[test]
+    fn chunked_response_rejects_overflow_after_a_valid_chunk() {
+        // Adding the two CRLF bytes to MAX - 2 fits. Adding the three decoded bytes overflows.
+        for size in [usize::MAX - 2, usize::MAX] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 3\r\nabc\r\n{size:x};x=y\r\ndef\r\n0\r\n\r\n"
+            );
+            assert_eq!(parse_http_response(raw.as_bytes()), None, "size {size:x}");
+        }
+    }
+
+    #[test]
+    fn chunked_response_rejects_overflowing_chunk_size_without_panicking() {
+        let max_hex = format!("{:x}", usize::MAX);
+        let max_minus_one_hex = format!("{:x}", usize::MAX - 1);
+        for size in [max_hex, max_minus_one_hex] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nabc\r\n0\r\n\r\n"
+            );
+            assert_eq!(parse_http_response(raw.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn chunked_response_enforces_cumulative_max_body_boundary() {
+        let first = MAX_BODY / 2;
+        let second = MAX_BODY - first;
+        let make_response = |chunks: &[usize]| {
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for &len in chunks {
+                raw.extend_from_slice(format!("{len:x}\r\n").as_bytes());
+                raw.resize(raw.len() + len, b'a');
+                raw.extend_from_slice(b"\r\n");
+            }
+            raw.extend_from_slice(b"0\r\n\r\n");
+            raw
+        };
+
+        let at_limit = parse_http_response(&make_response(&[first, second])).unwrap();
+        assert_eq!(at_limit.status, 200);
+        assert_eq!(at_limit.body.len(), MAX_BODY);
+
+        assert_eq!(
+            parse_http_response(&make_response(&[first, second + 1])),
             None
         );
     }
@@ -2618,6 +1382,86 @@ mod tests {
             injector.pending_questions(&plugin),
             Err(Failure::InvalidBinding)
         );
+    }
+
+    /// OpenCode 2: the form is read once, before `proceed`; the reply is
+    /// the one request after it, carrying the form's session and field
+    /// kinds, and a held reply sends nothing.
+    #[test]
+    fn an_opencode_2_reply_is_one_request_after_the_last_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeHttp::default());
+        let injector = injector(&temp.path().join("journal"), table(), http.clone());
+        let mut bound = binding();
+        bound.api = Api::V2;
+        bound.opencode_workspace_id = None;
+        let session = || {
+            serde_json::to_vec(
+                &json!({"data": {"id": "ses_exact", "projectID": "prj_exact",
+                "location": {"directory": "/work/project"}, "time": {"created": 1, "updated": 2}}}),
+            )
+            .unwrap()
+        };
+        let forms = || {
+            serde_json::to_vec(&json!({"location": {"directory": "/work/project"}, "data": [{
+                "id": "frm_exact", "sessionID": "ses_exact", "title": "Questions",
+                "metadata": {"kind": "question"},
+                "fields": [
+                    {"key": "q0", "title": "Tool", "description": "Which?", "type": "string",
+                     "options": [{"value": "pnpm", "label": "pnpm"}], "custom": true},
+                    {"key": "q1", "title": "Checks", "description": "Run?", "type": "multiselect",
+                     "options": [{"value": "Lint", "label": "Lint"}, {"value": "Test", "label": "Test"}], "custom": true},
+                ],
+            }]}))
+            .unwrap()
+        };
+        let answers = json!([["pnpm"], ["Lint", "Test"]]);
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, forms());
+        http.push(204, Vec::new());
+        let checked_at = std::sync::Mutex::new(0);
+        let proceed = || {
+            *checked_at.lock().unwrap() = http.calls.lock().unwrap().len();
+            true
+        };
+        assert_eq!(
+            injector.reply_question(&bound, "frm_exact", &answers, &proceed),
+            ReplyOutcome::Taken
+        );
+        let calls = http.calls.lock().unwrap().clone();
+        let checked_at = *checked_at.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            checked_at + 1,
+            "only the reply after the check"
+        );
+        let post = calls.last().unwrap();
+        assert_eq!(post.0, "POST");
+        assert!(
+            post.1
+                .ends_with("/api/session/ses_exact/form/frm_exact/reply"),
+            "{post:?}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&post.3).unwrap(),
+            json!({"answer": {"q0": "pnpm", "q1": ["Lint", "Test"]}})
+        );
+
+        // Held at the last check: no reply is sent.
+        let before = http.calls.lock().unwrap().len();
+        for _ in 0..2 {
+            http.push(200, session());
+        }
+        http.push(200, forms());
+        assert_eq!(
+            injector.reply_question(&bound, "frm_exact", &answers, &|| false),
+            ReplyOutcome::Held
+        );
+        assert!(http.calls.lock().unwrap()[before..]
+            .iter()
+            .all(|call| call.0 == "GET"));
     }
 
     /// A reply goes once to the exact pending question of the bound

@@ -26,7 +26,7 @@ fn registration(name: &str, target: Target, registered_ms: i64) -> Registration 
         title: name.into(),
         base_url: DEFAULT_BASE_URL.into(),
         registered_at: at(registered_ms),
-        workspace_key: Some(Secret::new("rk_live_cloudcloud")),
+        workspace_key: Some(Secret::new("rk_live_cloud_cloud")),
         machine_prefix: Some("test-desk".into()),
         added_by_session: None,
         auto_activated: Some(true),
@@ -43,6 +43,7 @@ fn registration(name: &str, target: Target, registered_ms: i64) -> Registration 
         alias: None,
         retired_aliases: None,
         cleared: None,
+        registered_target: None,
         gate: None,
         control_url: None,
     }

@@ -113,6 +113,19 @@ pub enum RawError {
     AccessBlocked,
 }
 
+impl std::fmt::Display for RawError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RawError::Unreachable(cause) => write!(f, "request unreachable: {cause}"),
+            RawError::TimedOut => f.write_str("request timed out"),
+            RawError::Oversized => f.write_str("response body exceeded 4 MiB"),
+            RawError::AccessBlocked => f.write_str("blocked by Cloudflare Access"),
+        }
+    }
+}
+
+impl Error for RawError {}
+
 fn is_timeout(error: &(dyn Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(candidate) = current {
@@ -236,7 +249,7 @@ fn send_raw_with_access(
             .set("Accept", "application/json")
             .set(
                 "User-Agent",
-                &format!("AgentRelayDesktop/{}", crate::VERSION),
+                &format!("AgentRelayDesktop/{}", crate::version()),
             );
         if let Some(bearer) = bearer {
             request = request.set("Authorization", &format!("Bearer {bearer}"));
@@ -418,7 +431,7 @@ mod tests {
             ))
             .unwrap();
         std::sync::Arc::new(
-            rustls::ClientConfig::builder()
+            crate::relay::websocket_tls::client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         )
@@ -465,7 +478,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/platform-tls/localhost-key.der").to_vec(),
         );
         let config = std::sync::Arc::new(
-            rustls::ServerConfig::builder()
+            crate::relay::websocket_tls::server_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key.into())
                 .unwrap(),

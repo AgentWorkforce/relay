@@ -303,6 +303,76 @@ fn a_fleet_worker_still_beats_a_shared_home() {
 }
 
 #[test]
+fn work_needs_a_live_holder_and_reads_only_the_shared_threads_home() {
+    use crate::relay::session_status::SessionWorkState as State;
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_codex_thread(&second, THREAD);
+    for (home, kind) in [(&default, "task_complete"), (&second, "task_started")] {
+        let dir = home.join("sessions/2026/12/19");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("rollout-2026-12-19T08-00-00-{THREAD}.jsonl")),
+            serde_json::json!({"type":"event_msg","payload":{"type":kind,"turn_id":"t"}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+    let target = Target::new(SessionKind::Codex, THREAD);
+    let injector = injector(&world, &sent());
+    // Establish the same home hint used during normal discovery.
+    assert!(injector.prepare_input_store(&target, "test").is_some());
+    let sessions = LocalSessions::new(world.sessions.config.clone(), world.table.clone())
+        .with_codex_home_index(injector.home_index.clone());
+    let read = || sessions.work_observations(std::slice::from_ref(&target));
+    assert!(read().is_empty());
+    let unshared = world._temp.path().join("private-home");
+    let terminal = |home: &Path| FakeProcess {
+        executable: Some(codex_exe()),
+        arguments: vec!["codex".into(), "resume".into(), THREAD.into()],
+        has_terminal: true,
+        terminal_path: Some("/dev/ttys035".into()),
+        open_files: vec![crate::relay::codex::processes::tests::writer(home, THREAD)],
+        ..process(1, 500)
+    };
+    world.table.insert(500, terminal(&unshared));
+    assert!(read().is_empty());
+    assert!(sessions.navigation(&target).pid.is_none());
+    world.table.insert(501, terminal(&second));
+    let owner = || {
+        let mut owners = Default::default();
+        sessions
+            .discover_with_owners(crate::relay::sessions::SessionPartition::Codex, &mut owners)
+            .unwrap();
+        owners.remove(&target)
+    };
+    let first = owner().unwrap();
+    assert_eq!(first.0, 501);
+    world.table.insert(
+        501,
+        FakeProcess {
+            start: 777,
+            ..terminal(&second)
+        },
+    );
+    assert_ne!(owner().unwrap(), first);
+    assert_eq!(read()[&target].state, State::InProgress);
+    assert_eq!(sessions.navigation(&target).pid, Some(501));
+    world.table.remove(500);
+    let legacy = |home: &Path| FakeProcess {
+        open_files: vec![],
+        environment: [("CODEX_HOME".into(), home.display().to_string())].into(),
+        ..terminal(home)
+    };
+    world.table.insert(501, legacy(&unshared));
+    assert!(read().is_empty());
+    assert!(sessions.navigation(&target).pid.is_none());
+    world.table.insert(501, legacy(&second));
+    assert_eq!(read()[&target].state, State::InProgress);
+    assert_eq!(sessions.navigation(&target).pid, Some(501));
+}
+
+#[test]
 fn the_final_answer_is_read_from_the_threads_own_home() {
     let world = world();
     let (default, second, _) = homes(&world);
@@ -549,6 +619,32 @@ fn a_catalog_that_cannot_be_looked_at_is_not_absence() {
         CodexRoute::Unavailable(reason) if reason == HOMES_UNREADABLE
     ));
     assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn disabling_the_default_home_revokes_cached_and_implicit_runtime_hints() {
+    let world = world();
+    let (default, _, _) = homes(&world);
+    let config = with_choices(&world);
+    seed_codex_thread(&default, THREAD);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    assert!(sessions.codex_home_index.record(THREAD, HomeKey::Default));
+    assert!(sessions.rollout_homes()(THREAD).is_some());
+    config
+        .codex_homes
+        .set_shared(default.to_str().unwrap(), false, &default)
+        .unwrap();
+    assert!(sessions.rollout_homes()(THREAD).is_none());
+    assert!(sessions.rollout_homes()("uncached").is_none());
+    let (_, second, _) = homes(&world);
+    seed_codex_thread(&second, OTHER_THREAD);
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), true, &default)
+        .unwrap();
+    let fresh = LocalSessions::new(config.clone(), world.table.clone());
+    assert!(fresh.rollout_homes()(THREAD).is_none());
+    assert_eq!(fresh.rollout_homes()(OTHER_THREAD).unwrap().home, second);
 }
 
 #[test]
@@ -1058,6 +1154,10 @@ fn the_default_homes_listing_is_unchanged() {
         HashMap::from([(THREAD.into(), true), (OTHER_THREAD.into(), false)])
     );
     assert_eq!(sessions.codex_home_index.get(THREAD), None);
+    sessions
+        .discover_with_owners(SessionPartition::Codex, &mut Default::default())
+        .unwrap();
+    assert_eq!(sessions.codex_home_index.get(THREAD), None);
 }
 
 // Review follow-ups on discovery and the persisted index.
@@ -1141,6 +1241,7 @@ fn a_home_that_became_the_default_is_no_other_home_after_a_restart() {
     // The core restarts with `CODEX_HOME=~/.codex-2`.
     let mut promoted = config;
     promoted.codex = CodexConfig {
+        startup_executable: None,
         home: second.clone(),
         sqlite_home: second.clone(),
         ..promoted.codex
@@ -1324,6 +1425,85 @@ fn a_codex_candidate_is_not_admitted_once_its_home_is_turned_off() {
         .set_shared(second.to_str().unwrap(), false, &default)
         .unwrap();
     assert!(!sessions.automatic_candidate_current(&candidate));
+}
+
+#[test]
+fn openidea_checks_the_shared_sqlite_home_for_catalog_and_runtime_candidates() {
+    let world = world();
+    let (_, second, _) = homes(&world);
+    seed_catalog(&second, &[THREAD]);
+    let sessions = LocalSessions::new(with_choices(&world), world.table.clone());
+    world.table.insert(
+        500,
+        FakeProcess {
+            executable: Some(codex::processes::openidea_app()),
+            ..process(1, 5)
+        },
+    );
+    terminal_in(&world, 600, &second, THREAD);
+    let mut task = world.table.processes.lock().unwrap()[&600].clone();
+    task.parent = 500;
+    task.has_terminal = false;
+    task.arguments.push("app-server".into());
+    for runtime in [false, true] {
+        if runtime {
+            rusqlite::Connection::open(second.join("state_5.sqlite"))
+                .unwrap()
+                .execute_batch("alter table threads add column has_user_event integer default 1")
+                .unwrap();
+            let rollout = second.join(format!("rollout-test-{THREAD}.jsonl"));
+            let header = serde_json::json!({"type":"session_meta","payload":{"id":THREAD,"thread_source":"user"}});
+            std::fs::write(&rollout, format!("{header}\n")).unwrap();
+            task.open_files.push(rollout);
+        }
+        task.environment.clear();
+        world.table.insert(600, task.clone());
+        assert_eq!(listed(&sessions).get(THREAD), Some(&true));
+        let candidate = sessions
+            .automatic_candidates()
+            .into_iter()
+            .find(|c| c.session.target.id == THREAD)
+            .unwrap();
+        assert_eq!(candidate.runtime.is_some(), runtime);
+        assert!(sessions.automatic_candidate_current(&candidate));
+
+        if runtime {
+            // The runtime enumeration sees the rollout and lock both times,
+            // then the writer exits during the OpenIDEA profile check.
+            let files = world.table.opened_files(600);
+            let target = &candidate.session.target;
+            assert!(sessions.present_targets(&[]).contains(target));
+            world
+                .table
+                .opened_files_sequence
+                .lock()
+                .unwrap()
+                .insert(600, vec![files.clone(), files, Vec::new()]);
+            assert!(!sessions.present_targets(&[]).contains(target));
+            world
+                .table
+                .opened_files_sequence
+                .lock()
+                .unwrap()
+                .remove(&600);
+        }
+
+        task.environment.insert(
+            "CODEX_SQLITE_HOME".into(),
+            world._temp.path().display().to_string(),
+        );
+        world.table.insert(600, task.clone());
+        assert_eq!(
+            listed(&sessions).get(THREAD),
+            Some(&false),
+            "runtime={runtime}"
+        );
+        assert!(!sessions.automatic_candidate_current(&candidate));
+        assert!(!sessions
+            .automatic_candidates()
+            .iter()
+            .any(|c| c.session.target.id == THREAD));
+    }
 }
 
 #[test]

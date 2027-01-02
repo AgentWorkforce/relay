@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+mod call;
 mod recorded;
 
 const SID_A: &str = "7f657d11-b145-477f-a76b-28408ec8cbb1";
@@ -119,7 +120,7 @@ fn hook_launcher(
     }
     let command = settings::installed_command(config, event).expect("managed hook installed");
     let pid = 9000
-        + ["start", "pre", "post", "stop", "question"]
+        + ["start", "pre", "post", "stop", "question", "call"]
             .iter()
             .position(|e| *e == event)
             .unwrap() as i32;
@@ -212,7 +213,10 @@ fn profile_sidecar_targets_its_own_core_and_refresh_respects_off() {
     let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
     settings.set_enabled(true).unwrap();
     assert!(settings.enabled());
-    for event in ["start", "pre", "post", "stop", "question"] {
+    // Windows has no call hook.
+    let call = (proof::PLATFORM != proof::Platform::Windows).then_some("call");
+    let events = ["start", "pre", "post", "stop", "question"];
+    for event in events.into_iter().chain(call) {
         let command = super::settings::installed_command(&config, event).unwrap();
         assert!(command.ends_with(&format!(
             "antigravity-hook --event {event} --profile=-wakeqa"
@@ -3948,5 +3952,117 @@ fn a_conversation_is_read_from_the_folder_that_holds_it() {
         std::fs::create_dir_all(&config.cli_data_dir).unwrap();
         std::fs::write(config.conversations_of(Host::Cli), b"not a folder").unwrap();
         assert_eq!(config.host_of_conversation(SID_A), None);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_status_is_hook_dated_not_renewed_by_stop_polls_or_presence() {
+    use crate::relay::{
+        local::{LocalConfig, LocalSessions},
+        process::StartClock,
+        session_status::SessionWorkState as State,
+        sessions::SessionDirectory,
+        state::now_ms,
+        store::{SessionKind, Target},
+    };
+    if !proof::SUPPORTED {
+        return;
+    }
+    for host in [Host::Cli, Host::Desktop] {
+        let home = tempfile::tempdir().unwrap();
+        let (config, mut table, agy) = match host {
+            Host::Cli => setup_fake_cli(home.path(), &[], &[SID_A]),
+            Host::Desktop => setup_fake_antigravity(home.path(), &[SID_A]),
+        };
+        table.clock = Some(StartClock::Micros);
+        let helper = home.path().join("agent-relay-probe");
+        std::fs::write(&helper, b"bin").unwrap();
+        AntigravitySettings::new(&config, helper.clone())
+            .set_enabled(true)
+            .unwrap();
+        table
+            .trusted_relay_helpers
+            .lock()
+            .unwrap()
+            .insert(helper.clone());
+        {
+            let mut all = table.processes.lock().unwrap();
+            let p = all.get_mut(&agy).unwrap();
+            p.has_terminal = true;
+            p.terminal_path = Some("/dev/ttys045".into());
+        }
+        let table = std::sync::Arc::new(table);
+        let mut settings = LocalConfig::from_env(&|_| None, home.path());
+        settings.uid = 501;
+        settings.antigravity = config.clone();
+        let local = LocalSessions::new(settings, table.clone());
+        let t = Target::new(SessionKind::Antigravity, SID_A);
+        let now = now_ms();
+        let state = || {
+            local
+                .timed_work_observations(std::slice::from_ref(&t), now)
+                .get(&t)
+                .map(|(at, w)| (*at, w.state))
+        };
+        let send_with_advisory = |sid: &str, event: &str, at: i64, advisory: bool| {
+            table.insert(
+                310,
+                FakeProcess {
+                    parent: agy,
+                    uid: 501,
+                    start: at as u64 * 1000,
+                    executable: Some(helper.clone()),
+                    arguments: vec![
+                        "agent-relay-probe".into(),
+                        "antigravity-hook".into(),
+                        "--event".into(),
+                        event.into(),
+                    ],
+                    cwd: Some(config.config_dir.clone()),
+                    ..Default::default()
+                },
+            );
+            hook_with_advisory(
+                &config,
+                &*table,
+                501,
+                310,
+                &json!({"conversationId":sid,"relayEvent":event,"terminationReason":"NO_TOOL_CALL"}),
+                &|| true,
+                &mut || advisory,
+            )
+        };
+        assert_eq!(
+            local.navigation(&t).tty.as_deref(),
+            (host == Host::Cli).then_some("/dev/ttys045")
+        );
+        assert_eq!(state(), None);
+        let send = |sid: &str, event: &str, at: i64| send_with_advisory(sid, event, at, false);
+        assert!(send(SID_B, "pre", now - 4000).is_none());
+        assert_eq!(state(), None);
+        send(SID_A, "pre", now - 3000).unwrap();
+        assert_eq!(state(), Some((now - 3000, State::InProgress)));
+        send(SID_A, "stop", now - 2000).unwrap();
+        send(SID_A, "stop", now - 2000).unwrap();
+        assert_eq!(state(), Some((now - 2000, State::Idle)));
+        send(SID_A, "pre", now - 1000).unwrap();
+        send(SID_A, "stop", now - 2000).unwrap();
+        assert_eq!(state(), Some((now - 1000, State::InProgress)));
+        send_with_advisory(SID_A, "stop", now - 500, true).unwrap();
+        assert_ne!(state().map(|(_, s)| s), Some(State::Idle));
+        if host == Host::Desktop {
+            table.remove(agy);
+        } else {
+            table
+                .processes
+                .lock()
+                .unwrap()
+                .get_mut(&agy)
+                .unwrap()
+                .opened_files = Some(vec![]);
+        }
+        assert_eq!(state(), None);
+        assert!(local.navigation(&t).pid.is_none());
     }
 }

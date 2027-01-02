@@ -129,7 +129,9 @@ async fn heartbeats_go_on_while_recovery_runs_and_the_inventory_follows_it() {
     assert_eq!(events[..2], ["claim node_desktop_1 nt_live_x", "advertise"]);
     socket
         .send(Message::Text(
-            json!({"v": 1, "id": register["id"], "type": "reply", "ok": true}).to_string(),
+            json!({"v": 1, "id": register["id"], "type": "reply", "ok": true})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();
@@ -139,7 +141,9 @@ async fn heartbeats_go_on_while_recovery_runs_and_the_inventory_follows_it() {
     assert_eq!(beat["type"], "node.heartbeat");
     socket
         .send(Message::Text(
-            json!({"v": 1, "type": "deliver", "agent": "w1"}).to_string(),
+            json!({"v": 1, "type": "deliver", "agent": "w1"})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();

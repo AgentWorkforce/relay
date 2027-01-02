@@ -1,0 +1,10 @@
+{
+  "number": 2560,
+  "title": "fix(cli): accept every listed type in MCP action tool inputs",
+  "author": "zuraiz-anjum",
+  "mergedAt": "2027-01-01T04:09:21Z",
+  "mergeCommit": "5acbe6e0c057b0e47695a8cd79bcf3a0724292d1",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

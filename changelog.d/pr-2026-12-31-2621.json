@@ -1,0 +1,10 @@
+{
+  "number": 2621,
+  "title": "fix(relay-node): bind socket registration and credential lookup to one target",
+  "author": "Rythamo8055",
+  "mergedAt": "2026-12-31T01:47:53Z",
+  "mergeCommit": "8fa52d01ef0263f708d5abad545b290afaf52808",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

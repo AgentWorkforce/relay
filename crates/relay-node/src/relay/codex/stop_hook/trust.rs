@@ -16,7 +16,7 @@ const APP_SERVER_TIMEOUT: Duration = Duration::from_secs(15);
 /// Trusts the hook running `command` in `codex_home` for each event, as
 /// Codex's own `/hooks` review does: `hooks/list` gives each entry's key and
 /// current hash, and `config/value/write` records those in `hooks.state`.
-/// `installed` is the Codex the core found (`CodexConfig::executable`).
+/// `executable` is the selected Codex executable.
 ///
 /// The question hook ([`QUESTION_EVENT`]) is trusted after the others, on
 /// its own: one Codex does not list, or does not take, stays untrusted,
@@ -25,11 +25,10 @@ const APP_SERVER_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) fn with_app_server(
     codex_home: &Path,
     command: &str,
-    installed: Option<&Path>,
+    executable: Option<&Path>,
 ) -> Result<(), String> {
-    let executable =
-        codex_for_hooks(installed).ok_or("No Codex to trust the hook with was found.")?;
-    let mut session = AppServer::open(&executable, codex_home)?;
+    let executable = executable.ok_or("No Codex to trust the hook with was found.")?;
+    let mut session = AppServer::open(executable, codex_home)?;
     let listed = session.request("hooks/list", json!({"cwds": [codex_home]}))?;
     let (untrusted, question) = untrusted(&listed, command)?;
     if !untrusted.is_empty() {
@@ -129,11 +128,10 @@ fn listed_hooks<'a>(listed: &'a Value, command: &'a str) -> impl Iterator<Item =
 pub(super) fn untrust_with_app_server(
     codex_home: &Path,
     command: &str,
-    installed: Option<&Path>,
+    executable: Option<&Path>,
     edit: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
-    let session = codex_for_hooks(installed)
-        .and_then(|executable| AppServer::open(&executable, codex_home).ok());
+    let session = executable.and_then(|executable| AppServer::open(executable, codex_home).ok());
     let Some(mut session) = session else {
         return edit();
     };
@@ -185,7 +183,7 @@ pub(super) fn untrust_with_app_server(
 /// found, else one on `PATH`. The core's own `PATH` is the system's alone
 /// when it runs in the background, so a Homebrew or npm Codex is found only
 /// as `installed`.
-fn codex_for_hooks(installed: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn codex_for_hooks(installed: Option<&Path>) -> Option<PathBuf> {
     choose_codex(&crate::platform::home_dir()?, installed, || which("codex"))
 }
 
@@ -447,11 +445,12 @@ mod tests {
         let config = "# mine\nmodel = \"gpt-5\"   # trailing\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n";
         std::fs::write(codex_home.join("config.toml"), config).unwrap();
 
-        with_app_server(codex_home, command, None).unwrap();
+        let executable = codex_for_hooks(None);
+        with_app_server(codex_home, command, executable.as_deref()).unwrap();
         let trusted = std::fs::read_to_string(codex_home.join("config.toml")).unwrap();
         assert_eq!(trusted.matches("trusted_hash").count(), 3, "{trusted}");
 
-        untrust_with_app_server(codex_home, command, None, &mut || {
+        untrust_with_app_server(codex_home, command, executable.as_deref(), &mut || {
             std::fs::write(codex_home.join("hooks.json"), theirs).map_err(|e| e.to_string())
         })
         .unwrap();

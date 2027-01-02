@@ -123,8 +123,8 @@ try {
     );
 
     const localData = path.join(dir, 'local-data');
-    const digest = createHash('sha256').update('ai-hist@^0.18.1').digest('hex').slice(0, 8);
-    const localRunner = path.join(localData, 'surfaces', `ai-hist-0.18.1-${digest}`, 'run-surface.mjs');
+    const digest = createHash('sha256').update('ai-hist@^0.67.0').digest('hex').slice(0, 8);
+    const localRunner = path.join(localData, 'surfaces', `ai-hist-0.67.0-${digest}`, 'run-surface.mjs');
     fs.mkdirSync(path.dirname(localRunner), { recursive: true });
     fs.writeFileSync(
       localRunner,

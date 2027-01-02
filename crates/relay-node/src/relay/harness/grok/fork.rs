@@ -177,7 +177,7 @@ pub(super) fn directory(grok: &GrokAdapter, target: &Target) -> Option<PathBuf> 
 /// folder Grok filed it in. An older summary names none (it has no `info`):
 /// the folder it is filed under, decoded, is then the session's. Folders and
 /// files that are links are passed over, so nothing outside `home` is read.
-pub(super) fn saved_directory(home: &Path, id: &str) -> Option<PathBuf> {
+pub(crate) fn saved_directory(home: &Path, id: &str) -> Option<PathBuf> {
     if !is_uuid(id) {
         return None;
     }

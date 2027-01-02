@@ -1,0 +1,10 @@
+{
+  "number": 2603,
+  "title": "fix(relay-node): keep macOS startup responsive during Codex discovery",
+  "author": "agent-relay-code[bot]",
+  "mergedAt": "2026-12-31T15:32:41Z",
+  "mergeCommit": "8dd188cd9ae844aa7d38326ba5ff35bb51acdd5c",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

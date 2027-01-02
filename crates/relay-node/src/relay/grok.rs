@@ -11,22 +11,26 @@
 //!   recorded for it, once that process's own Grok session directory exists.
 //!   A client started with `--no-leader`, or whose leader is not the one
 //!   running, is listed and is not deliverable.
-//! - **The route.** With leader mode on (`[cli] use_leader = true` in
-//!   `<grok home>/config.toml`, or `grok --leader`), the TUI spawns a shared
-//!   `grok agent leader` on `<grok home>/leader.sock`, and that leader loads
-//!   and prompts the TUI's own session for a second ACP client. The
-//!   already-open route in `existing_session` binds and proves it.
-//! - **The setting.** `GrokSettings` serves `use_leader` as the `grok_leader`
-//!   setting. It rewrites only that one line of `config.toml`, keeping every
-//!   other byte, with the same symlink, mode and backup rules as the Claude
-//!   settings editor.
+//! - **The route.** The TUI can share a leader with other clients. That
+//!   leader loads and prompts the TUI's own session for a second ACP client.
+//!   The already-open route in `existing_session` binds and proves it.
+//! - **The setting.** `GrokSettings` manages `[cli] use_leader` on legacy
+//!   Grok and `[features] shared_daemon` on unified Grok.
 //!
 //! Processes are read through a `ProcessTable`, so tests never start Grok.
 
+mod attachment;
+pub(crate) use attachment::{delivery_attachment, rebind_attachment, ClientAttachment};
 mod component;
+mod config_toml;
+mod paseo;
 mod titles;
 pub(crate) use component::decode_component;
 use component::encode_component;
+pub use config_toml::{use_leader, with_use_leader, Ambiguous};
+use paseo::client_reaches_leader;
+pub(crate) use paseo::{attached_leader_socket, preferred_leader_socket};
+pub use paseo::{paseo_delivery_block, paseo_sessions, paseo_unbindable};
 use titles::title;
 pub(crate) use titles::{binding_title, native_title};
 
@@ -148,13 +152,10 @@ pub fn decode_active_sessions(data: &[u8]) -> Vec<ActiveSession> {
 /// Whether `pid` is a Grok process: the kernel's executable for it is named
 /// `grok` or `grok-<version>`, as Grok installs itself. A record whose pid
 /// another program now has is a stale record, not a session.
-fn is_grok_process(table: &dyn ProcessTable, pid: i32) -> bool {
-    table.executable(pid).is_some_and(|executable| {
-        executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == "grok" || name.starts_with("grok-"))
-    })
+pub(super) fn is_grok_process(table: &dyn ProcessTable, pid: i32) -> bool {
+    table
+        .executable(pid)
+        .is_some_and(|executable| crate::relay::process::is_grok_executable(&executable))
 }
 
 /// The sessions the registry names whose process is alive, this user's and
@@ -172,7 +173,15 @@ pub fn active_sessions(
     let Ok(data) = std::fs::read(config.active_sessions()) else {
         return Vec::new();
     };
-    decode_active_sessions(&data)
+    eligible_sessions(decode_active_sessions(&data), table, uid)
+}
+
+fn eligible_sessions(
+    sessions: Vec<ActiveSession>,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> Vec<ActiveSession> {
+    sessions
         .into_iter()
         .filter(|session| {
             table
@@ -181,205 +190,6 @@ pub fn active_sessions(
                 && is_grok_process(table, session.pid)
         })
         .collect()
-}
-
-/// Whether `arguments` are a `grok agent stdio` client, including
-/// `grok agent --no-leader stdio`. A leader is not one: it serves clients
-/// and does not itself name a session. `--no-leader` still matches here;
-/// that client is listed and is not deliverable.
-fn is_stdio_agent(arguments: &[String]) -> bool {
-    let Some(agent) = arguments.iter().position(|argument| argument == "agent") else {
-        return false;
-    };
-    let rest = &arguments[agent + 1..];
-    rest.iter().any(|argument| argument == "stdio")
-        && !rest.iter().any(|argument| argument == "leader")
-}
-
-/// The leader socket `pid` is attached to. `--no-leader` is attached to
-/// none. One `--leader-socket` names that socket; two name none, the same
-/// rule as a leader's own argv. Otherwise the socket is `leader.sock` in
-/// this process's Grok home. This is the Paseo deliverability check. A TUI
-/// keeps [`preferred_leader_socket`], which does not treat `--no-leader` as
-/// detachment.
-pub(crate) fn attached_leader_socket(table: &dyn ProcessTable, pid: i32) -> Option<PathBuf> {
-    let arguments = table.arguments(pid);
-    if arguments.iter().any(|argument| argument == "--no-leader") {
-        return None;
-    }
-    let mut named = arguments
-        .windows(2)
-        .filter(|pair| pair[0] == "--leader-socket")
-        .map(|pair| PathBuf::from(&pair[1]));
-    match named.next() {
-        Some(socket) => named.next().is_none().then_some(socket),
-        None => crate::relay::existing_session::grok::default_leader_socket(table, pid),
-    }
-}
-
-/// The socket registration prefers for a Grok client already listed as
-/// deliverable: the first `--leader-socket` in its argv, else `leader.sock`
-/// in its own Grok home. `--no-leader` does not change this. A Paseo client
-/// started that way is left out of `open_sessions` before this is asked, so
-/// a TUI that passes the flag still prefers its own home.
-pub(crate) fn preferred_leader_socket(table: &dyn ProcessTable, pid: i32) -> Option<PathBuf> {
-    let arguments = table.arguments(pid);
-    let named = arguments
-        .windows(2)
-        .find(|pair| pair[0] == "--leader-socket")
-        .map(|pair| PathBuf::from(&pair[1]));
-    named.or_else(|| crate::relay::existing_session::grok::default_leader_socket(table, pid))
-}
-
-/// Whether a leader of `uid` is serving the socket `pid` is attached to.
-/// A `--no-leader` client, or a client whose socket no leader has, is not.
-fn client_reaches_leader(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
-    let Some(socket) = attached_leader_socket(table, pid) else {
-        return false;
-    };
-    use crate::relay::existing_session::grok::{
-        default_leader_socket, leader_socket, open_leader_pids,
-    };
-    open_leader_pids(table, uid).into_iter().any(|leader| {
-        let default = default_leader_socket(table, leader);
-        leader_socket(&table.arguments(leader), default.as_deref())
-            .is_some_and(|served| served == socket)
-    })
-}
-
-/// Grok sessions Paseo is driving. Each is a `grok agent stdio` of this user
-/// under the packaged Paseo helper, with no other Grok process between it
-/// and that helper, and the session id is the one that helper's agent record
-/// names for `PASEO_AGENT_ID`, accepted only when
-/// that process's own Grok session directory for `PASEO_AGENT_CWD` exists.
-/// The home is the process's `GROK_HOME` or `~/.grok`, never the probe's.
-/// The pid is the stdio client. A client that shares no running leader is
-/// still returned: listing it is separate from delivering to it.
-pub fn paseo_sessions(table: &dyn ProcessTable, uid: u32) -> Vec<ActiveSession> {
-    // Paseo and Grok's leader are not available on Windows.
-    if !platform::SUPPORTED {
-        return Vec::new();
-    }
-    let mut found = Vec::new();
-    let mut seen = HashSet::new();
-    for pid in table.all_pids() {
-        let Some(process) = table.process(pid).filter(|process| process.uid == uid) else {
-            continue;
-        };
-        if !is_grok_process(table, pid)
-            || !is_stdio_agent(&table.arguments(pid))
-            || !crate::relay::paseo::under_daemon_excluding(table, uid, pid, &|ancestor| {
-                is_grok_process(table, ancestor)
-            })
-            || !table.environment_readable(pid)
-        {
-            continue;
-        }
-        let Some(agent_id) = table.environment_var(pid, "PASEO_AGENT_ID") else {
-            continue;
-        };
-        let Some(cwd) = table.environment_var(pid, "PASEO_AGENT_CWD") else {
-            continue;
-        };
-        let cwd = crate::relay::paseo::normalize_directory(&cwd);
-        if !Path::new(&cwd).is_absolute() {
-            continue;
-        }
-        let Some(paseo_home) = crate::relay::paseo::home_of(table, pid) else {
-            continue;
-        };
-        let Some(session_id) = crate::relay::paseo::grok_session_id(&paseo_home, &agent_id, &cwd)
-        else {
-            continue;
-        };
-        let Some(grok_home) = crate::relay::existing_session::grok::grok_home(table, pid) else {
-            continue;
-        };
-        let store = GrokConfig { home: grok_home };
-        if !store.session_dir(&cwd, &session_id).is_dir() || !seen.insert(session_id.clone()) {
-            continue;
-        }
-        // A pid recycled while this was read is not the session.
-        if table.process(pid) != Some(process) {
-            continue;
-        }
-        found.push(ActiveSession {
-            session_id,
-            pid,
-            cwd: Some(cwd),
-            opened_at_ms: None,
-        });
-    }
-    found
-}
-
-/// Why `session_id` must not be bound to a leader. `None` when it is not a
-/// Paseo-only session, or when its stdio client is attached to a leader that
-/// is running. Binding anything else would prompt a different Grok process
-/// than the chat Paseo is showing.
-pub fn paseo_unbindable(
-    config: &GrokConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-    session_id: &str,
-) -> Option<String> {
-    let client = paseo_sessions(table, uid)
-        .into_iter()
-        .find(|session| session.session_id == session_id)?;
-    if active_sessions(config, table, uid)
-        .iter()
-        .any(|session| session.session_id == session_id)
-    {
-        return None;
-    }
-    if attached_leader_socket(table, client.pid).is_none() {
-        return Some(
-            "This Grok session is running without a shared leader, so a message would not reach the chat in Paseo."
-                .into(),
-        );
-    }
-    if !client_reaches_leader(table, uid, client.pid) {
-        return Some(
-            "No Grok leader is running for this session. Turn on Grok leader mode in Settings, then restart Grok."
-                .into(),
-        );
-    }
-    None
-}
-
-/// Why a message must not be sent through an already-bound leader on
-/// `socket`. `None` when no Paseo-only client is driving the session, or
-/// when that client is attached to `socket`. A client that has since started
-/// with `--no-leader`, or attached to another socket, would not show the
-/// message in Paseo's chat. A client that has exited leaves the leader, as a
-/// closed TUI does.
-pub fn paseo_delivery_block(
-    config: &GrokConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-    session_id: &str,
-    socket: &Path,
-) -> Option<String> {
-    let client = paseo_sessions(table, uid)
-        .into_iter()
-        .find(|session| session.session_id == session_id)?;
-    if active_sessions(config, table, uid)
-        .iter()
-        .any(|session| session.session_id == session_id)
-    {
-        return None;
-    }
-    match attached_leader_socket(table, client.pid) {
-        None => Some(
-            "This Grok session is running without a shared leader, so a message would not reach the chat in Paseo."
-                .into(),
-        ),
-        Some(attached) if attached == socket => None,
-        Some(_) => Some(
-            "This Grok session is attached to a different leader, so a message would not reach the chat in Paseo."
-                .into(),
-        ),
-    }
 }
 
 /// TUI sessions from `active_sessions.json`, plus Paseo-hosted stdio sessions
@@ -392,13 +202,83 @@ pub fn open_sessions(
     table: &dyn ProcessTable,
     uid: u32,
 ) -> Vec<ActiveSession> {
-    let mut sessions = active_sessions(config, table, uid);
+    with_paseo_sessions(
+        active_sessions(config, table, uid),
+        paseo_sessions(table, uid),
+        table,
+        uid,
+        true,
+    )
+}
+
+/// A single registry snapshot for rebinding. A failed read is not an absent
+/// session, even if a later read would recover before delivery settles.
+pub(crate) fn checked_open_sessions(
+    config: &GrokConfig,
+    table: &dyn ProcessTable,
+    binding: &crate::relay::existing_session::Binding,
+) -> Result<Vec<ActiveSession>, ()> {
+    let uid = binding.owner_uid;
+    let session_id = &binding.session_id;
+    let records = attachment::read_registry(config)?;
+    let missing = records.is_none();
+    let mut eligible = Vec::new();
+    for session in records
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| &row.session_id == session_id)
+    {
+        let Some(process) = table.process(session.pid) else {
+            if table.process_gone(session.pid) {
+                continue;
+            }
+            return Err(());
+        };
+        if process.uid != uid {
+            continue;
+        }
+        let executable = table.executable(session.pid).ok_or(())?;
+        if crate::relay::process::is_grok_executable(&executable) {
+            eligible.push(session);
+        }
+    }
+    // Keep listed Paseo clients even while their socket is unavailable. Rebind
+    // still proves the candidate socket before accepting any replacement.
+    let hosted = paseo_sessions(table, uid);
+    let hosted_session_known = hosted.iter().any(|row| &row.session_id == session_id);
+    let sessions: Vec<_> = with_paseo_sessions(eligible, hosted, table, uid, false)
+        .into_iter()
+        .filter(|row| &row.session_id == session_id)
+        .collect();
+    if missing
+        && sessions.is_empty()
+        && !hosted_session_known
+        && crate::relay::process::unified_grok_version(&binding.executable).is_some()
+    {
+        Err(())
+    } else {
+        Ok(sessions)
+    }
+}
+
+fn with_paseo_sessions(
+    mut sessions: Vec<ActiveSession>,
+    hosted: Vec<ActiveSession>,
+    table: &dyn ProcessTable,
+    uid: u32,
+    require_attached: bool,
+) -> Vec<ActiveSession> {
     let seen: HashSet<String> = sessions
         .iter()
         .map(|session| session.session_id.clone())
         .collect();
-    sessions.extend(paseo_sessions(table, uid).into_iter().filter(|session| {
-        !seen.contains(&session.session_id) && client_reaches_leader(table, uid, session.pid)
+    sessions.extend(hosted.into_iter().filter(|session| {
+        !seen.contains(&session.session_id)
+            && !table
+                .arguments(session.pid)
+                .iter()
+                .any(|arg| arg == "--no-leader")
+            && (!require_attached || client_reaches_leader(table, uid, session.pid))
     }));
     sessions
 }
@@ -454,7 +334,7 @@ pub fn discover(
                 host: hosted
                     .contains(&session.session_id)
                     .then(|| crate::relay::paseo::HOST.to_string()),
-                live: if from_paseo_only {
+                live: if from_paseo_only || is_unified_client(table, session.pid) {
                     client_reaches_leader(table, uid, session.pid)
                 } else {
                     live
@@ -463,309 +343,6 @@ pub fn discover(
             }
         })
         .collect()
-}
-
-/// `config.toml` could not be read as text, or names `use_leader` in more
-/// than one place, so one line cannot be rewritten with confidence.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Ambiguous;
-
-impl std::fmt::Display for Ambiguous {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Your Grok config.toml could not be updated safely; set `use_leader` under `[cli]` yourself.")
-    }
-}
-
-/// Where `use_leader` is set in a `config.toml`: the line index and the
-/// spelling (`use_leader` under `[cli]`, or a top-level `cli.use_leader`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum UseLeaderLine {
-    InTable(usize),
-    Dotted(usize),
-    /// A top-level inline table, `cli = { ... }`, on one line.
-    Inline(usize),
-}
-
-/// Reads `use_leader` from `config.toml`'s text: `Some(true)` or
-/// `Some(false)` when set, `None` when absent. `Err` when it is set more than
-/// once or the `[cli]` table appears twice.
-pub fn use_leader(text: &str) -> Result<Option<bool>, Ambiguous> {
-    let lines: Vec<&str> = text.lines().collect();
-    Ok(find_use_leader(&lines)?.and_then(|found| match found {
-        UseLeaderLine::InTable(index) | UseLeaderLine::Dotted(index) => {
-            Some(value_is_true(lines[index]))
-        }
-        UseLeaderLine::Inline(index) => inline_use_leader(lines[index]),
-    }))
-}
-
-fn find_use_leader(lines: &[&str]) -> Result<Option<UseLeaderLine>, Ambiguous> {
-    let mut found = Vec::new();
-    let mut cli_headers = 0;
-    let mut table: Option<String> = None;
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if let Some(header) = table_header(trimmed) {
-            if header == "cli" {
-                cli_headers += 1;
-            }
-            table = Some(header);
-            continue;
-        }
-        match table.as_deref() {
-            None if key_of(trimmed) == Some("cli.use_leader") => {
-                found.push(UseLeaderLine::Dotted(index))
-            }
-            // `cli = { ... }`: an inline table cannot be extended later by a
-            // `[cli]` table, so it is edited in place, or refused when it
-            // spans lines.
-            None if key_of(trimmed) == Some("cli") => {
-                if !inline_table_braces(trimmed) {
-                    return Err(Ambiguous);
-                }
-                found.push(UseLeaderLine::Inline(index))
-            }
-            Some("cli") if key_of(trimmed) == Some("use_leader") => {
-                found.push(UseLeaderLine::InTable(index))
-            }
-            _ => {}
-        }
-    }
-    // An inline `cli` table beside a `[cli]` table defines `cli` twice.
-    let inline = found
-        .iter()
-        .any(|line| matches!(line, UseLeaderLine::Inline(_)));
-    if cli_headers > 1 || found.len() > 1 || (inline && cli_headers > 0) {
-        return Err(Ambiguous);
-    }
-    Ok(found.pop())
-}
-
-/// `[name]` or `[[name]]` as `name`, for a line that opens a table.
-fn table_header(trimmed: &str) -> Option<String> {
-    let rest = trimmed.strip_prefix('[')?;
-    let (array, rest) = match rest.strip_prefix('[') {
-        Some(rest) => (true, rest),
-        None => (false, rest),
-    };
-    let end = rest.find(']')?;
-    let name = rest[..end].trim();
-    let after = &rest[end + 1..];
-    let after = if array {
-        after.strip_prefix(']')?
-    } else {
-        after
-    };
-    let after = after.trim_start();
-    (after.is_empty() || after.starts_with('#')).then(|| name.to_string())
-}
-
-/// The bare key of a `key = value` line; `None` for anything else.
-fn key_of(trimmed: &str) -> Option<&str> {
-    let (key, _) = trimmed.split_once('=')?;
-    let key = key.trim();
-    // A quoted key names the same setting: `"use_leader" = true`.
-    let key = key
-        .strip_prefix('"')
-        .and_then(|k| k.strip_suffix('"'))
-        .or_else(|| key.strip_prefix('\'').and_then(|k| k.strip_suffix('\'')))
-        .unwrap_or(key);
-    (!key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
-    .then_some(key)
-}
-
-/// Whether a `cli = {...}` line holds its whole inline table: one `{` and
-/// one `}` after the `=`, with nothing but whitespace or a comment after.
-fn inline_table_braces(trimmed: &str) -> bool {
-    let Some((_, value)) = trimmed.split_once('=') else {
-        return false;
-    };
-    let value = value.trim_start();
-    let Some(inner) = value.strip_prefix('{') else {
-        return false;
-    };
-    let Some(end) = inner.find('}') else {
-        return false;
-    };
-    let after = inner[end + 1..].trim_start();
-    !inner[..end].contains(['{', '}']) && (after.is_empty() || after.starts_with('#'))
-}
-
-/// `use_leader` inside a one-line `cli = { ... }`: `Some(true|false)` when
-/// set, `None` when absent.
-fn inline_use_leader(line: &str) -> Option<bool> {
-    let (_, value) = line.split_once('=')?;
-    let inner = value.trim_start().strip_prefix('{')?;
-    let inner = &inner[..inner.find('}')?];
-    split_inline_entries(inner).into_iter().find_map(|entry| {
-        let (key, value) = entry.split_once('=')?;
-        (key_of(entry).is_some() && key_of(entry) == Some("use_leader") && !key.trim().is_empty())
-            .then(|| value.trim() == "true")
-    })
-}
-
-/// The entries of a one-line inline table body, split at the commas
-/// outside quoted strings, each kept verbatim apart from surrounding
-/// whitespace.
-fn split_inline_entries(body: &str) -> Vec<&str> {
-    let mut entries = Vec::new();
-    let mut start = 0;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (index, c) in body.char_indices() {
-        match quote {
-            Some(q) => {
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' && q == '"' {
-                    escaped = true;
-                } else if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                ',' => {
-                    entries.push(body[start..index].trim());
-                    start = index + 1;
-                }
-                _ => {}
-            },
-        }
-    }
-    entries.push(body[start..].trim());
-    entries
-        .into_iter()
-        .filter(|entry| !entry.is_empty())
-        .collect()
-}
-
-/// `line`, a one-line `cli = { ... }`, with `use_leader` set to `flag`:
-/// replaced where present, else added first.
-fn with_inline_use_leader(line: &str, flag: &str) -> String {
-    let (head, value) = line.split_once('=').expect("an inline table line");
-    let value = value.trim_start();
-    let inner = &value[1..];
-    let end = inner.find('}').expect("a closed inline table");
-    let (body, tail) = (&inner[..end], &inner[end + 1..]);
-    let entries: Vec<String> = split_inline_entries(body)
-        .into_iter()
-        .map(|entry| match entry.split_once('=') {
-            Some((key, _)) if key_of(entry) == Some("use_leader") => {
-                format!("{} = {flag}", key.trim())
-            }
-            _ => entry.to_string(),
-        })
-        .collect();
-    let mut entries = entries;
-    if !entries
-        .iter()
-        .any(|entry| key_of(entry) == Some("use_leader"))
-    {
-        entries.insert(0, format!("use_leader = {flag}"));
-    }
-    format!(
-        "{} = {{ {} }}{}",
-        head.trim_end(),
-        entries.join(", "),
-        tail.trim_end()
-    )
-}
-
-/// The comment a `key = value` line ends with, including its `#`, when the
-/// value is a bare word (as a boolean is); empty otherwise.
-fn trailing_comment(line: &str) -> &str {
-    let Some((_, value)) = line.split_once('=') else {
-        return "";
-    };
-    match value.find('#') {
-        Some(at) => value[at..].trim_end(),
-        None => "",
-    }
-}
-
-/// The line ending `text` uses, from its first line; `\n` when it has none.
-fn line_ending(text: &str) -> &'static str {
-    match text.find('\n') {
-        Some(at) if at > 0 && text.as_bytes()[at - 1] == b'\r' => "\r\n",
-        _ => "\n",
-    }
-}
-
-/// Whether a `key = value` line's value is the TOML boolean `true`.
-fn value_is_true(line: &str) -> bool {
-    let Some((_, value)) = line.split_once('=') else {
-        return false;
-    };
-    let value = value.split('#').next().unwrap_or("").trim();
-    value == "true"
-}
-
-/// `text` with `use_leader` set to `enabled` under `[cli]`, changing only the
-/// line that sets it (or adding one), so comments, order and every other
-/// setting stay as they are. An absent key is only ever added when enabling;
-/// Grok's default is off.
-pub fn with_use_leader(text: &str, enabled: bool) -> Result<String, Ambiguous> {
-    let ending = line_ending(text);
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let found = find_use_leader(&lines.iter().map(String::as_str).collect::<Vec<_>>())?;
-    let flag = if enabled { "true" } else { "false" };
-    // The replaced line keeps its indentation, its key as spelled, and its
-    // trailing comment; every other line keeps its bytes.
-    let rewritten = |line: &str| {
-        let key = line
-            .split_once('=')
-            .map(|(key, _)| key.trim())
-            .unwrap_or("use_leader");
-        let comment = trailing_comment(line);
-        let comment = if comment.is_empty() {
-            String::new()
-        } else {
-            format!(" {comment}")
-        };
-        format!("{}{key} = {flag}{comment}", indent_of(line))
-    };
-    match found {
-        Some(UseLeaderLine::InTable(index)) | Some(UseLeaderLine::Dotted(index)) => {
-            lines[index] = rewritten(&lines[index]);
-        }
-        Some(UseLeaderLine::Inline(index)) => {
-            if !enabled && inline_use_leader(&lines[index]).is_none() {
-                return Ok(text.to_string());
-            }
-            lines[index] = format!(
-                "{}{}",
-                indent_of(&lines[index]),
-                with_inline_use_leader(lines[index].trim_start(), flag)
-            );
-        }
-        None if !enabled => return Ok(text.to_string()),
-        None => {
-            let header = lines
-                .iter()
-                .position(|line| table_header(line.trim_start()).as_deref() == Some("cli"));
-            match header {
-                Some(index) => lines.insert(index + 1, "use_leader = true".to_string()),
-                None => {
-                    if lines.last().is_some_and(|line| !line.trim().is_empty()) {
-                        lines.push(String::new());
-                    }
-                    lines.push("[cli]".to_string());
-                    lines.push("use_leader = true".to_string());
-                }
-            }
-        }
-    }
-    let mut updated = lines.join(ending);
-    updated.push_str(ending);
-    Ok(updated)
-}
-
-fn indent_of(line: &str) -> &str {
-    &line[..line.len() - line.trim_start().len()]
 }
 
 /// The user's Grok `config.toml`, served as the `grok_leader` setting.
@@ -781,18 +358,33 @@ impl GrokSettings {
         }
     }
 
-    /// Whether the user's config turns leader mode on. Unreadable or
-    /// ambiguous files read as off.
+    fn unified(&self) -> bool {
+        crate::relay::harness::grok::find_executable(
+            std::env::var("PATH").ok().as_deref(),
+            &self.config.home,
+        )
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .is_some_and(|path| crate::relay::process::unified_grok_version(&path).is_some())
+    }
+
+    /// Whether the user's config turns leader mode on.
     pub fn leader_enabled(&self) -> bool {
+        if self.unified() {
+            return self.shared_daemon_enabled();
+        }
         std::fs::read_to_string(self.config.config_file())
             .ok()
             .and_then(|text| use_leader(&text).ok().flatten())
             .unwrap_or(false)
     }
 
-    /// Sets `[cli] use_leader` in the user's config. A file already as asked
-    /// is not rewritten. Sessions Grok opens afterwards run on the shared
-    /// leader; ones already open keep running as they are.
+    pub(crate) fn shared_daemon_enabled(&self) -> bool {
+        std::fs::read_to_string(self.config.config_file())
+            .is_ok_and(|text| shared_daemon_setting(&text) == Ok(Some(true)))
+    }
+
+    /// Sets the installed CLI's leader preference for subsequent sessions.
+    /// A file already as requested is left alone.
     pub fn set_leader(&self, enabled: bool) -> Result<(), String> {
         let path = resolve_symlinks(&self.config.config_file());
         let existing = match std::fs::read(&path) {
@@ -804,11 +396,21 @@ impl GrokSettings {
             Some(bytes) => String::from_utf8(bytes.clone()).map_err(|_| Ambiguous.to_string())?,
             None => String::new(),
         };
-        let current = use_leader(&text).map_err(|e| e.to_string())?;
-        if current.unwrap_or(false) == enabled {
+        let updated = if self.unified() {
+            with_shared_daemon(&text, enabled)
+        } else if use_leader(&text)
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false)
+            != enabled
+        {
+            with_use_leader(&text, enabled)
+        } else {
             return Ok(());
         }
-        let updated = with_use_leader(&text, enabled).map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?;
+        if updated == text {
+            return Ok(());
+        }
         write_keeping_file(
             &path,
             existing.as_deref(),
@@ -822,6 +424,62 @@ impl GrokSettings {
     }
 }
 
+/// An explicit legacy disable also disables unified sharing. An explicit
+/// legacy enable alone has no effect on the daemon backend.
+fn shared_daemon_setting(text: &str) -> Result<Option<bool>, Ambiguous> {
+    let document = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| Ambiguous)?;
+    if document
+        .get("cli")
+        .and_then(|cli| cli.get("use_leader"))
+        .and_then(|value| value.as_bool())
+        == Some(false)
+    {
+        return Ok(Some(false));
+    }
+    Ok(document
+        .get("features")
+        .and_then(|features| features.get("shared_daemon"))
+        .and_then(|value| value.as_bool()))
+}
+
+fn with_shared_daemon(text: &str, enabled: bool) -> Result<String, Ambiguous> {
+    let mut document = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| Ambiguous)?;
+    if enabled {
+        if let Some(legacy) = document
+            .get_mut("cli")
+            .and_then(|cli| cli.get_mut("use_leader"))
+            .filter(|item| item.as_bool() == Some(false))
+        {
+            replace_boolean(legacy, true);
+        }
+    }
+    let table = document
+        .entry("features")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut()
+        .ok_or(Ambiguous)?;
+    if let Some(item) = table.get_mut("shared_daemon") {
+        if item.as_bool().ok_or(Ambiguous)? != enabled {
+            replace_boolean(item, enabled);
+        }
+    } else {
+        table.insert("shared_daemon", toml_edit::value(enabled));
+    }
+    Ok(document.to_string())
+}
+
+fn replace_boolean(item: &mut toml_edit::Item, new: bool) {
+    let mut updated = toml_edit::Value::from(new);
+    if let Some(old) = item.as_value() {
+        *updated.decor_mut() = old.decor().clone();
+    }
+    *item = toml_edit::Item::Value(updated);
+}
+
 impl SettingsExtension for GrokSettings {
     /// Leader mode is on by default wherever Grok is installed: only a Grok
     /// session on its shared leader can be listed and messaged. A config that
@@ -829,6 +487,7 @@ impl SettingsExtension for GrokSettings {
     /// person's choice and is left alone.
     fn default_on(&self) -> Vec<&'static str> {
         let unset = match std::fs::read_to_string(self.config.config_file()) {
+            Ok(text) if self.unified() => matches!(shared_daemon_setting(&text), Ok(None)),
             Ok(text) => matches!(use_leader(&text), Ok(None)),
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         };
@@ -892,6 +551,12 @@ mod windows_tests {
     }
 }
 
+pub(crate) fn is_unified_client(table: &dyn ProcessTable, pid: i32) -> bool {
+    table
+        .executable(pid)
+        .is_some_and(|path| crate::relay::process::unified_grok_version(&path).is_some())
+}
+
 // Its fixtures assume Grok runs here, as it does only on Unix.
 #[cfg(test)]
 #[cfg(unix)]
@@ -908,13 +573,21 @@ mod tests {
         }
     }
 
+    fn install_legacy(settings: &GrokSettings) {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = settings.config.home.join("bin/grok");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, []).unwrap();
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn leader_mode_defaults_on_only_where_grok_has_no_choice_recorded() {
         let temp = tempfile::tempdir().unwrap();
         let settings = GrokSettings::new(&config(temp.path()));
         // Grok not installed: nothing to turn on.
         assert!(settings.default_on().is_empty());
-        std::fs::create_dir_all(temp.path().join(".grok")).unwrap();
+        install_legacy(&settings);
         assert_eq!(settings.default_on(), vec![SETTING]);
         let file = temp.path().join(".grok/config.toml");
         std::fs::write(&file, "[ui]\ntheme = \"dark\"\n").unwrap();
@@ -1049,6 +722,47 @@ mod tests {
         assert!(!found[0].live);
         // A session already listed from its binding is not listed twice.
         assert!(discover(&config(temp.path()), &table, 501, true, &|id| id == SESSION).is_empty());
+    }
+
+    #[test]
+    fn unified_installer_sessions_are_discovered_without_guessing_a_leader() {
+        let temp = tempfile::tempdir().unwrap();
+        registry(
+            temp.path(),
+            serde_json::json!([
+                {"session_id": SESSION, "pid": 100, "cwd": "/w/api"}
+            ]),
+        );
+        let table = FakeProcesses::default();
+        for version in ["2.0.25", "2.0.31"] {
+            table.insert(
+                100,
+                FakeProcess {
+                    uid: 501,
+                    executable: Some(
+                        format!("/home/me/.grok/downloads/agent-host-{version}-linux-x86_64")
+                            .into(),
+                    ),
+                    arguments: vec!["grok".into(), "--leader".into()],
+                    ..FakeProcess::default()
+                },
+            );
+            let found = discover(&config(temp.path()), &table, 501, true, &|_| false);
+            assert_eq!(found.len(), 1, "{version}");
+            assert_eq!(found[0].target, Target::new(SessionKind::GrokOpen, SESSION));
+            // A leader flag or another live leader is not proof of this route.
+            assert!(!found[0].live, "{version}");
+            assert!(discover(&config(temp.path()), &table, 502, true, &|_| false).is_empty());
+        }
+        table.insert(
+            100,
+            FakeProcess {
+                uid: 501,
+                executable: Some("/tmp/agent-host-2.0.31-linux-x86_64".into()),
+                ..FakeProcess::default()
+            },
+        );
+        assert!(discover(&config(temp.path()), &table, 501, true, &|_| false).is_empty());
     }
 
     #[test]
@@ -1354,6 +1068,41 @@ mod tests {
             ),
             None
         );
+        // Both a default and custom leader run. An equals-form option must
+        // select the custom leader for registration as well as discovery.
+        let custom = temp.path().join("custom.sock");
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&21)
+            .unwrap()
+            .arguments
+            .push(format!("--leader-socket={}", custom.display()));
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&30)
+            .unwrap()
+            .arguments
+            .push(format!("--leader-socket={}", custom.display()));
+        assert!(discover(&config, &table, 501, false, &|_| false)
+            .iter()
+            .any(|row| row.target.id == SESSION && row.live));
+        assert_eq!(attached_leader_socket(&table, 30), Some(custom.clone()));
+        assert_eq!(preferred_leader_socket(&table, 30), Some(custom));
+        // Conflicting socket options never silently select the default.
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&30)
+            .unwrap()
+            .arguments
+            .push(format!("--leader-socket={}", socket.display()));
+        assert_eq!(attached_leader_socket(&table, 30), None);
+        assert_eq!(preferred_leader_socket(&table, 30), None);
     }
 
     #[test]
@@ -1536,6 +1285,30 @@ mod tests {
     }
 
     #[test]
+    fn unified_settings_use_shared_daemon_and_keep_other_settings() {
+        let text = "[cli]\nuse_leader = false # explicit\n[features]\nhistory_tree = true\nshared_daemon = false # keep\n";
+        assert_eq!(shared_daemon_setting(text), Ok(Some(false)));
+        let enabled = with_shared_daemon(text, true).unwrap();
+        assert_eq!(
+            enabled,
+            "[cli]\nuse_leader = true # explicit\n[features]\nhistory_tree = true\nshared_daemon = true # keep\n"
+        );
+        assert_eq!(shared_daemon_setting(&enabled), Ok(Some(true)));
+        assert_eq!(
+            shared_daemon_setting(&with_shared_daemon(&enabled, false).unwrap()),
+            Ok(Some(false))
+        );
+        assert_eq!(
+            shared_daemon_setting("[cli]\nuse_leader = true\n"),
+            Ok(None)
+        );
+        assert_eq!(
+            shared_daemon_setting("features = { shared_daemon = true }"),
+            Ok(Some(true))
+        );
+    }
+
+    #[test]
     fn use_leader_is_read_from_the_cli_table_or_a_dotted_key() {
         assert_eq!(use_leader(""), Ok(None));
         assert_eq!(use_leader("[cli]\nuse_leader = true\n"), Ok(Some(true)));
@@ -1670,7 +1443,7 @@ mod tests {
         let settings = GrokSettings::new(&config(temp.path()));
         assert!(settings.get().is_empty());
         assert_eq!(settings.set("direct_delivery", &Value::Bool(true)), None);
-        std::fs::create_dir_all(&settings.config.home).unwrap();
+        install_legacy(&settings);
         assert_eq!(settings.get()[SETTING], Value::Bool(false));
         assert_eq!(
             settings.set(SETTING, &Value::String("yes".into())),
@@ -1711,7 +1484,7 @@ mod tests {
     fn an_ambiguous_config_is_left_alone() {
         let temp = tempfile::tempdir().unwrap();
         let settings = GrokSettings::new(&config(temp.path()));
-        std::fs::create_dir_all(&settings.config.home).unwrap();
+        install_legacy(&settings);
         let text = "[cli]\nuse_leader = true\n[ui]\n[cli]\n";
         std::fs::write(settings.config.config_file(), text).unwrap();
         assert!(!settings.leader_enabled());

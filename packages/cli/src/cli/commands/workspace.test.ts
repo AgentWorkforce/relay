@@ -562,8 +562,8 @@ describe('registerWorkspaceCommands', () => {
     vi.mocked(readWorkspaceStore).mockReturnValue({
       active: 'default',
       workspaces: {
-        default: { key: 'rk_live_defaultkey01' },
-        shared: { key: 'rk_live_sharedkey02' },
+        default: { key: 'rk_live_default_key01' },
+        shared: { key: 'rk_live_shared_key02' },
       },
     });
     const first = createHarness();
@@ -579,7 +579,7 @@ describe('registerWorkspaceCommands', () => {
       'shared',
       '--reveal-secrets',
     ]);
-    expect(second.deps.log).toHaveBeenCalledWith('rk_live_sharedkey02');
+    expect(second.deps.log).toHaveBeenCalledWith('rk_live_shared_key02');
   });
 
   it('workspace switch pins the selected workspace to the current project', async () => {
