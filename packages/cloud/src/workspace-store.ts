@@ -543,7 +543,12 @@ export function claimPreparation(
       }
       if (ownerExists) {
         const start = preparationOwnerStart(previous.pid);
-        if (!previous.ownerStart || !start || start === previous.ownerStart)
+        if (
+          typeof previous.ownerStart !== 'string' ||
+          !previous.ownerStart ||
+          !start ||
+          start === previous.ownerStart
+        )
           throw new Error(`A matching sandbox preparation is still running (record: ${file}).`);
       }
     }

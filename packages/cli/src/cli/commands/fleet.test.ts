@@ -3,7 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { Command } from 'commander';
-import { CloudFleetSandboxProvisionError } from '@agent-relay/cloud';
+import {
+  CloudFleetSandboxProvisionError,
+  type CloudFleetSandboxRequestOptions,
+  type EnsureCloudFleetSandboxInput,
+} from '@agent-relay/cloud';
 import { RelayPlacementError } from '@agent-relay/sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -1381,22 +1385,31 @@ describe('fleet command support', () => {
         sentinelPath: '/github/repos/AgentWorkforce/cloud/.relayfile/clone.json',
       };
     });
-    const ensureCloudFleetSandbox = vi.fn(async () => {
-      events.push('ensure');
-      return {
-        outcome: 'provisioned' as const,
-        providerId: 'agent37' as const,
-        cloudWorkspaceId: 'cloud-workspace',
-        nodeId: 'node-live',
-        nodeName: 'live-node',
-        sandboxId: 'sandbox-live',
-        providerSandboxId: 'provider-live',
-        relayWorkspaceId: 'rw_abc',
-        relaycastTarget: AGENT37_RELAYCAST_TARGET,
-        relayfileMounted: true,
-        relayfileMountPath: '/workspace',
-      };
-    });
+    const ensureCloudFleetSandbox = vi.fn(
+      async (input: EnsureCloudFleetSandboxInput, options?: CloudFleetSandboxRequestOptions) => {
+        options?.onPreparationIdentity?.(String(input.sandboxId), false);
+        events.push('ensure');
+        options?.onPreparationProgress?.({
+          sandboxId: REPLAY_SANDBOX_ID,
+          state: 'pending',
+          phase: 'relayfile_mount_bootstrap',
+          generation: 2,
+        });
+        return {
+          outcome: 'provisioned' as const,
+          providerId: 'agent37' as const,
+          cloudWorkspaceId: 'cloud-workspace',
+          nodeId: 'node-live',
+          nodeName: 'live-node',
+          sandboxId: 'sandbox-live',
+          providerSandboxId: 'provider-live',
+          relayWorkspaceId: 'rw_abc',
+          relaycastTarget: AGENT37_RELAYCAST_TARGET,
+          relayfileMounted: true,
+          relayfileMountPath: '/workspace',
+        };
+      }
+    );
     const placement = {
       spawn: vi.fn(async () => {
         events.push('spawn');
@@ -1434,7 +1447,10 @@ describe('fleet command support', () => {
       deleteCloudFleetSandbox: vi.fn(async () => undefined),
       createFleetWorkspaceClient: vi.fn() as never,
       log: () => undefined,
-      warn: (message) => warnings.push(message),
+      warn: (message) => {
+        warnings.push(message);
+        events.push(message.startsWith('Cloud sandbox identity:') ? 'identity' : 'progress');
+      },
       error: () => undefined,
     });
 
@@ -1457,7 +1473,7 @@ describe('fleet command support', () => {
       { from: 'user' }
     );
 
-    expect(events).toEqual(['materialize', 'ensure', 'spawn']);
+    expect(events).toEqual(['materialize', 'identity', 'ensure', 'progress', 'spawn']);
     expect(materializeCloudRelayfileRepository).toHaveBeenCalledWith({
       workspaceId: 'rw_abc',
       repository: 'AgentWorkforce/cloud',
@@ -1474,15 +1490,7 @@ describe('fleet command support', () => {
       }),
       expect.objectContaining({ onPreparationProgress: expect.any(Function) })
     );
-    const ensureInput = ensureCloudFleetSandbox.mock.calls[0]?.[0] as Record<string, unknown>;
-    const ensureOptions = ensureCloudFleetSandbox.mock.calls[0]?.[1];
-    ensureOptions?.onPreparationIdentity?.(String(ensureInput.sandboxId), false);
-    ensureOptions?.onPreparationProgress?.({
-      sandboxId: REPLAY_SANDBOX_ID,
-      state: 'pending',
-      phase: 'relayfile_mount_bootstrap',
-      generation: 2,
-    });
+    const ensureInput = ensureCloudFleetSandbox.mock.calls[0]![0];
     // The generated identity is printed before Cloud work so an interrupted
     // run can be resumed with --sandbox-id instead of creating a second sandbox.
     expect(warnings).toEqual([
