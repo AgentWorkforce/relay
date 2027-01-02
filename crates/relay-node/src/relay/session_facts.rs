@@ -10,7 +10,6 @@ use crate::relay::contract::agents::{
 use crate::relay::store::Target;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// One session's facts. `None` is not known; `links` of `Some(empty)` is
 /// none found.
@@ -67,13 +66,11 @@ pub fn tasks(items: &[Value]) -> Vec<SessionTask> {
         .collect()
 }
 
-/// How long `git status` may take.
-const GIT_WITHIN: Duration = Duration::from_secs(8);
 /// The longest answer read. A longer one is not known rather than cut short.
 const GIT_ANSWER: u64 = 2 << 20;
 
 /// Everything uncommitted in the checkout at `root`; `None` when git is not
-/// there, fails, or takes or says too much.
+/// there, fails or says too much. Dropping this stops git.
 pub async fn uncommitted(root: &Path, path: Option<&str>) -> Option<Vec<FileChange>> {
     use tokio::io::AsyncReadExt;
     let mut command = std::process::Command::new("git");
@@ -93,7 +90,7 @@ pub async fn uncommitted(root: &Path, path: Option<&str>) -> Option<Vec<FileChan
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
         .arg(root)
         .args(["status", "--porcelain=v1", "-z", "--no-renames"])
-        .args(["--untracked-files=normal", "--ignore-submodules=all"])
+        .args(["--untracked-files=normal", "--ignore-submodules=dirty"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -102,19 +99,16 @@ pub async fn uncommitted(root: &Path, path: Option<&str>) -> Option<Vec<FileChan
         .spawn()
         .ok()?;
     let out = child.stdout.take()?;
-    let read = async {
-        let mut answer = Vec::new();
-        out.take(GIT_ANSWER + 1)
-            .read_to_end(&mut answer)
-            .await
-            .ok()?;
-        if answer.len() as u64 > GIT_ANSWER {
-            return None;
-        }
-        child.wait().await.ok()?.success().then_some(answer)
-    };
-    let answer = tokio::time::timeout(GIT_WITHIN, read).await.ok()??;
-    Some(changes(root, &answer))
+    let mut answer = Vec::new();
+    out.take(GIT_ANSWER + 1)
+        .read_to_end(&mut answer)
+        .await
+        .ok()?;
+    if answer.len() as u64 > GIT_ANSWER {
+        return None;
+    }
+    let done = child.wait().await.ok()?;
+    done.success().then(|| changes(root, &answer))
 }
 
 /// `git status --porcelain=v1 -z --no-renames`: `XY path`, each ended by NUL.
@@ -203,6 +197,26 @@ mod tests {
                 ("to here".to_string(), Created),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_submodule_moved_to_another_commit_is_a_change() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        git(&root, &["init", "-q"]);
+        let point = |to: char| {
+            let commit = to.to_string().repeat(40);
+            let entry = format!("160000,{commit},module");
+            git(&root, &["update-index", "--add", "--cacheinfo", &entry]);
+        };
+        point('1');
+        git(&root, &["commit", "-qm", "first"]);
+        std::fs::create_dir(root.join("module")).unwrap();
+        assert_eq!(uncommitted(&root, None).await, Some(Vec::new()));
+        point('2');
+        let found = uncommitted(&root, None).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].change, FileChangeKind::Modified);
     }
 
     #[tokio::test]

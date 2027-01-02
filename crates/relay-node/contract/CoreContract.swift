@@ -4389,7 +4389,7 @@ public struct SessionFocus: Codable, Equatable, Hashable, Sendable {
 
 /// The git checkout a session's directory is in.
 public struct SessionGit: Codable, Equatable, Hashable, Sendable {
-    /// Absent when no branch is checked out.
+    /// Absent when no branch is checked out, or it is not known.
     public let branch: String?
     /// The commit, only when no branch is checked out.
     public let commit: String?

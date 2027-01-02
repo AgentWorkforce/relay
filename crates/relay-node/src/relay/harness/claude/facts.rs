@@ -88,11 +88,12 @@ impl Transcript {
             latest.clear();
             latest.push_str(text);
         }
-        let dates = self.created_at_ms.is_none() && text.contains(r#""timestamp""#);
+        // A forked session's transcript opens with its original's lines.
+        let own = !text.contains(r#""forkedFrom""#);
+        let dates = own && self.created_at_ms.is_none() && text.contains(r#""timestamp""#);
         let links = text.contains(r#""pr-link""#);
         let permits = text.contains(r#""permissionMode""#);
-        // A forked session's transcript opens with its original's lines.
-        let creates = text.contains("gh pr create") && !text.contains(r#""forkedFrom""#);
+        let creates = own && text.contains("gh pr create");
         let created = !self.creating.is_empty() && text.contains(r#""tool_result""#);
         if !(dates || links || permits || creates || created) {
             return;
@@ -121,7 +122,7 @@ impl Transcript {
                 && block["type"] == "tool_use"
                 && block["input"]["command"]
                     .as_str()
-                    .is_some_and(|command| command.contains("gh pr create"))
+                    .is_some_and(creates_pull_request)
             {
                 self.creating
                     .extend(block["id"].as_str().map(str::to_string));
@@ -158,6 +159,20 @@ impl Transcript {
 pub(super) fn keep_only(listed: &BTreeSet<PathBuf>) {
     let mut known = TRANSCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
     known.retain(|path, _| listed.contains(path));
+}
+
+/// Whether what `command` prints is what its `gh pr create` prints: that runs
+/// (it is not text in an argument), and no other `gh pr` can have printed a
+/// link instead.
+fn creates_pull_request(command: &str) -> bool {
+    let mut uses = command.match_indices("gh pr ");
+    let (Some((at, _)), None) = (uses.next(), uses.next()) else {
+        return false;
+    };
+    let before = command[..at].trim_end_matches([' ', '\t']);
+    command[at..].starts_with("gh pr create")
+        && !command.contains("||")
+        && (before.is_empty() || before.ends_with(['\n', ';', '&', '(']))
 }
 
 /// The pull request a successful `gh pr create` printed: the only one in its
@@ -359,6 +374,42 @@ mod tests {
             ],
         );
         assert_eq!(roles(&Transcript::read(&path).unwrap()), []);
+    }
+
+    #[test]
+    fn only_a_command_that_runs_gh_pr_create_creates() {
+        for command in [
+            "gh pr create --fill",
+            "git push && gh pr create --title x",
+            "git push\n  gh pr create",
+            "url=$(gh pr create --fill)",
+        ] {
+            assert!(creates_pull_request(command), "{command}");
+        }
+        for command in [
+            "gh pr edit 12 --body 'made by gh pr create'",
+            "gh pr create 2>/dev/null || echo known",
+            "gh pr create; gh pr view --json url",
+            "gh pr view 12",
+            "echo gh pr create",
+        ] {
+            assert!(!creates_pull_request(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_forked_session_began_when_it_was_forked() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("t.jsonl");
+        append(
+            &path,
+            &[
+                json!({"timestamp": "2026-12-01T00:00:00.000Z", "forkedFrom": {"sessionId": "x"}}),
+                json!({"timestamp": "2027-01-01T00:00:01.500Z"}),
+            ],
+        );
+        let forked = Transcript::read(&path).unwrap();
+        assert_eq!(forked.created_at_ms, Some(1_798_761_601_500));
     }
 
     #[test]

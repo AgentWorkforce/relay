@@ -251,19 +251,32 @@ fn todo_written(line: &Value) -> Option<Vec<Value>> {
 /// The item in progress on a Claude Code session's task list, the files of
 /// `<config>/tasks/<session>/`; `None` when it has no task list.
 pub fn claude_task(tasks: &Path) -> Option<Option<String>> {
-    claude_tasks(tasks).map(|items| in_progress(&items))
+    read_claude_tasks(tasks).map(|(items, _)| in_progress(&items))
 }
 
-/// The items of that task list, in its order.
+/// The items of that task list, in its order; `None` too when some of it could
+/// not be read.
 pub fn claude_tasks(tasks: &Path) -> Option<Vec<Value>> {
+    read_claude_tasks(tasks)
+        .filter(|(_, complete)| *complete)
+        .map(|(items, _)| items)
+}
+
+/// What of the task list could be read, and whether that is all.
+fn read_claude_tasks(tasks: &Path) -> Option<(Vec<Value>, bool)> {
     let entries = std::fs::read_dir(tasks).ok()?;
-    let mut items = Vec::new();
-    for entry in entries.flatten().take(500) {
+    let (mut items, mut complete) = (Vec::new(), true);
+    for (at, entry) in entries.flatten().enumerate() {
+        if at == 500 {
+            complete = false;
+            break;
+        }
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
         if entry.metadata().map_or(true, |m| m.len() > 256 * 1024) {
+            complete = false;
             continue;
         }
         if let Some(item) = std::fs::read(&path)
@@ -271,6 +284,8 @@ pub fn claude_tasks(tasks: &Path) -> Option<Vec<Value>> {
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         {
             items.push((path, item));
+        } else {
+            complete = false;
         }
     }
     // The lowest-numbered task first, as Claude Code lists them.
@@ -282,7 +297,7 @@ pub fn claude_tasks(tasks: &Path) -> Option<Vec<Value>> {
         (stem.parse::<u64>().unwrap_or(u64::MAX), stem.to_string())
     });
     let items: Vec<Value> = items.into_iter().map(|(_, item)| item).collect();
-    todo_items(&items)
+    Some((todo_items(&items)?, complete))
 }
 
 /// How much of a transcript the first look reads, from its end.
@@ -443,13 +458,15 @@ fn read_checkout(directory: &Path) -> Place {
     })?;
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
-    let branch = head.strip_prefix("ref:").map(|reference| {
-        let reference = reference.trim();
-        reference
-            .strip_prefix("refs/heads/")
-            .unwrap_or(reference)
-            .to_string()
-    });
+    let branch = head
+        .strip_prefix("ref:")
+        .map(|reference| {
+            let reference = reference.trim();
+            reference.strip_prefix("refs/heads/").unwrap_or(reference)
+        })
+        // What git leaves here when the real one is in its reftable.
+        .filter(|branch| *branch != ".invalid")
+        .map(str::to_string);
     let commit =
         (head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit())).then(|| head.to_string());
     let common = std::fs::read_to_string(git_dir.join("commondir"));
@@ -635,6 +652,12 @@ mod tests {
         .unwrap();
         assert_eq!(claude_task(dir.path()), Some(Some("Building it".into())));
         assert_eq!(claude_task(&dir.path().join("missing")), None);
+        // A file being written: the one in progress still shows, a whole
+        // list does not.
+        assert_eq!(claude_tasks(dir.path()).unwrap().len(), 2);
+        std::fs::write(dir.path().join("3.json"), "{").unwrap();
+        assert_eq!(claude_task(dir.path()), Some(Some("Building it".into())));
+        assert_eq!(claude_tasks(dir.path()), None);
     }
 
     #[test]
@@ -676,6 +699,10 @@ mod tests {
             (None, Some("8a27c5a4f00d".into()))
         );
         assert!(!read_checkout(&main).unwrap().git.worktree);
+        // A reftable repository keeps its branch elsewhere.
+        std::fs::write(main.join(".git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        let git = read_checkout(&main).unwrap().git;
+        assert_eq!((git.branch, git.commit), (None, None));
         // No remote: the main checkout's folder.
         std::fs::write(main.join(".git/config"), "[core]\n").unwrap();
         assert_eq!(

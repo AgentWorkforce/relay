@@ -73,6 +73,8 @@ pub fn run(choice: CoreChoice, socket: Option<&Path>) -> Result<()> {
             },
             out,
             last: None,
+            details: Default::default(),
+            details_turns: details_turns(),
         }
         .stream(requests)
         .await
@@ -162,6 +164,14 @@ struct Observe {
     out: Out,
     /// The sessions last written, so an unchanged list is not repeated.
     last: Option<Value>,
+    /// `details` being answered, each on its own connection, a few at a time.
+    details: tokio::task::JoinSet<()>,
+    details_turns: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+/// Each asks the core to start `git`, or to read a transcript.
+fn details_turns() -> std::sync::Arc<tokio::sync::Semaphore> {
+    std::sync::Arc::new(tokio::sync::Semaphore::new(4))
 }
 
 /// Stdin or stdout is gone: the tool that started this command is done.
@@ -369,7 +379,7 @@ impl Observe {
         };
         let answer = match waiting.asked {
             Asked::List => None,
-            Asked::Navigation(id) | Asked::Details(id) => Some(reply(id, &line)),
+            Asked::Navigation(id) => Some(reply(id, &line)),
             Asked::Surfaces { id, target } if needs_focus(&line["result"]) => {
                 let surfaces = Some(line["result"].clone());
                 let asked = Asked::Focus {
@@ -405,6 +415,27 @@ impl Observe {
         Ok(None)
     }
 
+    /// Writes what `asking` answers once it does, without waiting for it.
+    fn answer_details(
+        &mut self,
+        id: Value,
+        asking: impl std::future::Future<Output = std::result::Result<Value, Missing>> + Send + 'static,
+    ) {
+        while self.details.try_join_next().is_some() {}
+        let (lines, turns) = (self.out.lines.clone(), self.details_turns.clone());
+        self.details.spawn(async move {
+            let answer = tokio::time::timeout(ANSWER_WITHIN, async {
+                let _turn = turns.acquire().await;
+                asking.await
+            });
+            let answer = match answer.await {
+                Ok(Ok(line)) => reply(id, &line),
+                _ => unavailable(id),
+            };
+            let _ = lines.send(format!("{answer}\n")).await;
+        });
+    }
+
     async fn handle_client_request(
         &mut self,
         link: &mut Link,
@@ -416,14 +447,14 @@ impl Observe {
         match Request::parse(&request) {
             Ok(Request { id, wants, target }) => {
                 let asked = match wants {
-                    Wants::Details(include) => match link.ask_details(&id, &target, &include) {
-                        // It cannot tell any of them.
-                        Ok(false) => {
-                            self.out.write(&json!({"id": id, "result": {}})).await?;
-                            return Ok(None);
+                    Wants::Details(include) => {
+                        match link.ask_details(target, include) {
+                            Some(asking) => self.answer_details(id, asking),
+                            // It cannot tell any of them.
+                            None => self.out.write(&json!({"id": id, "result": {}})).await?,
                         }
-                        asked => asked.map(|_| ()),
-                    },
+                        return Ok(None);
+                    }
                     Wants::Surfaces => link.ask_surfaces(id.clone(), target),
                     Wants::Navigation => {
                         link.ask_navigation(&target, Asked::Navigation(id.clone()))
@@ -638,24 +669,31 @@ mod tests {
         let methods = json!([NEEDS.as_slice(), methods].concat());
         let (asked, mut asks) = mpsc::unbounded_channel();
         let core = tokio::spawn(async move {
-            let (read, mut write) = listener.accept().await.unwrap().into_split();
-            let mut read = BufReader::new(read);
-            let mut line = String::new();
-            while read.read_line(&mut line).await.unwrap_or(0) > 0 {
-                let request: Value = serde_json::from_str(&line).unwrap();
-                line.clear();
-                let result = match request["method"].as_str().unwrap() {
-                    "hello" => json!({"bridge_version": BRIDGE_VERSION, "daemon_version": "1.0.0",
-                        "pid": 1, "methods": methods, "topics": []}),
-                    "subscribe" => json!({}),
-                    "sessions.list" => json!({"sessions": []}),
-                    name => {
-                        let _ = asked.send((name.to_string(), request["params"].clone()));
-                        answer(name)
+            loop {
+                let (read, mut write) = listener.accept().await.unwrap().into_split();
+                let (methods, asked) = (methods.clone(), asked.clone());
+                tokio::spawn(async move {
+                    let mut read = BufReader::new(read);
+                    let mut line = String::new();
+                    while read.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        line.clear();
+                        let result = match request["method"].as_str().unwrap() {
+                            "hello" => {
+                                json!({"bridge_version": BRIDGE_VERSION, "daemon_version": "1.0.0",
+                        "pid": 1, "methods": methods, "topics": []})
+                            }
+                            "subscribe" => json!({}),
+                            "sessions.list" => json!({"sessions": []}),
+                            name => {
+                                let _ = asked.send((name.to_string(), request["params"].clone()));
+                                answer(name)
+                            }
+                        };
+                        let reply = json!({"id": request["id"], "result": result});
+                        let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
                     }
-                };
-                let reply = json!({"id": request["id"], "result": result});
-                let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                });
             }
         });
         let (requests, receiver) = mpsc::channel(4);
@@ -670,6 +708,8 @@ mod tests {
             },
             out: Out { lines, open },
             last: None,
+            details: Default::default(),
+            details_turns: details_turns(),
         };
         let observing = tokio::spawn(observe.stream(receiver));
         let answer = tokio::time::timeout(Duration::from_secs(10), async {

@@ -80,7 +80,6 @@ pub(super) enum Asked {
     /// This command's own list read.
     List,
     Navigation(Value),
-    Details(Value),
     Surfaces {
         id: Value,
         target: Value,
@@ -97,10 +96,9 @@ impl Asked {
     pub(super) fn client(self) -> Option<Value> {
         match self {
             Asked::List => None,
-            Asked::Navigation(id)
-            | Asked::Details(id)
-            | Asked::Surfaces { id, .. }
-            | Asked::Focus { id, .. } => Some(id),
+            Asked::Navigation(id) | Asked::Surfaces { id, .. } | Asked::Focus { id, .. } => {
+                Some(id)
+            }
         }
     }
 }
@@ -113,6 +111,7 @@ pub(super) struct Waiting {
 /// A greeted, subscribed connection to a core.
 pub(super) struct Link {
     pub(super) source: Source,
+    socket: PathBuf,
     pub(super) hello: HelloResult,
     /// Lines for the core, which a task of their own writes: a core that
     /// stops reading must not hold up this command.
@@ -169,6 +168,7 @@ impl Link {
         }));
         let mut link = Link {
             source,
+            socket: socket.to_path_buf(),
             hello: HelloResult {
                 bridge_version: 0,
                 daemon_version: String::new(),
@@ -259,21 +259,25 @@ impl Link {
         self.hello.methods.iter().any(|known| known == method)
     }
 
-    /// The parts `include` of what is known about `target`; `false`, having
-    /// asked nothing, when this core is too old to say.
+    /// Asks this core for the parts `include` of what is known about
+    /// `target`: on a connection of its own, as the core answers one request
+    /// at a time and a slow one must not hold up the list. `None` when this
+    /// core is too old to say.
     pub(super) fn ask_details(
-        &mut self,
-        id: &Value,
-        target: &Value,
-        include: &Value,
-    ) -> Result<bool, Missing> {
+        &self,
+        target: Value,
+        include: Value,
+    ) -> Option<impl std::future::Future<Output = Result<Value, Missing>> + Send + 'static> {
         let name = method::SessionsDetails::NAME;
         if !self.knows(name) {
-            return Ok(false);
+            return None;
         }
-        let params = json!({"target": target, "include": include});
-        self.request(name, params, Asked::Details(id.clone()))?;
-        Ok(true)
+        let (socket, source) = (self.socket.clone(), self.source);
+        Some(async move {
+            let mut link = Link::connect(&socket, source).await?;
+            let params = json!({"target": target, "include": include});
+            link.ask(name, params).await
+        })
     }
 
     /// Where `target` can be reached, from a core of any age.

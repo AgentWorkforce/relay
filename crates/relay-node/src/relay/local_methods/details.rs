@@ -8,6 +8,11 @@ use crate::relay::daemon::Core;
 use crate::relay::session_facts;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long one part may take before it is not known, so a slow one does not
+/// hold back the others. Clients give up after 10 seconds.
+const PART_WITHIN: Duration = Duration::from_secs(6);
 
 pub(super) async fn details(core: &Arc<Core>, params: SessionDetailsParams) -> SessionDetails {
     let SessionDetailsParams { target, include } = params;
@@ -54,7 +59,12 @@ pub(super) async fn details(core: &Arc<Core>, params: SessionDetailsParams) -> S
         let (history, target) = history(SessionDetail::Usage)?;
         blocking(move || history.usage(&target)).await?
     };
-    let (uncommitted, records, edits, usage) = tokio::join!(uncommitted, records, edits, usage);
+    let (uncommitted, records, edits, usage) = tokio::join!(
+        within(uncommitted),
+        within(records),
+        within(edits),
+        within(usage)
+    );
     let records = records.unwrap_or_default();
     SessionDetails {
         edits,
@@ -63,6 +73,10 @@ pub(super) async fn details(core: &Arc<Core>, params: SessionDetailsParams) -> S
         usage,
         permissions: records.permissions,
     }
+}
+
+async fn within<T>(part: impl std::future::Future<Output = Option<T>>) -> Option<T> {
+    tokio::time::timeout(PART_WITHIN, part).await.ok()?
 }
 
 /// `read` off the async threads; `None` when it panicked.

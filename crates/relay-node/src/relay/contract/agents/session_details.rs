@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 pub struct SessionGit {
     /// The checkout's top folder.
     pub root: String,
-    /// Absent when no branch is checked out.
+    /// Absent when no branch is checked out, or it is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     /// The commit, only when no branch is checked out.
