@@ -87,8 +87,10 @@ struct IndexState {
     /// This core's default home: a saved binding to it is no binding to
     /// another home (the core now runs with that home as its default).
     default_home: Option<PathBuf>,
-    /// A binding is not yet on disk: the last write failed.
-    dirty: bool,
+    /// Only changes to bindings kept on disk advance the revision.
+    revision: u64,
+    /// The revision included in the last successful write.
+    saved_revision: u64,
 }
 
 /// Whether `left` and `right` configure the same home: the same `codex`,
@@ -189,7 +191,7 @@ impl CodexHomeIndex {
             let mut state = self.lock();
             match state.homes.get(&key) {
                 Some(HomeKey::Home(known)) if !same_home(known, path) => return false,
-                Some(HomeKey::Home(_)) => state.dirty,
+                Some(HomeKey::Home(_)) => state.pending(),
                 _ => state.insert(key.clone(), home.clone()),
             }
         };
@@ -208,6 +210,10 @@ impl CodexHomeIndex {
     /// most. A failed save keeps the bindings in memory and is tried again
     /// on the next binding; an unreadable file is never replaced.
     fn save(&self) {
+        self.save_with(crate::relay::config_dirs::write_private);
+    }
+
+    fn save_with(&self, write: impl FnOnce(&Path, &serde_json::Value) -> std::io::Result<()>) {
         let Some(file) = self.lock().file.clone() else {
             return;
         };
@@ -217,7 +223,7 @@ impl CodexHomeIndex {
                 SAVE_LOCK_WAIT,
             )?;
             let saved = read_saved(&file)?;
-            let threads = {
+            let (threads, revision) = {
                 let mut state = self.lock();
                 state.merge(saved.clone());
                 // Saved bindings this core leaves out (to its own default
@@ -229,14 +235,14 @@ impl CodexHomeIndex {
                         threads.insert(thread.clone(), path.clone());
                     }
                 }
-                threads
+                (threads, state.revision)
             };
-            crate::relay::config_dirs::write_private(
-                &file,
-                &serde_json::json!({ "threads": threads }),
-            )
+            write(&file, &serde_json::json!({ "threads": threads }))?;
+            // Still under the file lock. Bindings added after the snapshot
+            // remain pending even if their own save timed out.
+            self.lock().saved_revision = revision;
+            Ok(())
         })();
-        self.lock().dirty = written.is_err();
         if let Err(error) = written {
             crate::relay::diagnostics::write(format_args!(
                 "codex homes: could not save which home each thread is in: {}",
@@ -271,6 +277,10 @@ fn read_saved(file: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
 }
 
 impl IndexState {
+    fn pending(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
     /// Inserts a binding, writing the file when a binding to another home
     /// changed (or an earlier write failed): true when it must be saved
     /// ([`CodexHomeIndex::save`], outside this lock).
@@ -283,13 +293,15 @@ impl IndexState {
         if index.len() >= DEFAULT_ENTRIES && !index.contains_key(&key) {
             index.retain(|_, home| *home != HomeKey::Default);
             if home == HomeKey::Default && index.len() >= DEFAULT_ENTRIES {
-                return self.dirty;
+                return self.pending();
             }
         }
         let other = matches!(home, HomeKey::Home(_));
         let before = index.insert(key, home.clone());
-        ((other || matches!(before, Some(HomeKey::Home(_)))) && before.as_ref() != Some(&home))
-            || self.dirty
+        if (other || matches!(before, Some(HomeKey::Home(_)))) && before.as_ref() != Some(&home) {
+            self.revision += 1;
+        }
+        self.pending()
     }
 
     /// Saved bindings, except any to the default home. A thread's first
@@ -312,5 +324,46 @@ impl IndexState {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    #[test]
+    fn finishing_an_older_save_keeps_a_later_binding_pending() {
+        const FIRST: &str = "019a0000-0000-7000-8000-000000000001";
+        const SECOND: &str = "019a0000-0000-7000-8000-000000000002";
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join(INDEX_FILE);
+        let default = temp.path().join(".codex");
+        let other = temp.path().join(".codex-2");
+        let index = CodexHomeIndex::default();
+        index.attach(file.clone(), &default);
+        assert!(index
+            .lock()
+            .insert(FIRST.into(), HomeKey::Home(other.clone())));
+
+        // The first save holds the file lock and has already copied its
+        // snapshot. The second save must time out before that write finishes.
+        index.save_with(|path, snapshot| {
+            assert!(index.bind_found(SECOND, &other));
+            crate::relay::config_dirs::write_private(path, snapshot)
+        });
+        let reopened = || {
+            let copy = CodexHomeIndex::default();
+            copy.attach(file.clone(), &default);
+            copy
+        };
+        let before = reopened();
+        assert!(before.get(FIRST).is_some());
+        assert_eq!(before.get(SECOND), None);
+
+        // Rediscovering the same binding must retry the omitted write.
+        assert!(index.bind_found(SECOND, &other));
+        let after = reopened();
+        assert_eq!(after.get(SECOND), before.get(FIRST));
+        assert_eq!(after.get(FIRST), before.get(FIRST));
     }
 }
