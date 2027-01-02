@@ -1,8 +1,8 @@
 //! Core credential lease RPC methods and background expiry/renewal sweep.
 
 use super::{
-    is_code, log, refused, Binding, Caller, Held, LeaseInfo, LeaseRequest, Minted, Target,
-    SWEEP_EVERY,
+    address_machine, is_approval_ref, is_code, log, refused, unwrap_data, Binding, Caller, Held,
+    LeaseInfo, LeaseRequest, Minted, Target, LISTED_LEASE_MAX_SECS, SWEEP_EVERY,
 };
 use crate::relay::cloud_session::{segment, CloudError};
 use crate::relay::daemon::Core;
@@ -14,8 +14,11 @@ use std::sync::Arc;
 
 impl Core {
     /// This computer's node name, as a lease's `machine`.
-    fn lease_machine(&self) -> String {
-        crate::relay::spawn::node_name(&self.machine_prefix)
+    /// The machine `registration`'s agent is on, as the broker derives it
+    /// from the agent's proven address: the address's host, lowercased,
+    /// without a per-registration numeric suffix (`desk-2564…` → `desk`).
+    fn lease_machine(&self, registration: &Registration) -> String {
+        address_machine(&registration.machine_address(&self.machine_prefix))
     }
 
     /// The sign-in a lease would be issued under now, if any.
@@ -103,7 +106,7 @@ impl Core {
             token,
         };
         let mut body = caller.fields();
-        body.insert("machine".into(), json!(self.lease_machine()));
+        body.insert("machine_id".into(), json!(self.lease_machine(registration)));
         body.insert("target".into(), json!(request.target.to_string()));
         body.insert("ttl_seconds".into(), json!(request.ttl_seconds));
         if let Some(approval) = &request.approval_ref {
@@ -365,20 +368,35 @@ fn format_non_issued_mint(minted: Minted, target: &str, agent_id: &str) -> Value
             log(format_args!(
                 "{target} for {agent_id} needs owner approval {approval_ref}"
             ));
+            // An approval request id (`apq_…`) is not an approval: it is
+            // redeemable only once approved, by the approval's own id
+            // (`apv_…`), unless the broker resolves request ids itself.
             json!({"ok": false, "status": "approval_required",
-                "approval_ref": approval_ref, "approve_url": approve_url,
-                "expires_at": expires_at})
+                "approval_request_id": approval_ref,
+                "approval_ref": is_approval_ref(&approval_ref).then_some(&approval_ref),
+                "approve_url": approve_url, "expires_at": expires_at})
         }
+        // Named as for `approval_required`: a request id is never offered
+        // as the ref to retry with.
         Minted::Pending { approval_ref } => {
-            json!({"ok": false, "status": "pending", "approval_ref": approval_ref})
+            json!({"ok": false, "status": "pending",
+                "approval_request_id": approval_ref,
+                "approval_ref": is_approval_ref(&approval_ref).then_some(&approval_ref)})
         }
         Minted::Denied { reason } => {
             log(format_args!("{target} for {agent_id} refused: {reason}"));
             refused("denied", &reason)
         }
-        Minted::Unavailable { reason } => {
-            log(format_args!("{target} for {agent_id} not asked: {reason}"));
-            refused("unavailable", &reason)
+        Minted::Unavailable {
+            reason,
+            approval_consumed,
+        } => {
+            log(format_args!("{target} for {agent_id} not issued: {reason}"));
+            let mut answer = refused("unavailable", &reason);
+            if approval_consumed {
+                answer["approval_consumed"] = json!(true);
+            }
+            answer
         }
         Minted::Issued { .. } => refused("unavailable", "invalid_broker_answer"),
     }
@@ -386,7 +404,7 @@ fn format_non_issued_mint(minted: Minted, target: &str, agent_id: &str) -> Value
 
 fn parse_broker_lease_list(body: &Value) -> Value {
     let now_ms = crate::relay::state::now_ms();
-    body["leases"]
+    unwrap_data(body)["leases"]
         .as_array()
         .map(|leases| {
             leases
@@ -394,7 +412,8 @@ fn parse_broker_lease_list(body: &Value) -> Value {
                 .filter_map(|lease| {
                     let target = Target::parse(lease["target"].as_str()?).ok()?;
                     // Metadata only: a credential is never listed.
-                    LeaseInfo::from_broker(lease, &target, now_ms).map(|lease| lease.to_value())
+                    LeaseInfo::from_broker(lease, &target, LISTED_LEASE_MAX_SECS, now_ms)
+                        .map(|lease| lease.to_value())
                 })
                 .collect::<Vec<_>>()
         })
@@ -407,27 +426,54 @@ fn revoke_response(
     dropped: bool,
     answer: Result<crate::relay::cloud_http::Answer, CloudError>,
 ) -> Value {
+    let unavailable = |reason: &str| json!({"ok": false, "dropped": dropped, "status": "unavailable", "reason": reason});
+    let denied = |reason: &str| json!({"ok": false, "dropped": dropped, "status": "denied", "reason": reason});
     match answer {
-        Ok(answer) if (200..300).contains(&answer.status) && answer.body["ok"] == true => {
-            log(format_args!("revoked {lease_id}"));
-            let revoked_at = answer.body["revoked_at"]
-                .as_str()
-                .filter(|at| crate::parse_iso_ms(at).is_some());
-            json!({"ok": true, "dropped": dropped, "revoked_at": revoked_at})
+        Ok(answer) if (200..300).contains(&answer.status) => {
+            revoke_success(lease_id, dropped, unwrap_data(&answer.body))
         }
-        Ok(answer) if answer.status < 500 && answer.status != 401 => {
-            let reason = answer.body["reason"]
-                .as_str()
-                .or(answer.body["code"].as_str())
-                .filter(|reason| is_code(reason))
-                .unwrap_or("refused");
-            json!({"ok": false, "dropped": dropped, "status": "denied", "reason": reason})
+        // Already revoked: it is revoked.
+        Ok(answer) if answer.status == 409 => {
+            json!({"ok": true, "dropped": dropped, "already_revoked": true})
         }
-        Ok(answer) if answer.status == 401 => {
-            json!({"ok": false, "dropped": dropped, "status": "unavailable", "reason": "unauthorized"})
-        }
-        _ => {
-            json!({"ok": false, "dropped": dropped, "status": "unavailable", "reason": "broker_unavailable"})
-        }
+        Ok(answer) if answer.status == 401 => unavailable("unauthorized"),
+        Ok(answer) if answer.status < 500 => denied(&revoke_reason(&answer.body)),
+        _ => unavailable("broker_unavailable"),
     }
+}
+
+/// A 2xx revoke answer: `{"v":1,"lease":{…},"upstream_revoked":…}`, or
+/// Control's `{"data":{"lease":{…}}}`. One that refuses outright, or is not
+/// a revoke answer at all, is no confirmation.
+fn revoke_success(lease_id: &str, dropped: bool, body: &Value) -> Value {
+    if body["ok"] == false {
+        let reason = revoke_reason(body);
+        return json!({"ok": false, "dropped": dropped, "status": "denied", "reason": reason});
+    }
+    if !body["lease"].is_object() && body["ok"] != true {
+        return json!({"ok": false, "dropped": dropped, "status": "unavailable", "reason": "invalid_broker_answer"});
+    }
+    log(format_args!("revoked {lease_id}"));
+    let revoked_at = body["lease"]["revoked_at"]
+        .as_str()
+        .or(body["revoked_at"].as_str())
+        .filter(|at| crate::parse_iso_ms(at).is_some());
+    let mut done = json!({"ok": true, "dropped": dropped, "revoked_at": revoked_at});
+    if let Some(upstream) = body["upstream_revoked"].as_bool() {
+        done["upstream_revoked"] = json!(upstream);
+    }
+    done
+}
+
+/// A refusal's reason code, from a bare or `{"data":…}`-wrapped body.
+fn revoke_reason(body: &Value) -> String {
+    let inner = unwrap_data(body);
+    inner["reason"]
+        .as_str()
+        .or(inner["code"].as_str())
+        .or(inner["error"]["code"].as_str())
+        .or(body["error"]["code"].as_str())
+        .filter(|reason| is_code(reason))
+        .unwrap_or("refused")
+        .to_string()
 }

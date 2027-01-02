@@ -36,9 +36,10 @@
 mod core;
 mod types;
 
+use types::LISTED_LEASE_MAX_SECS;
 pub use types::{
-    env_names, Credential, LeaseInfo, LeaseRequest, Minted, Target, DEFAULT_TTL_SECS, MAX_TTL_SECS,
-    MIN_TTL_SECS, PROVIDERS,
+    env_names, Credential, LeaseInfo, LeaseRequest, Minted, Target, CONTRACT_VERSION,
+    DEFAULT_TTL_SECS, MAX_TTL_SECS, MIN_TTL_SECS, PROVIDERS,
 };
 
 use crate::relay::cloud_session::CloudAccount;
@@ -87,9 +88,10 @@ pub(crate) struct Caller<'a> {
 }
 
 impl Caller<'_> {
-    /// The caller's fields of a broker request body.
+    /// A broker request body: the contract version and the caller's fields.
     fn fields(&self) -> Map<String, Value> {
         let mut fields = Map::new();
+        fields.insert("v".into(), json!(CONTRACT_VERSION));
         fields.insert("agent_id".into(), json!(self.agent_id));
         fields.insert("agent_token".into(), json!(self.token.expose()));
         fields
@@ -336,6 +338,37 @@ fn issued_value(held: &Held, cached: bool) -> Value {
         "lease": held.lease.to_value(),
         "credential": held.credential.to_value(),
     })
+}
+
+/// Whether `id` is an owner approval's own id (`apv_…`), redeemable as it is.
+fn is_approval_ref(id: &str) -> bool {
+    crate::relay::delegation::is_approval_id(id)
+}
+
+/// The machine an address host names, as the brokers read it (Cloud's
+/// `addressMachine`): lowercased, a trailing `-<15–20 digits>` (a
+/// registration's snowflake id) dropped.
+pub fn address_machine(host: &str) -> String {
+    let host = host.to_lowercase();
+    if let Some((stem, suffix)) = host.rsplit_once('-') {
+        if (15..=20).contains(&suffix.len())
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && !stem.is_empty()
+        {
+            return stem.to_string();
+        }
+    }
+    host
+}
+
+/// A broker answer's own object: Control's `{"data":{…}}` unwrapped, Cloud's
+/// bare body as it is.
+fn unwrap_data(body: &Value) -> &Value {
+    if body["data"].is_object() {
+        &body["data"]
+    } else {
+        body
+    }
 }
 
 fn refused(status: &str, reason: &str) -> Value {

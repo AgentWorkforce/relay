@@ -1,6 +1,6 @@
 //! Target grammar, request parsing, broker response types, and credential storage.
 
-use super::{is_code, is_plain_id};
+use super::{is_code, is_plain_id, unwrap_data};
 use crate::relay::outbound::OutboundError;
 use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
@@ -10,9 +10,16 @@ pub const PROVIDERS: [&str; 4] = ["gcp", "cloudflare", "azure", "posthog"];
 
 /// The shortest lease that may be asked for, in seconds.
 pub const MIN_TTL_SECS: u64 = 60;
-/// The longest lease that may be asked for, in seconds (12 hours). The
-/// broker clamps further, to its rule's `max_ttl_seconds`.
-pub const MAX_TTL_SECS: u64 = 12 * 60 * 60;
+/// The longest lease that may be asked for, in seconds (the v1 cap: one
+/// hour). The broker clamps further, to its rule's `max_ttl_seconds`.
+pub const MAX_TTL_SECS: u64 = 60 * 60;
+
+/// The longest a listed lease may run, in seconds: a broker may hold leases
+/// longer than this node asks for (Control's cap is 12 hours).
+pub(super) const LISTED_LEASE_MAX_SECS: u64 = 12 * 60 * 60;
+
+/// The wire contract version every broker request carries as `v`.
+pub const CONTRACT_VERSION: u64 = 1;
 /// The lease asked for when the session names no TTL, in seconds.
 pub const DEFAULT_TTL_SECS: u64 = 15 * 60;
 
@@ -155,7 +162,7 @@ fn parse_ttl(value: Option<&Value>) -> Result<u64, OutboundError> {
         Some(value) => value
             .as_u64()
             .filter(|ttl| (MIN_TTL_SECS..=MAX_TTL_SECS).contains(ttl))
-            .ok_or_else(|| invalid_lease("ttl_seconds is a whole number from 60 to 43200.")),
+            .ok_or_else(|| invalid_lease("ttl_seconds is a whole number from 60 to 3600.")),
     }
 }
 
@@ -201,7 +208,7 @@ impl LeaseInfo {
             "provider": self.target.provider,
             "env": self.target.env,
             "scope": self.target.scope,
-            "machine": self.machine,
+            "machine_id": self.machine,
             "issued_at": self.issued_at,
             "expires_at": self.expires_at,
             "refreshable": self.refreshable,
@@ -209,8 +216,14 @@ impl LeaseInfo {
         })
     }
 
-    /// Reads the broker's lease object, which must be for `target`.
-    pub(super) fn from_broker(value: &Value, target: &Target, now_ms: i64) -> Option<LeaseInfo> {
+    /// Reads the broker's lease object, which must be for `target` and
+    /// expire within `longest_secs` (plus skew) of `now_ms`.
+    pub(super) fn from_broker(
+        value: &Value,
+        target: &Target,
+        longest_secs: u64,
+        now_ms: i64,
+    ) -> Option<LeaseInfo> {
         let text = |key: &str| value[key].as_str().map(str::to_string);
         let lease_id = text("lease_id").filter(|id| is_plain_id(id))?;
         // The broker answers for the target asked for, never another.
@@ -219,18 +232,27 @@ impl LeaseInfo {
         }
         let expires_at = text("expires_at")?;
         let expires_at_ms = crate::parse_iso_ms(&expires_at)?;
-        let longest = now_ms + (MAX_TTL_SECS as i64) * 1000 + SKEW_MS;
+        let longest = now_ms + (longest_secs as i64) * 1000 + SKEW_MS;
         if expires_at_ms <= now_ms || expires_at_ms > longest {
             return None;
         }
         Some(LeaseInfo {
             lease_id,
             target: target.clone(),
-            machine: text("machine").filter(|machine| is_plain_id(machine)),
+            machine: text("machine_id")
+                .or_else(|| text("machine"))
+                .filter(|machine| is_plain_id(machine)),
             issued_at: text("issued_at").filter(|at| crate::parse_iso_ms(at).is_some()),
             expires_at,
             expires_at_ms,
-            refreshable: value["refreshable"].as_bool() == Some(true),
+            // Issued without an owner approval (under a pre-approved rule or
+            // grant), a lease can be minted again without asking; a broker
+            // may also say so outright.
+            // Only an explicit `"approval_id": null` says so: a missing field
+            // proves nothing.
+            refreshable: value["refreshable"]
+                .as_bool()
+                .unwrap_or(value.get("approval_id") == Some(&Value::Null)),
             approval_id: text("approval_id").filter(|id| is_plain_id(id)),
         })
     }
@@ -250,13 +272,11 @@ impl std::fmt::Debug for Credential {
 }
 
 impl Credential {
-    /// Reads the broker's `credential` object (`{"kind":"env","env":{…}}`)
-    /// for `provider`: 1–16 variables whose names start with one of the
-    /// provider's prefixes and whose values have no control characters.
+    /// Reads the broker's `credential` object for `provider`: its `env`
+    /// map, whatever its `kind` (`access_token`, `api_token`, `env`, …): 1–16
+    /// variables from the provider's list ([`env_names`]) whose values have
+    /// no control characters. A bare `token` is never used.
     pub(super) fn from_broker(value: &Value, provider: &str) -> Option<Credential> {
-        if value["kind"].as_str() != Some("env") {
-            return None;
-        }
         let vars = value["env"].as_object()?;
         if vars.is_empty() || vars.len() > MAX_ENV_VARS {
             return None;
@@ -312,8 +332,13 @@ pub enum Minted {
     Pending { approval_ref: String },
     /// The broker refused, with its reason code.
     Denied { reason: String },
-    /// The broker could not be asked or answered with something unusable.
-    Unavailable { reason: String },
+    /// The broker could not be asked, or answered with something unusable.
+    /// `approval_consumed`: the owner approval was spent before the provider
+    /// failed, so a retry needs a new approval.
+    Unavailable {
+        reason: String,
+        approval_consumed: bool,
+    },
 }
 
 fn answer_reason(body: &Value) -> Option<String> {
@@ -325,9 +350,12 @@ fn answer_reason(body: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The approval request to name on the retry: Cloud's
+/// `approval_request_id`, Control's `request_id`.
 fn answer_approval_ref(body: &Value) -> Option<String> {
-    body["approval_ref"]
-        .as_str()
+    ["approval_request_id", "request_id", "approval_ref"]
+        .iter()
+        .find_map(|key| body[*key].as_str())
         .filter(|id| is_plain_id(id))
         .map(str::to_string)
 }
@@ -336,14 +364,12 @@ impl Minted {
     pub(super) fn unavailable(reason: &str) -> Minted {
         Minted::Unavailable {
             reason: reason.into(),
+            approval_consumed: false,
         }
     }
 
     fn from_issued(body: &Value, target: &Target, now_ms: i64) -> Minted {
-        if body["ok"].as_bool() != Some(true) {
-            return Minted::unavailable("invalid_broker_answer");
-        }
-        let lease = LeaseInfo::from_broker(&body["lease"], target, now_ms);
+        let lease = LeaseInfo::from_broker(&body["lease"], target, MAX_TTL_SECS, now_ms);
         let credential = Credential::from_broker(&body["credential"], &target.provider);
         match (lease, credential) {
             (Some(lease), Some(credential)) => Minted::Issued { lease, credential },
@@ -365,31 +391,48 @@ impl Minted {
         }
     }
 
-    /// Reads the broker's answer (`status`, `body`) to a mint for `target`.
+    /// Reads the broker's answer (`status`, `body`) to a mint for `target`:
+    /// Cloud's bare v1 body (`{"v":1,"status":…}`, 201 issued, 202 approval,
+    /// 403 denied, 5xx unavailable) or Control's `{"data":{…}}` envelope with
+    /// `{"error":{"code"}}` refusals.
     pub fn from_answer(status: u16, body: &Value, target: &Target, now_ms: i64) -> Minted {
+        let body = unwrap_data(body);
         if status == 401 {
             return Minted::unavailable("unauthorized");
         }
+        let success = (200..300).contains(&status);
+        match (body["status"].as_str(), success) {
+            (Some("issued"), true) => Minted::from_issued(body, target, now_ms),
+            (Some("approval_required"), true) => Minted::from_approval_required(body),
+            (Some("pending"), true) => match answer_approval_ref(body) {
+                Some(approval_ref) => Minted::Pending { approval_ref },
+                None => Minted::unavailable("invalid_broker_answer"),
+            },
+            (Some("denied"), _) => Minted::Denied {
+                reason: answer_reason(body).unwrap_or_else(|| "refused".into()),
+            },
+            (Some("unavailable"), _) => Minted::Unavailable {
+                reason: answer_reason(body).unwrap_or_else(|| "unavailable".into()),
+                approval_consumed: body["approval_consumed"] == true,
+            },
+            _ => Minted::from_status(status, body),
+        }
+    }
+
+    /// An answer without a usable `status`: a 4xx is a refusal, any other
+    /// failure means the broker is unavailable.
+    fn from_status(status: u16, body: &Value) -> Minted {
         if (400..500).contains(&status) {
             return Minted::Denied {
                 reason: answer_reason(body).unwrap_or_else(|| "refused".into()),
             };
         }
         if !(200..300).contains(&status) {
-            return Minted::unavailable("broker_unavailable");
+            return Minted::unavailable(
+                &answer_reason(body).unwrap_or_else(|| "broker_unavailable".into()),
+            );
         }
-        match body["status"].as_str() {
-            Some("issued") => Minted::from_issued(body, target, now_ms),
-            Some("approval_required") => Minted::from_approval_required(body),
-            Some("pending") => match answer_approval_ref(body) {
-                Some(approval_ref) => Minted::Pending { approval_ref },
-                None => Minted::unavailable("invalid_broker_answer"),
-            },
-            Some("denied") => Minted::Denied {
-                reason: answer_reason(body).unwrap_or_else(|| "refused".into()),
-            },
-            _ => Minted::unavailable("invalid_broker_answer"),
-        }
+        Minted::unavailable("invalid_broker_answer")
     }
 }
 
