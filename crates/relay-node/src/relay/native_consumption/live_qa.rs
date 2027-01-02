@@ -97,6 +97,7 @@ fn native_qa_acceptance_checkpoint_allows_pending_settlement_retry() {
         message_id: "qa-message".into(),
         acceptance: None,
         confirmed: false,
+        rejected: false,
         ready_to_submit: false,
     };
     assert!(

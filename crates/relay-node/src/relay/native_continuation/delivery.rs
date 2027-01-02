@@ -171,6 +171,7 @@ fn submit_settled_native(
         session_id: canonical.target.id.clone(),
         message_id: delivery.message_id.clone(),
         confirmed: false,
+        rejected: false,
         ready_to_submit: false,
         acceptance: None,
     };

@@ -2,6 +2,7 @@
 use crate::relay::daemon::Core;
 use crate::relay::sdk_gaps;
 use crate::relay::store::{PendingNativeSettlement, Registration};
+use relaycast::RelayError;
 
 impl Core {
     pub(crate) fn native_settlement_reservation(
@@ -58,11 +59,11 @@ impl Core {
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .filter(|attempt| !attempt.confirmed)
+                .filter(|attempt| !attempt.confirmed && !attempt.rejected)
                 .cloned()
                 .collect::<Vec<_>>()
         });
-        for attempt in pending.into_iter().filter(|attempt| !attempt.confirmed) {
+        for attempt in pending {
             if self.stopping() {
                 return;
             }
@@ -136,20 +137,38 @@ impl Core {
         let result =
             sdk_gaps::settle_native_delivery(&http, &attempt.delivery_id, acceptance).await;
         self.observe_relaycast_write_result(scope, &result);
-        if result.is_ok_and(|record| confirms_attempt(&record, attempt)) {
-            self.mark_native_settlement_confirmed(attempt);
+        match result {
+            Ok(record) if confirms_attempt(&record, attempt) => {
+                self.update_native_settlement(attempt, |current| current.confirmed = true);
+            }
+            Err(error) if rejects_settlement(&error) => {
+                self.update_native_settlement(attempt, |current| current.rejected = true);
+            }
+            _ => {}
         }
     }
 
-    fn mark_native_settlement_confirmed(&self, attempt: &PendingNativeSettlement) {
+    fn update_native_settlement(
+        &self,
+        attempt: &PendingNativeSettlement,
+        change: impl FnOnce(&mut PendingNativeSettlement),
+    ) {
         let _ = self.store.remember(|store| {
             if let Some(pending) = store.pending_native_settlements.as_mut() {
                 if let Some(current) = pending.iter_mut().find(|current| *current == attempt) {
-                    current.confirmed = true;
+                    change(current);
                 }
             }
         });
     }
+}
+
+/// Answers that the same evidence can never change: the delivery already
+/// failed, expired or was acknowledged, or holds different evidence. Every
+/// other failure, an unknown 409 included, stays pending and is retried.
+fn rejects_settlement(error: &RelayError) -> bool {
+    matches!(error, RelayError::Api { status: 409, code, .. }
+        if code == "delivery_terminal" || code == "evidence_conflict")
 }
 
 fn confirms_attempt(record: &serde_json::Value, attempt: &PendingNativeSettlement) -> bool {
@@ -179,6 +198,7 @@ mod tests {
             recipient_id: "agent-1".into(),
             base_url: "https://relay.example".into(),
             confirmed: false,
+            rejected: false,
             ready_to_submit: false,
             session_id: "thread-1".into(),
             message_id: "message-1".into(),
@@ -264,6 +284,34 @@ mod tests {
         let (reopened, error) = file.load();
         assert!(error.is_none());
         assert_eq!(reopened.pending_native_settlements, Some(vec![reservation]));
+    }
+
+    #[test]
+    fn native_settlement_only_final_answers_reject_the_evidence() {
+        let api = |status: u16, code: &str| RelayError::api(code, "", status);
+        assert!(rejects_settlement(&api(409, "delivery_terminal")));
+        assert!(rejects_settlement(&api(409, "evidence_conflict")));
+        for (status, code) in [
+            (409, "workspace_busy"),
+            (404, "delivery_not_found"),
+            (401, "unauthorized"),
+            (429, "rate_limited"),
+            (501, "capability_unavailable"),
+            (503, "delivery_terminal"),
+        ] {
+            assert!(!rejects_settlement(&api(status, code)), "{status} {code}");
+        }
+    }
+
+    #[test]
+    fn native_settlement_reads_records_saved_before_rejection_existed() {
+        let mut saved = serde_json::to_value(attempt()).unwrap();
+        assert!(saved.get("rejected").is_none());
+        let read: PendingNativeSettlement = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(read, attempt());
+        saved["rejected"] = json!(true);
+        let read: PendingNativeSettlement = serde_json::from_value(saved).unwrap();
+        assert!(read.rejected && !read.confirmed);
     }
 
     #[test]

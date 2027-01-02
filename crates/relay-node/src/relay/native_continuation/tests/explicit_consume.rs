@@ -178,6 +178,7 @@ async fn held_consumption_with_later_refusal(intervening: Option<InterveningRetr
                             message_id,
                             acceptance: Some(evidence),
                             confirmed: false,
+                            rejected: false,
                             ready_to_submit: false,
                         }
                     ));

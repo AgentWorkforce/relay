@@ -15,6 +15,7 @@ async fn existing_native_settlement_keeps_ownership_after_sender_denial() {
         message_id: delivery.message_id.clone(),
         acceptance: None,
         confirmed: false,
+        rejected: false,
         ready_to_submit: false,
     };
     assert!(core

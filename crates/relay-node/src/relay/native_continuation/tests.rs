@@ -957,6 +957,83 @@ async fn native_settlement_core_retries_busy_input_without_legacy_ack_or_failure
 
 #[cfg(unix)]
 #[tokio::test]
+async fn native_settlement_stops_after_the_delivery_expired() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) = fixture().await;
+    core.store
+        .update(|store| store.mobile_native_continuation = Some(true))
+        .unwrap();
+    server.set_native_settlement(true);
+    let (id, message_id) = server.send_dm("owner", "native", "original");
+    delivery.id = id.clone();
+    delivery.message_id = message_id;
+    native.receipts.store(true, Ordering::SeqCst);
+    let path = format!("/v1/deliveries/{id}/settle");
+    let settles = || server.calls("POST", &path).len();
+
+    // An outage, and a 409 this client does not know, are both retried.
+    for (status, code) in [(500, "internal_error"), (409, "something_new")] {
+        server.set_api_error(&format!("POST {path}"), Some((status, code)));
+        let before = settles();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while settles() < before + 2 {
+                core.handle_native_fixture(&delivery, &registration).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let pending = core
+            .native_settlement_reservation(&registration, &id)
+            .unwrap();
+        assert!(!pending.confirmed && !pending.rejected);
+    }
+
+    server.set_delivery_state(&id, "dead_lettered");
+    server.set_api_error(&format!("POST {path}"), None);
+    let before = settles();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while settles() == before {
+            core.handle_native_fixture(&delivery, &registration).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..5 {
+        core.handle_native_fixture(&delivery, &registration).await;
+    }
+    assert_eq!(settles(), before + 1, "a final answer was retried");
+
+    let rejected = core
+        .native_settlement_reservation(&registration, &id)
+        .unwrap();
+    assert!(rejected.rejected && !rejected.confirmed);
+    assert!(core.store.read(|store| store.was_handled(&id)));
+    assert_eq!(native.calls.lock().unwrap().len(), 1);
+    for action in ["ack", "fail"] {
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
+            .is_empty());
+    }
+
+    // A restart reads the answer back instead of asking again.
+    let mut file = crate::relay::store::StoreFile::new(
+        core.config
+            .app_data_dir
+            .join(crate::relay::app_store::STORE_FILE),
+        &core.machine_prefix,
+    );
+    core.store.flush().unwrap();
+    let (reopened, error) = file.load();
+    assert!(error.is_none());
+    assert_eq!(
+        reopened.pending_native_settlements.as_deref(),
+        Some(std::slice::from_ref(&rejected))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn native_settlement_core_recovers_initial_reservation_save_failure() {
     native_settlement_core_save_fault(false).await;
 }

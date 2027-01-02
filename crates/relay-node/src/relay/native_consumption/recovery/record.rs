@@ -36,6 +36,7 @@ impl RecoveredInput {
             session_id: registration.target.id.clone(),
             message_id: delivery.message_id.clone(),
             confirmed: false,
+            rejected: false,
             ready_to_submit: false,
             acceptance: Some(NativeDeliveryAcceptance {
                 message_id: delivery.message_id.clone(),
