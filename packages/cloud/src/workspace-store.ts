@@ -103,7 +103,7 @@ export function writeRelaycastCredential(
   env: NodeJS.ProcessEnv = process.env
 ): void {
   const file = relaycastCredentialStorePath(env);
-  withRelaycastCredentialLock(file, () => {
+  withCredentialStoreLock(file, () => {
     let store: { credentials: Record<string, RelaycastCredential> } = { credentials: {} };
     try {
       store = JSON.parse(fs.readFileSync(file, 'utf8')) as typeof store;
@@ -112,7 +112,7 @@ export function writeRelaycastCredential(
     }
     store.credentials ??= {};
     store.credentials[ref] = credential;
-    writeRelaycastCredentialAtomically(file, store);
+    writeCredentialStoreAtomically(file, store);
   });
 }
 
@@ -164,7 +164,7 @@ function assertCredentialAncestors(directory: string): void {
   }
 }
 
-function withRelaycastCredentialLock<T>(file: string, fn: () => T): T {
+function withCredentialStoreLock<T>(file: string, fn: () => T): T {
   const directory = path.dirname(file);
   const lock = `${file}.lock`;
   const ownerToken = randomUUID();
@@ -322,15 +322,15 @@ function inspectRelaycastCredentialLock(lock: string): {
   return { entries, ownerIsAlive: sawLiveOwner };
 }
 
-function writeRelaycastCredentialAtomically(
+function writeCredentialStoreAtomically(
   file: string,
-  store: { credentials: Record<string, RelaycastCredential> }
+  store: WorkspaceStore | { credentials: Record<string, RelaycastCredential> }
 ): void {
   const temporary = `${file}.tmp.${process.pid}.${randomUUID()}`;
   let descriptor: number | undefined;
   try {
     descriptor = fs.openSync(temporary, 'wx', 0o600);
-    fs.writeSync(descriptor, `${JSON.stringify(store, null, 2)}\n`);
+    fs.writeFileSync(descriptor, `${JSON.stringify(store, null, 2)}\n`);
     fs.fsyncSync(descriptor);
     fs.closeSync(descriptor);
     descriptor = undefined;
@@ -405,38 +405,62 @@ export function readWorkspaceStore(env: NodeJS.ProcessEnv = process.env): Worksp
 
 export function writeWorkspaceStore(store: WorkspaceStore, env: NodeJS.ProcessEnv = process.env): void {
   const file = workspaceStorePath(env);
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, `${JSON.stringify(store, null, 2)}\n`, { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
+  withCredentialStoreLock(file, () => writeCredentialStoreAtomically(file, store));
+}
+
+// Read inside the same lock as the write so that a concurrent join, switch or
+// create cannot be lost between the alias check and the atomic replacement.
+function updateWorkspaceStore(
+  env: NodeJS.ProcessEnv,
+  update: (store: WorkspaceStore) => void
+): WorkspaceStore {
+  const file = workspaceStorePath(env);
+  return withCredentialStoreLock(file, () => {
+    const store = readWorkspaceStore(env);
+    update(store);
+    writeCredentialStoreAtomically(file, store);
+    return store;
+  });
 }
 
 export function setWorkspaceKey(
   name: string,
   key: string,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  options: { activate?: 'always' | 'if-none' | 'never'; overwrite?: boolean } = {}
 ): WorkspaceStore {
   const workspaceName = validateWorkspaceName(name);
-  const store = readWorkspaceStore(env);
-  store.workspaces[workspaceName] = { key };
-  store.active ??= workspaceName;
-  writeWorkspaceStore(store, env);
-  return store;
+  return updateWorkspaceStore(env, (store) => {
+    if (options.overwrite === false && Object.hasOwn(store.workspaces, workspaceName)) {
+      throw new Error(
+        `Workspace "${workspaceName}" already exists in the local store. Choose a new name or omit --no-switch to update it.`
+      );
+    }
+    store.workspaces[workspaceName] = { key };
+    if (options.activate === 'always') {
+      activateWorkspace(store, workspaceName);
+    } else if (options.activate !== 'never') {
+      // An active alias with no saved entry cannot supply a credential.
+      if (!store.active || !Object.hasOwn(store.workspaces, store.active)) store.active = workspaceName;
+    }
+  });
 }
 
 export function setActiveWorkspace(name: string, env: NodeJS.ProcessEnv = process.env): WorkspaceStore {
   const workspaceName = validateWorkspaceName(name);
-  const store = readWorkspaceStore(env);
-  if (!store.workspaces[workspaceName]) {
-    throw new Error(
-      `Unknown workspace "${workspaceName}". Add it with \`relay workspace set_key ${workspaceName} <key>\`.`
-    );
-  }
-  if (store.active && store.active !== workspaceName) {
-    store.previous = store.active;
-  }
-  store.active = workspaceName;
-  writeWorkspaceStore(store, env);
-  return store;
+  return updateWorkspaceStore(env, (store) => {
+    if (!store.workspaces[workspaceName]) {
+      throw new Error(
+        `Unknown workspace "${workspaceName}". Add it with \`relay workspace set_key ${workspaceName} <key>\`.`
+      );
+    }
+    activateWorkspace(store, workspaceName);
+  });
+}
+
+function activateWorkspace(store: WorkspaceStore, name: string): void {
+  if (store.active && store.active !== name) store.previous = store.active;
+  store.active = name;
 }
 
 export const switchWorkspace = setActiveWorkspace;

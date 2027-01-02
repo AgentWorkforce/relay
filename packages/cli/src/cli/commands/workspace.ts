@@ -28,6 +28,7 @@ import {
   describeClearedEnrollment,
   persistWorkspaceSession,
   pinProjectWorkspaceSession,
+  saveWorkspaceKey,
   validateWorkspaceSessionName,
   type PersistWorkspaceSessionResult,
 } from '../lib/workspace-session.js';
@@ -35,6 +36,8 @@ import {
 export interface WorkspaceCommandDependencies extends SdkCommandDeps {
   /** Whether the desktop app, whose core serves cast only, is on this machine. */
   desktopPresent?: () => Promise<boolean>;
+  /** Store a named workspace key without switching active workspace or project pin. */
+  saveWorkspaceKey?: typeof saveWorkspaceKey;
 }
 
 /**
@@ -163,9 +166,18 @@ export function registerWorkspaceCommands(
     .argument('<name>', 'Workspace name')
     .option('--base-url <url>', 'Override the API base URL')
     .option('--reveal-secrets', 'Include the raw workspace key in the output')
+    .option(
+      '--no-switch',
+      'Store the workspace key without switching the active workspace or pinning this project'
+    )
     .action(async (name: string, o: Record<string, unknown>) => {
       await runSdk(deps, async () => {
         const workspaceName = validateWorkspaceSessionName(name);
+        if (o.switch === false && Object.hasOwn(readWorkspaceStore().workspaces, workspaceName)) {
+          throw new Error(
+            `Workspace "${workspaceName}" already exists in the local store. Choose a new name or omit --no-switch to update it.`
+          );
+        }
         const localAddress = localEnvValue('RELAY_BASE_URL');
         if (localAddress && o.baseUrl === undefined) warnIgnoredLocalAddress('RELAY_BASE_URL');
         const launchAddress = readSetting(process.env.RELAY_BASE_URL);
@@ -189,16 +201,20 @@ export function registerWorkspaceCommands(
         if (baseUrl) assertOriginBindingsWritable(baseUrl);
         const relay = await deps.createWorkspace(workspaceName, requestedBaseUrl?.trim());
         let previousActive: string | undefined;
-        let persisted: ReturnType<typeof persistWorkspaceSession>;
+        let persisted: ReturnType<typeof persistWorkspaceSession> = {};
         try {
           if (relay.workspaceKey && baseUrl) {
             // The server that minted this key is the only one it may be sent to.
             guardCredentialOrigin(relay.workspaceKey, baseUrl, process.env, 'minted');
           }
-          previousActive = readWorkspaceStore().active;
-          persisted = relay.workspaceKey
-            ? persistWorkspaceSession({ name: workspaceName, workspaceKey: relay.workspaceKey })
-            : {};
+          if (relay.workspaceKey) {
+            if (o.switch === false) {
+              (overrides.saveWorkspaceKey ?? saveWorkspaceKey)(workspaceName, relay.workspaceKey);
+            } else {
+              previousActive = readWorkspaceStore().active;
+              persisted = persistWorkspaceSession({ name: workspaceName, workspaceKey: relay.workspaceKey });
+            }
+          }
         } catch (error) {
           if (!relay.workspaceKey) throw error;
           throw createdWorkspaceFailure(error, {
@@ -207,7 +223,7 @@ export function registerWorkspaceCommands(
             baseUrl: requestedBaseUrl,
           });
         }
-        if (relay.workspaceKey && previousActive && previousActive !== workspaceName) {
+        if (o.switch !== false && relay.workspaceKey && previousActive && previousActive !== workspaceName) {
           deps.error(`⚠  Active workspace changed: ${previousActive} → ${workspaceName}`);
           deps.error('   Restore with: agent-relay workspace restore');
         }

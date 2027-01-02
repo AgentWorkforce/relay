@@ -9,6 +9,7 @@ import {
   persistWorkspaceSession,
   pinProjectWorkspaceSession,
   resolveWorkspaceSessionKey,
+  saveWorkspaceKey,
 } from './workspace-session.js';
 import {
   readProjectWorkspaceKey,
@@ -19,6 +20,7 @@ import {
   readWorkspaceStore,
   setWorkspaceKey,
   switchWorkspace,
+  workspaceStorePath,
   writeWorkspaceStore,
 } from './workspace-store.js';
 
@@ -197,6 +199,46 @@ describe('workspace session persistence', () => {
       expect(resolveWorkspaceSessionKey({ projectDataDir, env })).toBe('rk_live_local');
     });
 
+    it.each(['project', 'home'])(
+      'keeps a workspace activated while the %s save waited for the lock',
+      (location) => {
+        const root = tempRoot();
+        const env = isolatedEnv(root);
+        const projectDataDir =
+          location === 'home'
+            ? env.AGENT_RELAY_HOME!
+            : path.join(root, 'project', '.agentworkforce', 'relay');
+        const file = workspaceStorePath(env);
+        const lock = `${file}.lock`;
+        fs.mkdirSync(lock, { recursive: true, mode: 0o700 });
+        const wait = vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+          fs.writeFileSync(
+            file,
+            JSON.stringify({ active: 'team', workspaces: { team: { key: 'rk_live_team' } } })
+          );
+          fs.rmdirSync(lock);
+          return 'ok';
+        });
+        try {
+          const result = persistWorkspaceSession({
+            workspaceKey: 'rk_live_local',
+            name: 'local',
+            activate: 'if-none',
+            projectDataDir,
+            env,
+          });
+          expect(wait).toHaveBeenCalledOnce();
+          expect(result.keptActiveWorkspace).toBe('team');
+          expect(readWorkspaceStore(env)).toEqual({
+            active: 'team',
+            workspaces: { team: { key: 'rk_live_team' }, local: { key: 'rk_live_local' } },
+          });
+        } finally {
+          wait.mockRestore();
+        }
+      }
+    );
+
     it('re-selects the workspace that is already active', () => {
       const root = tempRoot();
       const projectDataDir = path.join(root, 'project', '.agentworkforce', 'relay');
@@ -252,6 +294,88 @@ describe('workspace session persistence', () => {
 
     expect(readProjectWorkspaceKey(projectDataDir)).toBe('rk_live_shared');
     expect(readWorkspaceStore(env).active).toBe('default');
+  });
+
+  it('saveWorkspaceKey stores a named key without switching active workspace or writing a project pin', () => {
+    const root = tempRoot();
+    const projectDataDir = path.join(root, 'project', '.agentworkforce', 'relay');
+    const env = isolatedEnv(root);
+    setWorkspaceKey('default', 'rk_live_default', env);
+    persistWorkspaceSession({ workspaceKey: 'rk_live_pinned', projectDataDir, env });
+
+    saveWorkspaceKey('throwaway', 'rk_live_throwaway', { projectDataDir, env });
+
+    expect(readWorkspaceStore(env)).toEqual({
+      active: 'default',
+      workspaces: {
+        default: { key: 'rk_live_default' },
+        throwaway: { key: 'rk_live_throwaway' },
+      },
+    });
+    expect(readProjectWorkspaceKey(projectDataDir)).toBe('rk_live_pinned');
+  });
+
+  it('saveWorkspaceKey does not activate a workspace when no active workspace exists', () => {
+    const root = tempRoot();
+    const env = isolatedEnv(root);
+
+    saveWorkspaceKey('throwaway', 'rk_live_throwaway', { env });
+
+    expect(readWorkspaceStore(env)).toEqual({
+      workspaces: {
+        throwaway: { key: 'rk_live_throwaway' },
+      },
+    });
+  });
+
+  it('rechecks a no-switch alias after a concurrent join releases the store lock', () => {
+    const env = isolatedEnv(tempRoot());
+    setWorkspaceKey('original', 'rk_live_original', env);
+    const file = workspaceStorePath(env);
+    const lock = `${file}.lock`;
+    fs.mkdirSync(lock, { mode: 0o700 });
+    // Finish the other writer precisely when the save contends, without
+    // relying on child-process timing or sleeping in the test.
+    const joined = {
+      active: 'team',
+      previous: 'original',
+      workspaces: { original: { key: 'rk_live_original' }, team: { key: 'rk_live_joined' } },
+    };
+    const wait = vi.spyOn(Atomics, 'wait').mockImplementationOnce(() => {
+      fs.writeFileSync(file, JSON.stringify(joined));
+      fs.rmdirSync(lock);
+      return 'ok';
+    });
+    try {
+      expect(() => saveWorkspaceKey('team', 'rk_live_new', { env })).toThrow(/already exists/);
+      expect(wait).toHaveBeenCalledOnce();
+      expect(readWorkspaceStore(env)).toEqual(joined);
+      expect(fs.existsSync(lock)).toBe(false);
+    } finally {
+      wait.mockRestore();
+    }
+  });
+
+  it('saveWorkspaceKey refuses to overwrite an existing active or previous workspace entry', () => {
+    const root = tempRoot();
+    const env = isolatedEnv(root);
+    setWorkspaceKey('prev', 'rk_live_prev', env);
+    setWorkspaceKey('default', 'rk_live_default', env);
+    switchWorkspace('default', env);
+
+    expect(() => saveWorkspaceKey('default', 'rk_live_new', { env })).toThrow(
+      'Workspace "default" already exists in the local store'
+    );
+    expect(() => saveWorkspaceKey('prev', 'rk_live_new', { env })).toThrow(
+      'Workspace "prev" already exists in the local store'
+    );
+    expect(readWorkspaceStore(env)).toMatchObject({
+      active: 'default',
+      workspaces: {
+        prev: { key: 'rk_live_prev' },
+        default: { key: 'rk_live_default' },
+      },
+    });
   });
 
   it("records a credential issuer's canonical workspace id in the project pin", () => {
