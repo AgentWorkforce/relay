@@ -645,6 +645,7 @@ describe('ensureAuthenticated', () => {
       })
     ).rejects.toMatchObject({
       code: 'AUTH_BROWSER_REQUIRED',
+      message: 'Cloud login required. Run `agent-relay cloud login`.',
     });
 
     expect(childProcessMocks.spawn).not.toHaveBeenCalled();

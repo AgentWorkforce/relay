@@ -505,9 +505,11 @@ describe('install.sh quick start', () => {
   const installScript = fs.readFileSync(new URL('../../../../install.sh', import.meta.url), 'utf-8');
   const usageFunction = installScript.match(/^print_usage\(\)\s*\{\n[\s\S]*?^\}/m)?.[0] ?? '';
 
+  const launcherFunction = installScript.match(/^is_our_launcher\(\)\s*\{\n[\s\S]*?^\}/m)?.[0] ?? '';
+
   function quickStartCommands(version: string): string[] {
     // Run the real function so version-dependent command forms are what we check.
-    const output = execFileSync('bash', ['-c', `${usageFunction}\nprint_usage`], {
+    const output = execFileSync('bash', ['-c', `${launcherFunction}\n${usageFunction}\nprint_usage`], {
       encoding: 'utf-8',
       env: { ...process.env, VERSION: version, BOLD: '', NC: '' },
     });
@@ -538,7 +540,7 @@ describe('install.sh quick start', () => {
 
   it('prints the same broker-free quick start for every pinned version', () => {
     for (const version of ['9.2.1', '13.1.5', 'latest']) {
-      expect(quickStartCommands(version)).toEqual(['init', 'status', '--help']);
+      expect(quickStartCommands(version)).toEqual(['init', 'status', 'cloud login', '--help']);
     }
   });
 });

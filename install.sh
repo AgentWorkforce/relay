@@ -1271,6 +1271,9 @@ print_usage() {
     echo "  # Check status"
     echo "  agent-relay status"
     echo ""
+    echo "  # Optional: sign in to Agent Relay Cloud"
+    echo "  agent-relay cloud login"
+    echo ""
     echo "  # Everything else"
     echo "  agent-relay --help"
     echo ""
@@ -1280,6 +1283,7 @@ print_usage() {
     fi
     echo -e "${BOLD}Binaries:${NC} $INSTALL_DIR/bin (launchers: $launchers)"
     echo ""
+    echo -e "${BOLD}Desktop app:${NC} https://agentrelay.com/download"
     echo -e "${BOLD}Documentation:${NC} https://github.com/AgentWorkforce/relay"
     echo ""
 }
