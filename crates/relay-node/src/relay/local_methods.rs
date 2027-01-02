@@ -4,7 +4,7 @@
 use crate::relay::agents::suggested_name;
 use crate::relay::contract::agents::{
     ExistingRegisterParams, LocalSession, LocalSessions, ManagedLaunchParams,
-    ManagedSessionStarted, SessionRegistration,
+    ManagedSessionStarted, SessionNode, SessionRegistration, SessionStartedBy,
 };
 use crate::relay::contract::{answer, method};
 use crate::relay::daemon::Core;
@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod details;
 mod discovery;
 mod surfaces;
 pub(crate) use discovery::PresentationSnapshot;
@@ -89,6 +90,12 @@ pub async fn call_from(
         method::SessionsSurfaces::NAME => Some(
             answer::<method::SessionsSurfaces, _>(raw, |params| async move {
                 surfaces::surfaces(core, params).await
+            })
+            .await,
+        ),
+        method::SessionsDetails::NAME => Some(
+            answer::<method::SessionsDetails, _>(raw, |params| async move {
+                Ok(details::details(core, params).await)
             })
             .await,
         ),
@@ -254,6 +261,30 @@ pub fn discovered_sessions(core: &Core) -> Vec<DiscoveredSession> {
         .clone()
 }
 
+/// Whether a listed session of `target` runs on this computer, so its folder
+/// and records are this computer's. A status report does not show that.
+fn runs_here(target: &Target) -> bool {
+    use crate::relay::sessions::SessionPartition;
+    target.kind != crate::relay::store::SessionKind::ClaudeCloud
+        && SessionPartition::for_target(target) != SessionPartition::Reports
+        && !crate::relay::people::roster_metadata::REMOTE_SESSION_KINDS
+            .contains(&target.kind.source())
+}
+
+/// This computer's node in the workspace it is connected to.
+fn this_node(core: &Core) -> Option<SessionNode> {
+    let workspace = core.workspace()?;
+    let node = crate::relay::spawn::node::enrolled_node(
+        &core.config.app_data_dir,
+        &workspace.base_url,
+        &workspace.key,
+    )?;
+    Some(SessionNode {
+        id: node.node_id,
+        name: node.node_name,
+    })
+}
+
 /// Present completed discovery and unexpired presence without provider I/O.
 async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
     let harness = core.harness_work();
@@ -300,7 +331,15 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
                 .filter_map(|session| session.directory.as_deref()),
         )
         .await;
+    let facts = core
+        .session_snapshot
+        .facts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let node = this_node(core);
     let row = |session: &DiscoveredSession, discovered: bool| {
+        let facts = facts.get(&session.target).cloned().unwrap_or_default();
         // A report supplies a dated claim, never local process evidence, and
         // some providers list recent sessions that no longer run.
         let running = discovered
@@ -309,17 +348,22 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
                 || !ended.contains(&session.target))
             && crate::relay::sessions::SessionPartition::for_target(&session.target)
                 != crate::relay::sessions::SessionPartition::Reports;
-        let registration = store
-            .registration_for(&session.target)
-            .map(|r| SessionRegistration {
-                name: r.name.clone(),
-                alias: r.alias_name().map(str::to_owned),
-                address: r.current_address(&machine_prefix),
-                added_by_session: r.added_by_session == Some(true),
-                push: crate::relay::agents::agent_push(&status.push, r),
-                spawn: core.session_spawn(r),
-                inbox_stall: stalls.get(&r.name).cloned(),
-            });
+        let registered = store.registration_for(&session.target);
+        let started_by = SessionStartedBy {
+            session: facts.parent,
+            agent: registered
+                .and_then(|r| r.spawn.as_ref())
+                .and_then(crate::relay::spawn::ledger::spawned_by),
+        };
+        let registration = registered.map(|r| SessionRegistration {
+            name: r.name.clone(),
+            alias: r.alias_name().map(str::to_owned),
+            address: r.current_address(&machine_prefix),
+            added_by_session: r.added_by_session == Some(true),
+            push: crate::relay::agents::agent_push(&status.push, r),
+            spawn: core.session_spawn(r),
+            inbox_stall: stalls.get(&r.name).cloned(),
+        });
         LocalSession {
             target: session.target.clone(),
             title: session.title.clone(),
@@ -344,6 +388,12 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
             running: Some(running),
             holder: session.holder,
             updated_at_ms: session.updated_at_ms,
+            created_at_ms: facts.created_at_ms,
+            git: facts.git,
+            node: node.clone().filter(|_| runs_here(&session.target)),
+            links: facts.links,
+            model: facts.model,
+            started_by: (started_by != SessionStartedBy::default()).then_some(started_by),
             host: session
                 .host
                 .clone()

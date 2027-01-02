@@ -448,7 +448,9 @@ fn inventory_entry(registration: &Registration) -> Option<(String, InventoryAgen
 /// the requester Relaycast vouched for (which also covers spawns from before
 /// orchestrators were kept), else an unchecked claim, marked unverified so
 /// it is never shown as a confirmed parent.
-fn spawned_by(spawn: &crate::relay::store::SpawnOrigin) -> Option<crate::relay::state::SpawnedBy> {
+pub(crate) fn spawned_by(
+    spawn: &crate::relay::store::SpawnOrigin,
+) -> Option<crate::relay::state::SpawnedBy> {
     let named = spawn
         .orchestrator
         .as_ref()

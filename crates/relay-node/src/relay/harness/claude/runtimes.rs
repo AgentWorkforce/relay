@@ -223,7 +223,7 @@ fn matching_desktop_session(file: &Path, id: &str) -> Option<Option<String>> {
     valid_desktop_key(key).then(|| Some(key.to_owned()))
 }
 
-fn valid_desktop_key(key: &str) -> bool {
+pub(super) fn valid_desktop_key(key: &str) -> bool {
     key.strip_prefix("local_").is_some_and(|suffix| {
         !suffix.is_empty()
             && suffix.len() <= 64

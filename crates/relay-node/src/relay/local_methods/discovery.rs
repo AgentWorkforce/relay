@@ -4,7 +4,9 @@
 use super::*;
 use crate::relay::harness::reports::{Reports, Samples};
 use crate::relay::harness::sessions::display_order as partition_order;
+use crate::relay::session_facts::SessionFacts;
 use crate::relay::sessions::SessionPartition;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{LockResult, Mutex, MutexGuard};
 use std::time::Duration;
@@ -23,6 +25,8 @@ pub(crate) struct PresentationSnapshot {
     /// The rows shown to have no process (`DiscoveryProof::ended`), and when
     /// the pass that showed it began. Written and read under the `rows` lock.
     pub(super) ended: Mutex<std::collections::HashMap<Target, std::time::Instant>>,
+    /// What the last background pass read about each row.
+    pub(super) facts: Mutex<HashMap<Target, SessionFacts>>,
     /// The first pass over every provider is still running.
     pub(super) discovering: std::sync::atomic::AtomicBool,
 }
@@ -38,6 +42,33 @@ impl PresentationSnapshot {
             .map(|(target, _)| target.clone())
             .collect()
     }
+    /// The rows of `partition` with their directories, and their facts so far.
+    #[allow(clippy::type_complexity)]
+    fn fact_inputs(
+        &self,
+        partition: SessionPartition,
+    ) -> (Vec<(Target, Option<String>)>, HashMap<Target, SessionFacts>) {
+        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = rows.1.iter().filter(|row| partition.contains(&row.target));
+        let rows = rows
+            .filter(|row| runs_here(&row.target))
+            .map(|row| (row.target.clone(), row.directory.clone()))
+            .collect();
+        let facts = self.facts.lock().unwrap_or_else(|e| e.into_inner());
+        let facts = facts
+            .iter()
+            .filter(|(target, _)| partition.contains(target));
+        (rows, facts.map(|(t, f)| (t.clone(), f.clone())).collect())
+    }
+
+    /// Replaces the facts of `partition`'s rows; a failed read changes none.
+    fn keep_facts(&self, partition: SessionPartition, read: Option<HashMap<Target, SessionFacts>>) {
+        let Some(read) = read else { return };
+        let mut facts = self.facts.lock().unwrap_or_else(|e| e.into_inner());
+        facts.retain(|target, _| !partition.contains(target));
+        facts.extend(read);
+    }
+
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, (u64, Vec<DiscoveredSession>)>> {
         self.rows.lock()
     }
@@ -86,6 +117,9 @@ pub(super) async fn watch(core: Arc<Core>) {
     // A slow provider's status reads must not delay discovery or other providers.
     let mut work_jobs = JoinSet::new();
     let mut sampling = std::collections::HashSet::new();
+    // Neither may reading facts: a first look reads whole transcripts.
+    let mut fact_jobs = JoinSet::new();
+    let mut reading = std::collections::HashSet::new();
     let mut authority_ready = false;
     let snapshot = &core.session_snapshot;
     let mut unseen: std::collections::HashSet<usize> = (0..slots.len()).collect();
@@ -117,6 +151,13 @@ pub(super) async fn watch(core: Arc<Core>) {
                 core.session_snapshot.work.lock().unwrap_or_else(|e| e.into_inner())
                     .apply_samples(batch,observations);
             },
+            Some(done) = fact_jobs.join_next(), if !fact_jobs.is_empty() => {
+                // `compare` tells clients, as for the rest of a row.
+                if let Ok((partition, facts)) = done {
+                    reading.remove(&partition);
+                    snapshot.keep_facts(partition, facts);
+                }
+            },
             Some(result) = jobs.join_next(), if !jobs.is_empty() => {
                 if let Ok(done) = result {
                     let index = done.slot;
@@ -137,6 +178,17 @@ pub(super) async fn watch(core: Arc<Core>) {
                                 (partition, batch, values)
                             });
                         }
+                    }
+                    let partition = slot.partition.filter(|p| *p != SessionPartition::Reports);
+                    if let Some(partition) = partition.filter(|p| reading.insert(*p)) {
+                        let (rows, previous) = snapshot.fact_inputs(partition);
+                        let provider = core.plugins.sessions.clone();
+                        fact_jobs.spawn(async move {
+                            let read = tokio::task::spawn_blocking(move || {
+                                provider.facts(partition, &rows, previous)
+                            });
+                            (partition, read.await.ok())
+                        });
                     }
                     if unseen.remove(&index) && unseen.is_empty() {
                         snapshot.discovering.store(false, SeqCst);

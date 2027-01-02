@@ -5,6 +5,9 @@
 //! are used when present.
 
 use super::CodexConfig;
+use crate::relay::contract::agents::{SessionLink, SessionLinkKind, SessionPermissions};
+use crate::relay::session_facts::SessionFacts;
+use crate::relay::store::{SessionKind, Target};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -134,6 +137,20 @@ fn columns(connection: &Connection) -> Option<HashSet<String>> {
     (!names.is_empty()).then_some(names)
 }
 
+/// A time in milliseconds, from whichever columns this Codex has.
+fn ms(columns: &HashSet<String>, ms: &str, seconds: &str) -> String {
+    match (columns.contains(ms), columns.contains(seconds)) {
+        (true, true) => format!("coalesce({ms}, {seconds} * 1000)"),
+        (true, false) => ms.to_string(),
+        (false, true) => format!("{seconds} * 1000"),
+        (false, false) => "null".to_string(),
+    }
+}
+
+fn created_ms(columns: &HashSet<String>) -> String {
+    ms(columns, "created_at_ms", "created_at")
+}
+
 /// The select list for a thread row: id, title, cwd, created ms, updated
 /// ms. Every name comes from this file, never from input.
 fn select_list(columns: &HashSet<String>) -> Option<String> {
@@ -150,16 +167,10 @@ fn select_list(columns: &HashSet<String>) -> Option<String> {
         "title"
     };
     let cwd = if has("cwd") { "cwd" } else { "null" };
-    let seconds_or = |ms: &str, seconds: &str| match (has(ms), has(seconds)) {
-        (true, true) => format!("coalesce({ms}, {seconds} * 1000)"),
-        (true, false) => ms.to_string(),
-        (false, true) => format!("{seconds} * 1000"),
-        (false, false) => "null".to_string(),
-    };
     Some(format!(
         "id, {title}, {cwd}, {}, {}",
-        seconds_or("created_at_ms", "created_at"),
-        seconds_or("updated_at_ms", "updated_at"),
+        created_ms(columns),
+        ms(columns, "updated_at_ms", "updated_at"),
     ))
 }
 
@@ -205,6 +216,108 @@ fn exists_sql(archived: bool) -> String {
 /// [`rollout_column`]'s statement.
 fn rollout_sql() -> String {
     format!("select rollout_path from threads where {ID_MATCHES} limit 1")
+}
+
+/// How long a fact waits out Codex's own write; it is read again soon.
+const FACTS_BUSY: Duration = Duration::from_millis(500);
+
+/// What Codex records about the thread `id`; `None` when it has no such
+/// thread or cannot be read.
+pub(crate) fn facts(config: &CodexConfig, id: &str) -> Option<SessionFacts> {
+    with_connection(config, FACTS_BUSY, |connection| {
+        let columns = columns(connection)?;
+        let model = if columns.contains("model") {
+            "nullif(model, '')"
+        } else {
+            "null"
+        };
+        let (model, created_at_ms) = connection
+            .prepare_cached(&format!(
+                "select {model}, {} from threads where {ID_MATCHES} limit 1",
+                created_ms(&columns)
+            ))
+            .ok()?
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .ok()?;
+        Some(SessionFacts {
+            git: None,
+            links: pull_requests(connection, id),
+            model,
+            created_at_ms,
+            parent: parent(connection, id),
+        })
+    })
+}
+
+/// The pull requests attached to the thread, oldest first; `None` from a
+/// Codex that keeps no attachments.
+fn pull_requests(connection: &Connection, id: &str) -> Option<Vec<SessionLink>> {
+    let mut statement = connection
+        .prepare_cached(
+            "select payload from thread_attachments \
+             where thread_id in (?1, lower(?1), upper(?1)) \
+             and attachment_type = 'pull_request' order by created_at, id",
+        )
+        .ok()?;
+    let payloads = statement
+        .query_map([id], |row| row.get::<_, String>(0))
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    Some(
+        payloads
+            .iter()
+            .filter_map(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+            .filter_map(|payload| payload["url"].as_str().map(str::to_string))
+            .filter(|url| url.starts_with("https://") && url.len() <= 512)
+            .map(|url| SessionLink {
+                kind: SessionLinkKind::PullRequest,
+                url,
+                role: None,
+            })
+            .collect(),
+    )
+}
+
+/// The thread that started this one.
+fn parent(connection: &Connection, id: &str) -> Option<Target> {
+    connection
+        .prepare_cached(
+            "select parent_thread_id from thread_spawn_edges \
+             where child_thread_id in (?1, lower(?1), upper(?1)) limit 1",
+        )
+        .ok()?
+        .query_row([id], |row| row.get::<_, String>(0))
+        .ok()
+        .map(|parent| Target::new(SessionKind::Codex, parent))
+}
+
+/// What the thread `id` may do without asking, in Codex's own words.
+pub(crate) fn permissions(config: &CodexConfig, id: &str) -> Option<SessionPermissions> {
+    with_connection(config, FACTS_BUSY, |connection| {
+        let (approvals, sandbox): (Option<String>, Option<String>) = connection
+            .prepare_cached(&format!(
+                "select approval_mode, sandbox_policy from threads where {ID_MATCHES} limit 1"
+            ))
+            .ok()?
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .ok()?;
+        // `{"type":"workspace-write",…}`, or its name alone.
+        let sandbox =
+            sandbox.and_then(
+                |policy| match serde_json::from_str::<serde_json::Value>(&policy) {
+                    Ok(policy) => policy["type"]
+                        .as_str()
+                        .or(policy.as_str())
+                        .map(str::to_string),
+                    Err(_) => Some(policy),
+                },
+            );
+        let said = |word: Option<String>| word.filter(|word| !word.is_empty());
+        let (approvals, sandbox) = (said(approvals), said(sandbox));
+        (approvals.is_some() || sandbox.is_some())
+            .then_some(SessionPermissions { approvals, sandbox })
+    })
 }
 
 /// Whether Codex has persisted none of these threads. An unreadable database
@@ -626,6 +739,74 @@ pub(crate) mod tests {
 
     fn ids(threads: &[CodexThread]) -> Vec<&str> {
         threads.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn facts_and_permissions_are_what_codex_recorded() {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        assert_eq!(facts(&config, THREAD), None);
+        let db = seed(home.path(), "delete");
+        // A Codex with none of the newer columns and tables.
+        let old = facts(&config, THREAD).unwrap();
+        assert_eq!(old, SessionFacts::default());
+        assert_eq!(permissions(&config, THREAD), None);
+
+        db.execute_batch(
+            "alter table threads add column model text;
+             alter table threads add column created_at integer;
+             alter table threads add column approval_mode text;
+             alter table threads add column sandbox_policy text;
+             update threads set model = 'gpt-x', created_at = 5, approval_mode = 'never',
+                sandbox_policy = '{\"type\":\"workspace-write\",\"writable_roots\":[]}';
+             create table thread_attachments (id text, thread_id text, attachment_type text,
+                payload text, created_at integer);
+             create table thread_spawn_edges (parent_thread_id text, child_thread_id text);",
+        )
+        .unwrap();
+        let none = facts(&config, THREAD).unwrap();
+        assert_eq!(none.links, Some(Vec::new()));
+        assert_eq!(none.parent, None);
+
+        let url = "https://github.com/acme/shop/pull/412";
+        for (id, kind, url, at) in [
+            ("b", "pull_request", url, 2),
+            (
+                "a",
+                "pull_request",
+                "https://github.com/acme/shop/pull/398",
+                1,
+            ),
+            ("c", "file", "https://example.com/x", 3),
+        ] {
+            db.execute(
+                "insert into thread_attachments values (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![id, THREAD, kind, format!("{{\"url\":\"{url}\"}}"), at],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "insert into thread_spawn_edges values ('parent', ?1)",
+            [THREAD],
+        )
+        .unwrap();
+        let found = facts(&config, &THREAD.to_uppercase()).unwrap();
+        assert_eq!(found.model.as_deref(), Some("gpt-x"));
+        assert_eq!(found.created_at_ms, Some(5000));
+        assert_eq!(
+            found.parent,
+            Some(Target::new(SessionKind::Codex, "parent"))
+        );
+        let links = found.links.unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!((&*links[1].url, links[1].role), (url, None));
+        assert_eq!(
+            permissions(&config, THREAD),
+            Some(SessionPermissions {
+                approvals: Some("never".into()),
+                sandbox: Some("workspace-write".into()),
+            })
+        );
     }
 
     // CodexDiscoveryTests.testReadsThreads.

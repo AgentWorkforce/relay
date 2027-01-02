@@ -108,9 +108,10 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
     say({ event: 'sessions', sessions: [{ target: { kind: 'codex', id: 'a' }, title: 'One' }] });
     require('node:readline').createInterface({ input: process.stdin })
       .on('line', (line) => {
-        const { id, method, target } = JSON.parse(line);
+        const { id, method, target, include } = JSON.parse(line);
         if (target.id === 'crash') process.exit(3);
         if (target.id === 'gone') say({ id, error: { kind: 'not_found', message: 'No such session.' } });
+        else if (include) say({ id, result: { tasks: [{ title: method + ':' + include, status: 'pending' }] } });
         else say({ id, result: { action: 'open_link', url: method + ':' + target.kind + ':' + target.id } });
       })
       .on('close', () => { fs.writeFileSync(process.env.ARGS_FILE + '.closed', ''); process.exit(0); });
@@ -150,6 +151,9 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
     });
     await expect(watcher.surfaces({ kind: 'codex', id: 'a' })).resolves.toMatchObject({
       url: 'surfaces:codex:a',
+    });
+    await expect(watcher.details({ kind: 'codex', id: 'a' }, ['tasks', 'usage'])).resolves.toEqual({
+      tasks: [{ title: 'details:tasks,usage', status: 'pending' }],
     });
     await expect(watcher.surfaces({ kind: 'codex', id: 'gone' })).rejects.toMatchObject({
       code: 'not_found',

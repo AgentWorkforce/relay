@@ -77,6 +77,29 @@ pub struct LocalSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<SessionHolder>,
     pub updated_at_ms: Option<i64>,
+    /// Absent when its records do not say, and in older cores, as are the
+    /// other facts below. They are read in the background, so a session can
+    /// be listed a few seconds before they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    /// The git checkout `directory` is in. Absent when it is in none, too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<SessionGit>,
+    /// The Relay node of the computer it runs on, whether or not that node
+    /// started it. Absent when this computer has none in the workspace, and
+    /// for a session that runs elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<SessionNode>,
+    /// What its agent recorded links to, oldest first. Empty means none was
+    /// found; absent, that this agent's links are not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<SessionLink>>,
+    /// The model of its latest turn, as its provider names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// What started it. Absent when a person did, or it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<SessionStartedBy>,
     /// The app a person chats with the session in, when it is not the
     /// provider's own: `conductor` or `paseo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -490,6 +513,13 @@ mod tests {
         }
     }
 }
+
+mod session_details;
+pub use session_details::{
+    FileChange, FileChangeKind, SessionDetail, SessionDetails, SessionDetailsParams, SessionEdits,
+    SessionGit, SessionLink, SessionLinkKind, SessionLinkRole, SessionNode, SessionPermissions,
+    SessionStartedBy, SessionTask, SessionTaskStatus, SessionUsage,
+};
 
 mod session_titles;
 pub use session_titles::{

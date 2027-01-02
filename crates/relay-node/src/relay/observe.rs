@@ -369,7 +369,7 @@ impl Observe {
         };
         let answer = match waiting.asked {
             Asked::List => None,
-            Asked::Navigation(id) => Some(reply(id, &line)),
+            Asked::Navigation(id) | Asked::Details(id) => Some(reply(id, &line)),
             Asked::Surfaces { id, target } if needs_focus(&line["result"]) => {
                 let surfaces = Some(line["result"].clone());
                 let asked = Asked::Focus {
@@ -416,6 +416,14 @@ impl Observe {
         match Request::parse(&request) {
             Ok(Request { id, wants, target }) => {
                 let asked = match wants {
+                    Wants::Details(include) => match link.ask_details(&id, &target, &include) {
+                        // It cannot tell any of them.
+                        Ok(false) => {
+                            self.out.write(&json!({"id": id, "result": {}})).await?;
+                            return Ok(None);
+                        }
+                        asked => asked.map(|_| ()),
+                    },
                     Wants::Surfaces => link.ask_surfaces(id.clone(), target),
                     Wants::Navigation => {
                         link.ask_navigation(&target, Asked::Navigation(id.clone()))
@@ -482,6 +490,8 @@ struct Request {
 
 enum Wants {
     Surfaces,
+    /// With the parts to read.
+    Details(Value),
     /// Superseded by `Surfaces`; kept for tools written before it.
     Navigation,
 }
@@ -493,6 +503,9 @@ impl Request {
         let id = request["id"].clone();
         let wants = match request["method"].as_str() {
             Some("surfaces") => Some(Wants::Surfaces),
+            Some("details") if request["include"].is_array() => {
+                Some(Wants::Details(request["include"].clone()))
+            }
             Some("navigation") => Some(Wants::Navigation),
             _ => None,
         };
@@ -505,7 +518,7 @@ impl Request {
             None => Err(failure(
                 id,
                 "invalid_request",
-                r#"Send {"id":…,"method":"surfaces","target":{"kind":…,"id":…}}."#,
+                r#"Send {"id":…,"method":"surfaces","target":{"kind":…,"id":…}}, or method "details" with "include":[…] too."#,
             )),
         }
     }
@@ -612,12 +625,12 @@ mod tests {
             .unwrap();
     }
 
-    /// What `observe` answers a `surfaces` request on a core that has
+    /// What `observe` answers `request` (of id 7) on a core that has
     /// `methods` and answers each with `answer`, and what that core was asked.
-    async fn surfaces_from(
+    async fn answer_to(
+        request: Value,
         methods: &[&str],
         answer: fn(&str) -> Value,
-        target: Value,
     ) -> (Value, Vec<(String, Value)>) {
         let home = tempfile::tempdir().unwrap();
         let socket = home.path().join("core.sock");
@@ -659,7 +672,6 @@ mod tests {
             last: None,
         };
         let observing = tokio::spawn(observe.stream(receiver));
-        let request = json!({"id": 7, "method": "surfaces", "target": target});
         let answer = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let line: Value = serde_json::from_str(&written.recv().await.unwrap()).unwrap();
@@ -680,6 +692,33 @@ mod tests {
             all.push(ask);
         }
         (answer, all)
+    }
+
+    async fn surfaces_from(
+        methods: &[&str],
+        answer: fn(&str) -> Value,
+        target: Value,
+    ) -> (Value, Vec<(String, Value)>) {
+        let request = json!({"id": 7, "method": "surfaces", "target": target});
+        answer_to(request, methods, answer).await
+    }
+
+    #[tokio::test]
+    async fn details_are_passed_on_and_an_older_core_knows_none() {
+        let request = json!({"id": 7, "method": "details", "include": ["tasks", "later"],
+            "target": {"kind": "codex", "id": "a"}});
+        let answer = |_: &str| json!({"tasks": [], "later": 1});
+        let (said, asked) = answer_to(request.clone(), &["sessions.details"], answer).await;
+        assert_eq!(said["result"], json!({"tasks": [], "later": 1}));
+        assert_eq!(
+            asked,
+            [(
+                "sessions.details".to_string(),
+                json!({"target": {"kind": "codex", "id": "a"}, "include": ["tasks", "later"]})
+            )]
+        );
+        let (said, asked) = answer_to(request, &[], answer).await;
+        assert_eq!((said, asked), (json!({"id": 7, "result": {}}), vec![]));
     }
 
     const PLAN: &str = r#"{"action":"focus_terminal","runtime":"claude-terminal","pid":5,

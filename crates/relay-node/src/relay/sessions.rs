@@ -414,6 +414,26 @@ pub trait SessionDirectory: Send + Sync + 'static {
         false
     }
 
+    /// Facts for the rows of `partition`, each with its directory, where
+    /// `previous` stands in for what could not be read. May block; called on a background worker.
+    fn facts(
+        &self,
+        _partition: SessionPartition,
+        _sessions: &[(Target, Option<String>)],
+        _previous: std::collections::HashMap<Target, crate::relay::session_facts::SessionFacts>,
+    ) -> std::collections::HashMap<Target, crate::relay::session_facts::SessionFacts> {
+        Default::default()
+    }
+
+    /// What its provider's records say of one session. May block.
+    fn details(
+        &self,
+        _target: &Target,
+        _include: &[crate::relay::contract::agents::SessionDetail],
+    ) -> crate::relay::session_facts::AdapterDetails {
+        Default::default()
+    }
+
     /// Apply the latest shared authority to both fresh and retained rows.
     /// Must use cached data only; called on the presentation task.
     fn filter_presentation(&self, sessions: Vec<DiscoveredSession>) -> Vec<DiscoveredSession> {

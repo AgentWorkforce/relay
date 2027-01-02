@@ -70,6 +70,9 @@ const HERMES = {
   ],
 };
 
+// Nothing records more about a Hermes, and its profile folder is no git checkout.
+const ALL_DETAILS = ['edits', 'uncommitted', 'tasks', 'usage', 'permissions'];
+
 /** The first Hermes the watcher lists. */
 const hermesRow = (watcher) =>
   new Promise((found) => {
@@ -108,6 +111,7 @@ test('watchSessions reads the sessions the real observe prints', { timeout: 60_0
   assert.equal(watcher.core.source, 'private');
   assert.equal(typeof session.title, 'string');
   assert.deepEqual(await surfacesOf(watcher, session), HERMES);
+  assert.deepEqual(await watcher.details(session.target, ALL_DETAILS), {});
   assert.deepEqual(await watcher.navigation(session.target), NO_WINDOW);
 });
 

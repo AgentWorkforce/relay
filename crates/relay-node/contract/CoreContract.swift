@@ -25,6 +25,7 @@ public enum CoreMethod {
     public static let sessionsList = "sessions.list"
     public static let sessionsNavigation = "sessions.navigation"
     public static let sessionsSurfaces = "sessions.surfaces"
+    public static let sessionsDetails = "sessions.details"
     public static let sessionsTitleCapability = "sessions.title.capability"
     public static let sessionsTitleSet = "sessions.title.set"
     public static let sessionsManagedLaunch = "sessions.managed.launch"
@@ -1780,6 +1781,46 @@ public struct ExistingRegisterParams: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public struct FileChange: Codable, Equatable, Hashable, Sendable {
+    public let change: FileChangeKind
+    /// Absolute.
+    public let path: String
+
+    public init(change: FileChangeKind, path: String) {
+        self.change = change
+        self.path = path
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case change
+        case path
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.change = try c.decode(FileChangeKind.self, forKey: .change)
+        self.path = try c.decode(String.self, forKey: .path)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.change, forKey: .change)
+        try c.encode(self.path, forKey: .path)
+    }
+}
+
+public enum FileChangeKind: String, Codable, CaseIterable, Hashable, Sendable {
+    case created
+    case modified
+    case deleted
+    case unknown
+
+    /// A value this build does not know reads as `unknown`.
+    public init(from decoder: Decoder) throws {
+        self = FileChangeKind(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
 /// `fleet.list`'s result.
 public struct FleetListing: Codable, Equatable, Hashable, Sendable {
     public let brokers: [BrokerListing]
@@ -2441,19 +2482,34 @@ public struct LocalAgent: Codable, Equatable, Hashable, Sendable {
 
 /// A session on this computer, with its registration when it has one.
 public struct LocalSession: Codable, Equatable, Hashable, Sendable {
+    /// Absent when its records do not say, and in older cores, as are the
+    /// other facts below. They are read in the background, so a session can
+    /// be listed a few seconds before they are.
+    public let createdAtMs: Int64?
     /// Registration/transport presence is not proof that the model can
     /// receive a message. Absent on older cores and when no wait is known.
     public let deliveryWait: String?
     public let directory: String?
+    /// The git checkout `directory` is in. Absent when it is in none, too.
+    public let git: SessionGit?
     /// What holds this session's transcript, for a session that can be
     /// held at all (see [`SessionHolder`]).
     public let holder: SessionHolder?
     /// The app a person chats with the session in, when it is not the
     /// provider's own: `conductor` or `paseo`.
     public let host: String?
+    /// What its agent recorded links to, oldest first. Empty means none was
+    /// found; absent, that this agent's links are not read.
+    public let links: [SessionLink]?
     /// Whether the session can take a message now; a registered session
     /// discovery no longer finds is listed with `false`.
     public let live: Bool
+    /// The model of its latest turn, as its provider names it.
+    public let model: String?
+    /// The Relay node of the computer it runs on, whether or not that node
+    /// started it. Absent when this computer has none in the workspace, and
+    /// for a session that runs elsewhere.
+    public let node: SessionNode?
     /// Git repository name when local metadata is available, otherwise a
     /// safe working-directory hint. Relay controller roots have no project.
     public let project: String?
@@ -2466,6 +2522,8 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
     /// leader, an OpenCode window opened before the plugin). Clients treat a
     /// missing value (an older core) as running.
     public let running: Bool?
+    /// What started it. Absent when a person did, or it is not known.
+    public let startedBy: SessionStartedBy?
     /// The name `agents.register` uses without one.
     public let suggestedName: String
     public let target: Target
@@ -2474,15 +2532,21 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
     /// Local presentation only. Missing on older cores and rows without a current observation.
     public let workStatus: SessionWorkStatus?
 
-    public init(deliveryWait: String? = nil, directory: String? = nil, holder: SessionHolder? = nil, host: String? = nil, live: Bool, project: String? = nil, registration: SessionRegistration? = nil, running: Bool? = nil, suggestedName: String, target: Target, title: String, updatedAtMs: Int64? = nil, workStatus: SessionWorkStatus? = nil) {
+    public init(createdAtMs: Int64? = nil, deliveryWait: String? = nil, directory: String? = nil, git: SessionGit? = nil, holder: SessionHolder? = nil, host: String? = nil, links: [SessionLink]? = nil, live: Bool, model: String? = nil, node: SessionNode? = nil, project: String? = nil, registration: SessionRegistration? = nil, running: Bool? = nil, startedBy: SessionStartedBy? = nil, suggestedName: String, target: Target, title: String, updatedAtMs: Int64? = nil, workStatus: SessionWorkStatus? = nil) {
+        self.createdAtMs = createdAtMs
         self.deliveryWait = deliveryWait
         self.directory = directory
+        self.git = git
         self.holder = holder
         self.host = host
+        self.links = links
         self.live = live
+        self.model = model
+        self.node = node
         self.project = project
         self.registration = registration
         self.running = running
+        self.startedBy = startedBy
         self.suggestedName = suggestedName
         self.target = target
         self.title = title
@@ -2491,14 +2555,20 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case createdAtMs = "created_at_ms"
         case deliveryWait = "delivery_wait"
         case directory
+        case git
         case holder
         case host
+        case links
         case live
+        case model
+        case node
         case project
         case registration
         case running
+        case startedBy = "started_by"
         case suggestedName = "suggested_name"
         case target
         case title
@@ -2508,14 +2578,20 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs)
         self.deliveryWait = try c.decodeIfPresent(String.self, forKey: .deliveryWait)
         self.directory = try c.decodeIfPresent(String.self, forKey: .directory)
+        self.git = try c.decodeIfPresent(SessionGit.self, forKey: .git)
         self.holder = try c.decodeIfPresent(SessionHolder.self, forKey: .holder)
         self.host = try c.decodeIfPresent(String.self, forKey: .host)
+        self.links = try c.decodeIfPresent([SessionLink].self, forKey: .links)
         self.live = try c.decode(Bool.self, forKey: .live)
+        self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.node = try c.decodeIfPresent(SessionNode.self, forKey: .node)
         self.project = try c.decodeIfPresent(String.self, forKey: .project)
         self.registration = try c.decodeIfPresent(SessionRegistration.self, forKey: .registration)
         self.running = try c.decodeIfPresent(Bool.self, forKey: .running)
+        self.startedBy = try c.decodeIfPresent(SessionStartedBy.self, forKey: .startedBy)
         self.suggestedName = try c.decode(String.self, forKey: .suggestedName)
         self.target = try c.decode(Target.self, forKey: .target)
         self.title = try c.decode(String.self, forKey: .title)
@@ -2525,14 +2601,20 @@ public struct LocalSession: Codable, Equatable, Hashable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.createdAtMs, forKey: .createdAtMs)
         try c.encodeIfPresent(self.deliveryWait, forKey: .deliveryWait)
         try c.encode(self.directory, forKey: .directory)
+        try c.encodeIfPresent(self.git, forKey: .git)
         try c.encodeIfPresent(self.holder, forKey: .holder)
         try c.encodeIfPresent(self.host, forKey: .host)
+        try c.encodeIfPresent(self.links, forKey: .links)
         try c.encode(self.live, forKey: .live)
+        try c.encodeIfPresent(self.model, forKey: .model)
+        try c.encodeIfPresent(self.node, forKey: .node)
         try c.encode(self.project, forKey: .project)
         try c.encode(self.registration, forKey: .registration)
         try c.encodeIfPresent(self.running, forKey: .running)
+        try c.encodeIfPresent(self.startedBy, forKey: .startedBy)
         try c.encode(self.suggestedName, forKey: .suggestedName)
         try c.encode(self.target, forKey: .target)
         try c.encode(self.title, forKey: .title)
@@ -4137,6 +4219,129 @@ public struct SentMessage: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// A part of [`SessionDetails`].
+public enum SessionDetail: String, Codable, CaseIterable, Hashable, Sendable {
+    case edits
+    case uncommitted
+    case tasks
+    case usage
+    case permissions
+    /// One added later: a core that lacks it answers the others.
+    case unknown
+
+    /// A value this build does not know reads as `unknown`.
+    public init(from decoder: Decoder) throws {
+        self = SessionDetail(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+/// `sessions.details`'s result, read when asked. A part that was asked for
+/// and is absent is not known.
+public struct SessionDetails: Codable, Equatable, Hashable, Sendable {
+    /// The files this session changed, from its agent's own records. Only a
+    /// core with a session history (the desktop app's) has it.
+    public let edits: SessionEdits?
+    public let permissions: SessionPermissions?
+    /// The agent's own to-do list.
+    public let tasks: [SessionTask]?
+    /// Everything uncommitted in the session's checkout, whoever changed it.
+    /// A new folder is one entry, ending in `/`.
+    public let uncommitted: [FileChange]?
+    /// Only a core with a session history has it.
+    public let usage: SessionUsage?
+
+    public init(edits: SessionEdits? = nil, permissions: SessionPermissions? = nil, tasks: [SessionTask]? = nil, uncommitted: [FileChange]? = nil, usage: SessionUsage? = nil) {
+        self.edits = edits
+        self.permissions = permissions
+        self.tasks = tasks
+        self.uncommitted = uncommitted
+        self.usage = usage
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case edits
+        case permissions
+        case tasks
+        case uncommitted
+        case usage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.edits = try c.decodeIfPresent(SessionEdits.self, forKey: .edits)
+        self.permissions = try c.decodeIfPresent(SessionPermissions.self, forKey: .permissions)
+        self.tasks = try c.decodeIfPresent([SessionTask].self, forKey: .tasks)
+        self.uncommitted = try c.decodeIfPresent([FileChange].self, forKey: .uncommitted)
+        self.usage = try c.decodeIfPresent(SessionUsage.self, forKey: .usage)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.edits, forKey: .edits)
+        try c.encodeIfPresent(self.permissions, forKey: .permissions)
+        try c.encodeIfPresent(self.tasks, forKey: .tasks)
+        try c.encodeIfPresent(self.uncommitted, forKey: .uncommitted)
+        try c.encodeIfPresent(self.usage, forKey: .usage)
+    }
+}
+
+/// `sessions.details`'s parameters.
+public struct SessionDetailsParams: Codable, Equatable, Hashable, Sendable {
+    /// The parts to read; each costs its own work.
+    public let include: [SessionDetail]
+    public let target: Target
+
+    public init(include: [SessionDetail], target: Target) {
+        self.include = include
+        self.target = target
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case include
+        case target
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.include = try c.decode([SessionDetail].self, forKey: .include)
+        self.target = try c.decode(Target.self, forKey: .target)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.include, forKey: .include)
+        try c.encode(self.target, forKey: .target)
+    }
+}
+
+public struct SessionEdits: Codable, Equatable, Hashable, Sendable {
+    /// `false` when the session may have changed files that were not seen.
+    public let complete: Bool
+    public let files: [FileChange]
+
+    public init(complete: Bool, files: [FileChange]) {
+        self.complete = complete
+        self.files = files
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case complete
+        case files
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.complete = try c.decode(Bool.self, forKey: .complete)
+        self.files = try c.decode([FileChange].self, forKey: .files)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.complete, forKey: .complete)
+        try c.encode(self.files, forKey: .files)
+    }
+}
+
 /// The process behind a `focus` surface, as a point-in-time hint: ask again at
 /// click time, and check `pid` and `process_start` (and, in a terminal, that one
 /// tab or pane alone has it) before focusing. Never a reason to start anything.
@@ -4179,6 +4384,48 @@ public struct SessionFocus: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.processStart, forKey: .processStart)
         try c.encode(self.runtime, forKey: .runtime)
         try c.encode(self.tty, forKey: .tty)
+    }
+}
+
+/// The git checkout a session's directory is in.
+public struct SessionGit: Codable, Equatable, Hashable, Sendable {
+    /// Absent when no branch is checked out.
+    public let branch: String?
+    /// The commit, only when no branch is checked out.
+    public let commit: String?
+    /// The checkout's top folder.
+    public let root: String
+    /// A linked worktree, not the repository's main checkout.
+    public let worktree: Bool
+
+    public init(branch: String? = nil, commit: String? = nil, root: String, worktree: Bool) {
+        self.branch = branch
+        self.commit = commit
+        self.root = root
+        self.worktree = worktree
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case branch
+        case commit
+        case root
+        case worktree
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.branch = try c.decodeIfPresent(String.self, forKey: .branch)
+        self.commit = try c.decodeIfPresent(String.self, forKey: .commit)
+        self.root = try c.decode(String.self, forKey: .root)
+        self.worktree = try c.decode(Bool.self, forKey: .worktree)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.branch, forKey: .branch)
+        try c.encodeIfPresent(self.commit, forKey: .commit)
+        try c.encode(self.root, forKey: .root)
+        try c.encode(self.worktree, forKey: .worktree)
     }
 }
 
@@ -4356,6 +4603,87 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
     }
 }
 
+/// Something outside the session that its agent recorded a link to.
+public struct SessionLink: Codable, Equatable, Hashable, Sendable {
+    public let kind: SessionLinkKind
+    /// Absent when the session is linked to it and no more is known.
+    public let role: SessionLinkRole?
+    public let url: String
+
+    public init(kind: SessionLinkKind, role: SessionLinkRole? = nil, url: String) {
+        self.kind = kind
+        self.role = role
+        self.url = url
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case role
+        case url
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try c.decode(SessionLinkKind.self, forKey: .kind)
+        self.role = try c.decodeIfPresent(SessionLinkRole.self, forKey: .role)
+        self.url = try c.decode(String.self, forKey: .url)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.kind, forKey: .kind)
+        try c.encodeIfPresent(self.role, forKey: .role)
+        try c.encode(self.url, forKey: .url)
+    }
+}
+
+public enum SessionLinkKind: String, Codable, CaseIterable, Hashable, Sendable {
+    case pullRequest = "pull_request"
+    case other
+
+    /// A value this build does not know reads as `other`.
+    public init(from decoder: Decoder) throws {
+        self = SessionLinkKind(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
+    }
+}
+
+/// What a session did to what it is linked to.
+public enum SessionLinkRole: RawRepresentable, Codable, CaseIterable, Hashable, Sendable {
+    /// It made it.
+    case creator
+    /// It changed it or acted on it. No agent's records show this yet.
+    case contributor
+    /// A value this build does not know, as the core sent it.
+    case unknown(String)
+
+    public static let allCases: [SessionLinkRole] = [.creator, .contributor]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "creator": self = .creator
+        case "contributor": self = .contributor
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .creator: return "creator"
+        case .contributor: return "contributor"
+        case .unknown(let value): return value
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 /// A point-in-time hint for the native client, never a launch instruction.
 /// Recheck the process incarnation and unique pane before focusing.
 public struct SessionNavigation: Codable, Equatable, Hashable, Sendable {
@@ -4438,6 +4766,64 @@ public struct SessionNavigationParams: Codable, Equatable, Hashable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.target, forKey: .target)
+    }
+}
+
+/// The Relay node of the computer a session runs on. Its id belongs to one
+/// workspace and changes when the computer enrolls again.
+public struct SessionNode: Codable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.id, forKey: .id)
+        try c.encode(self.name, forKey: .name)
+    }
+}
+
+/// What the agent may do without asking, in its provider's own words, such
+/// as `bypassPermissions` or `never`. Show them; do not compare providers.
+public struct SessionPermissions: Codable, Equatable, Hashable, Sendable {
+    public let approvals: String?
+    public let sandbox: String?
+
+    public init(approvals: String? = nil, sandbox: String? = nil) {
+        self.approvals = approvals
+        self.sandbox = sandbox
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case approvals
+        case sandbox
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.approvals = try c.decodeIfPresent(String.self, forKey: .approvals)
+        self.sandbox = try c.decodeIfPresent(String.self, forKey: .sandbox)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.approvals, forKey: .approvals)
+        try c.encodeIfPresent(self.sandbox, forKey: .sandbox)
     }
 }
 
@@ -4588,6 +4974,35 @@ public struct SessionSpawn: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.canTakeOver, forKey: .canTakeOver)
         try c.encode(self.harness, forKey: .harness)
         try c.encode(self.takenOver, forKey: .takenOver)
+    }
+}
+
+/// What started a session: another session, a Relay agent, or both.
+public struct SessionStartedBy: Codable, Equatable, Hashable, Sendable {
+    /// It may have no session on this computer.
+    public let agent: SpawnedBy?
+    public let session: Target?
+
+    public init(agent: SpawnedBy? = nil, session: Target? = nil) {
+        self.agent = agent
+        self.session = session
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case agent
+        case session
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.agent = try c.decodeIfPresent(SpawnedBy.self, forKey: .agent)
+        self.session = try c.decodeIfPresent(Target.self, forKey: .session)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.agent, forKey: .agent)
+        try c.encodeIfPresent(self.session, forKey: .session)
     }
 }
 
@@ -4799,6 +5214,45 @@ public struct SessionSurfacesParams: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public struct SessionTask: Codable, Equatable, Hashable, Sendable {
+    public let status: SessionTaskStatus
+    public let title: String
+
+    public init(status: SessionTaskStatus, title: String) {
+        self.status = status
+        self.title = title
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case title
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.status = try c.decode(SessionTaskStatus.self, forKey: .status)
+        self.title = try c.decode(String.self, forKey: .title)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.status, forKey: .status)
+        try c.encode(self.title, forKey: .title)
+    }
+}
+
+public enum SessionTaskStatus: String, Codable, CaseIterable, Hashable, Sendable {
+    case pending
+    case inProgress = "in_progress"
+    case completed
+    case unknown
+
+    /// A value this build does not know reads as `unknown`.
+    public init(from decoder: Decoder) throws {
+        self = SessionTaskStatus(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
 public struct SessionTitleCapability: Codable, Equatable, Hashable, Sendable {
     /// A user-safe explanation when the native harness cannot be renamed.
     public let reason: String?
@@ -4908,6 +5362,51 @@ public struct SessionTitleUpdated: Codable, Equatable, Hashable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(self.title, forKey: .title)
+    }
+}
+
+/// Tokens over the whole session.
+public struct SessionUsage: Codable, Equatable, Hashable, Sendable {
+    public let cacheReadTokens: Int?
+    public let cacheWriteTokens: Int?
+    /// Without cache reads.
+    public let inputTokens: Int
+    public let outputTokens: Int
+    /// Only a cost the agent itself recorded, never an estimate.
+    public let reportedCostUsd: Double?
+
+    public init(cacheReadTokens: Int? = nil, cacheWriteTokens: Int? = nil, inputTokens: Int, outputTokens: Int, reportedCostUsd: Double? = nil) {
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.reportedCostUsd = reportedCostUsd
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case cacheReadTokens = "cache_read_tokens"
+        case cacheWriteTokens = "cache_write_tokens"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case reportedCostUsd = "reported_cost_usd"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cacheReadTokens = try c.decodeIfPresent(Int.self, forKey: .cacheReadTokens)
+        self.cacheWriteTokens = try c.decodeIfPresent(Int.self, forKey: .cacheWriteTokens)
+        self.inputTokens = try c.decode(Int.self, forKey: .inputTokens)
+        self.outputTokens = try c.decode(Int.self, forKey: .outputTokens)
+        self.reportedCostUsd = try c.decodeIfPresent(Double.self, forKey: .reportedCostUsd)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.cacheReadTokens, forKey: .cacheReadTokens)
+        try c.encodeIfPresent(self.cacheWriteTokens, forKey: .cacheWriteTokens)
+        try c.encode(self.inputTokens, forKey: .inputTokens)
+        try c.encode(self.outputTokens, forKey: .outputTokens)
+        try c.encodeIfPresent(self.reportedCostUsd, forKey: .reportedCostUsd)
     }
 }
 
@@ -7865,6 +8364,12 @@ extension CoreClient {
     @discardableResult
     public func sessionsSurfaces(_ params: SessionSurfacesParams) async throws -> SessionSurfaces {
         try await call(CoreMethod.sessionsSurfaces, params)
+    }
+
+    /// `sessions.details`.
+    @discardableResult
+    public func sessionsDetails(_ params: SessionDetailsParams) async throws -> SessionDetails {
+        try await call(CoreMethod.sessionsDetails, params)
     }
 
     /// `sessions.title.capability`.

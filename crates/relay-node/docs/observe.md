@@ -88,6 +88,11 @@ is connected. For a session open in a terminal:
 - A core too old for `sessions.surfaces` only knows the `focus` surface: that is
   all its answer has, with `running` `null` when nothing can be focused.
 
+`{"method":"details","target":{…},"include":["tasks","uncommitted"]}` asks for more
+about a session than its row has: the result of `sessions.details`, whose parts
+are `edits`, `uncommitted`, `tasks`, `usage` and `permissions`. One that is not
+known is left out, so a core too old to say answers `{}`.
+
 `{"method":"navigation"}` with the same `target` is the older request for the
 focus plan alone, the result of `sessions.navigation`. It still works; new tools
 should use `surfaces`.

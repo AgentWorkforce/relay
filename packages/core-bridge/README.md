@@ -47,6 +47,45 @@ running.
 Call `watcher.close()` when done; until then the watcher keeps the process
 running.
 
+### About a session
+
+Besides its state, a row says where a session runs and what it is linked to, when
+that is known:
+
+| Field           | What it is                                                                    |
+| --------------- | ----------------------------------------------------------------------------- |
+| `git`           | the checkout of its `directory`: `root`, `branch` (else `commit`), `worktree` |
+| `node`          | this computer's Relay node in the workspace: `id`, `name`                     |
+| `links`         | pull requests its agent recorded; `role` is `creator` only when it opened it  |
+| `model`         | the model of its latest turn                                                  |
+| `started_by`    | the `session` or Relay `agent` that started it; check `agent.verified`        |
+| `created_at_ms` | when it began                                                                 |
+
+`watcher.details(session.target, include)` reads the rest when you ask:
+
+```ts
+const { tasks, uncommitted } = await watcher.details(session.target, ['tasks', 'uncommitted']);
+if (tasks) console.log(tasks.map(({ title, status }) => `${status}: ${title}`));
+```
+
+| Part          | What it is                                                          | Known for                     |
+| ------------- | ------------------------------------------------------------------- | ----------------------------- |
+| `uncommitted` | everything uncommitted in its checkout, whoever changed it          | any session in a git checkout |
+| `tasks`       | its agent's own to-do list                                          | Claude Code, Codex            |
+| `permissions` | what it may do without asking, in its provider's own words          | Claude Code, Codex            |
+| `edits`       | the files this session changed; `complete` says whether that is all | a core with a session history |
+| `usage`       | its tokens, and a cost only if its agent recorded one               | a core with a session history |
+
+- **Missing means not known**, never none: an empty list says none. `links` is
+  missing for agents whose links are not read (now all but Claude Code and Codex).
+- A session can be listed a few seconds before the background read of `git`,
+  `links`, `model`, `started_by` and `created_at_ms` is done.
+- `agent-relay-node` itself has no session history, so `edits` and `usage` are
+  missing from it. An observer has no workspace, so it gives no `node`.
+- Agent Relay keeps all of this on this computer. It has folder, file and pull
+  request names in it: ask before your program sends it anywhere.
+- It rejects as `surfaces()` does. An older core answers `{}`.
+
 ### Opening a session
 
 `watcher.surfaces(session.target)` says where a session can be reached, running or
@@ -104,7 +143,7 @@ still works, but is deprecated.
   unavailable, `sessions` keeps the last list, so show it as out of date
   rather than as sessions that ended.
 - It runs `agent-relay-node observe`, from `binary`, `AGENT_RELAY_NODE_PATH` (either
-  must be at least this package's version; an older one refuses `surfaces()`), or
+  must be at least this package's version; an older one refuses `surfaces()` and `details()`), or
   the one `agent-relay init` installed if it is at least as new as this package.
   Otherwise it **downloads and runs** a program: this package's release of
   `agent-relay-node`, tens of megabytes, from GitHub. It checks its
@@ -193,7 +232,7 @@ Every error extends `CoreBridgeError` and carries a `code`:
 | `CoreClosedError`                                                      | `closed`                  | a call after close, or the connection closed or failed with calls pending                   |
 | `CoreBridgeError`                                                      | `invalid_params`          | a spawn helper refused its params locally                                                   |
 
-`watcher.surfaces()` and `watcher.navigation()` reject with:
+`watcher.surfaces()`, `watcher.details()` and `watcher.navigation()` reject with:
 
 | Class              | `code`           | When                                                                                 |
 | ------------------ | ---------------- | ------------------------------------------------------------------------------------ |

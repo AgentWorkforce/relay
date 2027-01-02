@@ -274,6 +274,25 @@ impl SessionDirectory for LocalSessions {
         facets::timed_work(self, targets, started)
     }
 
+    fn facts(
+        &self,
+        partition: SessionPartition,
+        sessions: &[(Target, Option<String>)],
+        previous: HashMap<Target, crate::relay::session_facts::SessionFacts>,
+    ) -> HashMap<Target, crate::relay::session_facts::SessionFacts> {
+        facets::facts(self, partition, sessions, previous)
+    }
+
+    fn details(
+        &self,
+        target: &Target,
+        include: &[crate::relay::contract::agents::SessionDetail],
+    ) -> crate::relay::session_facts::AdapterDetails {
+        facets::facet(SessionPartition::for_target(target))
+            .map(|provider| provider.details(self, target, include))
+            .unwrap_or_default()
+    }
+
     fn activity(
         &self,
         sessions: &[(Target, Option<String>)],

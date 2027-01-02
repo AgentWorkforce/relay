@@ -10,6 +10,7 @@ use crate::relay::{
         sessions::{ActivityRow, SessionFacet},
     },
     local::{LocalInjector, LocalSessions},
+    session_facts::{self, AdapterDetails, SessionFacts},
     session_status::{Requests, SessionWorkState as State, WorkObservation},
     sessions::DiscoveredSession,
     store::Target,
@@ -22,7 +23,7 @@ use std::{
 
 use super::runtimes;
 use crate::relay::{
-    contract::agents::SessionNavigation,
+    contract::agents::{SessionDetail, SessionNavigation},
     harness::runtime::{self, ApprovalChannel, BuiltinSessions},
 };
 
@@ -212,6 +213,43 @@ impl SessionFacet for Sessions {
                 });
                 row.activity.task = activity::transcript_task(&path).flatten();
             }
+        }
+    }
+
+    fn facts(&self, local: &LocalSessions, targets: &[&Target]) -> HashMap<Target, SessionFacts> {
+        let home = local.rollout_homes();
+        targets
+            .iter()
+            .filter_map(|&target| {
+                let facts = codex::threads::facts(&home(&target.id)?, &target.id)?;
+                Some((target.clone(), facts))
+            })
+            .collect()
+    }
+
+    fn details(
+        &self,
+        local: &LocalSessions,
+        target: &Target,
+        include: &[SessionDetail],
+    ) -> AdapterDetails {
+        let tasks = || {
+            let items = activity::transcript_tasks(&paths(local)(target)?)?;
+            Some(session_facts::tasks(&items))
+        };
+        let permissions = || {
+            let home = local.rollout_homes()(&target.id)?;
+            codex::threads::permissions(&home, &target.id)
+        };
+        AdapterDetails {
+            tasks: include
+                .contains(&SessionDetail::Tasks)
+                .then(tasks)
+                .flatten(),
+            permissions: include
+                .contains(&SessionDetail::Permissions)
+                .then(permissions)
+                .flatten(),
         }
     }
 

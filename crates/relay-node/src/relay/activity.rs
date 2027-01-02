@@ -10,6 +10,7 @@
 
 pub mod publication;
 
+use crate::relay::contract::agents::SessionGit;
 use crate::relay::people::{Liveness, RosterAgent, RosterWhere};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -203,35 +204,34 @@ fn is_invite(word: &str) -> bool {
 
 // MARK: To-do lists
 
-/// The item in progress in a to-do list: `Some(None)` when the list has
-/// none, `None` when `items` is no to-do list.
-fn in_progress(items: &[Value]) -> Option<Option<String>> {
-    // An empty list clears the one before it.
-    if !items.is_empty() && !items.iter().any(|item| item["status"].is_string()) {
-        return None;
-    }
-    Some(
-        items
-            .iter()
-            .find(|item| matches!(item["status"].as_str(), Some("in_progress" | "in-progress")))
-            .and_then(|item| {
-                ["activeForm", "content", "step", "subject"]
-                    .iter()
-                    .find_map(|key| item[*key].as_str())
-                    .map(str::to_string)
-            }),
-    )
+/// `items` when it is a to-do list. An empty one clears the one before it.
+fn todo_items(items: &[Value]) -> Option<Vec<Value>> {
+    (items.is_empty() || items.iter().any(|item| item["status"].is_string()))
+        .then(|| items.to_vec())
+}
+
+/// The item in progress in a to-do list.
+fn in_progress(items: &[Value]) -> Option<String> {
+    items
+        .iter()
+        .find(|item| matches!(item["status"].as_str(), Some("in_progress" | "in-progress")))
+        .and_then(|item| {
+            ["activeForm", "content", "step", "subject"]
+                .iter()
+                .find_map(|key| item[*key].as_str())
+                .map(str::to_string)
+        })
 }
 
 /// The to-do list one transcript line writes: Claude Code's `TodoWrite`
 /// tool call, or Codex's `update_plan` function call (whose arguments are a
 /// JSON string). `None` when the line writes none.
-pub fn todo_written(line: &Value) -> Option<Option<String>> {
+fn todo_written(line: &Value) -> Option<Vec<Value>> {
     // Codex: {"type":"response_item","payload":{"type":"function_call","name":"update_plan",...}}
     let payload = &line["payload"];
     if payload["type"] == "function_call" && payload["name"] == "update_plan" {
         let arguments: Value = serde_json::from_str(payload["arguments"].as_str()?).ok()?;
-        return in_progress(arguments["plan"].as_array()?);
+        return todo_items(arguments["plan"].as_array()?);
     }
     // Claude Code: an assistant message whose content has a TodoWrite tool use.
     let mut found = None;
@@ -239,7 +239,7 @@ pub fn todo_written(line: &Value) -> Option<Option<String>> {
         if block["type"] == "tool_use" && block["name"] == "TodoWrite" {
             if let Some(list) = block["input"]["todos"]
                 .as_array()
-                .and_then(|t| in_progress(t))
+                .and_then(|t| todo_items(t))
             {
                 found = Some(list);
             }
@@ -251,6 +251,11 @@ pub fn todo_written(line: &Value) -> Option<Option<String>> {
 /// The item in progress on a Claude Code session's task list, the files of
 /// `<config>/tasks/<session>/`; `None` when it has no task list.
 pub fn claude_task(tasks: &Path) -> Option<Option<String>> {
+    claude_tasks(tasks).map(|items| in_progress(&items))
+}
+
+/// The items of that task list, in its order.
+pub fn claude_tasks(tasks: &Path) -> Option<Vec<Value>> {
     let entries = std::fs::read_dir(tasks).ok()?;
     let mut items = Vec::new();
     for entry in entries.flatten().take(500) {
@@ -277,7 +282,7 @@ pub fn claude_task(tasks: &Path) -> Option<Option<String>> {
         (stem.parse::<u64>().unwrap_or(u64::MAX), stem.to_string())
     });
     let items: Vec<Value> = items.into_iter().map(|(_, item)| item).collect();
-    in_progress(&items)
+    todo_items(&items)
 }
 
 /// How much of a transcript the first look reads, from its end.
@@ -287,8 +292,8 @@ const TAILS: usize = 256;
 
 struct Tail {
     offset: u64,
-    /// The latest to-do list's item in progress; `None` before any list.
-    task: Option<Option<String>>,
+    /// The latest to-do list; `None` before any.
+    items: Option<Vec<Value>>,
 }
 
 static TAIL: LazyLock<Mutex<HashMap<PathBuf, Tail>>> = LazyLock::new(Default::default);
@@ -298,6 +303,11 @@ static TAIL: LazyLock<Mutex<HashMap<PathBuf, Tail>>> = LazyLock::new(Default::de
 /// transcript writes none, `Some(None)` when its list has nothing in
 /// progress.
 pub fn transcript_task(path: &Path) -> Option<Option<String>> {
+    transcript_tasks(path).map(|items| in_progress(&items))
+}
+
+/// The items of that to-do list.
+pub fn transcript_tasks(path: &Path) -> Option<Vec<Value>> {
     use std::io::{Read, Seek, SeekFrom};
     let length = std::fs::metadata(path).ok()?.len();
     let mut tails = TAIL.lock().unwrap_or_else(|e| e.into_inner());
@@ -306,16 +316,16 @@ pub fn transcript_task(path: &Path) -> Option<Option<String>> {
     }
     let tail = tails.entry(path.to_path_buf()).or_insert(Tail {
         offset: 0,
-        task: None,
+        items: None,
     });
     if tail.offset == length {
-        return tail.task.clone();
+        return tail.items.clone();
     }
     // A shorter file is a new one: read it again.
     if length < tail.offset {
         *tail = Tail {
             offset: 0,
-            task: None,
+            items: None,
         };
     }
     let first = tail.offset == 0;
@@ -330,7 +340,7 @@ pub fn transcript_task(path: &Path) -> Option<Option<String>> {
         file.take(length - start).read_to_end(&mut bytes)
     });
     if read.is_err() {
-        return tail.task.clone();
+        return tail.items.clone();
     }
     // Up to the last complete line; a line still being written is read next
     // time. A first look from the middle skips its partial first line.
@@ -351,15 +361,15 @@ pub fn transcript_task(path: &Path) -> Option<Option<String>> {
         if !contains(line, b"\"TodoWrite\"") && !contains(line, b"\"update_plan\"") {
             continue;
         }
-        if let Some(task) = serde_json::from_slice::<Value>(line)
+        if let Some(items) = serde_json::from_slice::<Value>(line)
             .ok()
             .and_then(|value| todo_written(&value))
         {
-            tail.task = Some(task);
+            tail.items = Some(items);
         }
     }
     tail.offset = start + end as u64;
-    tail.task.clone()
+    tail.items.clone()
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -373,12 +383,26 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// How long a directory's repository and branch are kept.
 const GIT_FOR: Duration = Duration::from_secs(30);
 
-type Place = Option<(String, Option<String>)>;
+/// The checkout a directory is in, as its files say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkout {
+    pub git: SessionGit,
+    /// The repository's name: its `origin` remote's, else its main
+    /// checkout's folder.
+    repo: Option<String>,
+}
+
+type Place = Option<Checkout>;
 static GIT: LazyLock<Mutex<HashMap<PathBuf, (Instant, Place)>>> = LazyLock::new(Default::default);
 
-/// The repository and branch `directory` is in, read from its files and
-/// cached for `GIT_FOR`.
-pub fn repo_and_branch(directory: &Path) -> Place {
+/// The repository and branch `directory` is in.
+pub fn repo_and_branch(directory: &Path) -> Option<(String, Option<String>)> {
+    checkout(directory)?.repo_and_branch()
+}
+
+/// The checkout `directory` is in, read from its files and cached for
+/// `GIT_FOR`.
+pub fn checkout(directory: &Path) -> Place {
     let now = Instant::now();
     {
         let cache = GIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -388,7 +412,7 @@ pub fn repo_and_branch(directory: &Path) -> Place {
             }
         }
     }
-    let place = read_repo_and_branch(directory);
+    let place = read_checkout(directory);
     let mut cache = GIT.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= TAILS {
         cache.retain(|_, (at, _)| now.duration_since(*at) < GIT_FOR);
@@ -397,7 +421,16 @@ pub fn repo_and_branch(directory: &Path) -> Place {
     place
 }
 
-fn read_repo_and_branch(directory: &Path) -> Place {
+impl Checkout {
+    /// A detached head reads as its short commit.
+    fn repo_and_branch(self) -> Option<(String, Option<String>)> {
+        let SessionGit { branch, commit, .. } = self.git;
+        let short = commit.and_then(|sha| sha.get(..7).map(str::to_string));
+        Some((self.repo?, branch.or(short)))
+    }
+}
+
+fn read_checkout(directory: &Path) -> Place {
     let (top, git_dir) = directory.ancestors().find_map(|folder| {
         let dot_git = folder.join(".git");
         if dot_git.is_dir() {
@@ -410,23 +443,25 @@ fn read_repo_and_branch(directory: &Path) -> Place {
     })?;
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
-    let branch = match head.strip_prefix("ref:") {
-        Some(reference) => {
-            let reference = reference.trim();
-            Some(
-                reference
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(reference)
-                    .to_string(),
-            )
-        }
-        None => head
-            .get(..7)
-            .filter(|sha| sha.chars().all(|c| c.is_ascii_hexdigit()))
-            .map(str::to_string),
+    let branch = head.strip_prefix("ref:").map(|reference| {
+        let reference = reference.trim();
+        reference
+            .strip_prefix("refs/heads/")
+            .unwrap_or(reference)
+            .to_string()
+    });
+    let commit =
+        (head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit())).then(|| head.to_string());
+    let common = std::fs::read_to_string(git_dir.join("commondir"));
+    let git = SessionGit {
+        root: top.to_string_lossy().into_owned(),
+        branch,
+        commit,
+        // A submodule's `.git` is a file too, but it has no such file.
+        worktree: common.is_ok(),
     };
     // A worktree's config and remotes are in the repository it belongs to.
-    let common = std::fs::read_to_string(git_dir.join("commondir"))
+    let common = common
         .ok()
         .map(|common| git_dir.join(common.trim()))
         .unwrap_or_else(|| git_dir.clone());
@@ -445,8 +480,8 @@ fn read_repo_and_branch(directory: &Path) -> Place {
             checkout
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-        })?;
-    Some((repo, branch))
+        });
+    Some(Checkout { git, repo })
 }
 
 /// The repository name the `origin` remote's URL ends with.
@@ -477,6 +512,14 @@ pub fn origin_name(config: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named(directory: &Path) -> Option<(String, Option<String>)> {
+        read_checkout(directory)?.repo_and_branch()
+    }
+
+    fn written(line: &Value) -> Option<Option<String>> {
+        todo_written(line).map(|items| in_progress(&items))
+    }
     use serde_json::json;
 
     #[test]
@@ -535,16 +578,16 @@ mod tests {
         let claude = json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"TodoWrite","input":{"todos":[
             {"content":"Write tests","status":"completed","activeForm":"Writing tests"},
             {"content":"Run tests","status":"in_progress","activeForm":"Running tests"}]}}]}});
-        assert_eq!(todo_written(&claude), Some(Some("Running tests".into())));
+        assert_eq!(written(&claude), Some(Some("Running tests".into())));
         let codex = json!({"type":"response_item","payload":{"type":"function_call","name":"update_plan",
             "arguments":"{\"plan\":[{\"step\":\"Map issues\",\"status\":\"completed\"},{\"step\":\"Spawn subagents\",\"status\":\"in_progress\"}]}"}});
-        assert_eq!(todo_written(&codex), Some(Some("Spawn subagents".into())));
+        assert_eq!(written(&codex), Some(Some("Spawn subagents".into())));
         let done = json!({"payload":{"type":"function_call","name":"update_plan","arguments":"{\"plan\":[{\"step\":\"a\",\"status\":\"completed\"}]}"}});
-        assert_eq!(todo_written(&done), Some(None));
-        assert_eq!(todo_written(&json!({"type":"user"})), None);
+        assert_eq!(written(&done), Some(None));
+        assert_eq!(written(&json!({"type":"user"})), None);
         // Clearing the list clears its task.
         let cleared = json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"TodoWrite","input":{"todos":[]}}]}});
-        assert_eq!(todo_written(&cleared), Some(None));
+        assert_eq!(written(&cleared), Some(None));
     }
 
     #[test]
@@ -607,7 +650,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            read_repo_and_branch(&main.join("src/deep")),
+            named(&main.join("src/deep")),
             Some(("relay-desktop".into(), Some("main".into())))
         );
         // A linked worktree on a detached commit.
@@ -622,16 +665,24 @@ mod tests {
         std::fs::write(git_dir.join("HEAD"), "8a27c5a4f00d\n").unwrap();
         std::fs::write(git_dir.join("commondir"), "../..\n").unwrap();
         assert_eq!(
-            read_repo_and_branch(&worktree),
+            named(&worktree),
             Some(("relay-desktop".into(), Some("8a27c5a".into())))
         );
+        let git = read_checkout(&worktree).unwrap().git;
+        assert!(git.worktree);
+        assert_eq!(git.root, worktree.to_string_lossy());
+        assert_eq!(
+            (git.branch, git.commit),
+            (None, Some("8a27c5a4f00d".into()))
+        );
+        assert!(!read_checkout(&main).unwrap().git.worktree);
         // No remote: the main checkout's folder.
         std::fs::write(main.join(".git/config"), "[core]\n").unwrap();
         assert_eq!(
-            read_repo_and_branch(&worktree),
+            named(&worktree),
             Some(("checkout".into(), Some("8a27c5a".into())))
         );
-        assert_eq!(read_repo_and_branch(dir.path()), None);
+        assert_eq!(named(dir.path()), None);
     }
 
     #[test]

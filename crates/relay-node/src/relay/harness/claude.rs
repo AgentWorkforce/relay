@@ -56,6 +56,7 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
 };
 
 mod cli;
+mod facts;
 pub(crate) mod runtimes;
 mod sessions;
 pub(super) const SESSIONS: &dyn super::runtime::BuiltinSessions = &sessions::Sessions;

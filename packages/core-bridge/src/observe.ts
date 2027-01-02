@@ -43,7 +43,59 @@ export interface SessionWorkStatus {
 /** What holds a session: one a person types in, or a headless process. */
 export type SessionHolder = 'interactive' | 'background' | (string & {});
 
-/** A coding-agent session on this computer (`sessions.list`). */
+/** The git checkout a session's directory is in. */
+export interface SessionGit {
+  /** The checkout's top folder. */
+  root: string;
+  /** Absent when no branch is checked out. */
+  branch?: string;
+  /** The commit, only when no branch is checked out. */
+  commit?: string;
+  /** A linked worktree, not the repository's main checkout. */
+  worktree: boolean;
+}
+
+/**
+ * The Relay node of the computer a session runs on. Its id belongs to one
+ * workspace and changes when the computer enrolls again.
+ */
+export interface SessionNode {
+  id: string;
+  name: string;
+}
+
+/** Something outside the session that its agent recorded a link to. */
+export interface SessionLink {
+  /** More may be added; treat an unknown one as `other`. */
+  kind: 'pull_request' | 'other' | (string & {});
+  url: string;
+  /**
+   * What the session did to it: made it, or changed it. Absent when it is
+   * linked and no more is known, which does not mean it did nothing.
+   */
+  role?: 'creator' | 'contributor' | (string & {});
+}
+
+/** What started a session: another session, a Relay agent, or both. */
+export interface SessionStartedBy {
+  session?: SessionTarget;
+  /** It may have no session on this computer. */
+  agent?: {
+    name?: string;
+    agent_id?: string;
+    /** `false`: only claimed. Do not show it as a fact. */
+    verified: boolean;
+  };
+}
+
+/**
+ * A coding-agent session on this computer (`sessions.list`).
+ *
+ * `git`, `links`, `model`, `created_at_ms` and `started_by` are read in the
+ * background: a session can be listed a few seconds before they are. Missing
+ * means not known, also on an older core. `directory`, `git` and `links` are
+ * private to this computer: ask before you show them to anyone else.
+ */
 export interface Session {
   target: SessionTarget;
   title: string;
@@ -62,6 +114,20 @@ export interface Session {
   holder?: SessionHolder;
   host?: string;
   updated_at_ms: number | null;
+  created_at_ms?: number;
+  /** Also missing when `directory` is in no checkout. */
+  git?: SessionGit;
+  /**
+   * Whether or not that node started it. Missing when this computer has none in
+   * the workspace, from an observer, and for a session that runs elsewhere.
+   */
+  node?: SessionNode;
+  /** Oldest first. Empty: none was found. Missing: this agent's are not read. */
+  links?: SessionLink[];
+  /** The model of its latest turn, as its provider names it. */
+  model?: string;
+  /** Missing when a person started it, or it is not known. */
+  started_by?: SessionStartedBy;
   /** Absent when nothing is known about what it is doing. */
   work_status?: SessionWorkStatus;
 }
@@ -156,6 +222,64 @@ export interface SessionSurfaces {
   holder?: SessionHolder;
 }
 
+/** A part of {@link SessionDetails}. */
+export type SessionDetail = 'edits' | 'uncommitted' | 'tasks' | 'usage' | 'permissions';
+
+/** A file that changed. */
+export interface FileChange {
+  /** Absolute. In {@link SessionDetails.uncommitted}, a new folder ends in its separator. */
+  path: string;
+  change: 'created' | 'modified' | 'deleted' | 'unknown' | (string & {});
+}
+
+/** An item of an agent's own to-do list. */
+export interface SessionTask {
+  title: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'unknown' | (string & {});
+}
+
+/** Tokens over the whole session. */
+export interface SessionUsage {
+  /** Without cache reads. */
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  /** Only a cost the agent itself recorded, never an estimate. */
+  reported_cost_usd?: number;
+}
+
+/**
+ * What the agent may do without asking, in its provider's own words, such as
+ * `bypassPermissions` or `never`. Show them; do not compare providers.
+ */
+export interface SessionPermissions {
+  approvals?: string;
+  sandbox?: string;
+}
+
+/**
+ * More about a session, read when asked (`sessions.details`). A part you asked
+ * for that is missing is not known: never show it as empty.
+ */
+export interface SessionDetails {
+  /**
+   * The files this session changed, from its agent's own records. Only a core
+   * with a session history has it, which `agent-relay-node` itself is not.
+   */
+  edits?: {
+    files: FileChange[];
+    /** `false`: it may have changed files that were not seen. */
+    complete: boolean;
+  };
+  /** Everything uncommitted in the session's checkout, whoever changed it. */
+  uncommitted?: FileChange[];
+  tasks?: SessionTask[];
+  /** As `edits`, only from a core with a session history. */
+  usage?: SessionUsage;
+  permissions?: SessionPermissions;
+}
+
 /**
  * How to bring a session to the front, right now (`sessions.navigation`).
  * @deprecated Use {@link SessionSurfaces}, whose `focus` surface says the same.
@@ -238,6 +362,20 @@ export interface SessionWatcher {
    * const first = surfaces.find((surface) => surface.available);
    */
   surfaces(target: SessionTarget, options?: { timeoutMs?: number }): Promise<SessionSurfaces>;
+  /**
+   * More about a session than its row has, asked afresh. Ask for what you are
+   * about to show: each part costs its own work. What it answers is private to
+   * this computer. Rejects as {@link SessionWatcher.surfaces} does; a core
+   * before `sessions.details` knows nothing and answers `{}`.
+   * @example
+   * const { tasks } = await watcher.details(session.target, ['tasks']);
+   * if (tasks) render(tasks); // else it is not known
+   */
+  details(
+    target: SessionTarget,
+    include: readonly SessionDetail[],
+    options?: { timeoutMs?: number }
+  ): Promise<SessionDetails>;
   /**
    * How to bring a session to the front, asked afresh. Rejects as
    * {@link SessionWatcher.surfaces} does.
@@ -330,14 +468,23 @@ export class Watcher implements SessionWatcher {
     return this.#ask('surfaces', target, options) as Promise<SessionSurfaces>;
   }
 
+  details(
+    target: SessionTarget,
+    include: readonly SessionDetail[],
+    options: { timeoutMs?: number } = {}
+  ): Promise<SessionDetails> {
+    return this.#ask('details', target, options, { include }) as Promise<SessionDetails>;
+  }
+
   navigation(target: SessionTarget, options: { timeoutMs?: number } = {}): Promise<SessionNavigation> {
     return this.#ask('navigation', target, options) as Promise<SessionNavigation>;
   }
 
   #ask(
-    method: 'surfaces' | 'navigation',
+    method: 'surfaces' | 'navigation' | 'details',
     target: SessionTarget,
-    options: { timeoutMs?: number }
+    options: { timeoutMs?: number },
+    more: { include?: readonly SessionDetail[] } = {}
   ): Promise<unknown> {
     const child = this.#child;
     if (!child) return Promise.reject(new CoreClosedError('No Agent Relay core is connected.'));
@@ -356,7 +503,7 @@ export class Watcher implements SessionWatcher {
         };
       this.#pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
       const { kind, id: session } = target;
-      child.stdin.write(`${JSON.stringify({ id, method, target: { kind, id: session } })}\n`);
+      child.stdin.write(`${JSON.stringify({ id, method, target: { kind, id: session }, ...more })}\n`);
     });
   }
 

@@ -50,7 +50,7 @@ mod host;
 pub mod intents;
 mod invoke;
 pub mod launch;
-mod ledger;
+pub(crate) mod ledger;
 pub mod lifecycle;
 pub mod node;
 pub mod observe;

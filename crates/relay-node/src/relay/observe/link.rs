@@ -80,6 +80,7 @@ pub(super) enum Asked {
     /// This command's own list read.
     List,
     Navigation(Value),
+    Details(Value),
     Surfaces {
         id: Value,
         target: Value,
@@ -96,9 +97,10 @@ impl Asked {
     pub(super) fn client(self) -> Option<Value> {
         match self {
             Asked::List => None,
-            Asked::Navigation(id) | Asked::Surfaces { id, .. } | Asked::Focus { id, .. } => {
-                Some(id)
-            }
+            Asked::Navigation(id)
+            | Asked::Details(id)
+            | Asked::Surfaces { id, .. }
+            | Asked::Focus { id, .. } => Some(id),
         }
     }
 }
@@ -196,10 +198,7 @@ impl Link {
         }
         self.hello =
             serde_json::from_value(answer["result"].clone()).map_err(|_| Missing::Unsupported)?;
-        if !NEEDS
-            .iter()
-            .all(|need| self.hello.methods.iter().any(|name| name == need))
-        {
+        if !NEEDS.iter().all(|need| self.knows(need)) {
             return Err(Missing::Unsupported);
         }
         self.ask(method::Subscribe::NAME, json!({"topics": ["invalidated"]}))
@@ -256,10 +255,31 @@ impl Link {
         self.request(method::SessionsNavigation::NAME, params, asked)
     }
 
+    fn knows(&self, method: &str) -> bool {
+        self.hello.methods.iter().any(|known| known == method)
+    }
+
+    /// The parts `include` of what is known about `target`; `false`, having
+    /// asked nothing, when this core is too old to say.
+    pub(super) fn ask_details(
+        &mut self,
+        id: &Value,
+        target: &Value,
+        include: &Value,
+    ) -> Result<bool, Missing> {
+        let name = method::SessionsDetails::NAME;
+        if !self.knows(name) {
+            return Ok(false);
+        }
+        let params = json!({"target": target, "include": include});
+        self.request(name, params, Asked::Details(id.clone()))?;
+        Ok(true)
+    }
+
     /// Where `target` can be reached, from a core of any age.
     pub(super) fn ask_surfaces(&mut self, id: Value, target: Value) -> Result<(), Missing> {
         let name = method::SessionsSurfaces::NAME;
-        if !self.hello.methods.iter().any(|known| known == name) {
+        if !self.knows(name) {
             let asked = Asked::Focus { id, surfaces: None };
             return self.ask_navigation(&target, asked);
         }
