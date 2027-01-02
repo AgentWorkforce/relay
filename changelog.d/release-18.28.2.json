@@ -1,0 +1,17 @@
+{
+  "version": "18.28.2",
+  "startedAt": "2027-01-02T10:21:41Z",
+  "source": "eb9d1800b29bd0fb086221d148759ef8d2e88f51",
+  "pullRequests": [
+    {
+      "number": 2641,
+      "title": "fix(relay-node): discover unified Grok sessions on current core",
+      "author": "khaliqgant",
+      "mergedAt": "2027-01-01T08:17:36Z",
+      "mergeCommit": "df2d18c24c06db47d04ed8435d33bb6c29872db5",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    }
+  ]
+}
