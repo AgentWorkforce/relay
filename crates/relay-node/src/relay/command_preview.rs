@@ -15,11 +15,13 @@
 //! unchanged when the request is approved.
 
 mod fields;
+mod substitutions;
 mod tokens;
 mod values;
 mod words;
 
 use std::ops::Range;
+use substitutions::{split_span, substitutions};
 use tokens::{known_tokens, private_keys, url_credentials};
 use words::words;
 
@@ -219,7 +221,7 @@ pub fn redact(text: &str) -> (String, usize) {
 /// may be the start of a secret seen only in part (a URL's password whose
 /// `@` lies past the cut), is hidden too.
 fn redact_scanned(text: &str, cut: bool) -> (String, usize) {
-    let mut spans = Vec::new();
+    let mut spans = secret_spans(text, 0);
     if cut {
         let tail = text
             .char_indices()
@@ -228,10 +230,6 @@ fn redact_scanned(text: &str, cut: bool) -> (String, usize) {
             .map_or(0, |(i, c)| i + c.len_utf8());
         spans.push(tail..text.len());
     }
-    private_keys(text, &mut spans);
-    url_credentials(text, &mut spans);
-    known_tokens(text, &mut spans);
-    words(text, &mut spans);
     let spans = merge(spans);
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
@@ -242,6 +240,43 @@ fn redact_scanned(text: &str, cut: bool) -> (String, usize) {
     }
     out.push_str(&text[at..]);
     (out, spans.len())
+}
+
+/// How deep substitutions inside substitutions are read; deeper ones stay
+/// hidden whole.
+const MAX_SUBSTITUTION_DEPTH: usize = 8;
+
+/// Every likely secret in `text`. A value the shell computes with a
+/// substitution keeps that code visible, since hiding it would hide what
+/// the approver lets run. The inside of every substitution is also
+/// scanned as a command of its own, so a secret written in code stays
+/// hidden however the text around it reads.
+fn secret_spans(text: &str, depth: usize) -> Vec<Range<usize>> {
+    let (mut formats, mut values) = (Vec::new(), Vec::new());
+    private_keys(text, &mut formats);
+    url_credentials(text, &mut formats);
+    known_tokens(text, &mut formats);
+    words(text, &mut values);
+    if depth >= MAX_SUBSTITUTION_DEPTH {
+        formats.extend(values);
+        return formats;
+    }
+    let subs = substitutions(text);
+    let mut spans: Vec<_> = formats
+        .into_iter()
+        .map(|span| (span, false))
+        .chain(values.into_iter().map(|span| (span, true)))
+        .flat_map(|(span, value)| split_span(text, span, &subs, value))
+        .collect();
+    for sub in &subs {
+        let offset = sub.inner.start;
+        spans.extend(
+            secret_spans(&text[sub.inner.clone()], depth + 1)
+                .into_iter()
+                .map(|span| span.start + offset..span.end + offset),
+        );
+    }
+    spans
 }
 
 /// Spans sorted, overlapping ones joined, empty ones dropped.

