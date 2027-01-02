@@ -254,7 +254,8 @@ export interface SessionWatcher {
  * does not count: it can be true for old history and false for a session
  * known only from a status report.
  * @param session - A session from {@link SessionWatcher.sessions}
- * @returns false for one that ended, is only listed or has only old evidence
+ * @returns false for one that is only listed or has only old evidence; true for
+ * one that just finished, while the core still has recent evidence of it
  * @example
  * watcher.onSessions((sessions) => render(sessions.filter(isActive)));
  */

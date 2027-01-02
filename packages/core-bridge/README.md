@@ -38,9 +38,10 @@ watcher.onCore((core) => console.log(core.state));
 
 The list also has sessions that ended, often most of it. `isActive` leaves those
 out: it keeps sessions that can take a message, whose state is known and recent,
-or that have a question open. Do not filter on `running` instead: from an older
-core, `true` can mean only that a session is listed, as recent Codex history is,
-and `false` can mean that it is known only from a status report. Missing means
+or that have a question open. A session that just finished still counts while
+its state is recent. Do not filter on `running` instead: from an older core,
+`true` can mean only that a session is listed, as recent Codex history is, and
+`false` can mean that it is known only from a status report. Missing means
 running.
 
 Call `watcher.close()` when done; until then the watcher keeps the process
