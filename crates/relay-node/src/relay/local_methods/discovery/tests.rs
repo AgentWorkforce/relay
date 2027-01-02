@@ -44,10 +44,11 @@ fn complete(core: &Arc<Core>, generation: u64, found: Option<Vec<DiscoveredSessi
         Some(SessionPartition::Claude),
         Completed {
             slot: 0,
+            started: std::time::Instant::now(),
             generation,
             found,
             inline: None,
-            owners: Default::default(),
+            proof: Default::default(),
         },
     );
 }
@@ -66,6 +67,105 @@ fn unavailable_retains_rows_but_authoritative_empty_removes_only_its_domain() {
     );
     complete(&core, 0, Some(vec![]));
     assert_eq!(core.session_snapshot.lock().unwrap().1, vec![codex]);
+}
+
+/// `running` is that a process was found, not that the session is listed:
+/// Codex lists its recent threads. A session that runs and cannot take a
+/// message yet (a Grok TUI without its leader, an OpenCode window opened
+/// before the plugin) stays running.
+#[tokio::test]
+async fn a_listed_session_runs_unless_its_provider_found_no_process() {
+    let home = tempfile::tempdir().unwrap();
+    let core = core(home.path());
+    let idle = |kind, id| DiscoveredSession {
+        live: false,
+        ..row(kind, id)
+    };
+    let publish = |partition, rows: Vec<DiscoveredSession>, ended: &[&str]| {
+        let ended = rows
+            .iter()
+            .filter(|row| ended.contains(&row.target.id.as_str()))
+            .map(|row| row.target.clone())
+            .collect();
+        publish(
+            &core,
+            Some(partition),
+            Completed {
+                slot: 0,
+                started: std::time::Instant::now(),
+                generation: 0,
+                found: Some(rows),
+                inline: None,
+                proof: crate::relay::sessions::DiscoveryProof {
+                    ended,
+                    ..Default::default()
+                },
+            },
+        );
+    };
+    let running = || async {
+        let listed = cached_sessions_list(&core).await.sessions;
+        listed
+            .into_iter()
+            .map(|row| (row.target.id, row.running.unwrap()))
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    publish(
+        SessionPartition::Grok,
+        vec![idle(SessionKind::GrokOpen, "leaderless")],
+        &[],
+    );
+    publish(
+        SessionPartition::OpenCode,
+        vec![idle(SessionKind::OpenCodeOpen, "pluginless")],
+        &[],
+    );
+    let threads = || {
+        vec![
+            idle(SessionKind::Codex, "old"),
+            idle(SessionKind::Codex, "held"),
+            row(SessionKind::Codex, "live"),
+        ]
+    };
+    publish(SessionPartition::Codex, threads(), &["old"]);
+    let found = running().await;
+    assert!(!found["old"]);
+    for id in ["held", "live", "leaderless", "pluginless"] {
+        assert!(found[id], "{id}");
+    }
+    // Opened again: the same rows, so only `running` tells clients.
+    let mut events = core.hub.subscribe();
+    publish(SessionPartition::Codex, threads(), &[]);
+    assert!(running().await["old"]);
+    assert!(events.try_recv().is_ok(), "clients are told");
+    // Another provider's pass, or a failed one, says nothing of Codex.
+    publish(SessionPartition::Codex, threads(), &["old"]);
+    complete(&core, 0, Some(vec![]));
+    assert!(!running().await["old"]);
+    let codex_fails = || {
+        super::publish(
+            &core,
+            Some(SessionPartition::Codex),
+            Completed {
+                slot: 0,
+                started: std::time::Instant::now(),
+                generation: 0,
+                found: None,
+                inline: None,
+                proof: Default::default(),
+            },
+        )
+    };
+    codex_fails();
+    assert!(!running().await["old"], "one failed read changes nothing");
+    // Once its reads have failed for long enough, nobody knows.
+    for at in core.session_snapshot.ended.lock().unwrap().values_mut() {
+        *at -= crate::relay::session_status::TTL;
+    }
+    codex_fails();
+    assert!(running().await["old"]);
+    publish(SessionPartition::Codex, threads(), &["old"]);
+    assert!(!running().await["old"], "shown again");
 }
 
 #[test]
@@ -334,6 +434,23 @@ async fn navigation_rechecks_the_exact_visible_claude_process_and_desktop_identi
     assert_eq!(plan["pid"], 501);
     assert_eq!(plan["tty"], "/dev/ttys007");
     assert!(plan["url"].is_null());
+    // `sessions.surfaces` says the same, so nobody needs to ask both.
+    let surfaces = || async {
+        let params = json!({"source": "claude", "session_id": id});
+        super::super::call(&core, "sessions.surfaces", params)
+            .await
+            .unwrap()
+            .unwrap()["surfaces"][0]
+            .clone()
+    };
+    let focus = surfaces().await;
+    assert_eq!(focus["kind"], "focus");
+    assert_eq!(
+        focus["focus"],
+        json!({"runtime": "claude-terminal", "pid": 501, "process_start": 42,
+               "tty": "/dev/ttys007"})
+    );
+    assert!(focus.get("url").is_none());
     table.insert(
         501,
         FakeProcess {
@@ -380,6 +497,10 @@ async fn navigation_rechecks_the_exact_visible_claude_process_and_desktop_identi
     assert_eq!(plan["runtime"], "claude-desktop-local");
     assert!(plan["tty"].is_null());
     assert_eq!(plan["url"], "claude://code/continue?session=local_exact");
+    let focus = surfaces().await;
+    assert_eq!(focus["url"], plan["url"]);
+    assert_eq!(focus["focus"]["runtime"], plan["runtime"]);
+    assert_eq!(focus["focus"]["pid"], plan["pid"]);
     assert_eq!(
         local.work_observations(std::slice::from_ref(&session.target))[&session.target].state,
         SessionWorkState::Working

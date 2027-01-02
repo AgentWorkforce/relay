@@ -17,6 +17,7 @@ use std::time::Instant;
 
 mod hosts;
 mod openidea;
+mod unheld;
 pub(super) use hosts::is_stdio_app_server;
 pub(crate) use hosts::openidea_runtime_writer;
 pub use hosts::{
@@ -33,6 +34,7 @@ use hosts::{
 pub(super) use hosts::{queue_host, session_drains_queue, QueueHost};
 #[cfg(test)]
 pub(crate) use openidea::tests::app as openidea_app;
+pub(crate) use unheld::unheld_threads;
 
 #[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicBool, Ordering};

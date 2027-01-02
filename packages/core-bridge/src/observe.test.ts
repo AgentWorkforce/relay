@@ -12,7 +12,15 @@ import {
   ensureReleaseBinary,
   type ReleasePlatform,
 } from './install.js';
-import { Watcher, watchSessions, type CoreState, type SessionWatcher } from './observe.js';
+import {
+  Watcher,
+  isActive,
+  watchSessions,
+  type CoreState,
+  type Session,
+  type SessionWatcher,
+  type SessionWorkStatus,
+} from './observe.js';
 
 const launched = vi.hoisted((): string[] => []);
 // Records what `promisify(execFile)` starts, and starts it.
@@ -37,6 +45,42 @@ function script(file: string, body: string): string {
   fs.writeFileSync(file, `#!${process.execPath}\n${body}`, { mode: 0o755 });
   return file;
 }
+
+describe('isActive', () => {
+  const session = (fields: Partial<Session>, work?: Partial<SessionWorkStatus>): Session => ({
+    target: { kind: 'codex', id: 'a' },
+    title: 'One',
+    project: null,
+    directory: null,
+    live: false,
+    running: true,
+    updated_at_ms: null,
+    ...fields,
+    work_status: work && {
+      state: 'unknown',
+      source: 'unknown',
+      observed_at_ms: null,
+      stale: false,
+      revision: 1,
+      ...work,
+    },
+  });
+
+  it.each<[string, boolean, Session]>([
+    ['can take a message', true, session({ live: true })],
+    ['can take a message, from a core that omits running', true, session({ live: true, running: undefined })],
+    ['reports a state', true, session({}, { state: 'working' })],
+    ['reports a state added later', true, session({}, { state: 'dreaming' })],
+    ['has a question open', true, session({}, { has_pending_question: true })],
+    ['is only listed, like old history', false, session({}, { state: 'unknown' })],
+    ['has no work status', false, session({})],
+    ['has only old evidence', false, session({}, { state: 'working', stale: true })],
+    ['has ended', false, session({ running: false })],
+    ['is known from a status report', true, session({ running: false }, { state: 'in_progress' })],
+  ])('a session that %s: %s', (_, expected, given) => {
+    expect(isActive(given)).toBe(expected);
+  });
+});
 
 describe.skipIf(process.platform === 'win32')('observe', () => {
   let dir: string;
@@ -64,9 +108,10 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
     say({ event: 'sessions', sessions: [{ target: { kind: 'codex', id: 'a' }, title: 'One' }] });
     require('node:readline').createInterface({ input: process.stdin })
       .on('line', (line) => {
-        const { id, method, target } = JSON.parse(line);
+        const { id, method, target, include } = JSON.parse(line);
         if (target.id === 'crash') process.exit(3);
         if (target.id === 'gone') say({ id, error: { kind: 'not_found', message: 'No such session.' } });
+        else if (include) say({ id, result: { tasks: [{ title: method + ':' + include, status: 'pending' }] } });
         else say({ id, result: { action: 'open_link', url: method + ':' + target.kind + ':' + target.id } });
       })
       .on('close', () => { fs.writeFileSync(process.env.ARGS_FILE + '.closed', ''); process.exit(0); });
@@ -79,7 +124,7 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
     return { argsFile, watcher: keep(watchSessions({ binary, env, core, socket: '/s' })) };
   };
 
-  it('reports the core and sessions, answers navigation and stops on close', async () => {
+  it('reports the core and sessions, answers requests and stops on close', async () => {
     const { watcher, argsFile } = watchStreaming('existing');
     expect(watcher.sessions).toBeUndefined();
     const titles: string[][] = [];
@@ -104,13 +149,19 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
     await expect(watcher.navigation({ kind: 'codex', id: 'a' })).resolves.toMatchObject({
       url: 'navigation:codex:a',
     });
-    await expect(watcher.navigation({ kind: 'codex', id: 'gone' })).rejects.toMatchObject({
+    await expect(watcher.surfaces({ kind: 'codex', id: 'a' })).resolves.toMatchObject({
+      url: 'surfaces:codex:a',
+    });
+    await expect(watcher.details({ kind: 'codex', id: 'a' }, ['tasks', 'usage'])).resolves.toEqual({
+      tasks: [{ title: 'details:tasks,usage', status: 'pending' }],
+    });
+    await expect(watcher.surfaces({ kind: 'codex', id: 'gone' })).rejects.toMatchObject({
       code: 'not_found',
     });
 
     watcher.close();
     await vi.waitFor(() => expect(fs.existsSync(`${argsFile}.closed`)).toBe(true));
-    await expect(watcher.navigation({ kind: 'codex', id: 'a' })).rejects.toBeInstanceOf(CoreClosedError);
+    await expect(watcher.surfaces({ kind: 'codex', id: 'a' })).rejects.toBeInstanceOf(CoreClosedError);
   });
 
   it('keeps the last sessions and restarts when the command dies', async () => {
@@ -118,7 +169,7 @@ describe.skipIf(process.platform === 'win32')('observe', () => {
     const states: string[] = [];
     watcher.onCore((core) => states.push(core.state));
     await vi.waitFor(() => expect(watcher.sessions).toHaveLength(1));
-    await expect(watcher.navigation({ kind: 'codex', id: 'crash' })).rejects.toBeInstanceOf(CoreClosedError);
+    await expect(watcher.surfaces({ kind: 'codex', id: 'crash' })).rejects.toBeInstanceOf(CoreClosedError);
     await vi.waitFor(() => expect(watcher.core.state).toBe('unavailable'));
     expect(watcher.sessions).toHaveLength(1);
     await vi.waitFor(() => expect(watcher.core.state).toBe('connected'), { timeout: 5_000 });

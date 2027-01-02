@@ -6,20 +6,24 @@ use crate::relay::{
         sessions::{ActivityRow, SessionFacet},
     },
     local::{LocalInjector, LocalSessions},
+    session_facts::{self, AdapterDetails, SessionFacts},
     session_status::{Requests, SessionWorkState as State, WorkObservation},
     sessions::DiscoveredSession,
     store::Target,
 };
 use crate::relay::{claude, store::SessionKind};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use super::runtimes;
+use super::{
+    facts::{self, Transcript},
+    runtimes,
+};
 use crate::relay::{
-    contract::agents::SessionNavigation,
+    contract::agents::{SessionDetail, SessionNavigation, SessionPermissions},
     harness::runtime::{self, ApprovalChannel, BuiltinSessions},
 };
 
@@ -71,6 +75,13 @@ fn remembered(
     Some(path)
 }
 
+fn transcript(local: &LocalSessions, home: &Path, target: &Target) -> Option<PathBuf> {
+    remembered(home, target, || {
+        claude::transcript::path(&local.configuration().claude, local.processes(), &target.id)
+            .map(|(path, _)| path)
+    })
+}
+
 pub(super) fn registry(status: Option<&str>) -> State {
     match status {
         Some("busy" | "working") => State::Working,
@@ -84,16 +95,17 @@ pub(super) fn registry(status: Option<&str>) -> State {
 
 impl SessionFacet for Sessions {
     fn discover(&self, local: &LocalSessions) -> Option<Vec<DiscoveredSession>> {
-        self.discover_with_owners(local, &mut Default::default())
+        self.discover_with_proof(local, &mut Default::default())
     }
 
-    fn discover_with_owners(
+    fn discover_with_proof(
         &self,
         local: &LocalSessions,
-        owners: &mut crate::relay::sessions::SessionOwners,
+        proof: &mut crate::relay::sessions::DiscoveryProof,
     ) -> Option<Vec<DiscoveredSession>> {
         let config = local.configuration();
-        let mut found = claude::discover_with_owners(&config.claude, local.scan(), owners);
+        let mut found =
+            claude::discover_with_owners(&config.claude, local.scan(), &mut proof.owners);
         crate::relay::claude_web::extend(config, &mut found);
         Some(found)
     }
@@ -168,14 +180,85 @@ impl SessionFacet for Sessions {
                 .and_then(Path::parent)
                 .unwrap_or(&config.home);
             row.activity.task = activity::claude_task(&home.join("tasks").join(&target.id))
-                .or_else(|| {
-                    let path = remembered(home, target, || {
-                        claude::transcript::path(config, local.processes(), &target.id)
-                            .map(|(path, _)| path)
-                    })?;
-                    activity::transcript_task(&path)
-                })
+                .or_else(|| activity::transcript_task(&transcript(local, home, target)?))
                 .flatten();
+        }
+    }
+
+    fn facts(&self, local: &LocalSessions, targets: &[&Target]) -> HashMap<Target, SessionFacts> {
+        let config = &local.configuration().claude;
+        let desktop = config.app_sessions.as_deref().and_then(Path::parent);
+        let desktop = desktop.map(|root| root.join("claude-code-sessions"));
+        let mut listed = BTreeSet::new();
+        let facts = targets
+            .iter()
+            .filter(|target| target.kind == SessionKind::ClaudeTerminal)
+            .filter_map(|&target| {
+                let said = match transcript(local, &config.home, target) {
+                    Some(path) => {
+                        let said = Transcript::read(&path);
+                        listed.insert(path);
+                        Some(said?)
+                    }
+                    None => None,
+                };
+                let parent = desktop
+                    .as_deref()
+                    .and_then(|root| facts::desktop_parent(root, &target.id))
+                    .map(|id| Target::new(SessionKind::ClaudeTerminal, id));
+                let facts = SessionFacts {
+                    git: None,
+                    links: said.as_ref().map(Transcript::links),
+                    model: said.as_ref().and_then(|t| t.model.clone()),
+                    created_at_ms: said.as_ref().and_then(|t| t.created_at_ms),
+                    parent,
+                };
+                Some((target.clone(), facts))
+            })
+            .collect();
+        facts::keep_only(&listed);
+        facts
+    }
+
+    fn details(
+        &self,
+        local: &LocalSessions,
+        target: &Target,
+        include: &[SessionDetail],
+    ) -> AdapterDetails {
+        if target.kind != SessionKind::ClaudeTerminal {
+            return AdapterDetails::default();
+        }
+        let config = &local.configuration().claude;
+        let path = transcript(local, &config.home, target);
+        // A second login keeps its task lists beside its own transcripts:
+        // `<login>/projects/<folder>/<id>.jsonl`.
+        let login = path
+            .as_deref()
+            .and_then(|path| path.ancestors().nth(3))
+            .unwrap_or(&config.home);
+        let tasks = || {
+            activity::claude_tasks(&login.join("tasks").join(&target.id))
+                .filter(|items| !items.is_empty())
+                .or_else(|| activity::transcript_tasks(path.as_deref()?))
+                .map(|items| session_facts::tasks(&items))
+        };
+        let permissions = || {
+            let mode = Transcript::read(path.as_deref()?)?.permission_mode?;
+            Some(SessionPermissions {
+                approvals: Some(mode),
+                sandbox: None,
+            })
+        };
+        AdapterDetails {
+            tasks: include
+                .contains(&SessionDetail::Tasks)
+                .then(tasks)
+                .flatten(),
+            permissions: include
+                .contains(&SessionDetail::Permissions)
+                .then(permissions)
+                .flatten(),
         }
     }
 

@@ -212,6 +212,22 @@ pub(crate) fn node_token(
     .then_some(enrollment.token)
 }
 
+/// This computer's node in the workspace of `workspace_key`, if it has one.
+pub(crate) fn enrolled_node(
+    app_data_dir: &Path,
+    base_url: &str,
+    workspace_key: &Secret,
+) -> Option<super::NodeInfo> {
+    let enrollment: Enrollment =
+        serde_json::from_slice(&std::fs::read(app_data_dir.join(NODE_FILE)).ok()?).ok()?;
+    (enrollment.base_url == base_url && enrollment.workspace == fingerprint(workspace_key)).then(
+        || super::NodeInfo {
+            node_id: enrollment.node_id,
+            node_name: enrollment.node_name,
+        },
+    )
+}
+
 /// The saved node, when it was enrolled with this workspace key.
 pub(super) fn load(config: &NodeConfig) -> Option<Enrollment> {
     read(config).filter(|enrollment| enrollment.workspace == fingerprint(&config.workspace_key))

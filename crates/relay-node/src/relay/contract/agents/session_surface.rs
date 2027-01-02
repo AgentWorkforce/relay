@@ -50,20 +50,40 @@ pub struct SessionSurface {
     /// it names that computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// For `app` and `web`: the link to open. For `focus`: the app link the
-    /// focus plan uses, when it is one.
+    /// For `app` and `web`: the link to open. For `focus`: the link that brings
+    /// the session forward in its app; without one, its window is a terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// For `terminal`: the command that resumes the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<SessionResumeCommand>,
+    /// For `focus`: the process whose window to bring forward. Absent
+    /// from cores that predate [`SessionFocus`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<SessionFocus>,
+}
+
+/// The process behind a `focus` surface, as a point-in-time hint: ask again at
+/// click time, and check `pid` and `process_start` (and, in a terminal, that one
+/// tab or pane alone has it) before focusing. Never a reason to start anything.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema, Serialize)]
+pub struct SessionFocus {
+    /// What runs the session, more exactly than its kind: `claude-terminal`,
+    /// `claude-desktop-local`, `codex-desktop`.
+    pub runtime: Option<String>,
+    pub pid: i32,
+    /// When `pid` started, as the operating system counts it, to recognize a
+    /// reused one.
+    pub process_start: u64,
+    /// The terminal's device, when the surface is a terminal and it is known.
+    pub tty: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionSurfaceKind {
-    /// Bring the running session to the front. The plan itself comes from
-    /// `sessions.navigation`, asked again at click time.
+    /// Bring the running session to the front, as `url` and `focus` say. Asked
+    /// again at click time.
     Focus,
     /// A deep link into the harness's own desktop app.
     App,

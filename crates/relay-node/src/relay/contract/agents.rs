@@ -64,8 +64,10 @@ pub struct LocalSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_wait: Option<String>,
     /// Whether discovery found the session's process on this computer:
-    /// `false` for a registered session that has ended. A session that runs
-    /// but is not `live` cannot take a message yet (a Grok TUI without its
+    /// `false` for a registered session that has ended, and for a recent
+    /// Codex thread shown to have no process. While that cannot be shown (a
+    /// Codex that could not be read, or one open without naming its thread),
+    /// it stays `true`. A session that runs but is not `live` cannot take a message yet (a Grok TUI without its
     /// leader, an OpenCode window opened before the plugin). Clients treat a
     /// missing value (an older core) as running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,6 +77,29 @@ pub struct LocalSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<SessionHolder>,
     pub updated_at_ms: Option<i64>,
+    /// Absent when its records do not say, and in older cores, as are the
+    /// other facts below. They are read in the background, so a session can
+    /// be listed a few seconds before they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    /// The git checkout `directory` is in. Absent when it is in none, too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<SessionGit>,
+    /// The Relay node of the computer it runs on, whether or not that node
+    /// started it. Absent when this computer has none in the workspace, and
+    /// for a session that runs elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<SessionNode>,
+    /// What its agent recorded links to, oldest first. Empty means none was
+    /// found; absent, that this agent's links are not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<SessionLink>>,
+    /// The model of its latest turn, as its provider names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// What started it. Absent when a person did, or it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<SessionStartedBy>,
     /// The app a person chats with the session in, when it is not the
     /// provider's own: `conductor` or `paseo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -365,6 +390,8 @@ pub struct ActivityLog {
 }
 
 /// Request a fresh focus target. No client-supplied path, pid or URL.
+/// Superseded by `sessions.surfaces`, whose `focus` surface has the same plan;
+/// kept for released clients.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionNavigationParams {
@@ -402,6 +429,15 @@ impl SessionNavigation {
             tty: None,
             url: None,
         }
+    }
+    /// The process to focus, as a `focus` surface carries it.
+    pub(crate) fn process(&self) -> Option<SessionFocus> {
+        Some(SessionFocus {
+            runtime: self.runtime.clone(),
+            pid: self.pid?,
+            process_start: self.process_start?,
+            tty: self.tty.clone(),
+        })
     }
     pub(crate) fn terminal(p: &crate::relay::process::ProcessInfo) -> Self {
         Self {
@@ -478,6 +514,13 @@ mod tests {
     }
 }
 
+mod session_details;
+pub use session_details::{
+    FileChange, FileChangeKind, SessionDetail, SessionDetails, SessionDetailsParams, SessionEdits,
+    SessionGit, SessionLink, SessionLinkKind, SessionLinkRole, SessionNode, SessionPermissions,
+    SessionStartedBy, SessionTask, SessionTaskStatus, SessionUsage,
+};
+
 mod session_titles;
 pub use session_titles::{
     SessionTitleCapability, SessionTitleIdentity, SessionTitleSetParams, SessionTitleUpdated,
@@ -485,6 +528,6 @@ pub use session_titles::{
 
 mod session_surface;
 pub use session_surface::{
-    SessionSurfaceKind, SessionSurface, SessionSurfaces, SessionSurfacesParams, SessionSurfaceReason,
-    SessionResumeCommand,
+    SessionFocus, SessionResumeCommand, SessionSurface, SessionSurfaceKind, SessionSurfaceReason,
+    SessionSurfaces, SessionSurfacesParams,
 };

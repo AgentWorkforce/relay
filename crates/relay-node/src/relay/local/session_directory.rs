@@ -319,20 +319,20 @@ impl LocalSessions {
         &self,
         partition: SessionPartition,
     ) -> Option<Vec<DiscoveredSession>> {
-        self.provider_sessions_with_owners(partition, None)
+        self.provider_sessions_with_proof(partition, None)
     }
 
-    pub(super) fn provider_sessions_with_owners(
+    pub(super) fn provider_sessions_with_proof(
         &self,
         partition: SessionPartition,
-        owners: Option<&mut crate::relay::sessions::SessionOwners>,
+        proof: Option<&mut crate::relay::sessions::DiscoveryProof>,
     ) -> Option<Vec<DiscoveredSession>> {
         if partition == SessionPartition::All {
             return Some(self.all());
         }
         let provider = crate::relay::harness::sessions::facet(partition)?;
-        let mut rows = match owners {
-            Some(owners) => provider.discover_with_owners(self, owners)?,
+        let mut rows = match proof {
+            Some(proof) => provider.discover_with_proof(self, proof)?,
             None => provider.discover(self)?,
         };
         rows.retain(|row| partition.contains(&row.target));

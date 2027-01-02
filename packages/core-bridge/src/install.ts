@@ -1,3 +1,6 @@
+// The published types use Node's. TypeScript 6 and later load those only when told to.
+/// <reference types="node" preserve="true" />
+
 /**
  * Finding and installing release binaries: the download the CLI uses for
  * `agent-relay-node` and `relaycast-engine`, and {@link ensureObserveBinary}
@@ -7,10 +10,11 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+
+import { PACKAGE_VERSION } from './version.js';
 
 const RELEASE_BASE = 'https://github.com/AgentWorkforce/relay/releases/download';
 /** The binary is tens of megabytes; bounded so a stalled download cannot hang its caller. */
@@ -270,11 +274,6 @@ type Env = Record<string, string | undefined>;
 /** Explicit path to an `agent-relay-node` binary, used instead of any other. */
 const RELAY_NODE_PATH_ENV = 'AGENT_RELAY_NODE_PATH';
 
-/** This package's version: the release whose `agent-relay-node` has `observe` as described here. */
-function packageVersion(): string {
-  return (createRequire(import.meta.url)('../package.json') as { version: string }).version;
-}
-
 /** {@link readRelayNodeVersion} without blocking the program this package is loaded into. */
 async function relayNodeVersion(
   binary: string,
@@ -301,6 +300,7 @@ export interface ObserveBinaryInput {
   home?: string;
   /** Download the binary when none is installed (default true). */
   install?: boolean;
+  /** The oldest version to accept (default: this package's, whose `observe` is as described here). */
   version?: string;
   platform?: ReleasePlatform;
   download?: DownloadFile;
@@ -341,7 +341,7 @@ export async function ensureObserveBinary(
     : path.join(input.home ?? os.homedir(), '.agentworkforce', 'relay');
   const platform = input.platform ?? currentReleasePlatform();
   const name = platform.platform === 'win32' ? 'agent-relay-node.exe' : 'agent-relay-node';
-  const version = input.version ?? packageVersion();
+  const version = input.version ?? PACKAGE_VERSION;
   const own = path.join(root, 'observe', name);
   const { signal } = input;
   const readVersion = (binary: string) => relayNodeVersion(binary, { env, signal });

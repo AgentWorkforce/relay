@@ -155,12 +155,12 @@ impl SessionDirectory for LocalSessions {
         self.provider_sessions(partition)
     }
 
-    fn discover_with_owners(
+    fn discover_with_proof(
         &self,
         partition: SessionPartition,
-        owners: &mut crate::relay::sessions::SessionOwners,
+        proof: &mut crate::relay::sessions::DiscoveryProof,
     ) -> Option<Vec<DiscoveredSession>> {
-        self.provider_sessions_with_owners(partition, Some(owners))
+        self.provider_sessions_with_proof(partition, Some(proof))
     }
 
     fn refresh_presentation_authority(&self) {
@@ -272,6 +272,25 @@ impl SessionDirectory for LocalSessions {
     ) -> std::collections::HashMap<Target, (i64, crate::relay::session_status::WorkObservation)>
     {
         facets::timed_work(self, targets, started)
+    }
+
+    fn facts(
+        &self,
+        partition: SessionPartition,
+        sessions: &[(Target, Option<String>)],
+        previous: HashMap<Target, crate::relay::session_facts::SessionFacts>,
+    ) -> HashMap<Target, crate::relay::session_facts::SessionFacts> {
+        facets::facts(self, partition, sessions, previous)
+    }
+
+    fn details(
+        &self,
+        target: &Target,
+        include: &[crate::relay::contract::agents::SessionDetail],
+    ) -> crate::relay::session_facts::AdapterDetails {
+        facets::facet(SessionPartition::for_target(target))
+            .map(|provider| provider.details(self, target, include))
+            .unwrap_or_default()
     }
 
     fn activity(

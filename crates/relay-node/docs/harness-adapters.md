@@ -83,19 +83,9 @@ Droid, OpenClaw and Hermes retain their existing discovery and delivery paths. [
 
 Register one catalog per discovery domain in `BUILTINS`. Preserve the independent spawn, discovery, display and messaging orders. For kinds with a single transport use `KindSessions` and `Runtime::transport`. Supply `KindEvidence` for batched observations and optional owner verification, then enable only the supported operations with `observing` and `terminal`. For evidence-dependent selection or additional capabilities, implement a typed catalog like [Claude](../src/relay/harness/claude/runtimes.rs) or [Codex](../src/relay/harness/codex/runtimes.rs). Keep shared stores and transports shared. Preserve unavailable discovery (`None`) separately from a successful empty scan. Test conflicting owners, stale evidence, same-ID targets and unsupported capabilities. This internal interface has no external loading contract.
 
-## Focusing an existing session
-
-Call `sessions.navigation` with `{"target":<target from sessions.list>}` on a core advertising the method. The lookup checks visibility and asks the provider for a current process binding. The result is a plan only.
-
-* `focus_terminal` identifies the PID and kernel start time. The optional `tty` is the observed terminal device. A native client must revalidate the binding and require a unique tab or pane before focusing.
-* `open_link` supplies the provider URL and process identity. Dispatch alone cannot confirm the app selected the session.
-* `unavailable` means no verified route. An unknown action also decodes as unavailable in the generated Swift client.
-
-Request a fresh plan at click time. Refuse changes in the target, runtime, process or location. Never use a focus failure to trigger a resume, spawn or takeover. This operation is independent of Relay App's existing `sessions.open_plan` extension. The native UI still owns execution.
-
 ## A session's surfaces in its harness
 
-`sessions.surfaces` with `{"source","session_id"}` returns the surfaces where a session can be reached in its own harness (its running window, the desktop app, the terminal, the web), so an app can draw "Go to session", "Resume in Claude", "Resume in Codex" or "Resume in the terminal" for every session, and say why a surface is unavailable instead of hiding it. It is read-only like `sessions.navigation`, and the native app acts.
+`sessions.surfaces` with `{"source","session_id"}` returns the surfaces where a session can be reached in its own harness (its running window, the desktop app, the terminal, the web), so an app can draw "Go to session", "Resume in Claude", "Resume in Codex" or "Resume in the terminal" for every session, and say why a surface is unavailable instead of hiding it. It is read-only, and the native app acts.
 
 Each harness answers through its surface facet (`harness::surface::SurfaceFacet`). The facet lives in the harness's own module under [`harness/surface/`](../src/relay/harness/surface.rs) (`surface::codex`, `surface::claude`), is built on the computer's `HarnessContext` like the adapter, and is named on the harness's `BUILTINS` line with `Registration::surface`. Given what discovery knows of the session (`SurfaceSession`: target, folder, whether it runs, holder, host), the facet returns a `SurfacePlan` of plain data. It reads the harness's own files and databases, but never focuses a window, opens a link or starts a command:
 
@@ -109,12 +99,24 @@ Each is `None` when the harness has no such surface, or a `Route` that is availa
 |---|---|---|---|
 | Claude (verified on Claude.app 5.1231.2, CLI 2.1.321) | `claude://code/continue?session=<local id>` for an unarchived Claude.app record, else `claude://resume?session=<uuid>` | `claude --resume <uuid>` in the session's folder (discovery's, else its transcript's `cwd`), with `CLAUDE_CONFIG_DIR` naming the login that holds the transcript unless it is `~/.claude` | `in_use` while a process holds it, `ended` without a transcript, `remote` with the claude.ai page for a web session, `no_resume` for a Claude app chat |
 | Codex (verified on desktop 26.1103.60933, CLI 0.167.0) | `codex://threads/<uuid>`, for a thread in the default home only (the app reads no other) | `codex resume <uuid>` with `CODEX_HOME` set to the shared home holding it and `CODEX_SQLITE_HOME` to its catalog's folder | `in_use` while it runs or a Codex process in its home holds it (a writer lock or `resume <uuid>`), `ended` when archived or deleted, `unknown` when no catalog can be read or the thread is unarchived in more than one home; the app link is `no_resume` for a thread in another home |
-| OpenCode (verified on 2.2.6) | none | `opencode -s <id>` in its folder, only once its database confirms a top-level, unarchived session (`-s` creates a missing one), with `XDG_DATA_HOME` when Relay reads another data home than the default | `in_use`, also while a TUI started before the plugin holds it, `ended`, `no_resume` for a subagent session, `unknown` without the database |
+| OpenCode (verified on 2.2.6) | none | `opencode -s <id>` in its folder, only once its database confirms a top-level, unarchived session (`-s` creates a missing one), with the `XDG_DATA_HOME` of the database Relay checked | `in_use`, also while a TUI started before the plugin holds it, `ended`, `no_resume` for a subagent session, `unknown` without the database |
 | Grok (no version verified) | none | `grok --resume <uuid>` in its folder (discovery's, else the one its saved summary names), only when Grok's store holds its `summary.json`, with `GROK_HOME` unless it is `~/.grok` | `in_use`, `no_resume` for a subagent session, `ended`, `unknown` without a folder |
 | Devin | none | none | `remote` for Devin Cloud, `no_resume` locally |
 | Hermes, OpenClaw | none | none | `no_resume` |
 
 Capy, Cursor Cloud and Replicas sessions read `remote`. A session this computer does not hold, which the workspace roster places on another desktop, reads `other_computer`, with that computer named in `detail` when the roster has its name. A session nothing resolves falls back to `unknown`; one its harness still knows, such as an archived Codex thread, reads what the harness says (`ended`). Recheck at click time: a link or command is a point-in-time hint, and a session may have started running since.
+
+### Focusing its window
+
+The `focus` surface of a running session has the process in `focus`, looked up again for each request. It is a plan only.
+
+* Without a `url`, `pid` and `process_start` (the kernel start time) identify the process in a terminal. The optional `tty` is the observed terminal device. A native client must revalidate the binding and require a unique tab or pane before focusing.
+* With a `url`, the link brings the session forward in its app. Dispatch alone cannot confirm the app selected the session.
+* A `focus` surface that is not available means no verified route to the session's window exists. Whether it runs is the answer's own `running`, which is `null` when that is unknown.
+
+Ask again at click time. Refuse changes in the target, runtime, process or location. Never use a focus failure to trigger a resume, spawn or takeover. This operation is independent of Relay App's existing `sessions.open_plan` extension. The native UI still owns execution.
+
+`sessions.navigation` with `{"target":<target from sessions.list>}` returns the same plan alone, as `action` (`focus_terminal`, `open_link` or `unavailable`). `sessions.surfaces` supersedes it; it stays for released clients.
 
 ## Existing external mechanisms
 
@@ -138,6 +140,7 @@ daemon::serve(options).expect("serve Relay");
 3. The factory receives the local `HarnessContext` and registered descriptor. Return a `HarnessAdapter` that returns that descriptor, detects installation and supplies a `SpawnFacet` if supported. Implement launch, observation, liveness and stop. Use the supplied descriptor ID's `target(native_id)` to build a target and `native_id(&target)` to check it. Use IDs of 1–128 ASCII letters, digits, dots, underscores or hyphens, excluding `.` and `..`. Persist a stable native ID across restarts. Reinstall the same extensions on every startup. The wire target is `{"kind":"external","id":"foo:abc"}`. Registration in the host makes `spawn:foo` resolvable by the local action parser. Workspace authorization and server support for that action remain separate.
 4. Implement the companion `SessionFacet`. `discover` returns only your own current sessions. `None` means unavailable and an empty list means ended. Supply a `MessagingRegistry` of existing `MessagingHarness` implementations for supported delivery modes, ordered most specific first. Recheck identity and consent on delivery. Unsupported routes should refuse. Discovery and explicit lookup alone grant no caller, registration or native input authority.
 5. Batch fresh `work` observations for the requested targets. Use `Harness` as the evidence source. Implement `activity` separately for optional shared task information. Never infer work from reachability or an unverified history row. `pending` is an in-memory lookup only. Keep it bounded and never acquire a lock that could re-enter Relay. The core recomputes approval before input before observed work. It retains freshness, revision and incarnation handling.
+   Implement `facts` and `details` when the provider records them: the links, model, start time and parent session of a `sessions.list` row, and the to-do list and permissions `sessions.details` asks for. Leave out what the records do not say; git is read for every harness by the core.
 6. For optional permission replies implement `permission_open` and `decide_permission`. Scope each unpredictable, 16-hex-digit reference to one live session incarnation. Expire, atomically consume and revalidate it in the adapter. Relay handles only an exact approve/deny direct message from the verified machine owner to a matching, active Relay spawn. The adapter owns prompting, reference delivery and provider-side execution. Foo demonstrates pending state only. The example grants no permissions.
 
 Hosts with linked adapters use a separate registration and settings file, `injectable-agents.linked.json`, in the app data directory. Stock Relay keeps `injectable-agents.json`, including when status reports are enabled. Older binaries cannot decode external registrations. Switching hosts leaves each store intact and does not transfer credentials, settings or agents. Use a dedicated data directory and socket for the linked host to isolate its other state as well.

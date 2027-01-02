@@ -200,6 +200,11 @@ fn auto_moves_to_the_core_that_owns_messaging_and_back() {
     observe.send(&json!({"id": 1, "method": "navigation", "target": {"kind": "codex", "id": "x"}}));
     let answer = observe.until("an answer", |line| line["id"] == 1);
     assert_eq!(answer["result"]["action"], "unavailable");
+    let ask = json!({"id": 2, "method": "surfaces", "target": {
+        "kind": "codex", "id": "01900000-0000-7000-8000-000000000004"}});
+    observe.send(&ask);
+    let answer = observe.until("surfaces", |line| line["id"] == 2);
+    assert_eq!(answer["result"]["surfaces"][0]["available"], false);
 
     let core = home.full_core();
     let shared = observe.connected("shared");

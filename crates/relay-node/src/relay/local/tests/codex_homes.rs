@@ -340,11 +340,11 @@ fn work_needs_a_live_holder_and_reads_only_the_shared_threads_home() {
     assert!(sessions.navigation(&target).pid.is_none());
     world.table.insert(501, terminal(&second));
     let owner = || {
-        let mut owners = Default::default();
+        let mut proof = crate::relay::sessions::DiscoveryProof::default();
         sessions
-            .discover_with_owners(crate::relay::sessions::SessionPartition::Codex, &mut owners)
+            .discover_with_proof(crate::relay::sessions::SessionPartition::Codex, &mut proof)
             .unwrap();
-        owners.remove(&target)
+        proof.owners.remove(&target)
     };
     let first = owner().unwrap();
     assert_eq!(first.0, 501);
@@ -1155,9 +1155,104 @@ fn the_default_homes_listing_is_unchanged() {
     );
     assert_eq!(sessions.codex_home_index.get(THREAD), None);
     sessions
-        .discover_with_owners(SessionPartition::Codex, &mut Default::default())
+        .discover_with_proof(SessionPartition::Codex, &mut Default::default())
         .unwrap();
     assert_eq!(sessions.codex_home_index.get(THREAD), None);
+}
+
+/// The list is Codex's recent threads: only those a process holds run, whether
+/// or not they can take a message.
+#[test]
+fn a_recent_thread_no_process_holds_has_ended() {
+    const HELD: &str = "01900000-0000-7000-8000-0000000000aa";
+    let world = world();
+    let (default, _, _) = homes(&world);
+    seed_catalog(&default, &[THREAD, OTHER_THREAD, HELD]);
+    terminal_in(&world, 600, &default, THREAD);
+    // Another program's app-server: it holds the thread and runs no queue.
+    world.table.insert(
+        601,
+        FakeProcess {
+            executable: Some(codex_exe()),
+            arguments: vec!["codex".into(), "app-server".into()],
+            open_files: vec![crate::relay::codex::processes::tests::writer(
+                &default, HELD,
+            )],
+            ..process(1, 601)
+        },
+    );
+    let sessions = LocalSessions::new(world.sessions.config.clone(), world.table.clone());
+    let ended = || {
+        let mut proof = crate::relay::sessions::DiscoveryProof::default();
+        let rows = sessions
+            .discover_with_proof(SessionPartition::Codex, &mut proof)
+            .unwrap();
+        let live: HashMap<_, _> = rows.into_iter().map(|r| (r.target.id, r.live)).collect();
+        assert_eq!(live[HELD], false);
+        let mut ended: Vec<_> = proof.ended.into_iter().map(|t| t.id).collect();
+        ended.sort();
+        ended
+    };
+    assert_eq!(ended(), [OTHER_THREAD]);
+    world.table.insert(600, FakeProcess::default());
+    let mut both = vec![THREAD.to_string(), OTHER_THREAD.to_string()];
+    both.sort();
+    assert_eq!(ended(), both);
+
+    // None of these shows which thread it holds, so nothing is shown to have
+    // ended. Each pass reads the processes anew.
+    let codex = |arguments: &[&str]| FakeProcess {
+        executable: Some(codex_exe()),
+        arguments: arguments.iter().map(|a| a.to_string()).collect(),
+        has_terminal: true,
+        ..process(1, 602)
+    };
+    let unseen = [
+        ("a terminal too old for locks", codex(&["codex"])),
+        (
+            "one that may have switched",
+            codex(&["codex", "resume", THREAD]),
+        ),
+        ("an exec without a lock", codex(&["codex", "exec", "hi"])),
+        (
+            "one whose executable cannot be read",
+            FakeProcess {
+                executable: None,
+                ..codex(&["/opt/bin/codex"])
+            },
+        ),
+        (
+            "one whose signature is not trusted",
+            FakeProcess {
+                executable: Some("/elsewhere/codex".into()),
+                ..codex(&["codex"])
+            },
+        ),
+    ];
+    for (why, unseen) in unseen {
+        world.table.insert(602, unseen);
+        assert!(ended().is_empty(), "{why}");
+    }
+    // These hold no thread.
+    for server in ["app-server", "exec-server", "mcp-server"] {
+        world.table.insert(602, codex(&["codex", server]));
+        assert_eq!(ended(), both, "{server} with nothing loaded");
+    }
+    world
+        .table
+        .open_files_errors
+        .lock()
+        .unwrap()
+        .insert(602, crate::relay::process::OpenFilesError::TimedOut);
+    assert!(ended().is_empty(), "an unfinished scan");
+    world.table.insert(
+        602,
+        FakeProcess {
+            zombie: true,
+            ..codex(&["codex"])
+        },
+    );
+    assert_eq!(ended(), both, "one that has exited");
 }
 
 // Review follow-ups on discovery and the persisted index.

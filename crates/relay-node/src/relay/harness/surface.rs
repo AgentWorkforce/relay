@@ -22,8 +22,8 @@ pub mod opencode;
 
 use super::{Descriptor, HarnessContext, Installed};
 use crate::relay::contract::agents::{
-    SessionHolder, SessionResumeCommand, SessionSurface, SessionSurfaceKind, SessionSurfaceReason,
-    SessionSurfaces,
+    SessionFocus, SessionHolder, SessionNavigation, SessionNavigationAction, SessionResumeCommand,
+    SessionSurface, SessionSurfaceKind, SessionSurfaceReason, SessionSurfaces,
 };
 use crate::relay::store::{SessionKind, Target};
 use std::collections::BTreeMap;
@@ -204,8 +204,12 @@ pub struct Answer {
 pub enum Focus {
     /// Not running here: nothing to bring forward.
     NotRunning,
-    /// Running, with a verified focus route (and its link, for an app).
-    Available { url: Option<String> },
+    /// Running, with a verified focus route: its process, and its link for an
+    /// app.
+    Available {
+        url: Option<String>,
+        process: Option<SessionFocus>,
+    },
     /// Running, but no verified route to its window.
     Unavailable,
 }
@@ -229,17 +233,12 @@ pub fn surfaces(
     let mut surfaces = Vec::new();
     match focus {
         Focus::NotRunning => {}
-        Focus::Available { url } => surfaces.push(SessionSurface {
+        Focus::Available { url, process } => surfaces.push(SessionSurface {
             url,
+            focus: process,
             ..option(SessionSurfaceKind::Focus, FOCUS_LABEL)
         }),
-        Focus::Unavailable => surfaces.push(refuse(
-            option(SessionSurfaceKind::Focus, FOCUS_LABEL),
-            &Refusal::new(
-                SessionSurfaceReason::Unknown,
-                "Agent Relay found no verified way to bring this session's window forward.",
-            ),
-        )),
+        Focus::Unavailable => surfaces.push(no_focus()),
     }
     let Some(answer) = answer else {
         surfaces.push(refuse(
@@ -330,6 +329,30 @@ pub fn surfaces(
         ));
     }
     result(session, surfaces)
+}
+
+/// A running session whose window cannot be brought forward.
+fn no_focus() -> SessionSurface {
+    refuse(
+        option(SessionSurfaceKind::Focus, FOCUS_LABEL),
+        &Refusal::new(
+            SessionSurfaceReason::Unknown,
+            "Agent Relay found no verified way to bring this session's window forward.",
+        ),
+    )
+}
+
+/// The focus surface a `sessions.navigation` answer amounts to
+/// (`relay::observe`, for cores that say no more).
+pub fn focus_surface(plan: SessionNavigation) -> SessionSurface {
+    if plan.action == SessionNavigationAction::Unavailable {
+        return no_focus();
+    }
+    SessionSurface {
+        focus: plan.process(),
+        url: plan.url,
+        ..option(SessionSurfaceKind::Focus, FOCUS_LABEL)
+    }
 }
 
 /// `surfaces` while discovery's first pass is still running and has not
@@ -433,6 +456,7 @@ fn option(kind: SessionSurfaceKind, label: &str) -> SessionSurface {
         detail: None,
         url: None,
         command: None,
+        focus: None,
     }
 }
 
@@ -523,6 +547,7 @@ mod tests {
                     detail: None,
                     url: Some("codex://threads/x".into()),
                     command: None,
+                    focus: None,
                 },
                 SessionSurface {
                     kind: SessionSurfaceKind::Terminal,
@@ -536,6 +561,7 @@ mod tests {
                         directory: None,
                         env: Default::default(),
                     }),
+                    focus: None,
                 },
             ],
             running: Some(false),
@@ -655,10 +681,23 @@ mod tests {
         let out = surfaces(
             &session(&target, true),
             Some(answer),
-            Focus::Available { url: None },
+            Focus::Available {
+                url: None,
+                process: Some(SessionFocus {
+                    runtime: Some("grok".into()),
+                    pid: 501,
+                    process_start: 42,
+                    tty: Some("/dev/ttys007".into()),
+                }),
+            },
         );
         assert_eq!(out.surfaces[0].kind, SessionSurfaceKind::Focus);
         assert!(out.surfaces[0].available);
+        assert_eq!(
+            serde_json::to_value(&out.surfaces[0].focus).unwrap(),
+            serde_json::json!({"runtime": "grok", "pid": 501, "process_start": 42,
+                               "tty": "/dev/ttys007"})
+        );
         assert_eq!(out.surfaces[1].reason, Some(SessionSurfaceReason::InUse));
         let blind = surfaces(&session(&target, true), None, Focus::Unavailable);
         assert_eq!(

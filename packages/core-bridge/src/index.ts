@@ -1,3 +1,6 @@
+// The published types use Node's. TypeScript 6 and later load those only when told to.
+/// <reference types="node" preserve="true" />
+
 export {
   BRIDGE_VERSION,
   CORE_SOCKET_ENV,
@@ -114,12 +117,30 @@ export {
   type InboxSettleState,
 } from './service-callers.js';
 export {
+  isActive,
   watchSessions,
   type CoreState,
   type CoreUnavailableReason,
+  type FileChange,
   type Session,
+  type SessionDetail,
+  type SessionDetails,
+  type SessionFocus,
+  type SessionGit,
+  type SessionHolder,
+  type SessionLink,
   type SessionNavigation,
+  type SessionNode,
+  type SessionPermissions,
+  type SessionResumeCommand,
+  type SessionStartedBy,
+  type SessionSurface,
+  type SessionSurfaceKind,
+  type SessionSurfaceReason,
+  type SessionSurfaces,
   type SessionTarget,
+  type SessionTask,
+  type SessionUsage,
   type SessionWorkState,
   type SessionWorkStatus,
   type SessionWatcher,

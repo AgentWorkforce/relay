@@ -38,8 +38,6 @@ enum Record {
 pub(crate) struct OpenCodeSurface {
     pub executable: Option<PathBuf>,
     pub opencode: OpenCodeConfig,
-    /// The user's home folder, whose `.local/share` is the default data home.
-    pub user_home: PathBuf,
 }
 
 /// OpenCode's facet on `cx` (`Registration::surface`).
@@ -49,20 +47,17 @@ pub(crate) fn facet(cx: &HarnessContext) -> Arc<dyn SurfaceFacet> {
     Arc::new(OpenCodeSurface {
         executable: find_executable(&env, &cx.home, &system),
         opencode: OpenCodeConfig::from_env(&env, &cx.home),
-        user_home: cx.home.clone(),
     })
 }
 
 impl OpenCodeSurface {
-    /// `XDG_DATA_HOME` when Relay reads OpenCode's database from another data
-    /// home than the default, so `opencode -s` reads that same database: on a
-    /// different one a missing id would start a new session.
+    /// `XDG_DATA_HOME` of the database Relay checked, always given so that
+    /// `opencode -s` reads the same one whatever the caller's environment
+    /// says: on a different one a missing id would start a new session.
     fn data_home_env(&self) -> BTreeMap<String, String> {
-        let default = self.user_home.join(".local").join("share").join("opencode");
         self.opencode
             .data_dir
             .parent()
-            .filter(|_| self.opencode.data_dir != default)
             .and_then(Path::to_str)
             .map(|home| BTreeMap::from([("XDG_DATA_HOME".to_string(), home.to_string())]))
             .unwrap_or_default()
@@ -214,11 +209,10 @@ mod tests {
         (home, config)
     }
 
-    fn facet(home: &Path, opencode: OpenCodeConfig) -> OpenCodeSurface {
+    fn facet(opencode: OpenCodeConfig) -> OpenCodeSurface {
         OpenCodeSurface {
             executable: Some(PathBuf::from("/opt/bin/opencode")),
             opencode,
-            user_home: home.to_path_buf(),
         }
     }
 
@@ -236,8 +230,8 @@ mod tests {
 
     #[test]
     fn a_tui_discovery_lists_holds_its_session_until_it_closes() {
-        let (home, config) = database("session", &[(ID, None, None)]);
-        let surface = facet(home.path(), config);
+        let (_home, config) = database("session", &[(ID, None, None)]);
+        let surface = facet(config);
         // Listed open but not yet reachable (started before the plugin).
         let open = plan(&surface, SessionKind::OpenCodeOpen, true);
         assert!(matches!(
@@ -249,11 +243,10 @@ mod tests {
     }
 
     #[test]
-    fn a_data_home_elsewhere_is_named_so_the_same_database_is_read() {
+    fn the_data_home_is_named_so_the_same_database_is_read() {
         let (home, config) = database("session", &[(ID, None, None)]);
-        // The fixture's data folder is not `~/.local/share/opencode`.
         let expected = config.data_dir.parent().unwrap().display().to_string();
-        let surface = facet(home.path(), config);
+        let surface = facet(config);
         match plan(&surface, SessionKind::OpenCode, false).terminal {
             Some(Route::Available(command)) => {
                 assert_eq!(command.env.get("XDG_DATA_HOME"), Some(&expected))
@@ -261,7 +254,12 @@ mod tests {
             other => panic!("expected a resume, got {other:?}"),
         }
         let default = OpenCodeConfig::from_env(&|_| None, home.path());
-        assert_eq!(facet(home.path(), default).data_home_env(), BTreeMap::new());
+        // The default too: a caller may have set another.
+        let share = home.path().join(".local").join("share");
+        assert_eq!(
+            facet(default).data_home_env().get("XDG_DATA_HOME"),
+            share.to_str().map(str::to_owned).as_ref()
+        );
     }
 
     #[test]
@@ -345,8 +343,8 @@ mod tests {
     #[test]
     fn a_subagents_session_is_not_resumed() {
         const CHILD: &str = "ses_child0000000000000000000";
-        let (home, config) = database("session", &[(ID, None, None), (CHILD, Some(ID), None)]);
-        let surface = facet(home.path(), config);
+        let (_home, config) = database("session", &[(ID, None, None), (CHILD, Some(ID), None)]);
+        let surface = facet(config);
         let target = Target::new(SessionKind::OpenCode, CHILD);
         let plan = surface.plan(&SurfaceSession {
             target: &target,

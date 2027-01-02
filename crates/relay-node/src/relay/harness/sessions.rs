@@ -3,7 +3,9 @@
 use super::messaging::MessagingRegistry;
 use crate::relay::{
     activity::{self, SessionActivity},
+    contract::agents::SessionDetail,
     local::{LocalInjector, LocalSessions},
+    session_facts::{AdapterDetails, SessionFacts},
     session_status::{Requests, WorkObservation},
     sessions::{DiscoveredSession, SessionPartition},
     store::Target,
@@ -15,10 +17,10 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 pub trait SessionFacet: Send + Sync {
     /// None means temporarily unavailable, Some(empty) means all gone.
     fn discover(&self, local: &LocalSessions) -> Option<Vec<DiscoveredSession>>;
-    fn discover_with_owners(
+    fn discover_with_proof(
         &self,
         local: &LocalSessions,
-        _owners: &mut crate::relay::sessions::SessionOwners,
+        _proof: &mut crate::relay::sessions::DiscoveryProof,
     ) -> Option<Vec<DiscoveredSession>> {
         self.discover(local)
     }
@@ -59,6 +61,22 @@ pub trait SessionFacet: Send + Sync {
         false
     }
     fn activity(&self, _local: &LocalSessions, _rows: &mut [ActivityRow<'_>]) {}
+    /// Facts for `sessions.list` rows, from the provider's own records. A
+    /// fact they do not hold is `None`, never a guess; a session whose
+    /// records could not be read is left out. `git` is read for it.
+    fn facts(&self, _local: &LocalSessions, _targets: &[&Target]) -> HashMap<Target, SessionFacts> {
+        HashMap::new()
+    }
+    /// What of `include` the provider's records say of one session, read
+    /// when a client asks.
+    fn details(
+        &self,
+        _local: &LocalSessions,
+        _target: &Target,
+        _include: &[SessionDetail],
+    ) -> AdapterDetails {
+        AdapterDetails::default()
+    }
     fn messaging(&self, _injector: Arc<LocalInjector>) -> MessagingRegistry {
         MessagingRegistry::new()
     }
@@ -176,6 +194,35 @@ pub(crate) fn timed_work(
         }
     }
     result
+}
+
+/// The facts of one partition's sessions, git's included: one entry for
+/// each of `sessions`. Where the provider's read failed, its `previous`
+/// facts stand.
+pub(crate) fn facts(
+    local: &LocalSessions,
+    partition: SessionPartition,
+    sessions: &[(Target, Option<String>)],
+    mut previous: HashMap<Target, SessionFacts>,
+) -> HashMap<Target, SessionFacts> {
+    let targets: Vec<&Target> = sessions.iter().map(|(target, _)| target).collect();
+    let mut found =
+        facet(partition).map_or_else(HashMap::new, |provider| provider.facts(local, &targets));
+    sessions
+        .iter()
+        .map(|(target, directory)| {
+            let mut facts = found
+                .remove(target)
+                .or_else(|| previous.remove(target))
+                .unwrap_or_default();
+            facts.git = directory
+                .as_deref()
+                .filter(|directory| !directory.is_empty())
+                .and_then(|directory| activity::checkout(Path::new(directory)))
+                .map(|checkout| checkout.git);
+            (target.clone(), facts)
+        })
+        .collect()
 }
 
 pub(crate) fn activity(

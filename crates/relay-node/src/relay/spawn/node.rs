@@ -43,7 +43,7 @@ use enrollment::{
     alternate, fingerprint, forget, load, node_file, pending, pending_file, read, save,
     save_pending, Enrollment, Pending,
 };
-pub(crate) use enrollment::{enrolled_name, node_token};
+pub(crate) use enrollment::{enrolled_name, enrolled_node, node_token};
 #[cfg(test)]
 use handshake::settle_name;
 
@@ -365,6 +365,10 @@ mod tests {
             renamed_from: None,
         };
         save(&node_file(&config), &enrollment).unwrap();
+        let node = enrolled_node(folder.path(), &config.base_url, &config.workspace_key);
+        assert_eq!(node.unwrap().node_id, "node_desktop_1");
+        let other = Secret::new("rk_live_other".to_string());
+        assert_eq!(enrolled_node(folder.path(), &config.base_url, &other), None);
         let token = node_token(folder.path(), &config.base_url, &config.workspace_key).unwrap();
         assert_eq!(token.expose(), "nt_live_x");
         assert!(node_token(

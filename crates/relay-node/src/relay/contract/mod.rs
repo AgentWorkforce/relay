@@ -129,6 +129,7 @@ methods! {
     SessionsList = "sessions.list", Always, NoParams => LocalSessions;
     SessionsNavigation = "sessions.navigation", Always, SessionNavigationParams => SessionNavigation;
     SessionsSurfaces = "sessions.surfaces", Always, SessionSurfacesParams => SessionSurfaces;
+    SessionsDetails = "sessions.details", Always, SessionDetailsParams => SessionDetails;
     SessionsTitleCapability = "sessions.title.capability", Always, SessionTitleIdentity => SessionTitleCapability;
     SessionsTitleSet = "sessions.title.set", Always, SessionTitleSetParams => SessionTitleUpdated;
     SessionsManagedLaunch = "sessions.managed.launch", Always, ManagedLaunchParams => ManagedSessionStarted;

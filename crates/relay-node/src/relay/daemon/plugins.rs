@@ -412,6 +412,9 @@ pub struct Plugins {
     /// liveness and Connect reply checks read one time-bounded snapshot
     /// (`process::ProcessSnapshot`) instead of each walking the table.
     pub processes: Arc<dyn crate::relay::process::ProcessTable>,
+    /// What a parsed session history adds to `sessions.details`; none
+    /// without that library.
+    pub history: Option<Arc<dyn crate::relay::session_facts::SessionHistory>>,
     /// The session-history library release this build carries, which
     /// `status.get` reports as `history_version`; none without one.
     pub history_version: Option<&'static str>,
@@ -445,6 +448,7 @@ impl Default for Plugins {
             spawner: Arc::new(crate::relay::spawn::launch::NoSpawner),
             trusted: None,
             processes: crate::relay::process::ProcessSnapshot::system(),
+            history: None,
             history_version: None,
             subscription_usage: None,
             spawn_account_chooser: None,

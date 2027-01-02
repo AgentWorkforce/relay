@@ -5,7 +5,9 @@ newline-delimited JSON, on a Unix socket (macOS, Linux) or a named pipe
 (Windows). It is the client the `agent-relay` CLI uses to find, greet and drive
 the core that the Agent Relay desktop app or `agent-relay init` started.
 
-ESM only, Node 22 or later, no runtime dependencies.
+ESM only, Node 22 or later, no runtime dependencies. It can be bundled. In
+TypeScript, also install `@types/node` (`npm i -D @types/node`), which the
+types use.
 
 ```ts
 import { connectCore, spawnTargets } from '@agent-relay/core-bridge';
@@ -23,18 +25,114 @@ already running, and otherwise starts a small read-only observer that
 sends no messages and changes no settings.
 
 ```ts
-import { watchSessions } from '@agent-relay/core-bridge';
+import { isActive, watchSessions } from '@agent-relay/core-bridge';
 
 const watcher = watchSessions();
 watcher.onSessions((sessions) => {
-  for (const session of sessions) console.log(session.title, session.work_status?.state ?? 'unknown');
+  for (const session of sessions.filter(isActive)) {
+    console.log(session.title, session.work_status?.state ?? 'unknown');
+  }
 });
 watcher.onCore((core) => console.log(core.state));
 ```
 
-`watcher.navigation(session.target)` says how to bring one of those sessions to
-the front: a link to open, or a terminal to focus. Call `watcher.close()` when
-done; until then the watcher keeps the process running.
+The list also has sessions that ended, often most of it. `isActive` leaves those
+out: it keeps sessions that can take a message, whose state is known and recent,
+or that have a question open. A session that just finished still counts while
+its state is recent. Do not filter on `running` instead: from an older core,
+`true` can mean only that a session is listed, as recent Codex history is, and
+`false` can mean that it is known only from a status report. Missing means
+running.
+
+Call `watcher.close()` when done; until then the watcher keeps the process
+running.
+
+### About a session
+
+Besides its state, a row says where a session runs and what it is linked to, when
+that is known:
+
+| Field           | What it is                                                                    |
+| --------------- | ----------------------------------------------------------------------------- |
+| `git`           | the checkout of its `directory`: `root`, `branch` (else `commit`), `worktree` |
+| `node`          | this computer's Relay node in the workspace: `id`, `name`                     |
+| `links`         | pull requests its agent recorded; `role` is `creator` only when it opened it  |
+| `model`         | the model of its latest turn                                                  |
+| `started_by`    | the `session` or Relay `agent` that started it; check `agent.verified`        |
+| `created_at_ms` | when it began                                                                 |
+
+`watcher.details(session.target, include)` reads the rest when you ask:
+
+```ts
+const { tasks, uncommitted } = await watcher.details(session.target, ['tasks', 'uncommitted']);
+if (tasks) console.log(tasks.map(({ title, status }) => `${status}: ${title}`));
+```
+
+| Part          | What it is                                                          | Known for                     |
+| ------------- | ------------------------------------------------------------------- | ----------------------------- |
+| `uncommitted` | everything uncommitted in its checkout, whoever changed it          | any session in a git checkout |
+| `tasks`       | its agent's own to-do list                                          | Claude Code, Codex            |
+| `permissions` | what it may do without asking, in its provider's own words          | Claude Code, Codex            |
+| `edits`       | the files this session changed; `complete` says whether that is all | a core with a session history |
+| `usage`       | its tokens, and a cost only if its agent recorded one               | a core with a session history |
+
+- **Missing means not known**, never none: an empty list says none. `links` is
+  missing for agents whose links are not read (now all but Claude Code and Codex).
+- A session can be listed a few seconds before the background read of `git`,
+  `links`, `model`, `started_by` and `created_at_ms` is done.
+- `agent-relay-node` itself has no session history, so `edits` and `usage` are
+  missing from it. An observer has no workspace, so it gives no `node`.
+- Agent Relay keeps all of this on this computer. It has folder, file and pull
+  request names in it: ask before your program sends it anywhere.
+- It rejects as `surfaces()` does. An older core answers `{}`.
+
+### Opening a session
+
+`watcher.surfaces(session.target)` says where a session can be reached, running or
+not, so your program needs no links, commands or app names of its own:
+
+```ts
+const { surfaces } = await watcher.surfaces(session.target);
+for (const { label, available, detail } of surfaces) {
+  console.log(available ? label : `${label}: ${detail}`);
+}
+// Go to session
+// Resume in Claude: This session is open in Claude on this computer now. Go to it instead.
+```
+
+They come in the order to offer them. What an available one carries depends on
+its `kind`:
+
+| `kind`     | What it is                    | What to do                                                                      |
+| ---------- | ----------------------------- | ------------------------------------------------------------------------------- |
+| `focus`    | its window, which is open now | open `url` when it has one, else bring the terminal of `focus.pid` to the front |
+| `app`      | the harness's desktop app     | open `url`                                                                      |
+| `terminal` | a new terminal                | run `command.argv` in `command.directory`, with `command.env` added             |
+| `web`      | the page of a cloud session   | open `url`                                                                      |
+
+One that is not available has a `reason` (`remote`, `other_computer`,
+`not_installed`, `no_resume`, `ended`, `in_use` or `unknown`) and a `detail`
+sentence to show. Leave out a `kind` you do not know.
+
+- It only tells. Agent Relay never opens, focuses or starts anything for you.
+- Ask again when the person chooses, and act on that answer: a session may have
+  started or ended since.
+- `focus.runtime`, not the session's kind, tells apps apart: `claude-terminal` is
+  also the kind of the Claude desktop app's local chats, whose runtime is
+  `claude-desktop-local`.
+- Before you focus a terminal, check that `focus.pid` is still the process that
+  started at `focus.process_start`: microseconds since the Unix epoch on macOS
+  and Windows, clock ticks since boot on Linux. `focus.tty` is the terminal's
+  device when it is known; finding its tab or pane is up to you.
+- `running` says whether the session runs on this computer, or `null` when that
+  cannot be said here.
+- A running core from before surfaces were added only knows the `focus` surface.
+- It rejects when there is no answer; see [Errors](#errors).
+
+`watcher.navigation()` is the older way to ask for the `focus` surface alone. It
+still works, but is deprecated.
+
+### Where sessions come from
 
 - `core: 'auto'` (default) reads from the running core when it reports session
   states, else from an observer shared by every tool that needs one, and moves
@@ -44,7 +142,8 @@ done; until then the watcher keeps the process running.
   `starting`, `installing`, `connected` or `unavailable` with a `reason`. While
   unavailable, `sessions` keeps the last list, so show it as out of date
   rather than as sessions that ended.
-- It runs `agent-relay-node observe`, from `binary`, `AGENT_RELAY_NODE_PATH`, or
+- It runs `agent-relay-node observe`, from `binary`, `AGENT_RELAY_NODE_PATH` (either
+  must be at least this package's version; an older one refuses `surfaces()` and `details()`), or
   the one `agent-relay init` installed if it is at least as new as this package.
   Otherwise it **downloads and runs** a program: this package's release of
   `agent-relay-node`, tens of megabytes, from GitHub. It checks its
@@ -132,6 +231,16 @@ Every error extends `CoreBridgeError` and carries a `code`:
 | `CoreRequestTooLargeError` (`method`, `bytes`, `limit`)                | `request_too_large`       | see Size limits                                                                             |
 | `CoreClosedError`                                                      | `closed`                  | a call after close, or the connection closed or failed with calls pending                   |
 | `CoreBridgeError`                                                      | `invalid_params`          | a spawn helper refused its params locally                                                   |
+
+`watcher.surfaces()`, `watcher.details()` and `watcher.navigation()` reject with:
+
+| Class              | `code`           | When                                                                                 |
+| ------------------ | ---------------- | ------------------------------------------------------------------------------------ |
+| `CoreClosedError`  | `closed`         | `agent-relay-node observe` is not running, stopped before it answered, or was closed |
+| `CoreTimeoutError` | `timeout`        | no answer in `timeoutMs` (default 10 000 ms)                                         |
+| `CoreBridgeError`  | `unavailable`    | `observe` runs, but no core is connected, or it was lost before it answered          |
+| `CoreBridgeError`  | `invalid_params` | `navigation()`, or a core without surfaces, does not know the target's `kind`        |
+| `CoreBridgeError`  | any `ErrorKind`  | the core refused for another reason; the code is its `data.kind`                     |
 
 `CoreRpcError.kind` is the core's `data.kind` (`ErrorKind`; unknown kinds are
 passed through as strings). With kind `refused`, `CoreRpcError.reason` is the
