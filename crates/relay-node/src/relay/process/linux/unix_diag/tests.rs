@@ -20,6 +20,7 @@ fn route(inode: u32) -> UnixSocket {
         address: Some(PathBuf::from(format!("/tmp/daemon-{inode}.sock"))),
         peer: Some(inode + 10),
         listening: true,
+        ..UnixSocket::default()
     }
 }
 
@@ -174,4 +175,61 @@ fn unix_diag_query_ignores_tcp_without_losing_a_unix_listener() {
     let found = query(&diag, inode(listener.as_raw_fd())).unwrap().unwrap();
     assert!(found.listening);
     assert_eq!(found.address.as_ref(), Some(&path));
+}
+
+#[test]
+fn unix_socket_paths_keep_listener_after_an_accepted_peer_closes() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("still-listening.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let client = UnixStream::connect(&path).unwrap();
+    let _accepted = listener.accept().unwrap();
+    drop(client);
+    let paths = socket_paths(Path::new(&format!("/proc/{}/fd", std::process::id())));
+    assert!(
+        paths.listening.contains(&path),
+        "a closed peer hid the listener"
+    );
+}
+
+#[test]
+fn unix_socket_paths_only_skip_a_zero_inode_peer_when_fully_shut_down() {
+    for shutdown in [None, Some(0), Some(1), Some(2), Some(FULL_SHUTDOWN)] {
+        let mut queried = Vec::new();
+        let paths = collect_paths(BTreeSet::from([1, 2]), |inode| {
+            queried.push(inode);
+            assert_ne!(inode, 0, "zero is never a queryable socket inode");
+            Ok(Some(if inode == 2 {
+                UnixSocket {
+                    peer: Some(0),
+                    shutdown,
+                    ..UnixSocket::default()
+                }
+            } else {
+                route(inode)
+            }))
+        });
+        assert_eq!(queried, [1, 11, 2]);
+        if shutdown == Some(FULL_SHUTDOWN) {
+            let paths = paths.unwrap();
+            assert_eq!(paths.listening, [PathBuf::from("/tmp/daemon-1.sock")]);
+            assert_eq!(paths.connected_to, [PathBuf::from("/tmp/daemon-11.sock")]);
+        } else {
+            assert!(paths.is_err(), "an unresolved peer cannot prove uniqueness");
+        }
+    }
+}
+
+#[test]
+fn unix_diag_decodes_shutdown_and_rejects_a_malformed_shutdown_attribute() {
+    let mut reply = stream_reply(7);
+    reply.extend_from_slice(&[5, 0, UNIX_DIAG_SHUTDOWN as u8, 0, FULL_SHUTDOWN, 0, 0, 0]);
+    reply[..4].copy_from_slice(&40u32.to_ne_bytes());
+    assert_eq!(
+        decode(&reply, 7).unwrap().unwrap().shutdown,
+        Some(FULL_SHUTDOWN)
+    );
+    reply[32..34].copy_from_slice(&6u16.to_ne_bytes());
+    assert!(decode(&reply, 7).is_err());
 }

@@ -18,12 +18,15 @@ const NLMSG_ERROR: u16 = 2;
 const UDIAG_SHOW_NAME_AND_PEER: u32 = 1 | (1 << 2);
 const UNIX_DIAG_NAME: u16 = 0;
 const UNIX_DIAG_PEER: u16 = 2;
+const UNIX_DIAG_SHUTDOWN: u16 = 6;
+const FULL_SHUTDOWN: u8 = 3;
 const TCP_LISTEN: u8 = 10;
 
 #[derive(Default)]
 struct UnixSocket {
     address: Option<PathBuf>,
     peer: Option<u32>,
+    shutdown: Option<u8>,
     listening: bool,
 }
 
@@ -68,6 +71,14 @@ fn collect_paths(
             paths.listening.extend(info.address);
         }
         if let Some(peer) = info.peer {
+            if peer == 0 {
+                // A closed peer has no inode. A live zero-inode peer is
+                // unresolved, so it still invalidates the complete scan.
+                if info.shutdown == Some(FULL_SHUTDOWN) {
+                    continue;
+                }
+                return Err(());
+            }
             let path = match peers.entry(peer) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -212,6 +223,10 @@ fn decode_attributes(mut attrs: &[u8], socket: &mut UnixSocket) -> Option<()> {
                 socket.address = Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
             }
             UNIX_DIAG_PEER => socket.peer = Some(u32::from_ne_bytes(body.try_into().ok()?)),
+            UNIX_DIAG_SHUTDOWN => {
+                let [shutdown] = body else { return None };
+                socket.shutdown = Some(*shutdown);
+            }
             _ => {}
         }
         attrs = attrs.get((len + 3) & !3..)?;
