@@ -252,10 +252,14 @@ input.
 
 A question that ended a turn is known for Claude Code and Codex. A Claude app
 session says so with its `wrap_up` call. Otherwise a question mark in the
-final message's last paragraph decides, outside code, quotations, tables,
-headings and links. It stays open until the person writes again, or a later
-`wrap_up` asks nothing. A turn started by another agent, a background task or
-the app does not clear it. An omitted field never means the agent has nothing
+final message's last paragraph decides, outside code, short quotations,
+tables, headings and links. In a turn another agent's message started, that
+text is for the agent, so only a `wrap_up` counts. The question stays open
+until the person writes in the session itself, or a later `wrap_up` asks
+nothing. A turn started by another agent, a background task or the app does
+not clear it, and neither does the person's own reply through Relay. A prompt
+with nothing that marks it as an agent's counts as the person's. An omitted
+field never means the agent has nothing
 to ask. The message's text stays in the core.
 
 Relay evaluates these sources in order after validating discovery.

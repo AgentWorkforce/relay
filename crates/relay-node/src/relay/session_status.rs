@@ -77,7 +77,9 @@ impl State {
 }
 
 /// An adapter returns a fresh observation, never prompts or delivery authority.
+/// Built with [`WorkObservation::new`], so a later field breaks no adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WorkObservation {
     pub state: SessionWorkState,
     pub source: SessionWorkSource,

@@ -319,8 +319,24 @@ fn a_question_that_ended_a_turn_is_shown_while_its_evidence_is_fresh() {
     assert_eq!(observe(State::Unknown, true).has_pending_question, None);
     assert_eq!(observe(State::Idle, false).has_pending_question, None);
     observe(State::Idle, true);
-    book.reconcile(&[r.clone()], SessionPartition::All, false);
+    book.reconcile(std::slice::from_ref(&r), SessionPartition::All, false);
     assert_eq!(status(&mut book, &r).has_pending_question, None);
+}
+
+#[test]
+fn an_expired_sample_shows_no_question_beside_fresher_evidence() {
+    let mut book = WorkBook::default();
+    let r = row(SessionKind::OpenCodeOpen, "expired");
+    let now = crate::relay::state::now_ms();
+    let harness = HashMap::from([(r.target.clone(), (State::Idle, now))]);
+    for (at, shown) in [(now, Some(true)), (now - 60000, None)] {
+        let batch = sample(&mut book, &r);
+        let asks = WorkObservation::new(State::Idle, Source::Harness).asking(true);
+        book.apply_samples(batch, HashMap::from([(r.target.clone(), (at, asks))]));
+        let status = book.snapshot(&harness)[&r.target];
+        assert!(!status.stale);
+        assert_eq!(status.has_pending_question, shown);
+    }
 }
 
 #[test]

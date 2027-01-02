@@ -120,7 +120,19 @@ fn a_turn_the_person_did_not_start_leaves_it_open() {
             None,
             "<system-reminder>\nnote\n</system-reminder>\n\n<side-sessions-event>done",
         ),
+        prompt(None, "<task_event id=\"1\">done"),
         prompt(None, "[via Agent Relay — from @a]\nhi"),
+        prompt(
+            None,
+            "Another Claude session sent a message:\n[via Agent Relay — from @a]\nhi",
+        ),
+        prompt(None, "[Relay Connect room message — from @a]\nhi"),
+        person("[Relay Connect room message — from @a]\nhi"),
+        prompt(
+            None,
+            "[Agent Relay automated notice — author: a (service)]\nhi",
+        ),
+        person("[Agent Relay automated notice — author: a (service)]\nhi"),
     ] {
         assert!(asked(&then([entry.clone()])), "while it runs: {entry}");
         assert!(asked(&then([entry.clone(), says("Noted.")])), "{entry}");
@@ -139,7 +151,46 @@ fn notes_and_subagents_change_nothing() {
     assert!(asked(&then([note, summary])));
     let mut subagent = says("Which one?");
     subagent["isSidechain"] = json!(true);
-    assert!(!asked(&[person("Go"), says("Done."), subagent]));
+    assert!(!asked(&[person("Go"), says("Done."), subagent.clone()]));
+    let mut done = says("Done.");
+    done["isSidechain"] = json!(true);
+    let mut task = person("Look into it");
+    task["isSidechain"] = json!(true);
+    assert!(asked(&then([task, subagent, done])));
+}
+
+/// What an agent asks the one that messaged it is not the person's to answer.
+#[test]
+fn a_question_to_another_agent_is_not_the_persons() {
+    for entry in [
+        prompt(Some("peer"), "Look into it"),
+        prompt(None, "[Agent Relay native input — from @a]\nLook into it"),
+    ] {
+        assert!(!asked(&[entry.clone(), says("Which one?")]), "{entry}");
+        let [call, result] = wrap_up(json!({"recap": "Stuck.", "ask": "Which one?"}));
+        assert!(asked(&[entry, call, result, says("I asked.")]));
+    }
+    // A finished task's turn reports to the person.
+    let task = prompt(Some("task-notification"), "<task-notification>done");
+    assert!(asked(&[task, says("It is built. Ship it?")]));
+}
+
+#[test]
+fn a_message_the_stop_hook_hands_over_leaves_the_question_open() {
+    let mut hook = prompt(None, "Stop hook feedback:\n[via Agent Relay — from @a]\nhi");
+    hook["isMeta"] = json!(true);
+    assert!(asked(&[
+        person("Go"),
+        says("Shall I go on?"),
+        hook.clone(),
+        says("Noted.")
+    ]));
+    assert!(!asked(&[
+        person("Go"),
+        says("Done."),
+        hook,
+        says("Which one do you mean?")
+    ]));
 }
 
 /// A stop hook can send the agent on after it ended its turn.
