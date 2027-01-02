@@ -1,5 +1,5 @@
 import ignore, { type Ignore } from 'ignore';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { AgentPreset } from './permissions.js';
 
@@ -141,27 +141,51 @@ function matchesAny(relativePath: string, matcher: Ignore): boolean {
   return matcher.ignores(normalizeRelativePath(relativePath));
 }
 
-function walkProjectFiles(projectDir: string, currentDir = projectDir, files: string[] = []): string[] {
-  const entries = readdirSync(currentDir, { withFileTypes: true }).sort((left, right) =>
-    left.name.localeCompare(right.name)
-  );
+interface ProjectFile {
+  relativePath: string;
+  // Missing for links whose target is outside the set of compiled files.
+  policyPath?: string;
+}
 
-  for (const entry of entries) {
-    if (entry.isDirectory() && SKIPPED_DIRS.has(entry.name)) {
-      continue;
+function walkProjectFiles(projectDir: string): ProjectFile[] {
+  const root = realpathSync.native(projectDir);
+  const files: ProjectFile[] = [];
+  const regular = new Map<string, string>();
+  const links: { file: ProjectFile; path: string }[] = [];
+
+  function visit(directory: string): void {
+    const entries = readdirSync(directory, { withFileTypes: true }).sort((left, right) =>
+      left.name.localeCompare(right.name)
+    );
+    for (const entry of entries) {
+      const fullPath = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (!SKIPPED_DIRS.has(entry.name)) visit(fullPath);
+        continue;
+      }
+
+      const relativePath = normalizeRelativePath(path.relative(root, fullPath));
+      const file: ProjectFile = { relativePath };
+      files.push(file);
+      if (entry.isSymbolicLink()) {
+        links.push({ file, path: fullPath });
+      } else {
+        file.policyPath = relativePath;
+        if (entry.isFile()) regular.set(fullPath, relativePath);
+      }
     }
-
-    const fullPath = path.join(currentDir, entry.name);
-    const relativePath = normalizeRelativePath(path.relative(projectDir, fullPath));
-
-    if (entry.isDirectory()) {
-      walkProjectFiles(projectDir, fullPath, files);
-      continue;
-    }
-
-    files.push(relativePath);
   }
 
+  visit(root);
+  // Resolve after walking so a target may sort after its link. Never grant a
+  // directory as one file: its descendants can have different permissions.
+  for (const link of links) {
+    try {
+      link.file.policyPath = regular.get(realpathSync.native(link.path));
+    } catch {
+      // Broken, cyclic or unreadable links stay in the deny set.
+    }
+  }
   return files;
 }
 
@@ -369,33 +393,34 @@ export function compileAgentPermissions(input: CompileInput): CompiledAgentPermi
   const readwritePaths: string[] = [];
   const deniedPaths: string[] = [];
 
-  for (const relativePath of walkProjectFiles(projectDir)) {
-    const dotDenied = inherited && matchesAny(relativePath, dotDenyMatcher);
-    const dotReadonly = inherited && !dotDenied && matchesAny(relativePath, dotReadonlyMatcher);
-    const yamlRead = matchesAny(relativePath, fileReadMatcher);
-    const yamlWrite = matchesAny(relativePath, fileWriteMatcher);
-    const yamlDeny = matchesAny(relativePath, fileDenyMatcher);
+  for (const { relativePath, policyPath } of walkProjectFiles(projectDir)) {
+    if (!policyPath) {
+      deniedPaths.push(relativePath);
+      continue;
+    }
+    // An alias may restrict the target's grant, never widen it.
+    const link = relativePath !== policyPath;
+    const yamlRead = matchesAny(policyPath, fileReadMatcher);
+    const yamlWrite = matchesAny(policyPath, fileWriteMatcher);
     const explicitYamlGrant = yamlRead || yamlWrite;
-
-    if (yamlDeny) {
+    const dotDenied = inherited && matchesAny(policyPath, dotDenyMatcher);
+    const denied = matchesAny(policyPath, fileDenyMatcher) || (dotDenied && !explicitYamlGrant);
+    const linkDenied =
+      link &&
+      (matchesAny(relativePath, fileDenyMatcher) || (inherited && matchesAny(relativePath, dotDenyMatcher)));
+    if (denied || linkDenied) {
       deniedPaths.push(relativePath);
       continue;
     }
 
-    if (dotDenied && !explicitYamlGrant) {
-      deniedPaths.push(relativePath);
-      continue;
-    }
-
-    const presetRead = matchesAny(relativePath, presetReadMatcher);
-    const presetWrite = matchesAny(relativePath, presetWriteMatcher);
-
+    const presetRead = matchesAny(policyPath, presetReadMatcher);
+    const presetWrite = matchesAny(policyPath, presetWriteMatcher);
     const canRead = explicitYamlGrant || presetRead || presetWrite;
-    let canWrite = yamlWrite || presetWrite;
-
-    if (dotReadonly && !yamlWrite) {
-      canWrite = false;
-    }
+    const readonly =
+      inherited &&
+      ((!yamlWrite && !matchesAny(policyPath, dotDenyMatcher) && matchesAny(policyPath, dotReadonlyMatcher)) ||
+        (link && matchesAny(relativePath, dotReadonlyMatcher)));
+    const canWrite = !readonly && (yamlWrite || presetWrite);
 
     if (canWrite) {
       readwritePaths.push(relativePath);
