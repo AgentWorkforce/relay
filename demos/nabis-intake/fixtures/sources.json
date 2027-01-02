@@ -1,0 +1,27 @@
+{
+  "caseId": "juniper-001",
+  "sources": [
+    {
+      "id": "fictional-staff-directory",
+      "kind": "staff_directory",
+      "reference": "https://juniper-demo.example/staff/arden",
+      "fields": {
+        "name": "Arden Example",
+        "company": "Juniper Demo Cooperative",
+        "email": "arden@juniper-demo.example"
+      }
+    },
+    {
+      "id": "fictional-opt-in-roster",
+      "kind": "opt_in_roster",
+      "reference": "https://intake-demo.example/roster/juniper-001",
+      "fields": { "email": "arden@juniper-demo.example", "role": "Operations Coordinator" }
+    },
+    {
+      "id": "fictional-internal-sticky-note",
+      "kind": "unattributed_note",
+      "reference": "https://intake-demo.example/notes/juniper-001",
+      "fields": { "phone": "+1 202-555-0142" }
+    }
+  ]
+}
