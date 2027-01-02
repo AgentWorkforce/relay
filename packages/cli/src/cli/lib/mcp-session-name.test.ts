@@ -64,6 +64,8 @@ describe('sessionBaseName', () => {
     const name = sessionBaseName({ clientName: 'claude-code', cwd: `/w/${'a'.repeat(100)}` });
     expect(name.length).toBeLessThanOrEqual(48);
     expect(name.startsWith('claude-aaaa')).toBe(true);
+    const edge = 'a'.repeat(40);
+    expect(sessionBaseName({ clientName: 'claude', cwd: `/w/${edge}---test` })).toBe(`claude-${edge}`);
   });
 });
 
@@ -87,4 +89,5 @@ describe('pickAvailableName', () => {
 
 it('sanitizeNameSegment keeps letters, digits and single dashes', () => {
   expect(sanitizeNameSegment('--Hello__World!!--')).toBe('hello-world');
+  expect(sanitizeNameSegment('---__---')).toBe('');
 });

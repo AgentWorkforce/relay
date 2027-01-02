@@ -33,12 +33,13 @@ const MAX_NAME_LENGTH = 48;
  * dashes only.
  */
 export function sanitizeNameSegment(value: string): string {
+  // Collapse runs before trimming so each edge has at most one dash.
   return value
     .normalize('NFKD')
     .replace(/[̀-ͯ]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+    .replace(/^-|-$/g, '');
 }
 
 /**
@@ -72,7 +73,7 @@ export function sessionBaseName(input: { clientName?: string; hint?: string; cwd
   const label = clientLabel(input.clientName, input.hint);
   const folder = sanitizeNameSegment(path.basename(path.resolve(input.cwd)));
   const name = folder ? `${label}-${folder}` : label;
-  return name.slice(0, MAX_NAME_LENGTH).replace(/-+$/, '');
+  return name.slice(0, MAX_NAME_LENGTH).replace(/-$/, '');
 }
 
 /**

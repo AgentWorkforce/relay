@@ -1,6 +1,6 @@
 # Agent Relay CLI Telemetry
 
-Agent Relay gathers non-user-identifying telemetry data about usage of the [agent-relay](https://www.npmjs.com/package/agent-relay) CLI, the command-line tool for coordinating AI coding agents.
+Agent Relay gathers usage data about the [agent-relay](https://www.npmjs.com/package/agent-relay) CLI, the command-line tool for coordinating AI coding agents.
 
 You can [opt out of sharing telemetry data](#how-can-i-configure-telemetry) at any time.
 
@@ -23,34 +23,36 @@ Telemetry allows us to better identify bugs and gain visibility on usage pattern
   you are signed in — it is what lets us tell "one machine used ten times" apart
   from "ten machines used once."
 
-### Account identity (only when you are signed in to Agent Relay Cloud)
+### How account changes affect telemetry
 
-If you have run `agent-relay cloud login`, telemetry is additionally attributed to
-your cloud account (the machine ID above is still sent, so we can see how many
-machines an account uses):
+The CLI checks the local Cloud identity before each event, including in a
+long-running MCP process. When you sign in, events use your Cloud user ID and
+include the current organization and workspace IDs when available. The CLI
+caches this information in `~/.agentworkforce/relay/cloud-identity.json`.
+Running `agent-relay cloud logout` clears the cache.
 
-- **Your cloud user ID and organization ID/slug** are attached to events, so we
-  can tell how many distinct people and companies use Agent Relay — a hashed
-  machine ID cannot distinguish one person on three laptops from three people.
-- **Your email and name** are recorded once as account attributes (not on every
-  event) so support conversations can be matched to real usage.
+Signed-out events use a random ID that changes after logout. The CLI keeps
+the machine hash as a separate event property. It allows activity on one
+installation to be correlated across accounts and signed-out sessions.
+The CLI does not use it to merge those accounts into one profile. A delegated
+`CLOUD_API_ACCESS_TOKEN` keeps CLI events anonymous and cannot replace the
+local user's cached identity through `cloud whoami`.
 
-This identity is resolved from Agent Relay Cloud at login and stored locally at
-`~/.agentworkforce/relay/cloud-identity.json`. It is also forwarded to the
-hosted Relaycast gateway (as `X-Agent-Relay-User-Id` / `X-Agent-Relay-Org-Id` /
-`X-Agent-Relay-Org-Slug`, plus `X-Agent-Relay-Machine-Id`) so server-side usage is
-attributed to the same account and machine.
-These values are used for analytics only and never affect what you can access.
+The CLI can pass the current ID, organization and machine hash to child
+processes and as correlation headers on requests to Cloud and Relaycast.
+These values grant no access. The CLI keeps your email and name out of
+telemetry events and child identity variables. Cloud manages those profile
+fields using the authenticated account.
 
-If you have **not** signed in, none of the account fields are collected and the
-anonymous machine ID is the only identity. Opting out of telemetry
-(below) stops identity collection along with everything else, and
-`agent-relay cloud logout` deletes the local identity file.
+With telemetry enabled, the CLI can request a profile refresh through
+`whoami` when a local identity is missing or more than a day old. The
+startup request only runs when the stored login matches the configured HTTPS
+endpoint and has a two-second timeout. After a failed request the CLI
+waits five minutes before trying again. Opting out stops these requests and
+CLI event delivery, including queued events that have yet to be sent. Cloud
+handles its own sign-in records separately.
 
-Run `agent-relay telemetry status` to see exactly which account — or none — your
-usage is attributed to.
-
-When Agent Relay talks to Relaycast Cloud, it sends that same anonymous ID with its requests (the `X-Agent-Relay-Distinct-Id` header) so server-side usage can be attributed to an install rather than to a workspace alone. It is not sent when telemetry is disabled by any of the methods below.
+Run `agent-relay telemetry status` to see which account the CLI uses.
 
 **Note**: This list is regularly audited to ensure its accuracy.
 
@@ -76,7 +78,7 @@ Data is never shared with third parties.
 
 The CLI telemetry source code can be viewed at https://github.com/AgentWorkforce/relay/tree/main/packages/cli/src/cli/telemetry. Releases from before the broker was retired also sent its lifecycle events.
 
-All telemetry operations run in the background and will not delay command execution. If there's no internet connection, telemetry will fail silently.
+If a profile refresh fails, the CLI continues running the command.
 
 ## How can I configure telemetry?
 

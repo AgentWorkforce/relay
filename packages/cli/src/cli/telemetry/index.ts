@@ -6,6 +6,7 @@ export {
   MACHINE_ID_ENV,
   ORGANIZATION_GROUP_TYPE,
   initTelemetry,
+  syncTelemetryIdentity,
   track,
   shutdown,
   isEnabled,

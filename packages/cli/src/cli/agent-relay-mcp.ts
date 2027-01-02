@@ -58,7 +58,8 @@ import {
   type SpawnDispatchState,
   type SpawnLifecycleState,
 } from './lib/spawn-lifecycle.js';
-import { initTelemetry, shutdown as shutdownTelemetry } from './telemetry/index.js';
+import { recoverStoredCloudIdentity } from '@agent-relay/cloud';
+import { initTelemetry, syncTelemetryIdentity, shutdown as shutdownTelemetry } from './telemetry/index.js';
 import { RealtimeResourceBridge, SubscriptionManager, registerResourceDefinitions } from './mcp/resources.js';
 import { jsonContent, jsonResult, textContent } from './mcp/tool-results.js';
 import { observerUrl, resolveObserverBaseUrl } from './lib/observer-url.js';
@@ -2199,7 +2200,17 @@ export async function resolveStdioBootstrapOptions(
   };
 }
 
-export async function startAgentRelayMcpStdio(options: AgentRelayMcpServerOptions): Promise<void> {
+interface McpStartupDependencies {
+  repairIdentity: () => Promise<void>;
+}
+
+export async function startAgentRelayMcpStdio(
+  options: AgentRelayMcpServerOptions,
+  overrides: Partial<McpStartupDependencies> = {}
+): Promise<void> {
+  const repairIdentity = overrides.repairIdentity ?? recoverStoredCloudIdentity;
+  await repairIdentity();
+  syncTelemetryIdentity();
   initMcpTelemetry();
   const bootstrappedOptions = await resolveStdioBootstrapOptions(options);
   const sharedSessionsClient = bootstrappedOptions.sharedSessionsClient ?? new SharedSessionsMcpClient();

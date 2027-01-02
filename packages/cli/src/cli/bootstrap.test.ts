@@ -400,6 +400,7 @@ describe('telemetry context propagation', () => {
     // after calling setup().
     vi.stubEnv('AGENT_RELAY_TELEMETRY_DISABLED', '');
     vi.stubEnv('DO_NOT_TRACK', '');
+    vi.stubEnv('CLOUD_API_ACCESS_TOKEN', '');
     for (const key of IDENTITY_KEYS) vi.stubEnv(key, '');
     return dataDir;
   }
@@ -470,7 +471,7 @@ describe('telemetry context propagation', () => {
     }
   );
 
-  it('keeps identity inherited from an ancestor when telemetry is enabled', () => {
+  it('replaces stale inherited identity with the current local session', () => {
     const dataDir = setup();
     vi.stubEnv('AGENT_RELAY_USER_ID', 'usr_inherited');
     vi.stubEnv('AGENT_RELAY_ORG_ID', 'org_inherited');
@@ -478,9 +479,43 @@ describe('telemetry context propagation', () => {
     try {
       propagateTelemetryContextToChildren();
 
-      // An ancestor's identity still wins over the local identity file.
-      expect(process.env.AGENT_RELAY_USER_ID).toBe('usr_inherited');
-      expect(process.env.AGENT_RELAY_ORG_ID).toBe('org_inherited');
+      // Parent hints cannot override the account authenticated on this machine.
+      expect(process.env.AGENT_RELAY_USER_ID).toBe('usr_abc123');
+      expect(process.env.AGENT_RELAY_ORG_ID).toBe('org_xyz789');
+      expect(process.env.AGENT_RELAY_USER_EMAIL).toBeUndefined();
+    } finally {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('drops child hints if another CLI disables telemetry during startup', () => {
+    const dataDir = setup();
+    const rename = fs.renameSync;
+    const race = vi.spyOn(fs, 'renameSync').mockImplementationOnce((from, to) => {
+      fs.writeFileSync(path.join(dataDir, 'telemetry.json'), '{"enabled":false}');
+      rename(from, to);
+    });
+    try {
+      propagateTelemetryContextToChildren();
+      expect(race).toHaveBeenCalled();
+      for (const key of IDENTITY_KEYS) expect(process.env[key]).toBeUndefined();
+    } finally {
+      race.mockRestore();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rotates the anonymous child ID after logout even without a local PostHog client', () => {
+    const dataDir = setup();
+    try {
+      propagateTelemetryContextToChildren();
+      const before = JSON.parse(fs.readFileSync(path.join(dataDir, 'telemetry-state.json'), 'utf8'));
+      fs.unlinkSync(path.join(dataDir, 'cloud-identity.json'));
+      propagateTelemetryContextToChildren();
+      expect(process.env.AGENT_RELAY_DISTINCT_ID).toBeTruthy();
+      expect(process.env.AGENT_RELAY_DISTINCT_ID).not.toBe(before.authGeneration);
+      expect(process.env.AGENT_RELAY_DISTINCT_ID).not.toBe(process.env.AGENT_RELAY_MACHINE_ID);
+      expect(process.env.AGENT_RELAY_USER_ID).toBeUndefined();
     } finally {
       fs.rmSync(dataDir, { recursive: true, force: true });
     }

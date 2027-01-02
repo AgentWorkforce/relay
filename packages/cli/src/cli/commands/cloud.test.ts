@@ -54,8 +54,6 @@ vi.mock('@agent-relay/cloud', async (importOriginal) => ({
   syncWorkflowPatch: (...args: unknown[]) => cloudMocks.syncWorkflowPatch(...args),
   upsertCloudWorkerRecord: vi.fn(),
   IDENTITY_FILE_PATH: '/tmp/cloud-identity.json',
-  toCloudIdentity: () => null,
-  writeStoredIdentity: vi.fn(),
   cloudWorkerStateDir: (env?: NodeJS.ProcessEnv) =>
     env?.AGENT_RELAY_HOME ? path.join(env.AGENT_RELAY_HOME, 'cloud-workers') : '/tmp/cloud-workers',
 }));
@@ -92,6 +90,9 @@ function createHarness(overrides?: Partial<CloudDependencies>) {
     exit,
     ensureCloudSession: vi.mocked(ensureCloudSession),
     authorizedApiFetch: vi.mocked(authorizedApiFetch),
+    loginIdentityRevision: () => undefined,
+    toCloudIdentity: () => null,
+    writeStoredIdentity: vi.fn(async () => undefined),
     enrollFleetNode: cloudMocks.enrollFleetNode as unknown as CloudDependencies['enrollFleetNode'],
     upsertFleetNodeEnrollment:
       cloudMocks.upsertFleetNodeEnrollment as unknown as CloudDependencies['upsertFleetNodeEnrollment'],
@@ -239,7 +240,7 @@ describe('registerCloudCommands', () => {
       await program.parseAsync(['cloud', 'login', '--device'], { from: 'user' });
 
       expect(vi.mocked(track)).toHaveBeenCalledWith(
-        'cloud_auth',
+        'cli_cloud_auth_command',
         expect.objectContaining({ action: 'login', method: 'device', success: true })
       );
     });
@@ -253,7 +254,7 @@ describe('registerCloudCommands', () => {
       await program.parseAsync(['cloud', 'login'], { from: 'user' });
 
       expect(vi.mocked(track)).toHaveBeenCalledWith(
-        'cloud_auth',
+        'cli_cloud_auth_command',
         expect.objectContaining({ method: 'device' })
       );
     });
@@ -2308,6 +2309,158 @@ describe('registerCloudCommands', () => {
     const output = vi.mocked(deps.log).mock.calls.flat().join('\n');
     expect(output).toContain('Organization: Acme (org-1)');
     expect(output).toContain('Workspace: Chief HQ (50587328-441d-4acb-b8f3-dbe1b3c5de99)');
+  });
+
+  it('cloud whoami does not restore an identity sampled before another login changes', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-whoami-revision-'));
+    vi.stubEnv('AGENT_RELAY_DATA_DIR', dataDir);
+    vi.stubEnv('CLOUD_API_ACCESS_TOKEN', '');
+    fs.writeFileSync(path.join(dataDir, 'cloud-identity.json.generation'), 'rev-A');
+    const auth = { apiUrl: 'https://cloud.test', accessToken: 'token-A' };
+    vi.mocked(readStoredAuth).mockResolvedValue(auth as never);
+    vi.mocked(ensureAuthenticated).mockImplementation(async () => {
+      fs.writeFileSync(path.join(dataDir, 'cloud-identity.json.generation'), 'rev-B');
+      return auth as never;
+    });
+    const identity = {
+      userId: 'usr_A',
+      apiUrl: auth.apiUrl,
+      updatedAt: '2026-10-28T00:00:00.000Z',
+    };
+    vi.mocked(authorizedApiFetch).mockResolvedValueOnce({
+      response: jsonResponse({
+        authenticated: true,
+        source: 'session',
+        subjectType: 'user',
+        scopes: [],
+        user: { id: 'usr_A', email: null, name: 'A', avatarUrl: null },
+        currentOrganization: null,
+        currentWorkspace: null,
+      }),
+      auth,
+    } as never);
+    const { program, deps } = createHarness({ toCloudIdentity: () => identity });
+
+    try {
+      await program.parseAsync(['node', 'agent-relay', 'cloud', 'whoami']);
+      expect(deps.writeStoredIdentity).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('cloud whoami does not replace the local identity for a delegated credential', async () => {
+    vi.stubEnv('AGENT_RELAY_TELEMETRY_DISABLED', '');
+    vi.stubEnv('DO_NOT_TRACK', '');
+    vi.stubEnv('CLOUD_API_ACCESS_TOKEN', 'token-B');
+    const auth = { apiUrl: 'https://cloud.test', accessToken: 'token-B' };
+    vi.mocked(readStoredAuth).mockResolvedValue(auth as never);
+    vi.mocked(ensureAuthenticated).mockResolvedValueOnce(auth as never);
+    const identity = {
+      userId: 'usr_B',
+      apiUrl: auth.apiUrl,
+      updatedAt: '2026-10-28T00:00:00.000Z',
+    };
+    vi.mocked(authorizedApiFetch).mockResolvedValueOnce({
+      response: jsonResponse({
+        authenticated: true,
+        source: 'env',
+        subjectType: 'user',
+        scopes: [],
+        user: { id: 'usr_B', email: null, name: 'B', avatarUrl: null },
+        currentOrganization: null,
+        currentWorkspace: null,
+      }),
+      auth,
+    } as never);
+    const { program, deps } = createHarness({ toCloudIdentity: () => identity });
+
+    try {
+      await program.parseAsync(['node', 'agent-relay', 'cloud', 'whoami']);
+      expect(vi.mocked(authorizedApiFetch).mock.calls.at(-1)?.[2].headers).toEqual({});
+      expect(deps.writeStoredIdentity).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('cloud whoami saves identity after a same-account token refresh', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-whoami-refresh-'));
+    vi.stubEnv('AGENT_RELAY_DATA_DIR', dataDir);
+    vi.stubEnv('CLOUD_API_ACCESS_TOKEN', '');
+    fs.writeFileSync(path.join(dataDir, 'cloud-identity.json.generation'), 'rev-A');
+    const original = { apiUrl: 'https://cloud.test', accessToken: 'token-A' };
+    const refreshed = { apiUrl: 'https://cloud.test', accessToken: 'token-refreshed' };
+    const identity = {
+      userId: 'usr_A',
+      apiUrl: refreshed.apiUrl,
+      updatedAt: '2026-10-28T00:00:00.000Z',
+    };
+    vi.mocked(readStoredAuth).mockResolvedValueOnce(refreshed as never);
+    vi.mocked(ensureAuthenticated).mockResolvedValueOnce(original as never);
+    vi.mocked(authorizedApiFetch).mockResolvedValueOnce({
+      response: jsonResponse({
+        authenticated: true,
+        source: 'session',
+        subjectType: 'user',
+        scopes: [],
+        user: { id: 'usr_A', email: null, name: 'A', avatarUrl: null },
+        currentOrganization: null,
+        currentWorkspace: null,
+      }),
+      auth: refreshed,
+    } as never);
+    const { program, deps } = createHarness({ toCloudIdentity: () => identity });
+
+    try {
+      await program.parseAsync(['node', 'agent-relay', 'cloud', 'whoami']);
+      expect(deps.writeStoredIdentity).toHaveBeenCalledWith(identity, process.env, 'rev-A');
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('cloud whoami persists identity for the login it just completed', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-whoami-login-'));
+    vi.stubEnv('AGENT_RELAY_DATA_DIR', dataDir);
+    vi.stubEnv('CLOUD_API_ACCESS_TOKEN', '');
+    const auth = { apiUrl: 'https://cloud.test', accessToken: 'token-B' };
+    const identity = {
+      userId: 'usr_B',
+      apiUrl: auth.apiUrl,
+      updatedAt: '2026-10-28T00:00:00.000Z',
+    };
+    vi.mocked(readStoredAuth).mockResolvedValueOnce(auth as never);
+    vi.mocked(ensureAuthenticated).mockImplementation(async () => {
+      fs.writeFileSync(path.join(dataDir, 'cloud-identity.json.generation'), 'rev-login');
+      return auth as never;
+    });
+    vi.mocked(authorizedApiFetch).mockResolvedValueOnce({
+      response: jsonResponse({
+        authenticated: true,
+        source: 'session',
+        subjectType: 'user',
+        scopes: [],
+        user: { id: 'usr_B', email: null, name: 'B', avatarUrl: null },
+        currentOrganization: null,
+        currentWorkspace: null,
+      }),
+      auth,
+    } as never);
+    const { program, deps } = createHarness({
+      toCloudIdentity: () => identity,
+      loginIdentityRevision: () => 'rev-login',
+    });
+
+    try {
+      await program.parseAsync(['node', 'agent-relay', 'cloud', 'whoami']);
+      expect(deps.writeStoredIdentity).toHaveBeenCalledWith(identity, process.env, 'rev-login');
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it('cloud whoami still reports a login with no workspace selected', async () => {

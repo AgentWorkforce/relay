@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
 
 import {
   AGENT_RELAY_DISTINCT_ID_HEADER,
@@ -7,8 +10,15 @@ import {
   AGENT_RELAY_ORG_SLUG_HEADER,
   AGENT_RELAY_USER_ID_HEADER,
   appendAgentRelayTelemetryHeaders,
-  buildAgentRelayTelemetryHeaders,
+  buildAgentRelayTelemetryHeaders as buildHeaders,
 } from './telemetry-headers.js';
+
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-headers-'));
+afterAll(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+function buildAgentRelayTelemetryHeaders(env: NodeJS.ProcessEnv) {
+  return buildHeaders({ ...env, AGENT_RELAY_DATA_DIR: dataDir });
+}
 
 describe('buildAgentRelayTelemetryHeaders', () => {
   it('forwards user and org identity alongside the distinct id', () => {
@@ -72,8 +82,27 @@ describe('buildAgentRelayTelemetryHeaders', () => {
 
   it('forwards the machine id for an anonymous caller', () => {
     expect(buildAgentRelayTelemetryHeaders({ AGENT_RELAY_MACHINE_ID: 'abc123def4567890' })).toEqual({
-      [AGENT_RELAY_DISTINCT_ID_HEADER]: 'abc123def4567890',
       [AGENT_RELAY_MACHINE_ID_HEADER]: 'abc123def4567890',
+    });
+  });
+
+  it('retains actor and installation dimensions without local identity for delegated credentials', () => {
+    expect(
+      buildAgentRelayTelemetryHeaders({
+        CLOUD_API_ACCESS_TOKEN: 'synthetic-B',
+        AGENT_RELAY_USER_ID: 'usr_A',
+        AGENT_RELAY_ORG_ID: 'org_A',
+        AGENT_RELAY_DISTINCT_ID: 'usr_A',
+        AGENT_RELAY_MACHINE_ID: 'machine',
+        AGENT_RELAY_ORCHESTRATOR_HARNESS: 'claude',
+        AGENT_RELAY_TELEMETRY_CLIENT: 'cli',
+        AGENT_RELAY_CLI_VERSION: '1.2.3',
+      })
+    ).toEqual({
+      [AGENT_RELAY_MACHINE_ID_HEADER]: 'machine',
+      'X-Relaycast-Harness': 'claude',
+      'X-Relaycast-Origin-Client': 'cli',
+      'X-Relaycast-Origin-Version': '1.2.3',
     });
   });
 
@@ -95,6 +124,7 @@ describe('appendAgentRelayTelemetryHeaders', () => {
   it('does not overwrite headers a caller already set', () => {
     const headers = new Headers({ [AGENT_RELAY_USER_ID_HEADER]: 'usr_explicit' });
     appendAgentRelayTelemetryHeaders(headers, {
+      AGENT_RELAY_DATA_DIR: dataDir,
       AGENT_RELAY_USER_ID: 'usr_env',
       AGENT_RELAY_ORG_ID: 'org_env',
     });

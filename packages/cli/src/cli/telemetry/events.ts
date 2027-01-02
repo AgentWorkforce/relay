@@ -106,13 +106,8 @@ export interface CommonProperties {
    */
   machine_id?: string;
   /**
-   * Cloud user id of the signed-in operator, when `agent-relay cloud login` has
-   * run on this machine. Absent for anonymous (not-logged-in) usage, where the
-   * hashed machine id remains the only identity.
-   *
-   * Never put the user's email in event properties — it is set once as a PostHog
-   * *person* property by `$identify` (see `client.ts`), which is where PII
-   * belongs and where PostHog surfaces it in the UI.
+   * Cloud user id of the signed-in operator. Anonymous events use a random
+   * distinct id. Only Cloud writes the person's email and name.
    */
   user_id?: string;
   /** Agent Relay Cloud workspace id the operator is currently active in. */
@@ -351,7 +346,7 @@ export interface WorkflowRunEvent {
 }
 
 /**
- * cloud_auth - Emitted for cloud account auth flows
+ * cli_cloud_auth_command - Emitted for cloud account auth flows
  * (login/logout/whoami/workspaces/connect).
  * `action` distinguishes the flow; `provider` is only present for `connect`.
  */
@@ -491,7 +486,7 @@ export type TelemetryEventName =
   | 'cli_update'
   | 'agent_relay_tool_call'
   | 'workflow_run'
-  | 'cloud_auth'
+  | 'cli_cloud_auth_command'
   | 'cloud_workflow_run'
   | 'cloud_workflow_schedule'
   | 'provider_auth'
@@ -514,7 +509,7 @@ export interface TelemetryEventMap {
   cli_update: CliUpdateEvent;
   agent_relay_tool_call: AgentRelayToolCallEvent;
   workflow_run: WorkflowRunEvent;
-  cloud_auth: CloudAuthEvent;
+  cli_cloud_auth_command: CloudAuthEvent;
   cloud_workflow_run: CloudWorkflowRunEvent;
   cloud_workflow_schedule: CloudWorkflowScheduleEvent;
   provider_auth: ProviderAuthEvent;

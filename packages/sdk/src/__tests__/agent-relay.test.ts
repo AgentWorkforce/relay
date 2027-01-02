@@ -41,6 +41,14 @@ import { relaycastTelemetryOptions } from '../relaycast-telemetry.js';
 
 describe('AgentRelay workspace setup', () => {
   beforeEach(() => {
+    vi.stubEnv('AGENT_RELAY_TELEMETRY_DISABLED', '');
+    vi.stubEnv('DO_NOT_TRACK', '');
+    vi.stubEnv('AGENT_RELAY_ORIGIN_ACTOR', '');
+    vi.stubEnv('AGENT_RELAY_USER_ID', '');
+    vi.stubEnv('AGENT_RELAY_MACHINE_ID', '');
+    vi.stubEnv('AGENT_RELAY_ORG_ID', '');
+    vi.stubEnv('AGENT_RELAY_ORG_SLUG', '');
+    vi.stubEnv('CLOUD_API_ACCESS_TOKEN', '');
     vi.stubEnv('AGENT_RELAY_HARNESS', '');
     vi.stubEnv('AGENT_RELAY_ORCHESTRATOR_HARNESS', '');
     vi.stubEnv('RELAYCAST_HARNESS', '');
@@ -195,6 +203,55 @@ describe('AgentRelay workspace setup', () => {
       baseUrl: 'https://api.example.test',
       originActor: 'agent-relay-cli/agent/claude-code',
       agentRelayDistinctId: 'distinct_test',
+    });
+  });
+
+  it('suppresses inherited and explicit analytics hints when opted out', () => {
+    expect(
+      relaycastTelemetryOptions(
+        { agentRelayUserId: 'usr_explicit' },
+        {
+          AGENT_RELAY_USER_ID: 'usr_inherited',
+          DO_NOT_TRACK: '1',
+          AGENT_RELAY_TELEMETRY_DISABLED: '0',
+        }
+      )
+    ).toEqual({});
+  });
+
+  it('does not forward local A identity hints for delegated B credentials', () => {
+    expect(
+      relaycastTelemetryOptions(
+        { agentRelayUserId: 'usr_A' },
+        {
+          AGENT_RELAY_USER_ID: 'usr_A',
+          AGENT_RELAY_ORG_ID: 'org_A',
+          CLOUD_API_ACCESS_TOKEN: 'synthetic-B',
+        }
+      )
+    ).toEqual({});
+  });
+
+  it('keeps delegated actor and machine dimensions without stale local people', () => {
+    expect(
+      relaycastTelemetryOptions(
+        {
+          originActor: 'agent-relay-cli/agent/claude',
+          agentRelayMachineId: 'machine',
+          agentRelayUserId: 'usr_A',
+          agentRelayDistinctId: 'usr_A',
+          agentRelayOrgId: 'org_A',
+        },
+        {
+          CLOUD_API_ACCESS_TOKEN: 'synthetic-B',
+        }
+      )
+    ).toEqual({ originActor: 'agent-relay-cli/agent/claude', agentRelayMachineId: 'machine' });
+  });
+
+  it('does not turn a durable machine dimension into a person hint', () => {
+    expect(relaycastTelemetryOptions({}, { AGENT_RELAY_MACHINE_ID: 'machine' })).toEqual({
+      agentRelayMachineId: 'machine',
     });
   });
 

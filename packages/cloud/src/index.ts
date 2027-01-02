@@ -1,9 +1,11 @@
 export {
   readStoredAuth,
+  loginIdentityRevision,
   writeStoredAuth,
   clearStoredAuth,
   refreshStoredAuth,
   refreshStoredCloudIdentity,
+  recoverStoredCloudIdentity,
   hasCurrentStoredCloudIdentity,
   toCloudIdentity,
   ensureAuthenticated,

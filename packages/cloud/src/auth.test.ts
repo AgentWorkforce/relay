@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const fsMocks = vi.hoisted(() => ({
@@ -7,7 +11,9 @@ const fsMocks = vi.hoisted(() => ({
   rename: vi.fn(),
   mkdir: vi.fn(),
   rm: vi.fn(),
-  stat: vi.fn(),
+  lstat: vi.fn(),
+  readdir: vi.fn(),
+  rmdir: vi.fn(),
 }));
 
 const childProcessMocks = vi.hoisted(() => ({
@@ -37,6 +43,7 @@ import {
   toCloudIdentity,
   writeStoredAuth,
 } from './auth.js';
+import { withStoreLock } from './store-lock.js';
 import { AUTH_FILE_PATH, CloudAuthError, type StoredAuth, type WhoAmIResponse } from './types.js';
 
 const AUTH_LOCK_PATH = `${AUTH_FILE_PATH}.lock`;
@@ -74,7 +81,9 @@ function requireHttps(apiUrl: string): void {
 // `clearAllMocks` resets call history but leaves `vi.spyOn` spies installed, so
 // a test that failed mid-body used to leave `console.log` silenced for every
 // later test in this file — silencing output exactly when a failure needs it.
+let analyticsTestDir: string;
 afterEach(() => {
+  fs.rmSync(analyticsTestDir, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
 
@@ -82,6 +91,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+  analyticsTestDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-auth-analytics-'));
+  vi.stubEnv('AGENT_RELAY_DATA_DIR', analyticsTestDir);
 
   // Pin the browser-availability signal. Login now falls back to the device
   // flow on a host that cannot open a browser, so tests that exercise the
@@ -102,10 +113,15 @@ beforeEach(() => {
   fsMocks.rename.mockResolvedValue(undefined);
   fsMocks.mkdir.mockReset();
   fsMocks.mkdir.mockResolvedValue(undefined);
+  fsMocks.rmdir.mockReset().mockResolvedValue(undefined);
+  fsMocks.readdir.mockReset().mockImplementation(async (directory: string) => {
+    const marker = [...fsMocks.mkdir.mock.calls].reverse().find(([file]) => path.dirname(file) === directory);
+    return marker ? [path.basename(marker[0])] : [];
+  });
   fsMocks.rm.mockReset();
   fsMocks.rm.mockResolvedValue(undefined);
-  fsMocks.stat.mockReset();
-  fsMocks.stat.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+  fsMocks.lstat.mockReset();
+  fsMocks.lstat.mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
   childProcessMocks.spawn.mockClear();
 });
 
@@ -402,6 +418,15 @@ describe('ensureAuthenticated', () => {
       refreshTokenExpiresAt: '2999-04-01T00:00:00.000Z',
     });
     expect(fsMocks.writeFile).toHaveBeenCalledOnce();
+    const lockStart = fsMocks.mkdir.mock.calls.findIndex(([file]) => file === AUTH_LOCK_PATH);
+    const lockEnd = fsMocks.rmdir.mock.calls.findIndex(([file]) => file === AUTH_LOCK_PATH);
+    const invalidation = fsMocks.rm.mock.calls.findIndex(([file]) => file.endsWith('cloud-identity.json'));
+    expect(fsMocks.mkdir.mock.invocationCallOrder[lockStart]).toBeLessThan(
+      fsMocks.rename.mock.invocationCallOrder[0]
+    );
+    expect(fsMocks.rm.mock.invocationCallOrder[invalidation]).toBeLessThan(
+      fsMocks.rmdir.mock.invocationCallOrder[lockEnd]
+    );
 
     logSpy.mockRestore();
   });
@@ -862,6 +887,43 @@ describe('refreshStoredAuth', () => {
     vi.useRealTimers();
   });
 
+  it.each(['timeout', 'cancel'])(
+    'releases the auth lock on %s during refresh body consumption',
+    async (mode) => {
+      vi.useFakeTimers();
+      try {
+        const caller = new AbortController();
+        const reading = vi.fn();
+        vi.stubGlobal(
+          'fetch',
+          async (_url: URL, init: RequestInit) =>
+            new Response(
+              new ReadableStream({
+                start(stream) {
+                  reading();
+                  init.signal?.addEventListener('abort', () => stream.error(init.signal?.reason));
+                },
+              })
+            )
+        );
+        const result = refreshStoredAuth(FILE_AUTH, { signal: caller.signal, refreshTimeoutMs: 25 }).catch(
+          (error: unknown) => error
+        );
+        await vi.advanceTimersByTimeAsync(1);
+        expect(reading).toHaveBeenCalledOnce();
+        if (mode === 'cancel') caller.abort();
+        await vi.advanceTimersByTimeAsync(25);
+        expect(await result).toMatchObject(
+          mode === 'cancel' ? { name: 'AbortError' } : { code: 'AUTH_REFRESH_TIMEOUT' }
+        );
+        expect(fsMocks.rmdir).toHaveBeenCalledWith(AUTH_LOCK_PATH);
+        expect(fsMocks.rename).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it('serializes concurrent file-backed refreshes and reuses the rotated token', async () => {
     vi.useFakeTimers();
     const staleAuth: StoredAuth = {
@@ -894,9 +956,9 @@ describe('refreshStoredAuth', () => {
       }
       return undefined;
     });
-    fsMocks.stat.mockImplementation(async (file: string) => {
+    fsMocks.lstat.mockImplementation(async (file: string) => {
       if (file === AUTH_LOCK_PATH && lockHeld) {
-        return { mtimeMs: Date.now() };
+        return { mtimeMs: Date.now(), isDirectory: () => true };
       }
       throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
     });
@@ -905,7 +967,7 @@ describe('refreshStoredAuth', () => {
         canonicalAuth = freshAuth;
       }
     });
-    fsMocks.rm.mockImplementation(async (file: string) => {
+    fsMocks.rmdir.mockImplementation(async (file: string) => {
       if (file === AUTH_LOCK_PATH) {
         lockHeld = false;
       }
@@ -936,6 +998,34 @@ describe('refreshStoredAuth', () => {
     vi.useRealTimers();
   });
 
+  it.each([NaN, Infinity, -1, Number.MAX_VALUE])('bounds an invalid lock timeout (%s)', async (timeoutMs) => {
+    const now = vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(30_001);
+    try {
+      fsMocks.mkdir
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EEXIST' }));
+      await expect(withStoreLock(AUTH_FILE_PATH, async () => true, { timeoutMs })).rejects.toThrow(
+        'Timed out'
+      );
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each(['EPERM', 'EACCES', 'EBUSY'])('retries a Windows lock sharing violation (%s)', async (code) => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { ...original, value: 'win32' });
+      fsMocks.mkdir
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(Object.assign(new Error(code), { code }));
+      await clearStoredAuth();
+      expect(fsMocks.mkdir.mock.calls.filter(([file]) => file === AUTH_LOCK_PATH)).toHaveLength(2);
+    } finally {
+      Object.defineProperty(process, 'platform', original);
+    }
+  });
+
   it('releases the file-backed refresh lock when refresh throws', async () => {
     const auth: StoredAuth = {
       apiUrl: 'https://origin.example/cloud',
@@ -954,7 +1044,7 @@ describe('refreshStoredAuth', () => {
     await expect(refreshStoredAuth(auth)).rejects.toThrow('socket closed');
 
     expect(fsMocks.mkdir).toHaveBeenCalledWith(AUTH_LOCK_PATH, { mode: 0o700 });
-    expect(fsMocks.rm).toHaveBeenCalledWith(AUTH_LOCK_PATH, { recursive: true, force: true });
+    expect(fsMocks.rmdir).toHaveBeenCalledWith(AUTH_LOCK_PATH);
   });
 });
 
@@ -1048,6 +1138,38 @@ describe('authorizedApiFetch telemetry headers', () => {
 });
 
 describe('authorizedApiFetch re-login', () => {
+  it('rechecks profile consent when whoami retries after a 401', async () => {
+    vi.stubEnv('AGENT_RELAY_TELEMETRY_DISABLED', '');
+    vi.stubEnv('DO_NOT_TRACK', '');
+    vi.stubEnv('CLOUD_API_ACCESS_TOKEN', '');
+    const requests: Array<string | null> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init: RequestInit) => {
+        if (String(input).includes('/api/v1/auth/token/refresh')) {
+          fs.writeFileSync(path.join(analyticsTestDir, 'telemetry.json'), '{"enabled":false}');
+          return Response.json({
+            ...FILE_AUTH,
+            accessToken: 'renewed',
+            accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
+          });
+        }
+        requests.push(new Headers(init.headers).get('X-Agent-Relay-Analytics'));
+        return new Response('{}', { status: requests.length === 1 ? 401 : 200 });
+      })
+    );
+    await authorizedApiFetch(
+      FILE_AUTH,
+      '/api/v1/auth/whoami',
+      {
+        method: 'GET',
+        headers: { 'X-Agent-Relay-Analytics': 'enabled' },
+      },
+      { interactive: false }
+    );
+    expect(requests).toEqual(['enabled', null]);
+  });
+
   it.each([true, false])(
     'preserves the destination policy for initial and post-refresh requests (policy=%s)',
     async (policyEnabled) => {
