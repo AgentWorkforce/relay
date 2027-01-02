@@ -23,6 +23,7 @@ import {
   type ActionSchema,
 } from './actions/index.js';
 import type { DeliveryMode } from './delivery/index.js';
+import { mentionsAgent } from './mentions.js';
 import {
   createTypedActionHandle,
   type RelayAgentHandle,
@@ -79,8 +80,10 @@ function deliveryToMode(delivery: DeliveryMode | undefined): RelayMessageMode | 
 function buildText(text: string | undefined, mentions: AgentLike[] | undefined): string {
   let body = text ?? '';
   if (mentions?.length) {
-    const handles = mentions.map((mention) => `@${resolveAgentName(mention)}`);
-    const missing = handles.filter((handle) => !body.includes(handle));
+    const missing = mentions
+      .map(resolveAgentName)
+      .filter((name) => !mentionsAgent(body, name))
+      .map((name) => `@${name}`);
     if (missing.length) {
       body = body ? `${missing.join(' ')} ${body}` : missing.join(' ');
     }

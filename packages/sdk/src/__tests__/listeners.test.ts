@@ -56,6 +56,23 @@ describe('Listener DSL (Phase B)', () => {
     expect(handler).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['@eng-2 take this', false],
+    ['@engineering take this', false],
+    ['mail ops@eng today', false],
+    ['@eng take this', true],
+    ['@eng-2 and @eng: take this', true],
+    ['over to\n@eng.', true],
+  ])('message.created().mentions() matches the whole handle in %j: %s', (text, matches) => {
+    const { relay, bus } = createRelay();
+    const handler = vi.fn();
+    relay.addListener(relay.events.message.created().mentions('eng'), handler);
+
+    bus.emit('messageCreated', { type: 'messageCreated', channel: 'ops', message: { text } });
+
+    expect(handler).toHaveBeenCalledTimes(matches ? 1 : 0);
+  });
+
   it('relay.on with action(name).calledBy(agent) fires on invocation by that caller', async () => {
     const { relay, actions } = createRelay();
     const handler = vi.fn();
